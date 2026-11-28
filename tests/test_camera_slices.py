@@ -570,3 +570,63 @@ def test_select_start_epoch_skips_this_matches_post_move_version():
     assert select_start_epoch(vs, "2026cur_qm9")["version_id"] == "a"   # re-run of qm9
     assert select_start_epoch(vs, "2026cur_qm10")["version_id"] == "b"  # next match
     assert select_start_epoch([post], "2026cur_qm9")["version_id"] == "b"  # fallback
+
+
+def test_retile_segment_indices():
+    segs = [(0, 99), (130, 199), (230, 299)]
+    moves = [{"gap": (100, 129), "all_cams": False, "coincident": []},
+             {"gap": (200, 229), "all_cams": True, "coincident": ["main"]}]
+    assert app_mod_retile(segs, moves) == frozenset({2})
+    assert app_mod_retile(segs, [{"gap": (100, 129), "coincident": ["corner_right"]}]) \
+        == frozenset({1})
+    assert app_mod_retile(segs, []) == frozenset()
+
+
+def app_mod_retile(segs, moves):
+    import web.app as app
+    return app._retile_segment_indices(segs, moves)
+
+
+def test_retile_segment_is_check_only_and_never_saved(app_mod, tmp_path, monkeypatch):
+    """A corner segment behind an all-camera re-tile is checked, never re-solved or
+    saved; the next match's epoch is the last REAL segment's adoption."""
+    job, v0 = _seg_job(app_mod, tmp_path)
+    _fake_segments_module(monkeypatch, {
+        "main": _Segs("main", [(0, 299)]),
+        "corner_left": _Segs("corner_left", [(0, 99), (120, 219), (240, 299)],
+                             gaps=[(100, 119), (220, 239)],
+                             moves=[{"gap": (100, 119), "all_cams": False},
+                                    {"gap": (220, 239), "all_cams": True}])})
+    seen = []
+
+    def fake(video, mk, cam, crop, masks, fm, epoch, frange, fps, cfg, **k):
+        seen.append((tuple(frange), k.get("rejected")))
+        if tuple(frange) == (240, 299):
+            assert k.get("rejected") is True          # check-only
+            return cpm.CornerOutcome("dropped", "fake", epoch["version_id"], None, {},
+                                     seconds=0.1)
+        status = "kept" if frange[0] == 0 else "adopted"
+        cal = copy.deepcopy(MOVED) if status == "adopted" else None
+        return cpm.CornerOutcome(status, "fake", epoch["version_id"], cal, {}, seconds=0.1)
+    monkeypatch.setattr(cpm, "corner_step", fake)
+    out = app_mod.InferenceJob._camera_segment_step(job)
+    assert [s["status"] for s in out["corner_left"]] == ["kept", "adopted", "dropped"]
+    assert [v.name for v in job.views] == ["main", "corner_left", "corner_left~1"]
+    new = select_epoch(field_store.load_versions("evt", "corner_left"), "evt_qm5")
+    assert new["source"]["segment"]["from_frame"] == 120     # the last REAL segment
+    log = field_store.load_permatch_log("evt", "corner_left")["evt_qm5"]
+    assert log["status"] == "adopted" and log["version_id"] == new["version_id"]
+    rec = app_mod.InferenceJob._replay_provenance(job)["camera_segments"]
+    assert rec["cameras"]["corner_left"]["retile_segments"] == [2]
+
+
+def test_never_steady_corner_is_dropped(app_mod, tmp_path, monkeypatch):
+    job, _ = _seg_job(app_mod, tmp_path)
+    _fake_segments_module(monkeypatch, {
+        "main": _Segs("main", [(0, 299)]),
+        "corner_left": _Segs("corner_left", [], gaps=[(0, 299)])})
+    monkeypatch.setattr(cpm, "corner_step", lambda *a, **k: pytest.fail("must not run"))
+    app_mod.InferenceJob._camera_segment_step(job)
+    assert [v.name for v in job.views] == ["main"]
+    app_mod.InferenceJob._corner_per_match_step(job)
+    assert [v.name for v in job.views] == ["main"]

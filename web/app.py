@@ -802,6 +802,28 @@ def _pad_clock_period(
     return item
 
 
+def _retile_segment_indices(segs, moves) -> frozenset:
+    """camera_segments: indices of steady segments that START right after a move
+    every camera made at once (``all_cams``) or with other cameras (``coincident``)
+    — a broadcast re-tile / cut (2026cascmp end-of-match layout switch, cabl
+    sponsor-tile swaps), not a re-aim. Such a segment shows a different feed:
+    it is checked against the existing calibration only, never re-solved or saved
+    (an adoption there would become the next match's epoch)."""
+    out = set()
+    for m in moves or ():
+        if not (m.get("all_cams") or m.get("coincident")):
+            continue
+        g = m.get("gap") or (m.get("f_move_start"), m.get("f_move_end"))
+        try:
+            g0 = int(g[0])
+        except (TypeError, ValueError, IndexError):
+            continue
+        k = next((i for i, s in enumerate(segs) if int(s[0]) >= g0), None)
+        if k is not None and k > 0:
+            out.add(k)
+    return frozenset(out)
+
+
 def _view_active_until(view) -> Optional[int]:
     """A view's CameraView.active_until_frame (the first frame it no longer feeds
     tracking from), None when it has none (the whole match)."""
@@ -8582,13 +8604,24 @@ class InferenceJob:
                 continue
             if not segs:
                 crec["status"] = "no_steady_segment"
-                print(f"  [cam-segments] {v.name}: moved with no steady segment — left as "
-                      f"before")
+                if _is_main_cam(v):
+                    print(f"  [cam-segments] {v.name}: moved with no steady segment — "
+                          f"main left as before")
+                else:
+                    self.views = [x for x in self.views if x is not v]
+                    self._segmented_cameras.add(v.name)
+                    self._camera_segment_warnings.append(
+                        f"Camera '{v.name}' never held still for "
+                        f"{seg_cfg.min_segment_s:.0f} s this match; dropped.")
+                    print(f"  [cam-segments] {v.name}: never steady — dropped")
                 continue
+            retile = _retile_segment_indices(segs, cs.moves)
+            if retile:
+                crec["retile_segments"] = sorted(retile)
             print(f"  [cam-segments] {v.name}: moved mid-match — steady segments {segs}, "
                   f"gaps {gaps}")
             if _is_main_cam(v):
-                slices, seg_out = self._segment_main(v, segs, gaps)
+                slices, seg_out = self._segment_main(v, segs, gaps, retile)
             else:
                 if not (getattr(cfg, "corner_per_match_calib", False) and self.match_key
                         and self.event_key):
@@ -8598,7 +8631,8 @@ class InferenceJob:
                     continue
                 if judge is None:
                     judge = _auto_calib_judge()
-                slices, seg_out = self._segment_corner(v, segs, gaps, eg_log, judge)
+                slices, seg_out = self._segment_corner(v, segs, gaps, eg_log, judge,
+                                                       retile)
             if slices is None:
                 crec["status"] = "unsliced"
                 continue
@@ -8663,7 +8697,7 @@ class InferenceJob:
                                         start_match=self.match_key, label=label,
                                         source=_version_source(self.event_key, camera, src))
 
-    def _segment_corner(self, v, segs, gaps, eg_log, judge):
+    def _segment_corner(self, v, segs, gaps, eg_log, judge, retile=frozenset()):
         """Per-segment corner_step for a corner that moved mid-match. Returns
         (slices, per-segment summaries); (None, ...) when the camera has no
         version to check against (left as before)."""
@@ -8677,13 +8711,29 @@ class InferenceJob:
         drop = bool(self.config.corner_drop_on_fail)
         slices, summaries, last_out, last_preview = [], [], None, None
         n = len(segs)
+        # The framing the next match starts with: the last segment that is not
+        # behind a broadcast re-tile (``_retile_segment_indices``).
+        last_real = max((i for i in range(n) if i not in retile), default=n - 1)
+        final_out = final_sum = None
         for k, seg in enumerate(segs):
-            out = self._run_corner_step(v, setup, seg, ccfg, judge, drop)
+            if k in retile:
+                # check-only: rejected=True makes corner_step keep or drop, never
+                # re-solve (so nothing is adopted or saved)
+                out = self._run_corner_step(v, SimpleNamespace(**{**vars(setup),
+                                                                  "rejected": True}),
+                                            seg, ccfg, judge, True)
+                if out.status != "kept":
+                    out.status = "dropped"
+                    out.reason = ("after a broadcast re-tile (moved with the other "
+                                  "cameras): the calibration does not hold here and a "
+                                  "re-tiled feed is never re-solved — segment dropped")
+            else:
+                out = self._run_corner_step(v, setup, seg, ccfg, judge, drop)
             if eg_log is not None:
                 out.metrics = {**(out.metrics or {}),
                                "endgame_cutoff_s": eg_log["cutoff_s"],
                                "endgame_cutoff_method": eg_log["method"]}
-            last = k == n - 1
+            last = k == last_real
             vid = None
             if out.status == "adopted":
                 vid = self._save_segment_version(
@@ -8708,9 +8758,11 @@ class InferenceJob:
                               "seconds": round(out.seconds, 1)})
             print(f"  [cam-segments] {cam} segment {k} {seg[0]}-{seg[1]}: "
                   f"{out.status.upper()} ({out.seconds:.0f}s) — {out.reason}")
-            if out.overlay is not None:
+            if out.overlay is not None and k <= last_real:
                 last_preview = out.overlay
             last_out = out
+            if k == last_real:
+                final_out, final_sum = out, summaries[-1]
         self._view_selection = sel
         preview = None
         if last_preview is not None:
@@ -8722,7 +8774,7 @@ class InferenceJob:
                 print(f"  [cam-segments] {cam}: preview not saved: {e}")
         # Per-match log: the LAST segment's outcome is the entry's status (the
         # framing the next match starts with); every segment is listed.
-        last_sum = summaries[-1]
+        last_out, last_sum = final_out or last_out, final_sum or summaries[-1]
         entry = {"status": "rejected" if setup.rejected else last_out.status,
                  "job_outcome": last_out.status,
                  "version_id": last_sum["version_id"] if last_out.status == "adopted" else None,
@@ -8756,7 +8808,7 @@ class InferenceJob:
                 f"dropped for this match.")
         return slices, summaries
 
-    def _segment_main(self, v, segs, gaps):
+    def _segment_main(self, v, segs, gaps, retile=frozenset()):
         """Main camera moved mid-match. Segment 0 keeps the job's main calibration
         (validated by the start-of-job drift check). Each later segment: tag check
         of the previous segment's calibration on its own frames (CALIB_DRIFT_MAX_M,
@@ -8771,6 +8823,7 @@ class InferenceJob:
         slices, summaries = [], []
         prev_cal, prev_vid = v.calibration, getattr(self, "_calib_version_id", None)
         n = len(segs)
+        last_real = max((i for i in range(n) if i not in retile), default=n - 1)
         for k, seg in enumerate(segs):
             t0 = time.perf_counter()
             metrics: dict = {}
@@ -8795,9 +8848,14 @@ class InferenceJob:
                 else:
                     why = (f"{err:.2f} m off over {ntags} tags" if ntags >= CALIB_CHECK_MIN_TAGS
                            else f"<{CALIB_CHECK_MIN_TAGS} tags to check")
-                    status, cal, vid, reason, m2 = self._resolve_main_segment(
-                        v, seg, k == n - 1, prev_vid, why, rejected, fps)
-                    metrics.update(m2)
+                    if k in retile:
+                        status, cal, vid = "dropped", None, None
+                        reason = (f"after a broadcast re-tile ({why}): a re-tiled feed is "
+                                  f"never re-solved")
+                    else:
+                        status, cal, vid, reason, m2 = self._resolve_main_segment(
+                            v, seg, k == last_real, prev_vid, why, rejected, fps)
+                        metrics.update(m2)
             if cal is not None:
                 slices.append(self._slice_view(v, k, seg, cal))
                 prev_cal, prev_vid = cal, vid

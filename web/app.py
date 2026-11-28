@@ -121,7 +121,9 @@ from web.field.detect_bridge import (
 )
 from web.field.detect_schema import (
     DetectionSchema,
+    anchor_bumpers_to_whole_robots,
     bumper_admissible,
+    coalesce_spanning_bumpers,
     expand_bumper_to_robot,
     blob_window_open,
     box_ios,
@@ -362,17 +364,17 @@ def ground_uv(box, mask: Optional[np.ndarray], use_footprint: bool):
 
 # Configuration
 PROJECT_ROOT = Path(__file__).parent.parent
-# Prefer the 2026cur hard-negative distill (kills the OVERFLOW-bin robot-class
-# false positive that corroborated the qm10/qm11 equipment hijacks: bin FP
-# 44/47 -> 1/47 sampled auto frames, parked-robot recall preserved), with the
-# base model as fallback. Override per-process via FRC_HUB_MODEL.
+# Prefer unified high-res det_v4 Option C hybrid:
+#   - main view:   YOLO26l_synth (5-class unified @ 960px)
+#   - corner view: RT-DETR-l     (5-class unified @ 1024px)
+# Fallback to the legacy 2-model cascade (hub_zone_yolo26s_2026cur_v2 +
+# frc_bumpers_equipment_hardneg @ 640px). Override per-process via
+# FRC_HUB_MODEL / FRC_BUMPER_MODEL / FRC_CORNER_MODEL (set FRC_CORNER_MODEL=off
+# to disable the dedicated corner model).
+_DET_V4_MAIN_MODEL = PROJECT_ROOT / "runs/train/det_v4_yolo26l_synth/weights/best.pt"
+_DET_V4_CORNER_MODEL = PROJECT_ROOT / "runs/train/det_v4_rtdetrl_1024/weights/best.pt"
 _HUB_MODEL_HARDNEG = PROJECT_ROOT / "runs/train/hub_zone_yolo26s_2026cur_v2/weights/best.pt"
 _HUB_MODEL_BASE = PROJECT_ROOT / "runs/train/hub_zone_yolo26s/weights/best.pt"
-MODEL_PATH = (
-    Path(os.environ["FRC_HUB_MODEL"]).expanduser() if os.environ.get("FRC_HUB_MODEL")
-    else _HUB_MODEL_HARDNEG if _HUB_MODEL_HARDNEG.exists()
-    else _HUB_MODEL_BASE
-)
 BUMPER_MODEL_HARDNEG_PATH = (
     PROJECT_ROOT / "runs/train/frc_bumpers_equipment_hardneg/weights/best.pt"
 )
@@ -392,7 +394,65 @@ def _resolve_bumper_model_path(
     return base_path
 
 
-BUMPER_MODEL_PATH = _resolve_bumper_model_path(os.environ.get("FRC_BUMPER_MODEL"))
+def _infer_det_imgsz(
+    model_path: Optional[Path],
+    env_var: Optional[str] = None,
+) -> Optional[int]:
+    """Infer optimal inference resolution for a detector checkpoint.
+
+    Returns ``None`` for legacy 640px checkpoints so Ultralytics uses its
+    default (and mock stubs without an ``imgsz`` kwarg stay compatible).
+    """
+    if env_var:
+        raw = os.environ.get(env_var)
+        if raw is not None and raw.strip() != "":
+            val = int(raw.strip())
+            return val if val > 0 else None
+    if model_path is None:
+        return None
+    s = str(model_path).lower()
+    if "rtdetr" in s:
+        return 1024
+    if "det_v4" in s:
+        return 960
+    return None
+
+
+def _predict_det(model, frame, *, conf: float, imgsz: Optional[int] = None):
+    """Run an Ultralytics YOLO/RT-DETR model, passing ``imgsz`` only when set."""
+    if imgsz is not None:
+        return model(frame, conf=conf, imgsz=imgsz, verbose=False)[0]
+    return model(frame, conf=conf, verbose=False)[0]
+
+
+_UNIFIED_DEFAULT = (
+    not os.environ.get("FRC_HUB_MODEL")
+    and not os.environ.get("FRC_BUMPER_MODEL")
+    and _DET_V4_MAIN_MODEL.exists()
+)
+MODEL_PATH = (
+    Path(os.environ["FRC_HUB_MODEL"]).expanduser() if os.environ.get("FRC_HUB_MODEL")
+    else _DET_V4_MAIN_MODEL if _DET_V4_MAIN_MODEL.exists()
+    else _HUB_MODEL_HARDNEG if _HUB_MODEL_HARDNEG.exists()
+    else _HUB_MODEL_BASE
+)
+BUMPER_MODEL_PATH = (
+    _DET_V4_MAIN_MODEL if _UNIFIED_DEFAULT
+    else _resolve_bumper_model_path(os.environ.get("FRC_BUMPER_MODEL"))
+)
+_CORNER_MODEL_OVERRIDE = os.environ.get("FRC_CORNER_MODEL")
+CORNER_MODEL_PATH: Optional[Path] = (
+    None
+    if (
+        _CORNER_MODEL_OVERRIDE is not None
+        and _CORNER_MODEL_OVERRIDE.strip().lower() in ("", "none", "off", "0")
+    )
+    else Path(_CORNER_MODEL_OVERRIDE).expanduser()
+    if _CORNER_MODEL_OVERRIDE
+    else _DET_V4_CORNER_MODEL
+    if (_UNIFIED_DEFAULT and _DET_V4_CORNER_MODEL.exists())
+    else None
+)
 ROBOT_BOX_FROM_BUMPER_FACTOR = float(
     os.environ.get("ROBOT_BOX_FROM_BUMPER_FACTOR", "3.0")
 )
@@ -1723,15 +1783,23 @@ class InferenceJob:
         # field-space FieldTracker (built in process_video once the calibration
         # loads), so neither the ByteTracker nor the embedder is instantiated here.
         self.model = YOLO(str(MODEL_PATH))
+        self.main_det_imgsz = _infer_det_imgsz(MODEL_PATH, "FRC_MAIN_DET_IMGSZ")
         self.bumper_model = None
         self.det_schema = None
         self.bumper_class_names = None  # /api/status; outlives _release_gpu
         if BUMPER_MODEL_PATH.exists():
-            self.bumper_model = YOLO(str(BUMPER_MODEL_PATH))
+            if BUMPER_MODEL_PATH.resolve() == MODEL_PATH.resolve():
+                # Unified 5-class detector: share one GPU instance for both
+                # fuel/hub/robot and red/blue bumper detection.
+                self.bumper_model = self.model
+            else:
+                self.bumper_model = YOLO(str(BUMPER_MODEL_PATH))
             self.det_schema = DetectionSchema.from_names(self.bumper_model.names)
             self.bumper_class_names = dict(self.bumper_model.names)
             print(
-                f"[detect] bumper model={BUMPER_MODEL_PATH.name} "
+                f"[detect] bumper model={BUMPER_MODEL_PATH.parent.parent.name}/{BUMPER_MODEL_PATH.name} "
+                f"unified={self.bumper_model is self.model and self.det_schema.is_unified} "
+                f"imgsz={self.main_det_imgsz or 'default'} "
                 f"classes={self.bumper_model.names} "
                 f"robots={self.det_schema.robot_class_color}"
             )
@@ -1739,6 +1807,24 @@ class InferenceJob:
             print(
                 f"[detect] bumper model not found at {BUMPER_MODEL_PATH}; "
                 "falling back to existing model robot detections with unknown color"
+            )
+
+        self.corner_model = None
+        self.corner_det_schema = None
+        self.corner_det_imgsz = None
+        if CORNER_MODEL_PATH is not None and CORNER_MODEL_PATH.exists():
+            if CORNER_MODEL_PATH.resolve() == MODEL_PATH.resolve():
+                self.corner_model = self.model
+            else:
+                self.corner_model = YOLO(str(CORNER_MODEL_PATH))
+            self.corner_det_schema = DetectionSchema.from_names(self.corner_model.names)
+            self.corner_det_imgsz = _infer_det_imgsz(
+                CORNER_MODEL_PATH, "FRC_CORNER_DET_IMGSZ"
+            )
+            print(
+                f"[detect] corner model={CORNER_MODEL_PATH.parent.parent.name}/{CORNER_MODEL_PATH.name} "
+                f"imgsz={self.corner_det_imgsz or 'default'} "
+                f"classes={self.corner_model.names}"
             )
 
         # Resolve the whole-robot class ID once
@@ -2261,6 +2347,27 @@ class InferenceJob:
                 return None
             return base64.b64encode(buf).decode('utf-8')
 
+    def _select_unified_detector(self, view_name: Optional[str] = None):
+        """Return ``(model, schema, imgsz)`` when a unified 5-class detector
+        should serve ``view_name`` in a single forward pass, else ``(None, None, None)``.
+
+        Option C hybrid routing:
+        - non-main (corner) views prefer ``self.corner_model`` (RT-DETR-l @ 1024px)
+          when loaded with a unified 5-class schema.
+        - ``main`` (or unspecified view) uses ``self.model`` when it is shared
+          with ``self.bumper_model`` and has a unified 5-class schema.
+        """
+        if view_name is not None and view_name != "main":
+            cm = getattr(self, "corner_model", None)
+            cs = getattr(self, "corner_det_schema", None)
+            if cm is not None and cs is not None and cs.is_unified:
+                return cm, cs, getattr(self, "corner_det_imgsz", None)
+        bm = getattr(self, "bumper_model", None)
+        ds = getattr(self, "det_schema", None)
+        if bm is not None and bm is getattr(self, "model", None) and ds is not None and ds.is_unified:
+            return bm, ds, getattr(self, "main_det_imgsz", None)
+        return None, None, None
+
     def _detect_whole_robots(self, frame: np.ndarray, with_balls: bool = False,
                              conf_out: Optional[dict] = None):
         """Run YOLO model on the frame, select only the whole-robot class, and
@@ -2271,7 +2378,10 @@ class InferenceJob:
         box confidence (max on a duplicate box)."""
         if not ROBOT_FILL_ENABLED:
             return ([], []) if with_balls else []
-        results = self.model(frame, conf=ROBOT_FILL_CONF, verbose=False)[0]
+        results = _predict_det(
+            self.model, frame, conf=ROBOT_FILL_CONF,
+            imgsz=getattr(self, "main_det_imgsz", None),
+        )
         dets = sv.Detections.from_ultralytics(results)
 
         max_frac = (ROBOT_FILL_MAX_BOX_FRAC_CLOSE
@@ -2300,7 +2410,8 @@ class InferenceJob:
                                motion_grays=None, blobs_allowed: bool = False,
                                zone_probe=None, corrob_floor: float = 0.0,
                                with_corrob_band: bool = False,
-                               conf_out: Optional[dict] = None):
+                               conf_out: Optional[dict] = None,
+                               view_name: Optional[str] = None):
         """Shared SAM seeding/re-prompt detection cascade on a full-res view
         frame (already top-cropped): bumper detections — admitted by shape OR
         by whole-robot corroboration — expanded to robot boxes, merged with
@@ -2344,11 +2455,62 @@ class InferenceJob:
         scaling are the caller's concern (they differ between the
         prompt-seeding and re-prompt paths).
         """
-        if conf_out is None:
-            whole_boxes, ball_boxes = self._detect_whole_robots(frame, with_balls=True)
+        u_model, u_schema, u_imgsz = self._select_unified_detector(view_name)
+        unified_bumpers = None
+        unified_wholes = None
+        if u_model is not None:
+            want_probe = self.config.motion_gated_conf
+            # Compute the lowest confidence needed across bumper + whole-robot
+            # outputs so one forward pass serves both tiers. Include a 0.25
+            # floor so spanning full-bumper boxes slightly below `conf` can
+            # still coalesce two high-conf split bumper faces (without ever
+            # promoting standalone sub-conf boxes).
+            gated_hint = (
+                (motion_grays is not None and want_probe)
+                or zone_probe is not None
+            )
+            u_bumper_floor = (
+                min(conf, self.config.det_conf_floor) if gated_hint else conf
+            )
+            if corrob_floor > 0:
+                u_bumper_floor = min(u_bumper_floor, corrob_floor)
+            u_min_conf = min(
+                u_bumper_floor,
+                0.25,
+                ROBOT_FILL_CONF if ROBOT_FILL_ENABLED else u_bumper_floor,
+            )
+            u_res = _predict_det(u_model, frame, conf=u_min_conf, imgsz=u_imgsz)
+            u_dets = sv.Detections.from_ultralytics(u_res)
+            u_bump_raw, u_whole_raw, ball_boxes, _u_hubs = u_schema.split_unified(u_dets)
+            # Coalesce split L-shaped bumper faces covered by one spanning bumper
+            # BEFORE filtering to `u_bumper_floor`, so a spanning box inherits
+            # max(child_conf) while standalone sub-floor boxes remain filtered.
+            u_bump_coal = coalesce_spanning_bumpers(u_bump_raw)
+            unified_bumpers = [
+                d for d in u_bump_coal if d[2] >= u_bumper_floor
+            ]
+            whole_boxes = []
+            unified_wholes = []
+            if ROBOT_FILL_ENABLED:
+                max_frac = (
+                    ROBOT_FILL_MAX_BOX_FRAC_CLOSE
+                    if self.config.det_frac_backstop == "uncalibrated"
+                    else ROBOT_FILL_MAX_BOX_FRAC
+                )
+                for box, wconf in u_whole_raw:
+                    if wconf < ROBOT_FILL_CONF:
+                        continue
+                    if not box_exceeds_frac(box, frame.shape, max_frac):
+                        whole_boxes.append(box)
+                        unified_wholes.append((box, wconf))
+                        if conf_out is not None:
+                            conf_out[box] = max(wconf, conf_out.get(box, wconf))
         else:
-            whole_boxes, ball_boxes = self._detect_whole_robots(
-                frame, with_balls=True, conf_out=conf_out)
+            if conf_out is None:
+                whole_boxes, ball_boxes = self._detect_whole_robots(frame, with_balls=True)
+            else:
+                whole_boxes, ball_boxes = self._detect_whole_robots(
+                    frame, with_balls=True, conf_out=conf_out)
         person_res = self.person_model(
             frame, classes=[0], conf=DET_CONF_THRESHOLD, verbose=False
         )[0]
@@ -2378,7 +2540,7 @@ class InferenceJob:
         strong_bumpers = []
         motion_bumpers = []
         corrob_bumpers = []
-        if self.bumper_model is not None:
+        if unified_bumpers is not None or self.bumper_model is not None:
             # Motion-gated low-conf admission: with a motion probe available,
             # detect down to det_conf_floor; the sub-conf band survives only
             # where pixels actually moved — and only as the SUBORDINATE tier.
@@ -2386,10 +2548,13 @@ class InferenceJob:
             run_conf = min(conf, self.config.det_conf_floor) if gated else conf
             if corrob_floor > 0:
                 run_conf = min(run_conf, corrob_floor)
-            res = self.bumper_model(frame, conf=run_conf, verbose=False)[0]
-            robots, _balls, _hubs = self.det_schema.split(
-                sv.Detections.from_ultralytics(res)
-            )
+            if unified_bumpers is not None:
+                robots = [d for d in unified_bumpers if d[2] >= run_conf]
+            else:
+                res = self.bumper_model(frame, conf=run_conf, verbose=False)[0]
+                robots, _balls, _hubs = self.det_schema.split(
+                    sv.Detections.from_ultralytics(res)
+                )
 
             def _admit_probe(box, _m=motion_probe, _z=zone_probe):
                 return bool((_m is not None and _m(box))
@@ -2410,7 +2575,35 @@ class InferenceJob:
                     out.append((robot_box, color))
                 return out
 
-            strong_bumpers = _expand(strong_dets)
+            if unified_wholes is not None:
+                # Unified 5-class path: coalesce same-color bumper faces that sit
+                # inside one covering whole-robot box into that single robot box
+                # (exact robot extent, no split-face double tracks); expand any
+                # remaining unanchored bumpers normally.
+                anchored, rem_strong, whole_boxes = anchor_bumpers_to_whole_robots(
+                    strong_dets, unified_wholes
+                )
+                anchored_pairs = []
+                for abox, acol, acf in anchored:
+                    if conf_out is not None:
+                        conf_out[abox] = max(acf, conf_out.get(abox, acf))
+                    anchored_pairs.append((abox, acol, acf))
+                rem_expanded = []
+                for box, color, bconf in rem_strong:
+                    if not bumper_admissible(box, [wb for wb, _ in unified_wholes]):
+                        continue
+                    robot_box = expand_bumper_to_robot(
+                        box, frame.shape, ROBOT_BOX_FROM_BUMPER_FACTOR)
+                    if conf_out is not None:
+                        c = float(bconf)
+                        conf_out[robot_box] = max(c, conf_out.get(robot_box, c))
+                    rem_expanded.append((robot_box, color, float(bconf)))
+                combined_strong = sorted(
+                    anchored_pairs + rem_expanded, key=lambda x: x[2], reverse=True
+                )
+                strong_bumpers = [(b, c) for b, c, _cf in combined_strong]
+            else:
+                strong_bumpers = _expand(strong_dets)
             motion_bumpers = _expand(motion_dets)
             corrob_dets = []
             if corrob_floor > 0:
@@ -2542,7 +2735,10 @@ class InferenceJob:
                 # probe, no corrob band) on the export-scale frame.
                 # Payload: per-box detector confidence (never read by TBD).
                 det_confs: dict = {}
-                merged = self._robot_seed_candidates(img, conf_out=det_confs)
+                seed_kwargs = {"conf_out": det_confs}
+                if view.name != "main":
+                    seed_kwargs["view_name"] = view.name
+                merged = self._robot_seed_candidates(img, **seed_kwargs)
                 export_h, export_w = img.shape[:2]
                 # Reconstruct the full-res (non-top-cropped) view frame shape the
                 # field filter expects for its box-fraction backstop: export ->
@@ -2901,10 +3097,14 @@ class InferenceJob:
                 # loop): the SAM thread's detect_fn is using the job's own
                 # person_model concurrently.
                 main_m = YOLO(str(MODEL_PATH))
+                main_imgsz = getattr(self, "main_det_imgsz", None)
                 person_m = YOLO(str(PROJECT_ROOT / "yolo26n.pt"))
 
                 def main_det(overhead):
-                    res = main_m(overhead, conf=DET_CONF_THRESHOLD, verbose=False)[0]
+                    res = _predict_det(
+                        main_m, overhead, conf=DET_CONF_THRESHOLD,
+                        imgsz=main_imgsz,
+                    )
                     return sv.Detections.from_ultralytics(res)
 
                 def person_det(view_frame):
@@ -2985,17 +3185,28 @@ class InferenceJob:
         annotation, so we reuse them here instead of re-running YOLO on the same crop)."""
         frame = view.extract(composite_frame)
         cal = view.calibration
+        u_model, u_schema, u_imgsz = self._select_unified_detector(view.name)
         if precomputed_dets is not None:
             dets = precomputed_dets
+        elif u_model is not None:
+            results = _predict_det(
+                u_model, frame, conf=DET_CONF_THRESHOLD, imgsz=u_imgsz
+            )
+            dets = sv.Detections.from_ultralytics(results)
         else:
-            results = self.model(frame, conf=DET_CONF_THRESHOLD, verbose=False)[0]
+            results = _predict_det(
+                self.model, frame, conf=DET_CONF_THRESHOLD,
+                imgsz=getattr(self, "main_det_imgsz", None),
+            )
             dets = sv.Detections.from_ultralytics(results)
         person_results = self.person_model(
             frame, classes=[0], conf=DET_CONF_THRESHOLD, verbose=False
         )[0]
         pdets = sv.Detections.from_ultralytics(person_results)
         person_boxes_all = [tuple(pdets.xyxy[i]) for i in range(len(pdets))]
-        if self.bumper_model is not None:
+        if u_model is not None:
+            robots, _u_wholes, _balls, _hubs = u_schema.split_unified(dets)
+        elif self.bumper_model is not None:
             bumper_results = self.bumper_model(
                 frame, conf=DET_CONF_THRESHOLD, verbose=False
             )[0]
@@ -6666,7 +6877,7 @@ class InferenceJob:
 
     # Per-job GPU module refs dropped at job end (YOLO detectors built in
     # __init__; ultralytics moves them to the GPU on first predict).
-    _GPU_MODEL_ATTRS = ("model", "bumper_model", "person_model")
+    _GPU_MODEL_ATTRS = ("model", "bumper_model", "corner_model", "person_model")
 
     def _release_gpu(self) -> None:
         """End of job (``_run_job_serialized``'s finally, after process_video
@@ -9477,7 +9688,8 @@ class InferenceJob:
                                                     / max(self.video_fps, 1e-6)),
                                                 self.config.motion_blob_window_s),
                                             zone_probe=self._make_start_zone_probe(
-                                                view, top_crop_px, 0.0))
+                                                view, top_crop_px, 0.0),
+                                            view_name=view.name)
                                         full_boxes = [
                                             (
                                                 box[0],
@@ -9758,7 +9970,8 @@ class InferenceJob:
                                         zone_probe=self._make_start_zone_probe(
                                             view, top_crop_px, elapsed),
                                         corrob_floor=self.config.corrob_conf_floor,
-                                        with_corrob_band=True)
+                                        with_corrob_band=True,
+                                        view_name=view.name)
                                     merged, corrob_band = merged
                                     # Field-filter in full-view coords (restore the
                                     # top-crop offset). No blocked_zones: detect_fn
@@ -10319,7 +10532,20 @@ class InferenceJob:
             if ret and self.match_teams:
                 print(f"  Early vision OCR on frame {early_ocr_source_frame}...")
                 early_overhead = early_ocr_frame[:self.overhead_height, :]
-                if self.bumper_model is not None:
+                u_model, u_schema, u_imgsz = self._select_unified_detector("main")
+                if u_model is not None:
+                    results = _predict_det(
+                        u_model, early_overhead, conf=DET_CONF_THRESHOLD,
+                        imgsz=u_imgsz,
+                    )
+                    robots, _u_wholes, _balls, _hubs = u_schema.split_unified(
+                        sv.Detections.from_ultralytics(results)
+                    )
+                    robots = [
+                        robot for robot in robots
+                        if plausible_bumper_box(robot[0])
+                    ]
+                elif self.bumper_model is not None:
                     results = self.bumper_model(
                         early_overhead, conf=DET_CONF_THRESHOLD, verbose=False
                     )[0]
@@ -10331,9 +10557,10 @@ class InferenceJob:
                         if plausible_bumper_box(robot[0])
                     ]
                 else:
-                    results = self.model(
-                        early_overhead, conf=DET_CONF_THRESHOLD, verbose=False
-                    )[0]
+                    results = _predict_det(
+                        self.model, early_overhead, conf=DET_CONF_THRESHOLD,
+                        imgsz=getattr(self, "main_det_imgsz", None),
+                    )
                     detections = sv.Detections.from_ultralytics(results)
                     robots = [
                         (
@@ -10514,7 +10741,10 @@ class InferenceJob:
                 with self._stage("loop.yolo_main"):
                     detections = _pf.take_main(frame_num) if _pf is not None else _MISS
                     if detections is _MISS:
-                        results = self.model(overhead_frame, conf=DET_CONF_THRESHOLD, verbose=False)[0]
+                        results = _predict_det(
+                            self.model, overhead_frame, conf=DET_CONF_THRESHOLD,
+                            imgsz=getattr(self, "main_det_imgsz", None),
+                        )
                         detections = sv.Detections.from_ultralytics(results)
                 
                 # Update hub positions (alliance assignment is static from setup)
@@ -12001,10 +12231,15 @@ async def status():
         if latest_job is not None else None
     )
     return {
-        "model": "YOLO26s Hub-Zone + YOLOv8m Bumpers",
+        "model": (
+            "det_v4 Hybrid (YOLO26l_synth@960 main + RT-DETR-l@1024 corners)"
+            if CORNER_MODEL_PATH is not None
+            else f"{MODEL_PATH.parent.parent.name} + {BUMPER_MODEL_PATH.parent.parent.name}"
+        ),
         "model_path": {
             "fuel_hub_model": str(MODEL_PATH),
             "bumper_model": str(BUMPER_MODEL_PATH),
+            "corner_model": str(CORNER_MODEL_PATH) if CORNER_MODEL_PATH is not None else None,
         },
         "model_classes": {
             "fuel_hub_model": {0: "fuel_ball", 1: "robot", 2: "hub_opening"},
@@ -15687,16 +15922,29 @@ def _detect_robots_in_frame(
     blue_teams: list,
     red_teams: list,
     bumper_model=None,
+    det_imgsz: Optional[int] = None,
 ) -> list:
     """Detect robots in a single frame. Returns list of robot dicts."""
     if bumper_model is not None:
-        results = bumper_model(frame, conf=DET_CONF_THRESHOLD, verbose=False)[0]
-        schema = DetectionSchema.from_names(bumper_model.names)
-        robot_dets, _balls, _hubs = schema.split(
-            sv.Detections.from_ultralytics(results)
+        results = _predict_det(
+            bumper_model, frame, conf=DET_CONF_THRESHOLD, imgsz=det_imgsz
         )
+        schema = DetectionSchema.from_names(bumper_model.names)
+        if schema.is_unified:
+            bumpers, wholes, _balls, _hubs = schema.split_unified(
+                sv.Detections.from_ultralytics(results)
+            )
+            robot_dets = bumpers if bumpers else [
+                (b, None, c) for b, c in wholes
+            ]
+        else:
+            robot_dets, _balls, _hubs = schema.split(
+                sv.Detections.from_ultralytics(results)
+            )
     else:
-        results = model(frame, conf=DET_CONF_THRESHOLD, verbose=False)[0]
+        results = _predict_det(
+            model, frame, conf=DET_CONF_THRESHOLD, imgsz=det_imgsz
+        )
         detections = sv.Detections.from_ultralytics(results)
         robot_dets = [
             (
@@ -15813,9 +16061,15 @@ async def detect_robots(request: Request):
         return JSONResponse(status_code=400, content={"error": "No frames provided"})
 
     model = YOLO(str(MODEL_PATH))
-    bumper_model = (
-        YOLO(str(BUMPER_MODEL_PATH)) if BUMPER_MODEL_PATH.exists() else None
-    )
+    det_imgsz = _infer_det_imgsz(MODEL_PATH, "FRC_MAIN_DET_IMGSZ")
+    if BUMPER_MODEL_PATH.exists():
+        bumper_model = (
+            model
+            if BUMPER_MODEL_PATH.resolve() == MODEL_PATH.resolve()
+            else YOLO(str(BUMPER_MODEL_PATH))
+        )
+    else:
+        bumper_model = None
     all_robots = []
     frame_dims = None
 
@@ -15835,6 +16089,7 @@ async def detect_robots(request: Request):
             blue_teams,
             red_teams,
             bumper_model=bumper_model,
+            det_imgsz=det_imgsz,
         )
         for r in robots:
             r["frame_index"] = frame_idx

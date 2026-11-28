@@ -31,6 +31,12 @@ class DetectionSchema:
                 hub_class = class_id
         return cls(normalized, robot_class_color, fuel_class, hub_class)
 
+    @property
+    def is_unified(self) -> bool:
+        """True when one model predicts both colored bumpers and whole robots."""
+        colors = set(self.robot_class_color.values())
+        return ("blue" in colors or "red" in colors) and (None in colors)
+
     def split(self, detections):
         robots = []
         balls = []
@@ -46,6 +52,41 @@ class DetectionSchema:
             elif class_id == self.hub_class:
                 hubs.append(box)
         return robots, balls, hubs
+
+    def split_unified(self, detections):
+        """Split a unified 5-class detector's outputs without conflating
+        bumper boxes (which must be expanded upward) and whole-robot boxes
+        (which already cover the full robot).
+
+        Returns ``(bumpers, whole_robots, balls, hubs)``:
+        - ``bumpers``: ``[(box_xyxy, 'blue'|'red', conf), ...]``
+        - ``whole_robots``: ``[(box_xyxy, conf), ...]``
+        - ``balls``: ``[box_xyxy, ...]``
+        - ``hubs``: ``[box_xyxy, ...]``
+        """
+        bumpers = []
+        whole_robots = []
+        balls = []
+        hubs = []
+        for i in range(len(detections)):
+            class_id = int(detections.class_id[i])
+            box = tuple(float(v) for v in detections.xyxy[i])
+            confidence = (
+                float(detections.confidence[i])
+                if detections.confidence is not None
+                else 1.0
+            )
+            if class_id in self.robot_class_color:
+                color = self.robot_class_color[class_id]
+                if color is None:
+                    whole_robots.append((box, confidence))
+                else:
+                    bumpers.append((box, color, confidence))
+            elif class_id == self.fuel_class:
+                balls.append(box)
+            elif class_id == self.hub_class:
+                hubs.append(box)
+        return bumpers, whole_robots, balls, hubs
 
 
 def plausible_bumper_box(box, min_width_height_ratio=0.5):
@@ -330,6 +371,119 @@ def dedupe_seed_robots(bumper_robots, ios_thresh):
             continue
         kept.append((box, color))
     return kept
+
+
+def coalesce_spanning_bumpers(bumpers, child_coverage=0.70):
+    """Collapse split L-shaped bumper faces covered by one spanning bumper.
+
+    NMS-free unified detectors (YOLO26 / RT-DETR) frequently emit two high-conf
+    per-face boxes (front + side of a close robot's bumper) alongside a slightly
+    lower-conf full-bumper box spanning both. Plain confidence-order dedupe
+    keeps the two non-overlapping halves and drops the spanning box, splitting
+    one physical robot into two detections ~0.7 m apart.
+
+    When a same-color bumper covers >= 2 smaller bumpers (each >= ``child_coverage``
+    covered by the spanner), replace those fragments with the spanning box using
+    ``max(confidence)`` across the merged group. Standalone low-conf boxes are
+    untouched (their confidence is not boosted).
+    """
+    n = len(bumpers)
+    if n < 3:
+        return list(bumpers)
+    order = sorted(
+        range(n),
+        key=lambda i: max(0.0, bumpers[i][0][2] - bumpers[i][0][0])
+        * max(0.0, bumpers[i][0][3] - bumpers[i][0][1]),
+        reverse=True,
+    )
+    absorbed: set[int] = set()
+    replacements: dict[int, tuple] = {}
+    for i in order:
+        if i in absorbed:
+            continue
+        bi, ci, cfi = bumpers[i]
+        children = []
+        for j in range(n):
+            if j == i or j in absorbed:
+                continue
+            bj, cj, _cfj = bumpers[j]
+            if cj != ci:
+                continue
+            if box_coverage(bj, bi) >= child_coverage:
+                children.append(j)
+        if len(children) >= 2:
+            best_cf = max([cfi] + [bumpers[j][2] for j in children])
+            for j in children:
+                absorbed.add(j)
+            replacements[i] = (bi, ci, best_cf)
+    out = [
+        replacements.get(i, bumpers[i])
+        for i in range(n)
+        if i not in absorbed
+    ]
+    out.sort(key=lambda x: x[2], reverse=True)
+    return out
+
+
+def anchor_bumpers_to_whole_robots(
+    bumpers,
+    whole_robots,
+    bumper_coverage=0.65,
+    max_whole_aspect=2.2,
+):
+    """Anchor bumper detections onto covering whole-robot boxes from a unified
+    5-class detector.
+
+    ``bumpers``: ``[(box, color, conf), ...]`` (already spanning-coalesced).
+    ``whole_robots``: ``[(box, conf), ...]``.
+
+    When a single whole-robot box ``W`` (aspect ``w/h <= max_whole_aspect``)
+    covers one or more same-color bumpers (``box_coverage(bumper, W) >=
+    bumper_coverage``), all same-color bumper faces inside ``W`` coalesce into
+    ONE colored robot box using ``union(W, those bumpers)`` — preventing split
+    L-shaped bumper faces from spawning duplicate tracks while also giving the
+    true robot extent instead of a heuristic 3x vertical expansion.
+
+    Returns ``(anchored_robots, remaining_bumpers, remaining_wholes)`` where:
+    - ``anchored_robots``: ``[(box, color, conf), ...]`` (already full-robot boxes)
+    - ``remaining_bumpers``: ``[(box, color, conf), ...]`` (need normal expansion)
+    - ``remaining_wholes``: ``[box, ...]`` (uncolored whole-robot gap fills)
+    """
+    used_b: set[int] = set()
+    used_w: set[int] = set()
+    anchored = []
+    wholes_sorted = sorted(
+        enumerate(whole_robots), key=lambda item: item[1][1], reverse=True
+    )
+    for wi, (wb, wcf) in wholes_sorted:
+        ww = max(0.0, wb[2] - wb[0])
+        wh = max(0.0, wb[3] - wb[1])
+        if wh <= 0.0 or (ww / wh) > max_whole_aspect:
+            continue
+        inside = []
+        for bi, (bb, bc, bcf) in enumerate(bumpers):
+            if bi in used_b:
+                continue
+            if box_coverage(bb, wb) >= bumper_coverage:
+                inside.append((bi, bb, bc, bcf))
+        if not inside:
+            continue
+        inside.sort(key=lambda x: x[3], reverse=True)
+        dom_color = inside[0][2]
+        same_col = [x for x in inside if x[2] == dom_color]
+        x1 = min([wb[0]] + [x[1][0] for x in same_col])
+        y1 = min([wb[1]] + [x[1][1] for x in same_col])
+        x2 = max([wb[2]] + [x[1][2] for x in same_col])
+        y2 = max([wb[3]] + [x[1][3] for x in same_col])
+        best_cf = max(wcf, same_col[0][3])
+        anchored.append(((float(x1), float(y1), float(x2), float(y2)), dom_color, float(best_cf)))
+        for x in same_col:
+            used_b.add(x[0])
+        used_w.add(wi)
+
+    rem_bumpers = [b for i, b in enumerate(bumpers) if i not in used_b]
+    rem_wholes = [wb for i, (wb, _wcf) in enumerate(whole_robots) if i not in used_w]
+    return anchored, rem_bumpers, rem_wholes
 
 
 def merge_robot_detections(bumper_robots, robot_boxes, ios_thresh,

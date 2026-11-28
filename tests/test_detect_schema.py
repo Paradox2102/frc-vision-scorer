@@ -424,3 +424,144 @@ def test_reject_ball_pile_candidates_drops_ball_covered_fill():
     assert pile not in out
     assert robot_fill in out
     assert colored in out
+
+
+def test_schema_unified_five_class_split_separates_bumpers_and_whole_robots():
+    schema = DetectionSchema.from_names({
+        0: "fuel_ball",
+        1: "robot",
+        2: "hub_opening",
+        3: "blue_bumper",
+        4: "red_bumper",
+    })
+    assert schema.is_unified is True
+    assert DetectionSchema.from_names({0: "blue_bumper", 1: "red_bumper"}).is_unified is False
+    assert DetectionSchema.from_names({0: "fuel_ball", 1: "robot", 2: "hub_opening"}).is_unified is False
+
+    dets = _FakeDets(
+        [
+            (10, 10, 20, 20),    # fuel_ball
+            (100, 100, 220, 240),  # whole robot
+            (300, 20, 380, 90),  # hub_opening
+            (110, 200, 210, 235),  # blue_bumper
+            (410, 200, 510, 235),  # red_bumper
+        ],
+        [0, 1, 2, 3, 4],
+        [0.9, 0.85, 0.7, 0.8, 0.75],
+    )
+    bumpers, wholes, balls, hubs = schema.split_unified(dets)
+    assert bumpers == [
+        ((110.0, 200.0, 210.0, 235.0), "blue", 0.8),
+        ((410.0, 200.0, 510.0, 235.0), "red", 0.75),
+    ]
+    assert wholes == [((100.0, 100.0, 220.0, 240.0), 0.85)]
+    assert balls == [(10.0, 10.0, 20.0, 20.0)]
+    assert hubs == [(300.0, 20.0, 380.0, 90.0)]
+
+
+def test_infer_det_imgsz_and_unified_option_c_routing(monkeypatch):
+    from pathlib import Path
+    from unittest.mock import MagicMock, patch
+    import supervision as sv
+    import web.app as app_mod
+
+    monkeypatch.delenv("FRC_MAIN_DET_IMGSZ", raising=False)
+    monkeypatch.delenv("FRC_CORNER_DET_IMGSZ", raising=False)
+    assert app_mod._infer_det_imgsz(Path("runs/train/det_v4_yolo26l_synth/weights/best.pt")) == 960
+    assert app_mod._infer_det_imgsz(Path("runs/train/det_v4_rtdetrl_1024/weights/best.pt")) == 1024
+    assert app_mod._infer_det_imgsz(Path("runs/train/hub_zone_yolo26s_2026cur_v2/weights/best.pt")) is None
+
+    unified_names = {
+        0: "fuel_ball", 1: "robot", 2: "hub_opening",
+        3: "blue_bumper", 4: "red_bumper",
+    }
+    main_calls = []
+    corner_calls = []
+
+    def _main_model(frame, conf=0.0, verbose=False, imgsz=None):
+        main_calls.append((conf, imgsz))
+        return [sv.Detections(
+            xyxy=np.array([
+                [100, 260, 200, 300],   # blue_bumper -> expanded 3x upward to y1=180
+                [400, 150, 500, 290],   # whole robot (no bumper) -> kept unexpanded!
+            ], np.float32),
+            class_id=np.array([3, 1], np.int32),
+            confidence=np.array([0.85, 0.80], np.float32),
+        )]
+
+    def _corner_model(frame, conf=0.0, verbose=False, imgsz=None):
+        corner_calls.append((conf, imgsz))
+        return [sv.Detections(
+            xyxy=np.array([[200, 250, 320, 290]], np.float32),
+            class_id=np.array([4], np.int32),
+            confidence=np.array([0.90], np.float32),
+        )]
+
+    job = app_mod.InferenceJob.__new__(app_mod.InferenceJob)
+    job.config = app_mod.JobConfig({"motion_gated_conf": False, "motion_seed_blobs": False, "start_zone_seed": False})
+    job.model = _main_model
+    job.bumper_model = _main_model
+    job.det_schema = DetectionSchema.from_names(unified_names)
+    job.main_det_imgsz = 960
+    job.corner_model = _corner_model
+    job.corner_det_schema = DetectionSchema.from_names(unified_names)
+    job.corner_det_imgsz = 1024
+    job.person_model = lambda frame, **kw: [sv.Detections.empty()]
+
+    frame = np.zeros((480, 960, 3), np.uint8)
+    with patch.object(sv.Detections, "from_ultralytics", side_effect=lambda x: x):
+        main_out = job._robot_seed_candidates(frame, conf=0.4, view_name="main")
+        corner_out = job._robot_seed_candidates(frame, conf=0.4, view_name="corner_left")
+
+    # Main ran ONCE at imgsz=960, expanded the blue bumper (y1=300-3*40=180),
+    # and kept the whole-robot box UNEXPANDED as color="unknown".
+    assert len(main_calls) == 1 and main_calls[0][1] == 960
+    assert len(main_out) == 2
+    assert main_out[0] == ((100.0, 180.0, 200.0, 300.0), "blue", True)
+    assert main_out[1] == ((400.0, 150.0, 500.0, 290.0), "unknown", True)
+
+    # Corner routed to corner_model ONCE at imgsz=1024.
+    assert len(corner_calls) == 1 and corner_calls[0][1] == 1024
+    assert len(corner_out) == 1
+    assert corner_out[0][1] == "red"
+
+
+def test_coalesce_spanning_bumpers_collapses_split_l_shape():
+    """Real f=3357 corner_right / f=2800 main regression: two high-conf split
+    bumper faces + one lower-conf spanning bumper must collapse into ONE full
+    bumper keeping max confidence."""
+    from web.field.detect_schema import coalesce_spanning_bumpers
+
+    left_face = ((70.3, 95.3, 92.6, 111.0), "red", 0.89)
+    right_face = ((108.4, 89.9, 128.0, 108.1), "red", 0.87)
+    full_span = ((70.1, 88.5, 128.3, 110.7), "red", 0.34)
+    other = ((355.4, 89.0, 411.9, 111.1), "red", 0.94)
+    out = coalesce_spanning_bumpers([other, left_face, right_face, full_span])
+    assert len(out) == 2
+    assert out[0] == other
+    assert out[1][0] == full_span[0]
+    assert out[1][1] == "red"
+    assert out[1][2] == 0.89
+
+
+def test_anchor_bumpers_to_whole_robots_merges_two_faces_into_one_robot():
+    """Two same-color bumper faces inside one covering whole-robot box must
+    emit ONE single colored robot box with the true robot extent."""
+    from web.field.detect_schema import anchor_bumpers_to_whole_robots
+
+    bumpers = [
+        ((17.2, 282.4, 75.9, 309.7), "blue", 0.87),
+        ((79.7, 270.5, 115.6, 299.1), "blue", 0.85),
+        ((500.0, 200.0, 560.0, 230.0), "red", 0.90),  # no whole box -> stays
+    ]
+    wholes = [
+        ((16.9, 233.0, 116.0, 309.0), 0.77),          # covers both blue faces
+        ((700.0, 150.0, 780.0, 250.0), 0.80),         # uncolored gap fill
+    ]
+    anchored, rem_b, rem_w = anchor_bumpers_to_whole_robots(bumpers, wholes)
+    assert len(anchored) == 1
+    assert anchored[0][1] == "blue"
+    assert anchored[0][0] == (16.9, 233.0, 116.0, 309.7)
+    assert anchored[0][2] == 0.87
+    assert rem_b == [bumpers[2]]
+    assert rem_w == [wholes[1][0]]

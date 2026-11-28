@@ -173,10 +173,13 @@ data/teacher/*
 # tuning results, and everything pulled back from a pod.
 deploy/runpod/.state.json
 deploy/runpod/.state.*.json
+deploy/runpod/.train_pods.json
 deploy/runpod/.known_hosts_*
 deploy/runpod/tune_results/
 deploy/runpod/.swarm/
 data/runpod_pull/
+data/calib_kp/
+data/det_v4/
 
 # Local-only: batch run logs, scratch datasets, agent skill locks
 data/batch_logs/
@@ -204,7 +207,18 @@ runs/train/frc_bumpers_2026cur_v3/*
 !runs/train/frc_bumpers_2026cur_v3/weights/
 runs/train/frc_bumpers_2026cur_v3/weights/*
 !runs/train/frc_bumpers_2026cur_v3/weights/best.pt
+!runs/train/det_v4_yolo26l_synth/
+runs/train/det_v4_yolo26l_synth/*
+!runs/train/det_v4_yolo26l_synth/weights/
+runs/train/det_v4_yolo26l_synth/weights/*
+!runs/train/det_v4_yolo26l_synth/weights/best.pt
+!runs/train/det_v4_rtdetrl_1024/
+runs/train/det_v4_rtdetrl_1024/*
+!runs/train/det_v4_rtdetrl_1024/weights/
+runs/train/det_v4_rtdetrl_1024/weights/*
+!runs/train/det_v4_rtdetrl_1024/weights/best.pt
 !data/teacher/models/
 data/teacher/models/*
 !data/teacher/models/s1_digits.pt
 !data/teacher/models/s4_embedder.pt
+!data/teacher/models/field_keypoints_2026.pt

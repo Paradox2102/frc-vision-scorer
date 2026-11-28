@@ -6,3 +6,6 @@ runs/train/frc_bumpers_2026cur_v3/weights/best.pt filter=lfs diff=lfs merge=lfs 
 data/teacher/models/s1_digits.pt filter=lfs diff=lfs merge=lfs -text
 data/teacher/models/s4_embedder.pt filter=lfs diff=lfs merge=lfs -text
 runs/train/frc_bumpers_offpalette_v1/weights/best.pt filter=lfs diff=lfs merge=lfs -text
+data/teacher/models/field_keypoints_2026.pt filter=lfs diff=lfs merge=lfs -text
+runs/train/det_v4_yolo26l_synth/weights/best.pt filter=lfs diff=lfs merge=lfs -text
+runs/train/det_v4_rtdetrl_1024/weights/best.pt filter=lfs diff=lfs merge=lfs -text

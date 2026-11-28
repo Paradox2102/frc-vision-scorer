@@ -102,6 +102,12 @@ class AutoCalibConfig:
     # corner spans ~0.6-0.9 m) fit perfectly yet extrapolate wildly (2026casnd
     # corner_left). Below this field-space spread a full solve is never "ready".
     min_full_solve_spread_m: float = 2.0
+    # Neural field-keypoint fallback (web.field.keypoint_calib): when < min_tags
+    # AprilTags decode or tags cluster below min_full_solve_spread_m on a 2026 field,
+    # predict 55 canonical 3D landmarks on the temporal median and solve via RANSAC-PnP.
+    keypoint_fallback: bool = True
+    keypoint_model_path: Optional[str] = None
+    keypoint_min_inliers: int = 10
 
 
 @dataclass
@@ -885,6 +891,92 @@ def low_support_tags(diag: dict, min_seen: int = 5, frac: float = 0.05) -> list:
     return sorted(t for t, n in seen.items() if n < thr)
 
 
+_KEYPOINT_DETECTOR_CACHE: dict = {}
+
+
+def _get_keypoint_detector(model_path: Optional[str] = None, field_season: str = DEFAULT_LAYOUT):
+    """Lazily load and cache FieldKeypointDetector for ``field_season`` when checkpoint exists.
+
+    Automatically resolves ``data/teacher/models/field_keypoints_<year>.pt`` (e.g.
+    ``field_keypoints_2026.pt``, ``field_keypoints_2027.pt``) unless ``model_path`` overrides it.
+    """
+    if model_path:
+        p = Path(model_path)
+    else:
+        year = str(field_season)[:4]
+        if not year.isdigit():
+            return None
+        p = PROJECT_ROOT / "data" / "teacher" / "models" / f"field_keypoints_{year}.pt"
+    if not p.is_file():
+        return None
+    key = str(p.resolve())
+    if key not in _KEYPOINT_DETECTOR_CACHE:
+        from web.students.field_keypoints import FieldKeypointDetector
+        _KEYPOINT_DETECTOR_CACHE[key] = FieldKeypointDetector(p)
+    return _KEYPOINT_DETECTOR_CACHE[key]
+
+
+def _keypoint_full_solve(background, corners, image_size, cfg, extra, validate, finish):
+    """Fallback full-solve using FieldKeypointDetector when AprilTags are too few or clustered."""
+    if not cfg.keypoint_fallback or background is None:
+        return None
+    det = _get_keypoint_detector(cfg.keypoint_model_path, cfg.field_season)
+    if det is None:
+        return None
+    from web.field.keypoint_calib import solve_calibration_from_keypoints
+    from web.field.keypoints_2026 import keypoints_for_season
+    try:
+        pred = det.predict(background)
+        kres = solve_calibration_from_keypoints(
+            pred.uv, pred.vis_prob, image_size,
+            decoded_tags=corners or None,
+            field_season=cfg.field_season,
+        )
+    except Exception as e:
+        extra["notes"].append(f"keypoint fallback error: {type(e).__name__}: {e}")
+        return None
+    if kres.calibration is None or kres.n_inliers < cfg.keypoint_min_inliers:
+        extra["notes"].append(
+            f"keypoint fallback insufficient ({kres.n_inliers} inliers < {cfg.keypoint_min_inliers})"
+        )
+        return None
+    # Require genuine visual neural landmarks (not just decoded tag corners) AND full-field 3D spread
+    neural_names = [n for n in kres.inlier_names if not n.startswith("dec_tag_")]
+    if len(neural_names) < 6:
+        extra["notes"].append(
+            f"keypoint fallback had too few visual landmarks ({len(neural_names)} < 6)"
+        )
+        return None
+    kp_by_name = {kp.name: np.array(kp.xyz, dtype=float) for kp in keypoints_for_season(cfg.field_season)}
+    inlier_3d = [kp_by_name[n] for n in neural_names if n in kp_by_name]
+    if len(inlier_3d) >= 2:
+        pts_arr = np.stack(inlier_3d, axis=0)
+        diffs = pts_arr[:, None, :] - pts_arr[None, :, :]
+        kp_spread = float(np.sqrt(np.sum(diffs * diffs, axis=-1)).max())
+        if kp_spread < cfg.min_full_solve_spread_m:
+            extra["notes"].append(
+                f"keypoint fallback spread too narrow ({kp_spread:.1f} m < {cfg.min_full_solve_spread_m:.1f} m)"
+            )
+            return None
+    cal = kres.calibration
+    how = (f"field-keypoint solve ({len(neural_names)} visual landmarks"
+           + (f" + {len(corners)} decoded tags" if corners else ", 0 decoded tags")
+           + f", model {kres.model}, rms {kres.rms_px:.2f} px)")
+    val = validate(cal)
+    gate = val.get("gate_best_m")
+    vgate = val.get("verify_gate_best_m")
+    # If decoded tags exist and disagree badly with the keypoint solve, flag as failed for manual review
+    check_m = gate if gate is not None else vgate
+    if check_m is not None and check_m >= cfg.drift_max_m:
+        return finish("failed", "keypoint_solve",
+                      f"{how} disagrees with decoded tags ({check_m:.2f} m vs {cfg.drift_max_m:.2f} m gate) — "
+                      f"review overlay or calibrate manually",
+                      cal, val, cal)
+    return finish("ready", "keypoint_solve",
+                  f"{how} — check the overlay, then confirm",
+                  cal, val, cal)
+
+
 def run_camera(video, match_key: str, camera: str, crop, fm, versions,
                cfg: Optional[AutoCalibConfig] = None, detect_fn=None,
                masks=(), judge=None, roi_detect_fn=None,
@@ -1032,6 +1124,9 @@ def run_camera(video, match_key: str, camera: str, crop, fm, versions,
     # ---- no calibration for this camera yet: full solve -------------------------
     def own_full_solve():
         if len(corr) < cfg.min_tags:
+            kp_res = _keypoint_full_solve(background, corners, image_size, cfg, extra, validate, finish)
+            if kp_res is not None:
+                return kp_res
             return finish("failed", "full_solve",
                           f"only {len(corr)} known tags found across {match_key} "
                           f"(need >= {cfg.min_tags}) — calibrate manually",
@@ -1066,6 +1161,9 @@ def run_camera(video, match_key: str, camera: str, crop, fm, versions,
                 how = f"{how}, model {freed}"
         extra["notes"].append(f"tags span {spread:.1f} m of the field")
         if spread < cfg.min_full_solve_spread_m:
+            kp_res = _keypoint_full_solve(background, corners, image_size, cfg, extra, validate, finish)
+            if kp_res is not None and kp_res.record["status"] == "ready":
+                return kp_res
             val = validate(cal)
             return finish("failed", "full_solve",
                           f"{how}: the tags only span {spread:.1f} m of the field (one "

@@ -495,6 +495,14 @@ class _CamTracker:
             return True
         new_shift, method, ok = ctx.measure(ref, settled)
         back = cfg.move_px if not coarse_off else cfg.move_px / 2.0
+        if not ok:
+            # strict registration failed (a robot parked in front of the camera):
+            # a loose registration that puts the settled view on the reference
+            # means the framing never changed -> not a move (2026cur qm8 synthetic:
+            # a 0.1 px "move" re-based the reference and cut a 4 s gap).
+            loose, lmethod = ctx.loose_shift(ref, settled)
+            if loose is not None and loose < cfg.move_px / 2.0:
+                new_shift, method, ok = loose, lmethod, True
         if ok and new_shift < back:
             # settled back on the old reference: an out-and-back excursion, or an
             # occlusion / blur that only made registration fail. When coarse samples

@@ -154,3 +154,145 @@ def test_net_forward_cpu_random_init():
     z = net(torch.randn(2, 3, 64, 64))
     assert z.shape == (2, 16)
     assert torch.allclose(z.norm(dim=1), torch.ones(2), atol=1e-4)
+
+
+def test_record_split_include_train_val_recovers_train_event_val_matches():
+    from scripts.teacher.events import val_matches
+    vm = val_matches("2026hop")[0]
+    assert S4.record_split(vm, include_train_val=True) == "train"
+    assert S4.record_split(vm, include_train_val=False) == "excluded"
+    # Held-out test, val events, and GT remain untouched either way
+    assert S4.record_split("2026alhu_qm1", include_train_val=True) == "test"
+    assert S4.record_split("2026cur_qm8", include_train_val=True) == "excluded"
+    assert S4.record_split(f"{S4.VAL_EVENTS[0]}_qm1", include_train_val=True) == "val"
+
+
+def test_sampler_no_duplicates_event_grouped_and_cross_alliance():
+    # Two events, 2 matches each, team "1" flips red -> blue across matches
+    recs = []
+    i = 0
+    for ev in ("2026aa", "2025bb"):
+        for mi, flip in enumerate((False, True)):
+            roster = {"red": ["4", "5", "6"], "blue": ["1", "2", "3"]} if flip else {"red": ["1", "2", "3"], "blue": ["4", "5", "6"]}
+            mk = f"{ev}_qm{mi + 1}"
+            for team in ("1", "2", "3", "4", "5", "6"):
+                for c in range(3):
+                    recs.append({
+                        "path": f"{ev}/{mk}/crops/r{team}_{i}.jpg", "event": ev, "match_key": mk,
+                        "detector": "robot", "team": team, "t_sec": float(c), "tracklet_id": f"r{team}",
+                        "roster": roster, "alliance": S4.team_alliance(roster, team),
+                    })
+                    i += 1
+    s = S4.IdentityBatchSampler(recs, p=6, k=4, steps=10, seed=0, event_grouped=True)
+    for b in s:
+        # No duplicate crop indices when each identity has 6 crops >= k=4
+        assert len(b) == len(set(b)) == 24
+        # Event-grouped: all 6 identities come from ONE event
+        evs = {recs[idx]["event"] for idx in b}
+        assert len(evs) == 1
+        # Cross-alliance preference: each identity gets crops from BOTH red and blue matches
+        by_id = {}
+        for idx in b:
+            by_id.setdefault(S4.ident(recs[idx]), set()).add(recs[idx]["alliance"])
+        assert all(als == {"red", "blue"} for als in by_id.values())
+
+
+def test_mask_bottom_and_v2_augment():
+    img = np.full((100, 120, 3), 200, dtype=np.uint8)
+    masked = S4.mask_bottom(img, frac=0.45, fill=(10, 20, 30))
+    assert (masked[:55] == 200).all()
+    assert (masked[55:] == np.array([10, 20, 30], dtype=np.uint8)).all()
+    rng = np.random.default_rng(42)
+    for _ in range(15):
+        out = S4.augment(img, rng, bumper_erase_p=0.8, erase_p=0.8,
+                         bumper_swap_rb_p=0.8, hflip_p=0.5, rot_deg=8.0)
+        assert out.dtype == np.uint8 and out.ndim == 3 and min(out.shape[:2]) >= 4
+
+
+def test_koleo_ms_and_subcenter_arcface_losses():
+    torch = pytest.importorskip("torch")
+    labels = torch.tensor([0, 0, 1, 1, 2, 2])
+    good = torch.nn.functional.normalize(torch.eye(4)[labels] + 0.02 * torch.randn(6, 4), dim=1)
+    collapsed = torch.nn.functional.normalize(torch.ones(6, 4) + 0.01 * torch.randn(6, 4), dim=1)
+    assert float(S4.koleo_loss(good, labels)) < float(S4.koleo_loss(collapsed, labels))
+    assert float(S4.ms_loss(good, labels)) < float(S4.ms_loss(collapsed, labels))
+    arc = S4.build_subcenter_arcface(num_classes=3, dim=4, k_sub=2)
+    z = good.clone().detach().requires_grad_()
+    loss = S4.koleo_loss(z, labels) + S4.ms_loss(z, labels) + arc(z, labels)
+    loss.backward()
+    assert torch.isfinite(loss) and torch.isfinite(z.grad).all()
+
+
+def test_llrd_param_groups_ema_and_lora_merge_roundtrip(tmp_path):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("timm")
+    net = S4.build_net(pretrained=False, train_blocks=4, dim=16, pool="cls_parts",
+                       head="bnneck", head_dropout=0.1, drop_path_rate=0.1)
+    groups = S4.build_param_groups(net, lr_backbone=1e-4, lr_head=1e-3, weight_decay=0.05, llrd=0.5)
+    # Verify no-decay groups exist and LLRD produces strictly lower LR for earlier blocks
+    wds = {g["weight_decay"] for g in groups}
+    assert 0.0 in wds and 0.05 in wds
+    bb_lrs = sorted({round(g["base_lr"], 10) for g in groups if g["is_backbone"]})
+    assert len(bb_lrs) == 4 and bb_lrs[-1] == pytest.approx(1e-4) and bb_lrs[0] == pytest.approx(1e-4 * 0.5**3)
+
+    ema = S4.ModelEMA(net, decay=0.9)
+    ema.update(net)
+    assert ema.updates == 1
+
+    # LoRA inject -> non-zero B -> verify merge matches unmerged forward and reloads via load_net
+    net_lora = S4.build_net(pretrained=False, train_blocks=2, dim=16, pool="cls_attn", head="bnneck")
+    n_wrapped = S4.inject_lora(net_lora, rank=4, train_blocks=2)
+    assert n_wrapped == 8  # 2 blocks x 4 projections
+    with torch.no_grad():
+        for n, p in net_lora.named_parameters():
+            if n.endswith("lora_b"):
+                p.normal_(0, 0.05)
+    net_lora.eval()
+    x = torch.randn(2, 3, 64, 64)
+    with torch.no_grad():
+        y_before = net_lora(x)
+    cfg = S4.TrainCfg(name="test_lora", train_blocks=2, dim=16, pool="cls_attn", head="bnneck",
+                      size=64, lora_rank=4)
+    ck_path = tmp_path / "lora_merged.pt"
+    S4._save_ckpt(net_lora, cfg, ck_path, {"step": 1})
+    reloaded, ck = S4.load_net(ck_path, device="cpu")
+    assert ck["input"]["size"] == 64 and ck["cfg"]["pool"] == "cls_attn"
+    with torch.no_grad():
+        y_after = reloaded(x)
+    assert torch.allclose(y_before, y_after, atol=1e-2)  # fp16 checkpoint rounding
+
+
+def test_v2_pools_heads_and_diagnostics():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("timm")
+    x = torch.randn(2, 3, 64, 64)
+    for pool in ("cls", "cls_attn", "cls_parts"):
+        for head in ("mlp", "bnneck", "linear"):
+            net = S4.build_net(pretrained=False, train_blocks=1, dim=16, pool=pool, head=head)
+            net.eval()
+            with torch.no_grad():
+                z = net(x)
+            assert z.shape == (2, 16)
+            assert torch.allclose(z.norm(dim=1), torch.ones(2), atol=1e-4)
+
+    # Diagnostics: color_flip_aucs + effective_rank + _selection_score
+    recs = []
+    i = 0
+    for mi, flip in enumerate((False, True)):
+        roster = {"red": ["4", "5", "6"], "blue": ["1", "2", "3"]} if flip else {"red": ["1", "2", "3"], "blue": ["4", "5", "6"]}
+        for t in ("1", "2", "3", "4", "5", "6"):
+            for _ in range(2):
+                recs.append({
+                    "path": f"p{i}", "event": "2026xx", "match_key": f"2026xx_qm{mi + 1}",
+                    "detector": "robot", "team": t, "t_sec": 0.0, "tracklet_id": f"r{t}",
+                    "roster": roster, "alliance": S4.team_alliance(roster, t),
+                })
+                i += 1
+    E = np.stack([np.eye(8)[int(r["team"])] for r in recs]).astype(np.float32)
+    cf = S4.color_flip_aucs(E, recs)
+    assert cf["xmatch_color_flip_hard_auc"] == 1.0
+    er = S4.effective_rank(E)
+    # 6 equal-weight orthogonal one-hot classes centered around their mean span a 5-simplex
+    assert er["eff_rank"] == pytest.approx(5.0, abs=1e-3)
+    sel = S4._selection_score({"cross_match_auc": 0.9, "nobump_cross_auc": 0.8, "xmatch_color_flip_hard_auc": 0.85}, "balanced")
+    assert sel == pytest.approx(0.5 * 0.9 + 0.3 * 0.8 + 0.2 * 0.85)

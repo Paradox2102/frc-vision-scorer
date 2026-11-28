@@ -111,6 +111,35 @@ def test_field_deinterlace_only_on_combing():
     assert out.shape == comb.shape and out.min() >= 150   # even field stretched
 
 
+def test_progressive_video_skips_crop_comb_deinterlace(tmp_path):
+    rng = np.random.default_rng(2)
+    comb = np.zeros((40, 40, 3), np.uint8)
+    comb[::2] = rng.integers(200, 255, comb[::2].shape, dtype=np.uint8)
+    emb = S4.S4RobotEmbedder(ckpt=tmp_path / "x.pt", deinterlace=True,
+                             video_interlaced=False, model_name="s4:test")
+    # Progressive flag bypasses field_deinterlace even on high-comb crops (fences/edges)
+    assert emb._deinterlace_crop(comb) is comb
+    emb.set_video_interlaced(True)
+    out = emb._deinterlace_crop(comb)
+    assert out is not comb and out.min() >= 150
+
+
+def test_promoted_v2_and_backup_v1_checkpoints_load_on_cpu():
+    if not S4.DEFAULT_CKPT.exists():
+        pytest.skip("default checkpoint not present")
+    emb = S4.S4Embedder(S4.DEFAULT_CKPT, device="cpu", half=False)
+    assert emb.size == 256
+    crop = np.full((80, 90, 3), 128, np.uint8)
+    v = emb.embed_crops([crop])
+    assert v.shape == (1, 128) and np.isclose(np.linalg.norm(v[0]), 1.0, atol=1e-4)
+    v1_ckpt = S4.DEFAULT_CKPT.with_name("s4_embedder_v1.pt")
+    if v1_ckpt.exists():
+        emb1 = S4.S4Embedder(v1_ckpt, device="cpu", half=False)
+        assert emb1.size == 224
+        v1 = emb1.embed_crops([crop])
+        assert v1.shape == (1, 128) and np.isclose(np.linalg.norm(v1[0]), 1.0, atol=1e-4)
+
+
 class _FakeImpl:
     def __init__(self):
         self.calls = []

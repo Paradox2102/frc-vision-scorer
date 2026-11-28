@@ -59,24 +59,27 @@ DINOV3_THRESHOLDS = EmbedThresholds(
     gallery_supplement_sim=0.80, gallery_dedup_sim=0.92,
     selective_app_scale=1.0,
 )
-# S4: tuned on the S4 VAL events (2026bcvi, 2024mimil — whole events never
-# trained on; the test events are not touched) by
+# S4 v2 (s4_v2_parts_arc: DINOv3-S 256px, cls_parts + BNNeck, 12-block LLRD,
+# robot-only + bumper-occlusion/alliance-flip augs, SupCon + SubCenterArcFace +
+# KoLeo): tuned on the S4 VAL events (2026bcvi, 2024mimil — whole events never
+# trained on; test events 2026alhu / 2025casd untouched) by
 # scripts/teacher/students/s4_thresholds.py (data/teacher/models/
 # s4_thresholds.json). Rule per threshold: among S4 values whose false-pass
 # rate <= DINOv3's at today's value AND true-pass >= DINOv3's, take the
-# Youden-J (true - false) maximiser. Proxy operating points (DINOv3 -> S4):
-#   relink 0.55 -> 0.59: true 80.2% -> 88.9%, false 40.2% -> 9.4%
-#   divergence 0.70 -> 0.624: not-divergent true 34.9% -> 81.5%, false 3.6% -> 3.6%
-#   confident margin 0.10 -> 0.081: correct 22.6% -> 80.0%, wrong 2.7% -> 2.7%
-#   gallery supplement 0.80 -> 0.845: true 2.2% -> 18.2%, false 0.08% -> 0.08%
+# Youden-J (true - false) maximiser. Proxy operating points (DINOv3 -> S4 v2):
+#   relink 0.55 -> 0.412: true 80.2% -> 93.0%, false 40.2% -> 6.7% (AUC 0.978)
+#   divergence 0.70 -> 0.427: not-divergent true 34.9% -> 90.4%, false 3.6% -> 3.6%
+#   confident margin 0.10 -> 0.048: correct 22.6% -> 91.1%, wrong 2.7% -> 2.6%
+#   gallery supplement 0.80 -> 0.753: true 2.2% -> 11.1%, false 0.08% -> 0.08%
+#   no-bumper relink (bottom 45% masked) @ 0.412: AUC 0.926, top-1 81.5%, FP 4.6%
 # dedup: same same-team positive quantile; selective_app_scale: equal mean
-# (neg - pos) cost differential (S4 gap 0.366 vs DINOv3 0.061).
+# (neg - pos) cost differential (S4 v2 gap 0.335 vs DINOv3 0.061).
 S4_THRESHOLDS = EmbedThresholds(
-    app_floor=0.59, relink_floor=0.59, identity_floor=0.59,
-    update_margin=0.023, confident_margin=0.081, divergence_sim=0.624,
-    gallery_confirm_sim=0.943, gallery_confirm_gap=0.01,
-    gallery_supplement_sim=0.845, gallery_dedup_sim=0.965,
-    selective_app_scale=0.166,
+    app_floor=0.412, relink_floor=0.412, identity_floor=0.412,
+    update_margin=0.008, confident_margin=0.048, divergence_sim=0.427,
+    gallery_confirm_sim=0.865, gallery_confirm_gap=0.023,
+    gallery_supplement_sim=0.753, gallery_dedup_sim=0.950,
+    selective_app_scale=0.181,
 )
 
 

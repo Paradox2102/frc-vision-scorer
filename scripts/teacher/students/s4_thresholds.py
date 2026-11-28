@@ -52,7 +52,7 @@ if str(REPO) not in sys.path:
 from scripts.teacher.events import TEST_EVENTS  # noqa: E402
 from scripts.teacher.students import features as F  # noqa: E402
 from scripts.teacher.students.embedder import (  # noqa: E402
-    MODELS, VAL_EVENTS, _eval_recs, frozen_prod_feats)
+    MODELS, VAL_EVENTS, _eval_recs, frozen_prod_feats, mask_bottom)
 from web.embedder import DINOV3_THRESHOLDS  # noqa: E402
 from web.students.s4_embedder import DEFAULT_CKPT, S4Embedder  # noqa: E402
 
@@ -64,12 +64,15 @@ def _norm(E: np.ndarray) -> np.ndarray:
     return E / np.maximum(np.linalg.norm(E, axis=1, keepdims=True), 1e-9)
 
 
-def s4_feats(recs: Sequence[dict], batch: int = 128) -> np.ndarray:
-    emb = S4Embedder(DEFAULT_CKPT)
+def s4_feats(recs: Sequence[dict], ckpt: Path = DEFAULT_CKPT, batch: int = 128,
+             mask_bottom_frac: float = 0.0) -> np.ndarray:
+    emb = S4Embedder(Path(ckpt))
     out = []
     for i in range(0, len(recs), batch):
         crops = [cv2.imread(str(F.DEFAULT_ROOT / r["path"])) for r in recs[i:i + batch]]
         crops = [c if c is not None else np.zeros((32, 32, 3), np.uint8) for c in crops]
+        if mask_bottom_frac > 0.0:
+            crops = [mask_bottom(c, mask_bottom_frac) for c in crops]
         out.append(emb.embed_crops(crops, batch=batch))
     return np.concatenate(out)
 
@@ -130,18 +133,19 @@ def build_queries(recs: Sequence[dict], seed: int = 0) -> dict:
     return {"relink": relink, "gallery": gallery, "pos_pairs": pos_pairs, "neg_pairs": neg_pairs}
 
 
-def score_task(E: np.ndarray, items, how: str = "max"):
+def score_task(E: np.ndarray, items, how: str = "max", E_query: np.ndarray | None = None):
     """Per query: (pos score, [neg scores], top1 correct, margin top1-top2)."""
+    Eq = E if E_query is None else E_query
     pos, neg, correct, margin = [], [], [], []
     for q, t, cands in items:
         sc = {}
         for c, ex in cands.items():
-            S = E[ex] @ E[q]
+            S = E[ex] @ Eq[q]
             if how == "max":
                 sc[c] = float(S.max())
             else:
                 m = E[ex].mean(0)
-                sc[c] = float(m @ E[q] / max(np.linalg.norm(m), 1e-9))
+                sc[c] = float(m @ Eq[q] / max(np.linalg.norm(m), 1e-9))
         pos.append(sc[t])
         neg.extend(v for c, v in sc.items() if c != t)
         order = sorted(sc.items(), key=lambda kv: -kv[1])
@@ -214,6 +218,7 @@ def auc(pos, neg) -> float:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--ckpt", default=str(DEFAULT_CKPT))
     ap.add_argument("--out", default=str(MODELS / "s4_thresholds.json"))
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
@@ -225,7 +230,8 @@ def main() -> None:
     Q = build_queries(recs, a.seed)
     print(f"relink queries {len(Q['relink'])}  gallery queries {len(Q['gallery'])}  "
           f"same-alliance x-tracklet pairs pos {len(Q['pos_pairs'])} neg {len(Q['neg_pairs'])}")
-    E = {"dinov3": _norm(frozen_prod_feats(recs)), "s4": _norm(s4_feats(recs))}
+    E = {"dinov3": _norm(frozen_prod_feats(recs)), "s4": _norm(s4_feats(recs, Path(a.ckpt)))}
+    E_s4_nb = _norm(s4_feats(recs, Path(a.ckpt), mask_bottom_frac=0.45))
 
     D = DINOV3_THRESHOLDS
     res: Dict[str, dict] = {}
@@ -307,7 +313,9 @@ def main() -> None:
         "selective_app_scale": {"gap_dinov3": gap_d, "gap_s4": gap_s, "scale": app_scale},
     }
     grid = np.round(np.arange(-0.2, 1.0001, 0.05), 3)
+    nb_relink = score_task(E["s4"], Q["relink"], "max", E_query=E_s4_nb)
     out = {
+        "ckpt": str(a.ckpt),
         "data": {"split": "val", "events": sorted(VAL_EVENTS), "n_crops": len(recs),
                  "n_relink_queries": len(Q["relink"]), "n_gallery_queries": len(Q["gallery"]),
                  "n_pos_pairs": len(Q["pos_pairs"]), "n_neg_pairs": len(Q["neg_pairs"])},
@@ -316,6 +324,13 @@ def main() -> None:
         "picks": picks,
         "fpr_matched": fpr_matched,
         "operating_points": ops,
+        "nobump_relink_at_floor": {
+            "t": floor,
+            "true_pass": rate_ge(nb_relink[0], floor),
+            "false_pass": rate_ge(nb_relink[1], floor),
+            "top1": float(nb_relink[2].mean()),
+            "auc": auc(nb_relink[0], nb_relink[1]),
+        },
         "auc": {task: {m: auc(res[m][task][0], res[m][task][1]) for m in res}
                 for task in ("relink", "ema", "gallery")},
         "top1": {task: {m: float(res[m][task][2].mean()) for m in res} for task in ("relink", "gallery")},

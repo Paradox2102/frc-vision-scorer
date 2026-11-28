@@ -29,6 +29,9 @@ def load(event_key: str, camera: str) -> CameraCalibration | None:
     versions = load_versions(event_key, camera)
     if not versions:
         return None
+    # camera_segments "auto_segment" versions cover one window of one match only.
+    from web.field.match_order import is_segment_version
+    versions = [v for v in versions if not is_segment_version(v)] or versions
     return max(versions, key=lambda v: v.get("created_at") or "")["calibration"]
 
 

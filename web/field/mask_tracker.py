@@ -28,6 +28,7 @@ from typing import Any, Callable, Optional
 import numpy as np
 
 from web.env_compat import sam3_env
+from web.field.view_names import is_main_camera
 
 
 class TrackStopped(Exception):
@@ -852,7 +853,7 @@ def cull_enabled_for_view(requested, view_name: str, main_only: bool):
     tri-state is preserved for the main view, but a scoped-out corner view is
     forced to False (never "defer", which could re-enable via env).
     """
-    if not main_only or view_name == "main":
+    if not main_only or is_main_camera(view_name):   # camera_segments: "main~1" too
         return requested
     return False
 

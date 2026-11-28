@@ -24,6 +24,34 @@ def match_sort_key(match_key: str) -> tuple:
     return (_LEVEL_RANK[level], n1, int(n2))   # playoffs: setN matchM
 
 
+SEGMENT_METHOD = "auto_segment"
+
+
+def is_segment_version(v) -> bool:
+    """A camera_segments version (source.method "auto_segment"): the calibration of
+    one steady segment of ONE match, before a mid-match camera move. It is loaded
+    by version id only (job slices, HUD) and never becomes an epoch."""
+    return ((v or {}).get("source") or {}).get("method") == SEGMENT_METHOD
+
+
+def is_mid_match_version(v, match_key) -> bool:
+    """A version adopted for a LATER steady segment of ``match_key`` (camera_segments:
+    the last segment's adoption is anchored at the match it moved in, with
+    ``source.segment``). It describes the post-move framing, so it covers the NEXT
+    match but not the start of a re-run of ``match_key`` itself."""
+    seg = ((v or {}).get("source") or {}).get("segment") or {}
+    return bool(match_key) and seg.get("match_key") == match_key
+
+
+def select_start_epoch(versions, match_key):
+    """``select_epoch`` for the START of ``match_key``: skips versions this same
+    match adopted for a post-move segment (``is_mid_match_version``), so a re-run
+    checks its pre-move footage against the pre-move framing. Falls back to
+    ``select_epoch`` when nothing else covers."""
+    pre = [v for v in (versions or []) if not is_mid_match_version(v, match_key)]
+    return select_epoch(pre, match_key) or select_epoch(versions, match_key)
+
+
 def select_epoch(versions, match_key):
     """Return the calibration version whose epoch covers ``match_key``.
 
@@ -34,7 +62,11 @@ def select_epoch(versions, match_key):
     starts AFTER match_key, the earliest still wins (earliest extends back to the
     start). Returns None only if versions is empty. If match_key is None, return the
     most recently created version.
+
+    camera_segments "auto_segment" versions (``is_segment_version``) are never
+    selected: None when they are all there is.
     """
+    versions = [v for v in (versions or []) if not is_segment_version(v)]
     if not versions:
         return None
     if match_key is None:

@@ -1083,6 +1083,26 @@ KNOBS = [
     # Nov 12). Off = old behaviour (staged pose autofix for main).
     Knob("calib_auto_on_move", "CALIB_AUTO_ON_MOVE", bool, True,
          section="Fusion & field position"),
+    # Mid-match camera moves (docs/mid-match-camera-moves-2026-11.md). Before the
+    # corner step, every camera of the match is segmented into steady segments
+    # (web/field/camera_segments.find_camera_segments). A camera that moved
+    # mid-match becomes one view SLICE per steady segment, each with its own
+    # calibration and active window [from, until); the moving gap feeds nothing.
+    # Corners: corner_step per segment (motion detection off); a failed segment
+    # drops only that slice. Main: segment 0 keeps the start-checked calibration,
+    # later segments are tag-checked, else re-solved (resolve_moved_camera), else
+    # dropped (main inactive there). Earlier segments' adoptions are saved as
+    # "auto_segment" versions (never an epoch); the last segment's adoption is the
+    # usual per-match version. camera_segments_move_px / _min_segment_s feed
+    # SegmentConfig (shift that counts as moved; shorter steady runs fold into
+    # the gap). DEFAULT OFF pending the A/B (off = old behaviour: a moved corner
+    # is dropped for the whole match).
+    Knob("camera_segments", "CAMERA_SEGMENTS", bool, False,
+         section="Fusion & field position"),
+    Knob("camera_segments_move_px", "CAMERA_SEGMENTS_MOVE_PX", float, 8.0, min=1.0,
+         max=200.0, section="Fusion & field position"),
+    Knob("camera_segments_min_segment_s", "CAMERA_SEGMENTS_MIN_SEGMENT_S", float, 4.0,
+         min=0.5, max=120.0, section="Fusion & field position"),
     # Event lineup store (docs/superpowers/specs/2026-11-10-event-lineup-design.md):
     # window_labels' lineup card borrows rows, for teams this match did not
     # read at p >= 0.85 twice, from the anchors earlier matches of the event

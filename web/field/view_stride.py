@@ -31,6 +31,7 @@ def build_view_frame_plan(
     stride: int,
     dense_frames: int = 0,
     end_frame: Optional[int] = None,
+    start_frame: Optional[int] = None,
 ) -> ViewFramePlan:
     """Decimate the shared kept-frame list for one view.
 
@@ -48,7 +49,18 @@ def build_view_frame_plan(
 
     ``end_frame`` (a view inactive from that source frame on, e.g. a corner
     re-tiled at the endgame) drops every kept frame at or after it, so the
-    tracker never sees those pixels. The prompt frame is always kept.
+    tracker never sees those pixels.
+
+    ``start_frame`` (camera_segments: a steady-segment slice of a camera that
+    moved mid-match, active on ``[start_frame, end_frame)``) drops every kept
+    frame before it.
+
+    The prompt frame is always kept when it lies inside the view's window. When
+    the window excludes it (a slice that starts after / ends before the global
+    prompt), the slice's own prompt is the kept frame of its window nearest the
+    global prompt (SAM seeds there and propagates both ways inside the slice).
+    Without ``start_frame`` the old rule holds unchanged: the prompt frame is kept
+    even past ``end_frame``. Raises ValueError when the window keeps no frame.
     """
     stride = max(1, int(stride))
     dense_frames = max(0, int(dense_frames))
@@ -57,16 +69,33 @@ def build_view_frame_plan(
             f"prompt_local_idx {prompt_local_idx} outside kept-frame list "
             f"of length {len(all_frames)}")
     phase = prompt_local_idx % stride
-    kept = [i for i in range(len(all_frames))
-            if (i < dense_frames or i % stride == phase)
-            and (end_frame is None or all_frames[i] < end_frame
-                 or i == prompt_local_idx)]
+    if start_frame is None:
+        # Historical rule (byte-identical): the prompt survives an end_frame.
+        kept = [i for i in range(len(all_frames))
+                if (i < dense_frames or i % stride == phase)
+                and (end_frame is None or all_frames[i] < end_frame
+                     or i == prompt_local_idx)]
+        prompt_idx = kept.index(prompt_local_idx)
+    else:
+        def inside(i):
+            return (all_frames[i] >= start_frame
+                    and (end_frame is None or all_frames[i] < end_frame))
+        kept = [i for i in range(len(all_frames))
+                if (i < dense_frames or i % stride == phase) and inside(i)]
+        if not kept:
+            raise ValueError(
+                f"view window [{start_frame}, {end_frame}) keeps no frame")
+        if prompt_local_idx in kept:
+            prompt_idx = kept.index(prompt_local_idx)
+        else:
+            prompt_idx = min(range(len(kept)),
+                             key=lambda k: abs(kept[k] - prompt_local_idx))
     source_frames = [all_frames[i] for i in kept]
     source_to_local = {sf: vi for vi, sf in enumerate(source_frames)}
     return ViewFramePlan(
         source_frames=source_frames,
         source_to_local=source_to_local,
-        prompt_idx=kept.index(prompt_local_idx),
+        prompt_idx=prompt_idx,
     )
 
 

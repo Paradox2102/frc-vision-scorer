@@ -66,6 +66,16 @@ class CornerStepConfig:
     # decodes (auto_calibrate.resolve_moved_camera), under the same resolve_max_m
     # gate — a corner re-placed / re-zoomed beyond what a pose re-solve can follow.
     auto_full_solve: bool = False
+    # Registration transfer (web/field/calib_transfer.py), tried before any re-solve:
+    # register a trusted reference view (``transfer_ref``, else the epoch's calibration
+    # frame) onto this footage and carry its calibration over as a rotation/zoom about
+    # the same camera centre, fitted to the ORB keypoint matches through the old lens.
+    # Accepted when the fit holds (calib_transfer.TransferConfig: match residual
+    # median, inliers vs the RANSAC homography; transfer_max_p90_px gates the
+    # homography-only fallback),
+    # the pose is plausible and, when enough tags show, they agree within resolve_max_m.
+    transfer: bool = False
+    transfer_max_p90_px: float = 2.0
 
 
 @dataclass
@@ -212,7 +222,7 @@ def _same_view_check(ref_view_fn, med, cfg: CornerStepConfig) -> dict:
                    same_view_gate_px=cfg.same_view_max_px)
     if not r["same"]:
         metrics["same_view_reason"] = r["reason"]
-        return {"same": False, "metrics": metrics,
+        return {"same": False, "metrics": metrics, "reg": r,
                 "note": f"view does not match its calibration frame ({where}): {r['reason']}"}
     return {"same": True, "metrics": metrics,
             "note": (f"view matches its calibration frame ({where}) within "
@@ -220,12 +230,94 @@ def _same_view_check(ref_view_fn, med, cfg: CornerStepConfig) -> dict:
                      f"{cfg.same_view_max_px:.0f} px)")}
 
 
+def _try_transfer(ecal, epoch, med, video, crop, frame_range, fm, masks, detect_fn,
+                  roi_detect_fn, cfg: CornerStepConfig, metrics: dict,
+                  transfer_ref: Optional[dict], ref_view_fn: Optional[Callable], fps,
+                  sv_reg: Optional[dict] = None):
+    """Registration transfer (``cfg.transfer``). Returns (calibration, reason) when it
+    validates, else None; ``metrics`` gets the transfer_* diagnostics either way.
+    ``sv_reg``: the same-view check's registration of the epoch frame onto this
+    match, reused when the epoch frame is the reference (no second ORB pass)."""
+    from web.field.calib_transfer import TransferConfig, transfer_calibration
+    if transfer_ref is not None:
+        rcal, label = transfer_ref.get("calibration"), transfer_ref.get("label") or "reference"
+        img = transfer_ref.get("image")
+        if img is None and transfer_ref.get("image_fn") is not None:
+            try:
+                img = transfer_ref["image_fn"]()
+            except Exception as e:
+                metrics["transfer_reason"] = f"reference view unreadable: {e}"
+                return None
+    elif sv_reg is not None:
+        rcal, label = ecal, f"epoch {epoch.get('version_id')} calibration frame"
+        img = None
+    elif ref_view_fn is not None:
+        rcal, label = ecal, f"epoch {epoch.get('version_id')} calibration frame"
+        try:
+            ref = ref_view_fn() or {}
+        except Exception as e:
+            ref = {"reason": f"{type(e).__name__}: {e}"}
+        img = ref.get("image")
+        if img is None:
+            metrics["transfer_reason"] = f"no reference view ({ref.get('reason')})"
+            return None
+    else:
+        metrics["transfer_reason"] = "no reference view"
+        return None
+    metrics["transfer_ref"] = label
+    if transfer_ref is None and sv_reg is not None:
+        r = sv_reg                    # the epoch frame was already registered
+    else:
+        if img is None or med is None:
+            metrics["transfer_reason"] = "reference or match view missing"
+            return None
+        rcfg = vreg.RegistrationConfig(min_inliers=cfg.same_view_min_inliers,
+                                       min_inlier_ratio=cfg.same_view_min_inlier_ratio,
+                                       min_inlier_spread=cfg.same_view_min_spread)
+        r = vreg.register_views(img, med, cfg=rcfg)
+    metrics.update(transfer_inliers=r["inliers"], transfer_matches=r["matches"],
+                   transfer_disp_px=r["disp_px"])
+    if not r["ok"] or r.get("H") is None:
+        metrics["transfer_reason"] = f"registration failed: {r['reason']}"
+        return None
+    mt = ((r["src_pts"], r["dst_pts"], r.get("inlier_mask"))
+          if r.get("src_pts") is not None and r.get("dst_pts") is not None else None)
+    new, m = transfer_calibration(rcal, r["H"], length_m=fm.length_m, width_m=fm.width_m,
+                                  cfg=TransferConfig(max_p90_px=cfg.transfer_max_p90_px),
+                                  matches=mt)
+    metrics.update({f"transfer_{k}": v for k, v in m.items() if k not in ("method", "reason")})
+    if new is None:
+        metrics["transfer_reason"] = m["reason"]
+        return None
+    new.masks = list(getattr(ecal, "masks", None) or [])
+    new.robot_track_top_crop = getattr(ecal, "robot_track_top_crop", 0.0)
+    bad = pose_plausibility(new, fm=fm)
+    if bad:
+        metrics["transfer_reason"] = f"transferred pose implausible: {bad}"
+        return None
+    chk = check_epoch(new, video, crop, frame_range, fm, detect_fn, cfg)
+    metrics.update(transfer_check_m=chk["best_m"], transfer_check_tags=chk["n_tags"])
+    if chk["best_m"] is not None and chk["best_m"] > cfg.resolve_max_m:
+        metrics["transfer_reason"] = (f"tags disagree: {chk['best_m']:.2f} m over "
+                                      f"{chk['n_tags']} tags > {cfg.resolve_max_m:.2f} m")
+        return None
+    metrics.update(method="registration_transfer", transfer_reason=None)
+    tags = ("too few tags to check" if chk["best_m"] is None else
+            f"tags agree: {chk['best_m']:.2f} m over {chk['n_tags']} tags")
+    over = (f"{m['match_inliers']}/{m['match_n']} keypoint matches" if "match_n" in m
+            else f"{m['n_points']} field points")
+    return new, (f"registration transfer from {label}: zoom x{m['zoom']:.3f}, rotated "
+                 f"{m['rotation_deg']:.1f} deg, fit p90 {m['fit_p90_px']:.2f} px over "
+                 f"{over}; {tags}")
+
+
 def corner_step(video, match_key: str, camera: str, crop, masks, fm, epoch: dict,
                 frame_range, fps: float, cfg: Optional[CornerStepConfig] = None, *,
                 judge: Optional[Callable] = None, rejected: bool = False,
                 drop_on_fail: bool = True, detect_fn=None, roi_detect_fn=None,
                 alt_epochs=(), log: Callable = print,
-                ref_view_fn: Optional[Callable] = None) -> CornerOutcome:
+                ref_view_fn: Optional[Callable] = None,
+                transfer_ref: Optional[dict] = None) -> CornerOutcome:
     """Decide what calibration a corner view uses for THIS match (see module doc).
     ``epoch``: the covering version dict (``calibration``, ``version_id``).
     ``frame_range``: (lo, hi) frames of the match's active play. ``rejected``: an
@@ -234,7 +326,10 @@ def corner_step(video, match_key: str, camera: str, crop, masks, fm, epoch: dict
     epoch's lens fails (e.g. the last operator/auto-calibrated version — a chain
     of per-match adoptions can inherit one poorly-conditioned lens).
     ``ref_view_fn()``: the epoch's calibration view (``reference_view`` shape) for the
-    same-view fallback when too few tags show to check; None = no fallback."""
+    same-view fallback when too few tags show to check; None = no fallback.
+    ``transfer_ref`` ({"calibration", "image" or "image_fn", "label"}): the reference
+    view for ``cfg.transfer`` (camera_segments: the previous steady segment of this
+    match); None = the epoch's calibration frame via ``ref_view_fn``."""
     cfg = cfg or CornerStepConfig()
     t0 = time.time()
     detect_fn = detect_fn or ac.make_detect_fn()
@@ -279,10 +374,12 @@ def corner_step(video, match_key: str, camera: str, crop, masks, fm, epoch: dict
     # win then) -> keep it if the camera demonstrably has not moved since the
     # calibration frame.
     med = None
+    sv_reg = None          # the same-view registration (epoch frame -> this match)
     if (chk["best_m"] is None and not implausible and cfg.same_view_fallback
             and ref_view_fn is not None):
         med = _match_median(video, crop, frame_range, fps, cfg.median_frames)
         sv = _same_view_check(ref_view_fn, med, cfg)
+        sv_reg = sv.get("reg")
         metrics.update(sv["metrics"])
         if sv["same"]:
             overlay = _overlay_on_median(video, crop, frame_range, fps, ecal, fm, masks,
@@ -307,6 +404,29 @@ def corner_step(video, match_key: str, camera: str, crop, masks, fm, epoch: dict
     if rejected:
         return fail(f"{why_check}; this match's per-match calibration was rejected by "
                     f"the operator — calibrate manually")
+    def transfer():
+        """Registration transfer -> an adopted outcome, or None (metrics explain)."""
+        nonlocal med
+        if med is None:
+            med = _match_median(video, crop, frame_range, fps, cfg.median_frames)
+        tr = _try_transfer(ecal, epoch, med, video, crop, frame_range, fm, masks, detect_fn,
+                           roi_detect_fn, cfg, metrics, transfer_ref, ref_view_fn, fps,
+                           sv_reg=sv_reg)
+        if tr is None:
+            return None
+        cal, why = tr
+        overlay = _overlay_on_median(video, crop, frame_range, fps, cal, fm, masks,
+                                     detect_fn, roi_detect_fn, cfg.median_frames, med=med)
+        return CornerOutcome("adopted", f"{why_check}; {why}", vid, cal, metrics,
+                             overlay=overlay, seconds=time.time() - t0)
+
+    # Too few tags to measure anything: a re-solve would lean on 1-2 tags (a fresh
+    # solve then extrapolates ~1 m off far away) — carry the trusted view over first.
+    # With tags to measure, the lens re-solves below go first (they fit those tags).
+    if cfg.transfer and chk["best_m"] is None:
+        out = transfer()
+        if out is not None:
+            return out
     acfg = ac.AutoCalibConfig(
         window=(frame_range[0] / fps, frame_range[1] / fps), drift_max_m=cfg.resolve_max_m,
         max_center_shift_m=cfg.max_center_shift_m, median_frames=cfg.median_frames,
@@ -339,6 +459,14 @@ def corner_step(video, match_key: str, camera: str, crop, masks, fm, epoch: dict
             res, base_used = r, base
         if r.record["status"] == "ready":
             break
+    if (cfg.transfer and chk["best_m"] is not None
+            and (res is None or res.record["status"] != "ready")):
+        # every existing lens failed: the registration transfer before a fresh solve
+        out = transfer()
+        if out is not None:
+            if res is not None:
+                out.metrics["resolve_reason"] = res.record.get("reason")
+            return out
     if cfg.auto_full_solve and (res is None or res.record["status"] != "ready"):
         # calib_auto_on_move: the camera may have been re-placed / re-zoomed — no
         # existing lens fits. Fresh full solve (+ low-support exclusion retry).

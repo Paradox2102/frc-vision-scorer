@@ -117,3 +117,17 @@ def test_label_before_correction_prefers_slot_labels():
     assert hl.label_before_correction(summary, 0, "9999") is None
     assert hl.label_before_correction(summary, 3, "2637") == "2637"
     assert hl.label_before_correction({}, 3, "AMBIGUOUS") is None
+
+
+def test_resolved_alliance_uses_roster_over_miscoloured_slot():
+    roster = hl.roster_alliance_map('["401", "4191", "2102"]', '["1259", "238", "6639"]')
+    assert roster == {"401": "blue", "4191": "blue", "2102": "blue",
+                      "1259": "red", "238": "red", "6639": "red"}
+    rows = {
+        "B1": {"slot": "B1", "alliance": "blue", "team_number": "6639", "confirmed": True},
+        "B2": {"slot": "B2", "alliance": "blue", "team_number": None, "confirmed": False},
+    }
+    assert hl.resolved_alliance(_robot("B1"), rows, {}, roster) == "red"
+    assert hl.resolved_alliance(_robot("B2"), rows, {}, roster) == "blue"
+    # Manual correction onto a red team also resolves alliance to red
+    assert hl.resolved_alliance(_robot("B2"), rows, {"B2": (None, "238")}, roster) == "red"

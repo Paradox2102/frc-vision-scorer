@@ -28,6 +28,7 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+from web import hud_labels
 from web.field import store as field_store
 from web.field.field_model import FieldModel
 from web.field.floor_fuel import (
@@ -43,6 +44,23 @@ from web.field.occlusion import hub_prisms
 from web.field.radar import Radar, RadarTrack
 from web.scouting import field_rules
 from web.scouting.clock import MatchClock
+
+
+def _load_roster_alliance(replay_id: str, db_path: Path) -> dict[str, str]:
+    if not db_path.is_file():
+        return {}
+    try:
+        conn = sqlite3.connect(str(db_path))
+        row = conn.execute(
+            "SELECT blue_teams, red_teams FROM replays WHERE id = ?",
+            (replay_id,),
+        ).fetchone()
+        conn.close()
+        if row:
+            return hud_labels.roster_alliance_map(row[0], row[1])
+    except Exception:
+        pass
+    return {}
 
 
 def _resolve_video(replay_id: str, db_path: Path, override: str | None) -> Path:
@@ -139,6 +157,7 @@ def run_replay(args) -> dict:
     meta = json.loads((replay_dir / "meta.json").read_text())
     summary = meta.get("summary") or {}
     video_path = _resolve_video(args.replay, Path(args.db), args.video)
+    roster_alliance = _load_roster_alliance(args.replay, Path(args.db))
     views = _load_replay_views(meta, main_only=args.main_only)
 
     season_stem = (summary.get("hud_static") or {}).get("field_season") or "2026-rebuilt-welded"
@@ -254,15 +273,17 @@ def run_replay(args) -> dict:
         drec = draw_by_fn.get(fi) or {}
 
         # Robot boxes from draw.jsonl.gz (non-ghost boxes) + field positions from meta.json
-        slot_info = {
-            r["slot"]: (
-                str(r.get("team_number") or r["slot"]),
-                str(r.get("alliance") or "blue"),
+        slot_info = {}
+        for r in (mrec.get("robots") or ()):
+            if not (r.get("slot") and r.get("field_pos")):
+                continue
+            tn = hud_labels.norm_team(r.get("team_number"))
+            al = (roster_alliance.get(tn) if tn else None) or str(r.get("alliance") or "blue")
+            slot_info[r["slot"]] = (
+                str(tn or r["slot"]),
+                al,
                 float(r["field_pos"][0]), float(r["field_pos"][1]),
             )
-            for r in (mrec.get("robots") or ())
-            if r.get("slot") and r.get("field_pos")
-        }
         rboxes = {v.name: [] for v in views}
         robots_by_view = {v.name: [] for v in views}
         for e in drec.get("main") or ():
@@ -337,7 +358,10 @@ def run_replay(args) -> dict:
                         rtracks = [
                             RadarTrack(
                                 pos=tuple(r["field_pos"]),
-                                alliance=r.get("alliance"),
+                                alliance=(
+                                    roster_alliance.get(hud_labels.norm_team(r.get("team_number")) or "")
+                                    or r.get("alliance")
+                                ),
                                 team=str(r["team_number"]) if r.get("team_number") else None,
                                 state=r.get("state", "visible"),
                             )

@@ -289,6 +289,14 @@ def build_backfill_lines(frames: list, cal, gco: float, view_wh) -> dict:
     return out
 
 
+def _effective_slot_id(sid: Optional[int], alliance: Optional[str]) -> Optional[int]:
+    """Drop the slot prefix & slot-specific mask tint when the roster alliance
+    overrides a miscoloured tracker slot (e.g. a red team tracked in B1)."""
+    if sid is None or alliance not in ("red", "blue"):
+        return sid
+    return sid if ("blue" if sid < 3 else "red") == alliance else None
+
+
 def draw_frame(img: np.ndarray, line: Optional[dict], rows_by_slot: dict,
                corr_by_label: dict, ctx: SimpleNamespace,
                frame_num: Optional[int] = None) -> np.ndarray:
@@ -297,6 +305,7 @@ def draw_frame(img: np.ndarray, line: Optional[dict], rows_by_slot: dict,
     frame) picks the camera_segments wireframe calibration and gap notes."""
     line = line or {}
     flags = ctx.flags
+    roster_al = getattr(ctx, "roster_alliance", None)
     annotated = img[:ctx.overhead_height, :].copy()
     wire_cal = _wire_cal_at(ctx, frame_num)
     if wire_cal is not None:
@@ -311,17 +320,18 @@ def draw_frame(img: np.ndarray, line: Optional[dict], rows_by_slot: dict,
             hud_draw.draw_ball_box(annotated, b[:4])
     for e in line.get("main") or []:
         kind, text = hud_labels.entry_text(e, rows_by_slot, corr_by_label)
+        al = hud_labels.resolved_alliance(e, rows_by_slot, corr_by_label, roster_al)
         if kind == "phantom":
             ctx.phantoms += 1
             hud_draw.draw_phantom(annotated, e["box"], text)
         elif kind == "ghost":
             if flags.coasting_ghost:
-                hud_draw.draw_ghost(annotated, e["box"], e.get("alliance"), text)
+                hud_draw.draw_ghost(annotated, e["box"], al, text)
         else:
             sid = e.get("slot_id")
             sid = hud_draw.slot_id_from_label(e.get("slot")) if sid is None else int(sid)
-            hud_draw.draw_robot(annotated, e["box"], e.get("alliance"), text, flags,
-                                slot_id=sid,
+            hud_draw.draw_robot(annotated, e["box"], al, text, flags,
+                                slot_id=_effective_slot_id(sid, al),
                                 mask=hud_draw.poly_mask(e.get("mask_poly"), annotated.shape))
     for hb in line.get("hubs") or []:
         hud_draw.draw_hub(annotated, hb["x"], hb["y"], hb.get("alliance"))
@@ -334,8 +344,9 @@ def draw_frame(img: np.ndarray, line: Optional[dict], rows_by_slot: dict,
     tracks = []
     for r in line.get("radar") or []:
         has_row, label = hud_labels.radar_text(r, rows_by_slot, corr_by_label)
+        al = hud_labels.resolved_alliance(r, rows_by_slot, corr_by_label, roster_al)
         tracks.append(RadarTrack(
-            pos=tuple(r["pos"]), alliance=r.get("alliance") if has_row else None,
+            pos=tuple(r["pos"]), alliance=al if has_row else None,
             team=label, slot_id=hud_draw.slot_id_from_label(r.get("slot")),
             state=r.get("state") or "visible", corner_only=bool(r.get("corner_only")),
             trail=tuple(tuple(p) for p in r.get("trail") or ())))
@@ -358,10 +369,11 @@ def draw_frame(img: np.ndarray, line: Optional[dict], rows_by_slot: dict,
         entries = []
         for e in corners.get(v["name"]) or []:
             kind, text = hud_labels.entry_text(e, rows_by_slot, corr_by_label)
-            entries.append({"box": e["box"], "alliance": e.get("alliance"), "label": text,
+            al = hud_labels.resolved_alliance(e, rows_by_slot, corr_by_label, roster_al)
+            sid = hud_draw.slot_id_from_label(e.get("slot")) if kind == "robot" else None
+            entries.append({"box": e["box"], "alliance": al, "label": text,
                             "phantom": kind == "phantom",
-                            "slot_id": (hud_draw.slot_id_from_label(e.get("slot"))
-                                        if kind == "robot" else None)})
+                            "slot_id": _effective_slot_id(sid, al)})
             ctx.phantoms += kind == "phantom"
         panel = hud_draw.extract_view(img, v["crop"], v.get("masks") or ())
         if _in_gap(ctx, v["name"], frame_num):
@@ -524,10 +536,13 @@ def render_replay(replay_id: str, db_path=None) -> dict:
     if refs:
         radar.set_reference_paths([SimpleNamespace(**r) for r in refs])
     fuel_lookup = _load_floor_fuel_lookup(out_dir)
+    roster_alliance = hud_labels.roster_alliance_map(
+        row.get("blue_teams"), row.get("red_teams"))
     ctx = SimpleNamespace(flags=flags, overhead_height=overhead_height, views=views,
                           ocr_regions=ocr_regions, wire_cal=wire_cal, field_model=field_model,
                           radar=radar, approx=approx, phantoms=0,
                           floor_fuel_lookup=fuel_lookup,
+                          roster_alliance=roster_alliance,
                           wire_segments=wire_segments, camera_gaps=camera_gaps,
                           panel_max_width=int((static or {}).get("panel_max_width")
                                               or hud_draw.PANEL_MAX_WIDTH))

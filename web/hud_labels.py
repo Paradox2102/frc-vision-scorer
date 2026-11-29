@@ -22,6 +22,45 @@ def norm_team(value) -> Optional[str]:
     return None if s in ("", "AMBIGUOUS") else s
 
 
+def roster_alliance_map(blue_teams, red_teams) -> dict:
+    """{team_str: "blue"|"red"} from JSON strings or iterables of teams."""
+    import json
+    out = {}
+    for alliance, raw in (("blue", blue_teams), ("red", red_teams)):
+        if not raw:
+            continue
+        items = raw
+        if isinstance(raw, str):
+            try:
+                items = json.loads(raw)
+            except Exception:
+                items = [x.strip() for x in raw.split(",") if x.strip()]
+        if isinstance(items, (list, tuple, set)):
+            for t in items:
+                nt = norm_team(t)
+                if nt is not None:
+                    out[nt] = alliance
+    return out
+
+
+def resolved_alliance(entry: dict, rows_by_slot: dict, corr_by_label: dict,
+                      roster_alliance: Optional[dict] = None) -> Optional[str]:
+    """Authoritative alliance for a rendered robot/radar entry: if its final
+    team number belongs to ``roster_alliance``, the roster wins over a
+    miscoloured tracker slot; otherwise ``meta.frames`` row alliance, then the
+    recorded draw-list alliance."""
+    slot = entry.get("slot")
+    row = rows_by_slot.get(slot) if slot is not None else None
+    if row is not None:
+        team, _, _ = final_label(row.get("team_number"), row.get("confirmed"),
+                                 corr_by_label.get(slot))
+        if team is not None and roster_alliance and team in roster_alliance:
+            return roster_alliance[team]
+        if row.get("alliance") in ("red", "blue"):
+            return row["alliance"]
+    return entry.get("alliance")
+
+
 def effective_corrections(rows: Iterable[dict]) -> dict:
     """{slot (int): (O, N)} from correction rows ({slot, old_team, new_team})
     given oldest first. A slot whose N equals O has no entry."""

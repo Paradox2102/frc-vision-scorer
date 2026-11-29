@@ -148,6 +148,12 @@ def test_window_label_goes_to_every_frame_and_the_rest_is_unlabelled():
         if "R1" in rows:
             assert rows["R1"]["team_number"] is None
 
+    # Roster alliance overrides a miscoloured tracker slot when supplied
+    wl.apply_labels(frames, lab, roster_alliance={"3128": "red"})
+    for f in frames:
+        rows = {r["slot"]: r for r in f["robots"]}
+        assert rows["B1"]["team_number"] == "3128" and rows["B1"]["alliance"] == "red"
+
 
 def test_one_team_per_frame_digits_beat_lineup_then_higher_p_then_lower_slot():
     frames = _two_slot_frames()

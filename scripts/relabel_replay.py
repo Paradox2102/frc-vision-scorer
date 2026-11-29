@@ -268,7 +268,8 @@ def relabel_one(row: dict, meta: dict, video, cal, red: list, blue: list, opts: 
         tmp.write_text(json.dumps(result["digit_calls"]))
         os.replace(tmp, p)
     relabelled = copy.deepcopy(meta)
-    wl.apply_labels(relabelled["frames"], result["labels"])
+    roster_al = {**{t: "red" for t in red}, **{t: "blue" for t in blue}}
+    wl.apply_labels(relabelled["frames"], result["labels"], roster_alliance=roster_al)
     wl.restamp_events(relabelled["frames"], relabelled.get("events") or [])
     stats = out["stats"]
     if opts.event_lineup:

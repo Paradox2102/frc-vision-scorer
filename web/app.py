@@ -6619,6 +6619,10 @@ class InferenceJob:
             ldet = getattr(self, "_fuel_launch_detector", None)
             active_launches = []
             if ldet is not None:
+                roster_al = {
+                    **{str(t): "blue" for t in (getattr(self, "match_blue_teams", None) or ())},
+                    **{str(t): "red" for t in (getattr(self, "match_red_teams", None) or ())},
+                }
                 track_by_sid = {t.slot_id: t for t in (track_outs or ()) if t.pos is not None}
                 robots_by_view = {name: [] for name in view_frames}
                 if "main" in robots_by_view:
@@ -6628,9 +6632,11 @@ class InferenceJob:
                             continue
                         st_obj = self._get_slot_track_if_exists(sid)
                         team = self._get_display_team_number(st_obj) if st_obj is not None else None
+                        t_str = str(team) if team and team != "AMBIGUOUS" else None
+                        al = roster_al.get(t_str) if t_str else None
                         robots_by_view["main"].append({
-                            "key": str(team or self._slot_label(sid)),
-                            "alliance": str(t_obj.alliance or "blue"),
+                            "key": str(t_str or self._slot_label(sid)),
+                            "alliance": str(al or t_obj.alliance or "blue"),
                             "x": float(t_obj.pos[0]), "y": float(t_obj.pos[1]),
                             "box": box[:4],
                         })
@@ -6644,9 +6650,11 @@ class InferenceJob:
                                 continue
                             st_obj = self._get_slot_track_if_exists(t_obj.slot_id)
                             team = self._get_display_team_number(st_obj) if st_obj is not None else None
+                            t_str = str(team) if team and team != "AMBIGUOUS" else None
+                            al = roster_al.get(t_str) if t_str else None
                             robots_by_view[vname].append({
-                                "key": str(team or self._slot_label(t_obj.slot_id)),
-                                "alliance": str(t_obj.alliance or "blue"),
+                                "key": str(t_str or self._slot_label(t_obj.slot_id)),
+                                "alliance": str(al or t_obj.alliance or "blue"),
                                 "x": float(t_obj.pos[0]), "y": float(t_obj.pos[1]),
                                 "box": det.box[:4],
                             })
@@ -9482,12 +9490,15 @@ class InferenceJob:
                 # Snapshot the fields the writes touch, so a failure part-way
                 # through leaves the replay exactly as it was.
                 events = getattr(rec, "events", None) or []
-                row_keys, ev_keys = ("team_number", "confirmed"), ("team_number", "robot_label")
+                row_keys, ev_keys = ("team_number", "confirmed", "alliance"), ("team_number", "robot_label")
                 row_snap = [[{k: r[k] for k in row_keys if k in r} for r in f.get("robots") or []]
                             for f in rec.frames]
                 ev_snap = [{k: ev[k] for k in ev_keys if k in ev} for ev in events]
                 try:
-                    wl.apply_labels(rec.frames, result["labels"])
+                    wl.apply_labels(
+                        rec.frames, result["labels"],
+                        roster_alliance={**{t: "red" for t in red}, **{t: "blue" for t in blue}},
+                    )
                     wl.restamp_events(rec.frames, events)
                 except Exception:
                     for f, rows in zip(rec.frames, row_snap):

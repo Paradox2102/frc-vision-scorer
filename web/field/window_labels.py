@@ -688,14 +688,20 @@ def eliminate_chains(frames: list, windows: list, lab: dict, fps: float, red: li
     return {"elim_frames": n, "elim_chains": len(used), "elim_chains_colour_skipped": skipped}
 
 
-def apply_labels(frames: list, lab: dict) -> None:
+def apply_labels(frames: list, lab: dict, roster_alliance: Optional[dict] = None) -> None:
     """Write the assembled labels into replay frames, in place. Every robot
-    row is rewritten: a labelled entry gets its team, everything else None."""
+    row is rewritten: a labelled entry gets its team, everything else None.
+    When ``roster_alliance`` ({team_str: "red"|"blue"}) is supplied, any
+    labelled robot whose team is in the roster also gets its authoritative
+    roster alliance (correcting a wrong-colour tracker slot)."""
     for i, f in enumerate(frames):
         for r in f.get("robots") or []:
             e = lab.get((i, r.get("slot")))
-            r["team_number"] = e[0] if e else None
+            team = e[0] if e else None
+            r["team_number"] = team
             r["confirmed"] = bool(e and e[1] == RANK_DIGITS)
+            if team is not None and roster_alliance and team in roster_alliance:
+                r["alliance"] = roster_alliance[team]
 
 
 def _extend_rows(rows: list, start: int, end: int, e) -> None:

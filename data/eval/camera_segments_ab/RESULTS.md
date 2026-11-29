@@ -31,6 +31,9 @@ is label on the wrong robot, and `sw` is slot switches.
 | msim_orig_off | Manta sim, no move (ceiling) | 0.822 | 0.306 | 0.741 | 0.022 | 43 |
 | msim_cr60_off | sim + corner_right move at 60 s (corner dropped) | 0.680 | 0.419 | 0.583 | 0.256 | 72 |
 | msim_cr60_on (+rep) | knob on, deterministic (rep identical) | 0.631 | 0.406 | 0.546 | 0.236 | 78 |
+| msim_cr60_on_transfer | knob on + registration transfer (513d5a30) | 0.636 | 0.406 | 0.555 | 0.235 | 79 |
+| **msim_null_off** | **sim re-encoded, NO move (the fair baseline)** | **0.631** | 0.406 | 0.534 | 0.242 | 79 |
+| q8null_off | qm8 re-encoded, no move | 0.819 | 0.459 | 0.621 | 0.097 | 114 |
 
 Two notes on noise:
 - q8orig_on and q8orig_on_fix had identical configs and differ by 5 points on `right`. That is
@@ -62,10 +65,27 @@ qm41 has a real main move at 17.7–24.3 s (16 px slow creep) and corner_left mo
    bridged now.
 3. **Corner moves on real qm8 (cl70, crbump80): small or neutral gains.** OFF drops the moved corner
    for the whole match, and qm8's main covers most of what the corner sees.
-4. **The synthetic sim corner_right move is not recovered (open).** The slice calibration is 7.3 px
-   from truth. Even so, after the move ON ≈ OFF (seg1 cov 0.70 vs 0.73, against 0.89 unmoved), and
-   corner_right's slotted detections per frame roughly halve. The live radar matches the unmoved
-   run before the move (except one 16 s stretch). The lower pre-move GT score comes from
-   whole-match finalize carrying post-move trouble backwards. This points at detection or
-   association on the warped synthetic view, not calibration. It has not been traced further.
-5. Cost: segmentation takes 7–26 s per job, plus 5–35 s per re-solved segment.
+4. **The sim corner_right move does recover (resolved Nov 29).** It only looked unrecovered
+   because the baseline was wrong. `make_synthetic_camera_move.py` re-encodes the WHOLE video
+   (libx264 crf 16). Before the move, the cr60 frames are bit-identical to a no-move re-encode,
+   and both differ from the original by a mean of 2.24 levels per pixel. This sim is very
+   sensitive to that: the no-move re-encode (`msim_null_off`) scores 0.631, against 0.822 for
+   the original. The knob-on runs reach exactly that level (0.631, and 0.636 with transfer;
+   seg0 / seg1 0.51 / 0.70 in each). On qm8 the re-encode costs nothing (`q8null_off` 0.819,
+   same as the original 0.819), so the qm8 comparisons above stand. Compare a synthetic move
+   with its own null re-encode, never with the original upload.
+   Along the way, the live radar's "missing" R1 turned out to be a phantom. It is a static
+   structure seen only by corner_right, with no GT robot nearby, which finalize's track-verdict
+   prune correctly drops once the slice cut ends that track.
+5. **Registration transfer (branch corner-transfer).** The sim's post-move slice used a fresh
+   solve from 7 landmarks + 2 tags. It fit its own points but was off at the far end:
+   median 0.22 m, far-half median 0.83 m, max 1.63 m against exact truth.
+   `web/field/calib_transfer.py` instead carries the previous segment's calibration onto the
+   new framing as a rotation/zoom about the same camera centre, fitted to the ORB matches as
+   rays through the old lens. That gives median 0.014 m and max 0.04 m, and the step takes
+   5 s instead of 30 s. On real 2026cur bumps (rotations of 3.7–13.9°), tags not used in the
+   fit agree at 0.014–0.051 m, against 0.006–0.04 m for the pose re-solve on its own fitted
+   tags. Live tracking on the sim does not change (0.636 vs 0.631): this sim's corner_right
+   adds little either way (null 0.631 vs corner dropped 0.68). So the win is calibration
+   accuracy and speed, which shows up wherever a corner's far field matters.
+6. Cost: segmentation takes 7–26 s per job, plus 5–35 s per re-solved segment.

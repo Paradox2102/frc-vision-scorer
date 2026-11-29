@@ -1,0 +1,683 @@
+"""Shooting & passing (launch) detection via oriented inter-field ball-arc tracklets.
+
+Pure NumPy + OpenCV (no PyTorch / YOLO) so it runs inside the live tracking job
+(web/app.py), inside HUD post-rendering (web/hud_render.py), and standalone
+offline (scripts/fuel_launch_bench.py, scripts/floor_fuel_run.py).
+
+How it beats unoriented moving-yellow blob counting:
+  1. Splits each woven interlaced frame into its two half-frames ``(f0, f1)``
+     (1/60 s apart via ``bumper_register.split_fields``; falls back to
+     consecutive distinct frames when a video is progressive).
+  2. Extracts ball-sized yellow blobs that DISAPPEAR from ``f0`` and APPEAR in
+     ``f1``, and links them into oriented airborne velocity vectors
+     ``(u0, v0) -> (u1, v1)`` with ``(du, dv)``.
+  3. Rejects hoppers & floor balls by requiring steep upward/arcing motion
+     above robot boxes (not inside them) and horizontal direction aligned with
+     the robot's 3-D projected target:
+       * In own alliance zone (``ax <= alliance_zone_x + shoot_margin_m``):
+         target = own 3-D HUB opening -> **shooting**.
+       * Outside own alliance zone:
+         target = own alliance zone -> **passing**.
+  4. Resolves side-by-side teammates by backward-ray ownership (extrapolating
+     each tracklet back to each robot's top edge) and merges evidence across
+     main + corner views.
+  5. Temporally smooths per-robot launch rate (~0.8 s window) to emit crisp
+     per-frame shooting/passing states and volley intervals.
+"""
+from __future__ import annotations
+
+import math
+from collections import deque
+from dataclasses import asdict, dataclass
+from typing import Mapping, Optional, Sequence
+
+import cv2
+import numpy as np
+
+from web.field.floor_fuel import FloorFuelConfig, ViewSpec, score_yellow_fuel
+
+
+@dataclass
+class FuelLaunchConfig:
+    # Airborne yellow chroma (slightly softer S/Lab-b than carpet fuel because
+    # fast-moving balls blur against the dark arena background)
+    hue_lo_0: float = 15.0
+    hue_lo_1: float = 19.0
+    hue_hi_1: float = 37.0
+    hue_hi_0: float = 43.0
+    sat_lo: float = 55.0
+    sat_hi: float = 115.0
+    val_lo: float = 65.0
+    val_hi: float = 120.0
+    lab_b_lo: float = 138.0
+    lab_b_hi: float = 156.0
+    lab_a_hi_1: float = 148.0
+    lab_a_hi_0: float = 165.0
+
+    # Inter-field motion & blob geometry
+    motion_diff_min: float = 24.0     # max-channel |f1 - f0| to count as moving
+    yellow_on_thresh: float = 0.32    # yellow prob in active field
+    yellow_off_max: float = 0.18      # yellow prob in opposite field (truly moved away)
+    blob_area_min_px: float = 8.0
+    blob_area_max_px: float = 1200.0
+    blob_max_aspect: float = 3.8
+    # Link distance per 1/60 s field interval (scaled linearly by dt * 60)
+    link_min_px: float = 4.0
+    link_max_px: float = 68.0
+    # Require upward or high-arcing motion (negative dv = moving UP in image)
+    min_upward_px: float = 2.0        # per 1/60 s field when near robot top
+    high_arc_min_speed_px: float = 5.5
+
+    # Robot launch-corridor attribution & target alignment
+    shoot_zone_margin_m: float = 0.85 # includes robots straddling alliance/hub line
+    hub_z_m: float = 1.85             # 2026 REBUILT hub funnel rim height
+    pass_target_z_m: float = 1.10
+    corridor_up_m: float = 3.20       # 3-D height ceiling above floor for launch corridor
+    corridor_up_mult: float = 2.4     # fallback pixel ceiling multiplier if 3-D proj fails
+    corridor_fwd_mult: float = 1.35   # extend toward target side by 1.35 * box_w
+    corridor_back_mult: float = 0.40  # slight margin behind robot
+    dir_align_min_dx_px: float = 35.0 # enforce horizontal sign when target is >35 px off
+    dir_align_tol_px: float = 4.0     # small tolerance for steep vertical launches
+
+    # Temporal smoothing & volley extraction
+    smooth_window_s: float = 0.85
+    shoot_thresh: float = 0.22        # classical smoothed tracklets/sample threshold
+    pass_thresh: float = 0.25
+    net_shoot_thresh: float = 0.62    # LaunchNet probability threshold when weights loaded
+    net_pass_thresh: float = 0.52
+    defender_suppress_dist_m: float = 2.60  # suppress passing FP when guarding active opp shooter
+    use_net: bool = True
+    net_weights: str = "models/fuel_launch_net.pt"
+    min_volley_s: float = 0.30
+    merge_gap_s: float = 0.80
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def _air_fuel_cfg(cfg: FuelLaunchConfig) -> FloorFuelConfig:
+    return FloorFuelConfig(
+        hue_lo_0=cfg.hue_lo_0, hue_lo_1=cfg.hue_lo_1,
+        hue_hi_1=cfg.hue_hi_1, hue_hi_0=cfg.hue_hi_0,
+        sat_lo=cfg.sat_lo, sat_hi=cfg.sat_hi,
+        val_lo=cfg.val_lo, val_hi=cfg.val_hi,
+        lab_b_lo=cfg.lab_b_lo, lab_b_hi=cfg.lab_b_hi,
+        lab_a_hi_1=cfg.lab_a_hi_1, lab_a_hi_0=cfg.lab_a_hi_0,
+    )
+
+
+def _extract_blobs(mask_u8: np.ndarray, cfg: FuelLaunchConfig,
+                   y_scale: float = 1.0, y_offset: float = 0.0) -> list[tuple[float, float, float]]:
+    """Return ``[(u_full, v_full, area_full), ...]`` for ball-sized connected components."""
+    n, _labels, stats, centroids = cv2.connectedComponentsWithStats(mask_u8, connectivity=8)
+    min_a = cfg.blob_area_min_px / y_scale
+    max_a = cfg.blob_area_max_px / y_scale
+    out = []
+    for i in range(1, n):
+        area = float(stats[i, cv2.CC_STAT_AREA])
+        if area < min_a or area > max_a:
+            continue
+        bw = float(stats[i, cv2.CC_STAT_WIDTH])
+        bh = float(stats[i, cv2.CC_STAT_HEIGHT]) * y_scale
+        if min(bw, bh) < 1.0:
+            continue
+        if max(bw, bh) / min(bw, bh) > cfg.blob_max_aspect:
+            continue
+        out.append((
+            float(centroids[i, 0]),
+            float(centroids[i, 1]) * y_scale + y_offset,
+            area * y_scale,
+        ))
+    return out
+
+
+def _score_yellow_pixels(bgr_flat: np.ndarray, cfg: FuelLaunchConfig) -> np.ndarray:
+    """Fast yellow probability on an (N, 3) uint8 slice of moving pixels only."""
+    n = len(bgr_flat)
+    if n == 0:
+        return np.zeros(0, np.float32)
+    patch = bgr_flat.reshape(1, n, 3)
+    return score_yellow_fuel(patch, _air_fuel_cfg(cfg)).reshape(n)
+
+
+def extract_field_tracklets(
+    bgr: np.ndarray,
+    cfg: FuelLaunchConfig,
+    prev_bgr: Optional[np.ndarray] = None,
+    dt_prev_s: float = 1.0 / 30.0,
+    static_masks: Sequence = (),
+    exclude_boxes: Sequence = (),
+) -> tuple[list[tuple[float, float, float, float]], float]:
+    """Extract oriented rising airborne ball tracklets ``[(u0, v0, du, dv), ...]``
+    normalized to a 1/60 s field step, plus the actual ``dt_s`` used.
+
+    Fast interlaced path compares vertically aligned half-height fields:
+      ``f0_mid = 0.5 * (bgr[0::2][:-1] + bgr[0::2][1:])`` vs ``f1 = bgr[1::2][:nh]``
+    both sitting on exact full-frame row coordinates ``2*k + 1`` (zero vertical
+    aliasing, zero ``cv2.warpAffine``, half the pixels -> ~5x faster than full-res
+    deinterlacing). Falls back to ``(prev_bgr, bgr)`` if the frame is progressive.
+    """
+    h, w = bgr.shape[:2]
+    even = bgr[0::2]
+    odd = bgr[1::2]
+    nh = min(len(even) - 1, len(odd))
+    if nh >= 4:
+        # Align even field onto odd-row spatial centers (2*k + 1) with C++ SIMD
+        f0_half = cv2.addWeighted(even[:nh], 0.5, even[1:nh + 1], 0.5, 0.0)
+        f1_half = odd[:nh]
+        diff_inter = cv2.absdiff(f0_half, f1_half).max(axis=2)
+        inter_frac = float((diff_inter >= cfg.motion_diff_min).mean())
+    else:
+        f0_half = f1_half = diff_inter = None
+        inter_frac = 0.0
+
+    # Check if frame genuinely has inter-field motion (interlaced broadcast)
+    if diff_inter is not None and (inter_frac >= 0.0004 or prev_bgr is None):
+        a, b = f0_half, f1_half
+        diff = diff_inter
+        dt_s = 1.0 / 60.0
+        y_scale, y_offset = 2.0, 1.0
+        mh = nh
+    else:
+        a, b = prev_bgr, bgr
+        if a.shape != b.shape:
+            a = cv2.resize(a, (w, h), interpolation=cv2.INTER_AREA)
+        diff = cv2.absdiff(a, b).max(axis=2)
+        dt_s = max(1.0 / 60.0, min(0.15, float(dt_prev_s)))
+        y_scale, y_offset = 1.0, 0.0
+        mh = h
+
+    # Build exclusion mask at working resolution (overlay masks + FULL robot/person boxes)
+    allow = np.ones((mh, w), np.uint8)
+    inv_ys = 1.0 / y_scale
+    for m in static_masks or ():
+        mx, my, mw_m, mh_m = int(m[0]), int(m[1]), int(m[2]), int(m[3])
+        ry0 = max(0, int((my - y_offset) * inv_ys))
+        ry1 = min(mh, int((my + mh_m) * inv_ys) + 1)
+        allow[ry0:ry1, max(0, mx):min(w, mx + mw_m)] = 0
+    for box in exclude_boxes or ():
+        if box is None or len(box) < 4:
+            continue
+        x1, y1, x2, y2 = int(box[0]), int(box[1]), int(box[2]), int(box[3])
+        ry0 = max(0, int((y1 - y_offset) * inv_ys))
+        ry1 = min(mh, int(y2 * inv_ys) + 1)
+        allow[ry0:ry1, max(0, x1):min(w, x2)] = 0
+
+    moving = (diff >= cfg.motion_diff_min) & (allow > 0)
+    my_i, mx_i = np.nonzero(moving)
+    if len(mx_i) == 0:
+        return [], dt_s
+
+    pa_m = _score_yellow_pixels(a[my_i, mx_i], cfg)
+    pb_m = _score_yellow_pixels(b[my_i, mx_i], cfg)
+
+    mask_a = np.zeros((mh, w), np.uint8)
+    mask_b = np.zeros((mh, w), np.uint8)
+    on_a = (pa_m >= cfg.yellow_on_thresh) & (pb_m <= cfg.yellow_off_max)
+    on_b = (pb_m >= cfg.yellow_on_thresh) & (pa_m <= cfg.yellow_off_max)
+    mask_a[my_i[on_a], mx_i[on_a]] = 255
+    mask_b[my_i[on_b], mx_i[on_b]] = 255
+
+    blobs_a = _extract_blobs(mask_a, cfg, y_scale=y_scale, y_offset=y_offset)
+    blobs_b = _extract_blobs(mask_b, cfg, y_scale=y_scale, y_offset=y_offset)
+    if not blobs_a or not blobs_b:
+        return [], dt_s
+
+    scale = dt_s * 60.0
+    d_min = cfg.link_min_px * scale
+    d_max = cfg.link_max_px * scale
+
+    ba = np.array(blobs_a, np.float64)
+    bb = np.array(blobs_b, np.float64)
+    du_mat = bb[None, :, 0] - ba[:, 0:1]
+    dv_mat = bb[None, :, 1] - ba[:, 1:2]
+    dist_mat = np.hypot(du_mat, dv_mat)
+
+    pairs = []
+    for i in range(len(ba)):
+        js = np.nonzero((dist_mat[i] >= d_min) & (dist_mat[i] <= d_max))[0]
+        if len(js) == 0:
+            continue
+        for j in js.tolist():
+            ar = max(ba[i, 2], bb[j, 2]) / max(min(ba[i, 2], bb[j, 2]), 1.0)
+            if ar <= 4.5:
+                pairs.append((float(dist_mat[i, j]), i, j))
+    pairs.sort(key=lambda x: x[0])
+
+    used_a, used_b = set(), set()
+    tracklets: list[tuple[float, float, float, float]] = []
+    inv_scale = 1.0 / max(scale, 1e-3)
+    for _d, i, j in pairs:
+        if i in used_a or j in used_b:
+            continue
+        used_a.add(i)
+        used_b.add(j)
+        u0, v0 = float(ba[i, 0]), float(ba[i, 1])
+        du = float(du_mat[i, j]) * inv_scale
+        dv = float(dv_mat[i, j]) * inv_scale
+        # Strictly require rising upward motion (rejects falling balls & rolling floor balls!)
+        if dv <= -cfg.min_upward_px:
+            tracklets.append((u0, v0, du, dv))
+
+    return tracklets, dt_s
+
+
+def _hub_targets_2026(field_dims: tuple, prisms: Sequence, hub_z_m: float) -> dict[str, tuple[float, float, float]]:
+    L, W = float(field_dims[0]), float(field_dims[1])
+    out = {
+        "blue": (4.62, W * 0.5, hub_z_m),
+        "red": (L - 4.62, W * 0.5, hub_z_m),
+    }
+    for pr in prisms or ():
+        c = np.asarray(pr.footprint, float).mean(axis=0)
+        if c[0] < L * 0.5:
+            out["blue"] = (float(c[0]), float(c[1]), hub_z_m)
+        else:
+            out["red"] = (float(c[0]), float(c[1]), hub_z_m)
+    return out
+
+
+class FuelLaunchDetector:
+    """Multi-camera per-robot shooting & passing detector."""
+
+    def __init__(self, field_dims: tuple, views: Sequence[ViewSpec],
+                 cfg: Optional[FuelLaunchConfig] = None,
+                 prisms: Sequence = (),
+                 alliance_zone_x: Optional[float] = None):
+        self.L, self.W = float(field_dims[0]), float(field_dims[1])
+        self.cfg = cfg or FuelLaunchConfig()
+        self.views: dict[str, ViewSpec] = {v.name: v for v in views}
+        self.alliance_zone_x = (
+            float(alliance_zone_x) if alliance_zone_x is not None else 4.03
+        )
+        self.hub_targets = _hub_targets_2026((self.L, self.W), prisms, self.cfg.hub_z_m)
+
+        self._prev_frames: dict[str, tuple[float, np.ndarray]] = {}
+        # robot_key -> deque of (t_s, shoot_score, pass_score, net_prob_or_none)
+        self._history: dict[str, deque] = {}
+        self._last_states: dict[str, dict] = {}
+        self._last_tracklets: dict[str, list] = {}
+        self._net_buf: deque = deque(maxlen=5)
+        self._net_last_t: float = -1e9
+        self._net_model = None
+        self._net_device = None
+        self._load_net_if_available()
+
+    def _load_net_if_available(self) -> None:
+        if not self.cfg.use_net or not self.cfg.net_weights:
+            return
+        from pathlib import Path
+        p = Path(self.cfg.net_weights)
+        if not p.is_absolute():
+            p = Path(__file__).resolve().parents[2] / p
+        if not p.is_file():
+            return
+        try:
+            import torch
+            from web.field.fuel_launch_net import make_launch_net
+            dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            ckpt = torch.load(str(p), map_location=dev, weights_only=True)
+            model = make_launch_net().to(dev)
+            model.load_state_dict(ckpt["state_dict"])
+            model.eval()
+            self._net_model = model
+            self._net_device = dev
+        except Exception:
+            self._net_model = None
+            self._net_device = None
+
+    def reset(self) -> None:
+        self._prev_frames.clear()
+        self._history.clear()
+        self._last_states.clear()
+        self._last_tracklets.clear()
+        self._net_buf.clear()
+        self._net_last_t = -1e9
+
+    def _robot_target_3d(self, alliance: str, x: float, y: float) -> tuple[str, tuple[float, float, float]]:
+        """Return ``(candidate_kind, target_xyz)`` from 2026 REBUILT rules."""
+        ax = x if alliance == "blue" else (self.L - x)
+        if ax <= self.alliance_zone_x + self.cfg.shoot_zone_margin_m:
+            return "shooting", self.hub_targets.get(alliance, (4.62, self.W * 0.5, self.cfg.hub_z_m))
+        # Passing / feeding from neutral or opponent zone back toward own alliance zone
+        tx = self.alliance_zone_x * 0.55 if alliance == "blue" else (self.L - self.alliance_zone_x * 0.55)
+        return "passing", (tx, y, self.cfg.pass_target_z_m)
+
+    def _attribute_view(
+        self,
+        vspec: ViewSpec,
+        tracklets: list[tuple[float, float, float, float]],
+        robots: Sequence[dict],
+    ) -> dict[str, tuple[float, float]]:
+        """Attribute view tracklets to robots, returning ``{key: (shoot_score, pass_score)}``."""
+        cfg = self.cfg
+        cal = vspec.cal
+        w, h = cal.image_size
+        scores: dict[str, list[float]] = {r["key"]: [0.0, 0.0] for r in robots}
+        if not tracklets or not robots:
+            return {k: (0.0, 0.0) for k in scores}
+
+        # Precompute each robot's launch corridor and target projection in this view
+        rcands = []
+        for r in robots:
+            box = r.get("box")
+            if box is None or len(box) < 4:
+                continue
+            x1, y1, x2, y2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+            bw, bh = max(8.0, x2 - x1), max(8.0, y2 - y1)
+            rcx = 0.5 * (x1 + x2)
+            rtop = y1
+
+            alliance = str(r.get("alliance") or "blue")
+            rx, ry = float(r["x"]), float(r["y"])
+            kind, tgt3 = self._robot_target_3d(alliance, rx, ry)
+            tgt_uv = cal.field_to_image_visible(tgt3, margin_px=600.0, image_size=(w, h))
+            if tgt_uv is not None:
+                dx_tgt = tgt_uv[0] - rcx
+            else:
+                # Fallback horizontal sign from field side in main view
+                dx_tgt = (-100.0 if alliance == "blue" else 100.0) if not vspec.is_corner else 0.0
+
+            # Asymmetric corridor skewed toward target direction, with 3-D height ceiling
+            if dx_tgt >= 0:
+                cx1 = x1 - cfg.corridor_back_mult * bw
+                cx2 = x2 + cfg.corridor_fwd_mult * bw
+            else:
+                cx1 = x1 - cfg.corridor_fwd_mult * bw
+                cx2 = x2 + cfg.corridor_back_mult * bw
+            ceil_uv = cal.field_to_image_visible((rx, ry, cfg.corridor_up_m), margin_px=200.0, image_size=(w, h))
+            cy1_px = max(0.0, y1 - cfg.corridor_up_mult * bh)
+            cy1 = max(cy1_px, float(ceil_uv[1])) if (ceil_uv is not None and ceil_uv[1] < y1 - 15.0) else cy1_px
+            cy2 = y1 + 0.05 * bh
+            ax = rx if alliance == "blue" else (self.L - rx)
+            in_opp_zone = ax > (self.L - self.alliance_zone_x - 0.5)
+            rcands.append({
+                "key": r["key"], "kind": kind, "rcx": rcx, "rtop": rtop,
+                "bw": bw, "bh": bh, "dx_tgt": dx_tgt, "in_opp_zone": in_opp_zone,
+                "corr": (cx1, cy1, cx2, cy2),
+            })
+
+        if not rcands:
+            return {k: (0.0, 0.0) for k in scores}
+
+        # Each tracklet votes for AT MOST ONE robot (nearest backward-ray owner)
+        for u0, v0, du, dv in tracklets:
+            best_key = None
+            best_kind = None
+            best_dist = 1e9
+            best_weight = 0.0
+
+            for rc in rcands:
+                cx1, cy1, cx2, cy2 = rc["corr"]
+                if not (cx1 <= u0 <= cx2 and cy1 <= v0 <= cy2):
+                    continue
+                # Must be rising upward near robot, or clearly above robot moving fast
+                above_top = rc["rtop"] - v0
+                if above_top < 0.35 * rc["bh"] and dv > -cfg.min_upward_px:
+                    continue
+                # Horizontal direction must align with target when target is off to one side
+                dx_tgt = rc["dx_tgt"]
+                if abs(dx_tgt) >= cfg.dir_align_min_dx_px:
+                    sgn = 1.0 if dx_tgt > 0 else -1.0
+                    if du * sgn < -cfg.dir_align_tol_px:
+                        continue
+                # Backward-ray ownership: trace (u0, v0) backward along (du, dv) to row y = rtop
+                if dv < -1.0 and v0 < rc["rtop"]:
+                    s = (rc["rtop"] - v0) / (-dv)
+                    s = min(s, 18.0)
+                    u_launch = u0 - du * s
+                else:
+                    u_launch = u0
+                d_norm = abs(u_launch - rc["rcx"]) / max(rc["bw"], 20.0)
+                if d_norm > 1.75:
+                    continue
+                # Prefer closer ray alignment + closer vertical proximity to robot top;
+                # give shooting robots in their own alliance zone a tie-breaker over
+                # passing candidates so nearby defenders don't steal their shots.
+                shoot_bonus = -0.45 if rc["kind"] == "shooting" else 0.0
+                cost = d_norm + 0.15 * max(0.0, above_top) / max(rc["bh"], 20.0) + shoot_bonus
+                if cost < best_dist:
+                    best_dist = cost
+                    best_key = rc["key"]
+                    best_kind = rc["kind"]
+                    best_weight = 1.0 if dv <= -cfg.min_upward_px else 0.55
+
+            if best_key is not None:
+                if best_kind == "shooting":
+                    scores[best_key][0] += best_weight
+                else:
+                    scores[best_key][1] += best_weight
+
+        return {k: (v[0], v[1]) for k, v in scores.items()}
+
+    def update(
+        self,
+        t_s: float,
+        view_frames: Mapping[str, np.ndarray],
+        robots_by_view: Mapping[str, Sequence[dict]],
+        person_boxes: Optional[Mapping[str, Sequence]] = None,
+        all_robot_boxes: Optional[Mapping[str, Sequence]] = None,
+    ) -> dict[str, dict]:
+        """Process one multi-view frame and return per-robot smoothed launch state.
+
+        ``robots_by_view[view_name]`` is a list of dicts:
+        ``{"key": team_or_slot, "alliance": "red"|"blue", "x": m, "y": m, "box": [x1,y1,x2,y2]}``.
+        """
+        person_boxes = person_boxes or {}
+        all_robot_boxes = all_robot_boxes or {}
+        per_robot_shoot: dict[str, float] = {}
+        per_robot_pass: dict[str, float] = {}
+        robot_meta: dict[str, tuple[float, float, str]] = {}
+        self._last_tracklets = {}
+
+        for vname, bgr in view_frames.items():
+            vspec = self.views.get(vname)
+            if vspec is None or bgr is None:
+                continue
+            w, h = vspec.cal.image_size
+            if bgr.shape[1] != w or bgr.shape[0] != h:
+                bgr = cv2.resize(bgr, (w, h), interpolation=cv2.INTER_AREA)
+
+            prev = self._prev_frames.get(vname)
+            prev_bgr = prev[1] if prev is not None else None
+            dt_prev = (float(t_s) - prev[0]) if prev is not None else (1.0 / 30.0)
+            self._prev_frames[vname] = (float(t_s), bgr)
+
+            rlist = list(robots_by_view.get(vname) or ())
+            for r in rlist:
+                robot_meta[r["key"]] = (float(r["x"]), float(r["y"]), str(r.get("alliance") or "blue"))
+                per_robot_shoot.setdefault(r["key"], 0.0)
+                per_robot_pass.setdefault(r["key"], 0.0)
+
+            excl = list(person_boxes.get(vname) or ())
+            if vname in all_robot_boxes:
+                excl.extend(all_robot_boxes[vname])
+            else:
+                excl.extend(r["box"] for r in rlist if r.get("box") is not None)
+
+            static_masks = list(getattr(vspec.cal, "masks", ()) or ()) + list(vspec.masks or ())
+            tracklets, _dt = extract_field_tracklets(
+                bgr, self.cfg, prev_bgr=prev_bgr, dt_prev_s=dt_prev,
+                static_masks=static_masks, exclude_boxes=excl,
+            )
+            self._last_tracklets[vname] = tracklets
+            v_scores = self._attribute_view(vspec, tracklets, rlist)
+            for rk, (sc_s, sc_p) in v_scores.items():
+                # Take max across views (main + corners) so occluded-in-main shots still fire
+                per_robot_shoot[rk] = max(per_robot_shoot.get(rk, 0.0), sc_s)
+                per_robot_pass[rk] = max(per_robot_pass.get(rk, 0.0), sc_p)
+
+        # Optional batched LaunchNet scoring on the rolling 5-frame main-view buffer
+        net_probs: dict[str, float] = {}
+        if self._net_model is not None and "main" in view_frames and "main" in self.views:
+            v_main = self.views["main"]
+            mw, mh = v_main.cal.image_size
+            mbgr = view_frames["main"]
+            if mbgr.shape[1] != mw or mbgr.shape[0] != mh:
+                mbgr = cv2.resize(mbgr, (mw, mh), interpolation=cv2.INTER_AREA)
+            main_rlist = list(robots_by_view.get("main") or ())
+            main_by_r = {r["key"]: r for r in main_rlist if r.get("box") is not None}
+            main_other = list(all_robot_boxes.get("main") or [r["box"] for r in main_rlist if r.get("box") is not None])
+            main_other.extend(person_boxes.get("main") or ())
+            if (float(t_s) - self._net_last_t) >= 0.16 or not self._net_buf:
+                self._net_buf.append({"bgr": mbgr, "by_r": main_by_r, "other": main_other})
+                self._net_last_t = float(t_s)
+            if len(self._net_buf) >= 2 and main_by_r:
+                import torch
+                from web.field.fuel_launch_net import build_launch_clip
+                static_masks = list(getattr(v_main.cal, "masks", ()) or ()) + list(v_main.masks or ())
+                clips, scs, keys = [], [], []
+                for rk, rcur in main_by_r.items():
+                    frs, rbs, obs = [], [], []
+                    for item in self._net_buf:
+                        rr = item["by_r"].get(rk)
+                        if rr is None:
+                            continue
+                        frs.append(item["bgr"])
+                        rbs.append(rr["box"])
+                        obs.append([b for b in item["other"] if b != rr["box"]])
+                    if len(frs) < 2:
+                        continue
+                    mid = len(frs) // 2
+                    al = str(rcur.get("alliance") or "blue")
+                    rx, ry = float(rcur["x"]), float(rcur["y"])
+                    _kd, tgt3 = self._robot_target_3d(al, rx, ry)
+                    tgt_uv = v_main.cal.field_to_image_visible(tgt3, margin_px=600.0, image_size=(mw, mh))
+                    rcx = 0.5 * (rbs[mid][0] + rbs[mid][2])
+                    bh = max(16.0, rbs[mid][3] - rbs[mid][1])
+                    dx_tgt = (tgt_uv[0] - rcx) if tgt_uv is not None else (-100.0 if al == "blue" else 100.0)
+                    clips.append(build_launch_clip(frs, rbs, dx_tgt, other_boxes_per_frame=obs,
+                                                   static_masks=static_masks, cfg=self.cfg))
+                    cl_max = min(max(per_robot_shoot.get(rk, 0.0), per_robot_pass.get(rk, 0.0)), 3.0) / 3.0
+                    scs.append([0.0, 0.0, 0.0, 0.0, min(bh / 300.0, 1.0), 1.0, cl_max, 0.0])
+                    keys.append(rk)
+                if clips:
+                    with torch.no_grad():
+                        xb = torch.from_numpy(np.stack(clips).astype(np.float32) / 255.0).to(self._net_device)
+                        sb = torch.from_numpy(np.array(scs, np.float32)).to(self._net_device)
+                        ps = torch.sigmoid(self._net_model(xb, sb)).cpu().numpy()
+                    for rk, p in zip(keys, ps.tolist()):
+                        net_probs[rk] = float(p)
+
+        # Update rolling temporal window per robot
+        win = float(self.cfg.smooth_window_s)
+        use_net_scoring = self._net_model is not None
+        s_thr = self.cfg.net_shoot_thresh if use_net_scoring else self.cfg.shoot_thresh
+        p_thr = self.cfg.net_pass_thresh if use_net_scoring else self.cfg.pass_thresh
+
+        raw_scores: dict[str, tuple[float, float, str, tuple[float, float, float]]] = {}
+        for rk, (rx, ry, alliance) in robot_meta.items():
+            kind, tgt3 = self._robot_target_3d(alliance, rx, ry)
+            hist = self._history.setdefault(rk, deque())
+            if rk in net_probs:
+                ns = net_probs[rk] if kind == "shooting" else 0.0
+                np_ = net_probs[rk] if kind == "passing" else 0.0
+                hist.append((float(t_s), ns, np_))
+            elif not use_net_scoring:
+                hist.append((float(t_s), per_robot_shoot.get(rk, 0.0), per_robot_pass.get(rk, 0.0)))
+            else:
+                # Corner-only robot when LaunchNet is active: soft-map classical score to [0, 1]
+                cs = min(1.0, per_robot_shoot.get(rk, 0.0) * 0.55)
+                cp = min(1.0, per_robot_pass.get(rk, 0.0) * 0.55)
+                hist.append((float(t_s), cs, cp))
+            while hist and (float(t_s) - hist[0][0]) > win:
+                hist.popleft()
+            mean_s = float(np.mean([h[1] for h in hist]))
+            mean_p = float(np.mean([h[2] for h in hist]))
+            raw_scores[rk] = (mean_s, mean_p, kind, tgt3)
+
+        # Opponent-zone defender-conflict filter: suppress passing FP when a robot
+        # deep inside the opponent's alliance zone is right next to an active opponent shooter.
+        active_shooters = [
+            (rk, robot_meta[rk][0], robot_meta[rk][1], robot_meta[rk][2])
+            for rk, (ms, _mp, _kd, _t3) in raw_scores.items()
+            if ms >= s_thr * 0.70
+        ]
+        states: dict[str, dict] = {}
+        for rk, (rx, ry, alliance) in robot_meta.items():
+            mean_s, mean_p, kind, tgt3 = raw_scores[rk]
+            ax = rx if alliance == "blue" else (self.L - rx)
+            if kind == "passing" and ax > (self.L - self.alliance_zone_x - 0.5) and mean_p > 0.0:
+                if any(
+                    sal != alliance and math.hypot(rx - sx, ry - sy) <= self.cfg.defender_suppress_dist_m
+                    for _sk, sx, sy, sal in active_shooters
+                ):
+                    mean_p *= 0.20
+            action = "idle"
+            if mean_s >= s_thr and mean_s >= mean_p:
+                action = "shooting"
+            elif mean_p >= p_thr:
+                action = "passing"
+            states[rk] = {
+                "robot": rk,
+                "alliance": alliance,
+                "x": round(rx, 2),
+                "y": round(ry, 2),
+                "shoot_score": round(mean_s, 3),
+                "pass_score": round(mean_p, 3),
+                "action": action,
+                "target": [round(tgt3[0], 2), round(tgt3[1], 2)],
+            }
+        self._last_states = states
+        return states
+
+    def active_radar_actions(self) -> list[dict]:
+        """Currently active shooting/passing robots for Radar arc rendering."""
+        return [
+            st for st in self._last_states.values()
+            if st.get("action") in ("shooting", "passing")
+        ]
+
+
+def extract_volleys(timeline: Sequence[tuple[float, dict[str, dict]]],
+                    min_volley_s: float = 0.30,
+                    merge_gap_s: float = 0.80) -> list[dict]:
+    """Collapse per-frame robot states into clean shooting/passing volley intervals."""
+    by_robot: dict[str, list[tuple[float, dict]]] = {}
+    for t_s, st_map in timeline:
+        for rk, st in st_map.items():
+            if st.get("action") in ("shooting", "passing"):
+                by_robot.setdefault(rk, []).append((float(t_s), st))
+
+    volleys = []
+    for rk, pts in sorted(by_robot.items()):
+        pts.sort(key=lambda p: p[0])
+        cur = None
+        for t, st in pts:
+            act = st["action"]
+            score = float(st["shoot_score"] if act == "shooting" else st["pass_score"])
+            if cur is not None and cur["action"] == act and (t - cur["t_end"]) <= merge_gap_s:
+                cur["t_end"] = t
+                cur["scores"].append(score)
+                cur["xs"].append(st["x"])
+                cur["ys"].append(st["y"])
+            else:
+                if cur is not None:
+                    volleys.append(cur)
+                cur = {
+                    "robot": rk, "alliance": st["alliance"], "action": act,
+                    "t_start": t, "t_end": t, "scores": [score],
+                    "xs": [st["x"]], "ys": [st["y"]],
+                    "target": st["target"],
+                }
+        if cur is not None:
+            volleys.append(cur)
+
+    out = []
+    for v in volleys:
+        dur = v["t_end"] - v["t_start"]
+        if dur < min_volley_s:
+            continue
+        out.append({
+            "robot": v["robot"],
+            "alliance": v["alliance"],
+            "action": v["action"],
+            "t_start": round(v["t_start"], 2),
+            "t_end": round(v["t_end"], 2),
+            "duration_s": round(dur, 2),
+            "mean_score": round(float(np.mean(v["scores"])), 3),
+            "mean_pos": [round(float(np.mean(v["xs"])), 2), round(float(np.mean(v["ys"])), 2)],
+            "target": v["target"],
+        })
+    out.sort(key=lambda x: (x["t_start"], x["robot"]))
+    return out

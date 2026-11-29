@@ -288,7 +288,18 @@ def draw_frame(img: np.ndarray, line: Optional[dict], rows_by_slot: dict,
             team=label, slot_id=hud_draw.slot_id_from_label(r.get("slot")),
             state=r.get("state") or "visible", corner_only=bool(r.get("corner_only")),
             trail=tuple(tuple(p) for p in r.get("trail") or ())))
-    radar_img = ctx.radar.render(tracks)
+    radar_fuel = None
+    fuel_lookup = getattr(ctx, "floor_fuel_lookup", None)
+    if fuel_lookup is not None:
+        fn = line.get("frame_num")
+        if fn is not None:
+            radar_fuel = fuel_lookup(int(fn))
+    radar_img = ctx.radar.render(
+        tracks,
+        floor_fuel=radar_fuel,
+        pieces=(radar_fuel.get("pieces") if radar_fuel else None),
+        launches=(radar_fuel.get("launches") if radar_fuel else None),
+    )
 
     panels = []
     corners = line.get("corners") or {}
@@ -308,6 +319,57 @@ def draw_frame(img: np.ndarray, line: Optional[dict], rows_by_slot: dict,
     if ctx.approx:
         hud_draw.draw_note(out, APPROX_NOTE)
     return out
+
+
+def _load_floor_fuel_lookup(out_dir: Path):
+    """If ``floor_fuel.json.gz`` (or ``.json``) sits in ``out_dir``, return a
+    fast callable ``frame_num -> {"density": (ny, nx), "clusters": [...]}``;
+    else None."""
+    import bisect
+    path = None
+    for name in ("floor_fuel.json.gz", "floor_fuel.json"):
+        cand = out_dir / name
+        if cand.is_file():
+            path = cand
+            break
+    if path is None:
+        return None
+    try:
+        from web.field.floor_fuel import decode_grid, load_floor_fuel
+        doc = load_floor_fuel(path)
+        grid = doc.get("grid") or {}
+        nx, ny = int(grid["nx"]), int(grid["ny"])
+        scale = float(grid.get("density_scale") or 255.0)
+        frames = [f for f in (doc.get("frames") or ()) if f.get("frame_num") is not None]
+        if not frames:
+            return None
+        frames.sort(key=lambda f: int(f["frame_num"]))
+        fns = [int(f["frame_num"]) for f in frames]
+    except Exception:
+        return None
+
+    cache: dict[int, dict] = {}
+
+    def lookup(frame_num: int):
+        i = bisect.bisect_right(fns, int(frame_num)) - 1
+        if i < 0:
+            i = 0
+        hit = cache.get(i)
+        if hit is None:
+            rec = frames[i]
+            d, _ = decode_grid(rec, nx, ny, density_scale=scale)
+            hit = {
+                "density": d,
+                "clusters": rec.get("clusters") or (),
+                "pieces": rec.get("pieces") or (),
+                "launches": rec.get("launches") or (),
+            }
+            if len(cache) > 64:
+                cache.clear()
+            cache[i] = hit
+        return hit
+
+    return lookup
 
 
 def _write_json_atomic(path: Path, obj) -> None:
@@ -399,9 +461,11 @@ def render_replay(replay_id: str, db_path=None) -> dict:
     radar = Radar(field_model.length_m, field_model.width_m, field_model=field_model)
     if refs:
         radar.set_reference_paths([SimpleNamespace(**r) for r in refs])
+    fuel_lookup = _load_floor_fuel_lookup(out_dir)
     ctx = SimpleNamespace(flags=flags, overhead_height=overhead_height, views=views,
                           ocr_regions=ocr_regions, wire_cal=wire_cal, field_model=field_model,
                           radar=radar, approx=approx, phantoms=0,
+                          floor_fuel_lookup=fuel_lookup,
                           panel_max_width=int((static or {}).get("panel_max_width")
                                               or hud_draw.PANEL_MAX_WIDTH))
 

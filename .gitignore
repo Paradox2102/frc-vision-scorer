@@ -222,3 +222,8 @@ data/teacher/models/*
 !data/teacher/models/s1_digits.pt
 !data/teacher/models/s4_embedder.pt
 !data/teacher/models/field_keypoints_2026.pt
+!models/fuel_launch_net.pt
+!models/fuel_yolo26s.pt
+data/eval/floor_fuel/
+data/eval/fuel_launch/
+data/eval/fuel_yolo/

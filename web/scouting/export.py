@@ -140,6 +140,24 @@ def match_row(m, timeline: Optional[dict], paths: bool = True,
         row["auto_s"] = _auto_s(m)
         row["robots"] = match_robots(m, cams)
         row["unidentified"] = match_unidentified(m, cams)
+    if getattr(m, "floor_fuel", None):
+        ff = m.floor_fuel
+        frames = ff.get("frames") or []
+        if paths:
+            ff_frames = frames
+        else:
+            # Compact export: keep zones, clusters & pieces, omit per-cell grids
+            ff_frames = [
+                {k: v for k, v in fr.items() if k != "cells"}
+                for fr in frames
+            ]
+        row["floor_fuel"] = {
+            "version": ff.get("version", 1),
+            "sample_hz": ff.get("sample_hz"),
+            "grid": ff.get("grid"),
+            "volleys": ff.get("volleys") or [],
+            "frames": ff_frames,
+        }
     return row
 
 

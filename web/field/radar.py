@@ -110,6 +110,7 @@ class Radar:
                     footprints = None
             base = self._render_base(footprints)
         self._base = base
+        self._fuel_base: np.ndarray | None = None
         self._set_tones(base)
         # Optional scouted reference routes (e.g. Manta auto paths), precomputed
         # to pixels once — they are static for the whole match.
@@ -220,8 +221,179 @@ class Radar:
                 "pts_px": pts,
             })
 
-    def render(self, tracks) -> np.ndarray:
+    def _get_fuel_base(self) -> np.ndarray:
+        """Base field image with static painted starting fuel neutralised to carpet
+        grey, so live floor-fuel heatmaps don't clash with printed pre-match balls."""
+        if self._fuel_base is not None:
+            return self._fuel_base
         img = self._base.copy()
+        if self.field_image:
+            x0, y1 = self.field_to_pixel((0.0, 0.0))
+            x1, y0 = self.field_to_pixel((self.L, self.W))
+            ix0, iy0 = max(0, int(round(x0))), max(0, int(round(y0)))
+            ix1, iy1 = min(self.w, int(round(x1))), min(self.h, int(round(y1)))
+            roi = img[iy0:iy1, ix0:ix1]
+            if roi.size:
+                hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+                # Static yellow fuel balls on AdvantageScope 2026_field2d carpet
+                y_mask = ((hsv[:, :, 0] >= 15) & (hsv[:, :, 0] <= 38)
+                          & (hsv[:, :, 1] >= 70) & (hsv[:, :, 2] >= 70))
+                if y_mask.any():
+                    # Estimate carpet tone from low-saturation mid-luminance pixels
+                    carpet_mask = (hsv[:, :, 1] < 25) & (hsv[:, :, 2] > 60) & (hsv[:, :, 2] < 170)
+                    carpet_bgr = (
+                        np.median(roi[carpet_mask], axis=0).astype(np.uint8)
+                        if carpet_mask.any() else np.array([128, 128, 128], np.uint8)
+                    )
+                    # Dilate slightly to catch dark outlines between painted balls
+                    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+                    y_dil = cv2.dilate(y_mask.astype(np.uint8), k) > 0
+                    roi[y_dil] = carpet_bgr
+        self._fuel_base = img
+        return self._fuel_base
+
+    def _draw_floor_fuel(self, img: np.ndarray, floor_fuel: dict) -> None:
+        """Draw two-scale perceptual floor-fuel heatmap + tiered cluster contours.
+
+        Separates three visual regimes cleanly against the grey carpet:
+          * Clear (local density < 0.015): 0% alpha (bare carpet).
+          * Low / scattered (0.015 .. 0.12): distinct translucent warm teal-gold
+            wash + crisp subtle golden speckles where individual balls sit +
+            dashed outline for broad sparse regions.
+          * Dense piles (>= 0.12): vivid amber-gold / bright yellow hotspot +
+            solid outline.
+        """
+        density = floor_fuel.get("density")
+        if density is not None:
+            d = np.clip(np.asarray(density, np.float32), 0.0, 1.0)
+            x0, y1 = self.field_to_pixel((0.0, 0.0))
+            x1, y0 = self.field_to_pixel((self.L, self.W))
+            ix0, iy0 = max(0, int(round(x0))), max(0, int(round(y0)))
+            ix1, iy1 = min(self.w, int(round(x1))), min(self.h, int(round(y1)))
+            fw, fh = ix1 - ix0, iy1 - iy0
+            if fw > 2 and fh > 2 and d.size:
+                # 1) Regional ~1 m^2 wash on capped density (cap=0.25 prevents dense piles
+                #    from casting wide halos onto clear carpet while preserving scattered fuel)
+                cell_m = float(self.L) / max(d.shape[1], 1)
+                sig_sparse = 0.50 / max(cell_m, 0.05)
+                d_sparse = cv2.GaussianBlur(np.minimum(d, 0.25), (0, 0),
+                                            sigmaX=sig_sparse, sigmaY=sig_sparse)
+                # 2) Sharp dense layer (narrow sigma=0.22 m keeps pile boundaries crisp)
+                sig_dense = 0.22 / max(cell_m, 0.05)
+                d_dense = cv2.GaussianBlur(d, (0, 0), sigmaX=sig_dense, sigmaY=sig_dense)
+
+                sp_up = cv2.resize(np.flipud(d_sparse), (fw, fh), interpolation=cv2.INTER_LINEAR)
+                dn_up = cv2.resize(np.flipud(d_dense), (fw, fh), interpolation=cv2.INTER_LINEAR)
+                sharp_up = cv2.resize(np.flipud(d), (fw, fh), interpolation=cv2.INTER_LINEAR)
+
+                # Map regimes onto t in [0, 1]:
+                #   clear (sp < 0.015 & dn < 0.08): t = 0 (bare carpet)
+                #   sparse wash (sp 0.015..0.12):   t in (0, 0.45]
+                #   dense pile  (dn 0.12..0.80):    t in [0.45, 1.0]
+                t_sp = np.clip((sp_up - 0.015) / 0.11, 0.0, 1.0) ** 0.70 * 0.45
+                t_dn = np.where(dn_up >= 0.09,
+                                0.38 + 0.62 * np.clip((dn_up - 0.09) / 0.65, 0.0, 1.0) ** 0.80,
+                                0.0)
+                t_dot = np.clip((sharp_up - 0.06) / 0.55, 0.0, 1.0) ** 0.75 * 0.65
+                t = np.maximum(np.maximum(t_sp, t_dn), t_dot)
+
+                # Two-stop BGR ramp:
+                #   sparse (t: 0 -> 0.50): soft yellow-green / olive-gold (45, 200, 175) -> (20, 225, 245)
+                #   dense  (t: 0.50 -> 1): bright gold -> vivid orange-yellow (0, 185, 255)
+                low_w = np.clip(t * 2.0, 0.0, 1.0)
+                hi_w = np.clip((t - 0.5) * 2.0, 0.0, 1.0)
+                heat = np.zeros((fh, fw, 3), np.float32)
+                heat[:, :, 0] = np.where(t <= 0.5, 45.0 - 25.0 * low_w, 20.0 * (1.0 - hi_w))
+                heat[:, :, 1] = np.where(t <= 0.5, 195.0 + 35.0 * low_w, 230.0 - 35.0 * hi_w)
+                heat[:, :, 2] = np.where(t <= 0.5, 170.0 + 75.0 * low_w, 245.0 + 10.0 * hi_w)
+
+                # Steep initial visibility ramp so low-density is clearly distinct from bare carpet
+                alpha = np.where(t > 0.01, 0.16 + 0.56 * np.power(t, 0.75), 0.0)
+                alpha = np.clip(alpha, 0.0, 0.72)[:, :, None]
+                roi = img[iy0:iy1, ix0:ix1].astype(np.float32)
+                img[iy0:iy1, ix0:ix1] = np.clip(
+                    roi * (1.0 - alpha) + heat * alpha, 0, 255
+                ).astype(np.uint8)
+
+        for c in floor_fuel.get("clusters") or ():
+            pts = c.get("contour_m") or ()
+            if len(pts) < 3:
+                continue
+            tier = c.get("tier", "dense")
+            poly = [self.field_to_pixel(p) for p in pts]
+            if tier == "sparse":
+                for i in range(len(poly)):
+                    self._dashed_line(img, poly[i], poly[(i + 1) % len(poly)],
+                                      (50, 210, 220), thickness=1, on=6, off=5)
+            else:
+                arr = np.array(poly, np.int32)
+                cv2.polylines(img, [arr], True, (25, 240, 255), 2, cv2.LINE_AA)
+
+    def _draw_pieces(self, img: np.ndarray, pieces) -> None:
+        """Draw individual tracked floor game pieces (e.g. fuel balls) as crisp
+        markers underneath robots. Solid gold = live sighting; hollow ring = occluded."""
+        for p in pieces or ():
+            if isinstance(p, dict):
+                x, y = p.get("x"), p.get("y")
+                state = p.get("state", "visible")
+            else:
+                x, y = getattr(p, "x", None), getattr(p, "y", None)
+                state = "occluded" if getattr(p, "missed", 0) > 0 else "visible"
+            if x is None or y is None:
+                continue
+            u, v = self.field_to_pixel((float(x), float(y)))
+            c = (int(round(u)), int(round(v)))
+            r = max(3, int(round(0.085 * self.s)))
+            if state == "occluded":
+                cv2.circle(img, c, r, (40, 175, 200), 1, cv2.LINE_AA)
+            else:
+                cv2.circle(img, c, r + 1, (25, 25, 25), -1, cv2.LINE_AA)
+                cv2.circle(img, c, r, (25, 230, 255), -1, cv2.LINE_AA)
+
+    def _draw_launches(self, img: np.ndarray, launches) -> None:
+        """Draw active shooting/passing directional arcs from robots to their targets."""
+        for ln in launches or ():
+            act = ln.get("action")
+            if act not in ("shooting", "passing"):
+                continue
+            tgt = ln.get("target")
+            if not tgt or len(tgt) < 2:
+                continue
+            p0 = self.field_to_pixel((float(ln["x"]), float(ln["y"])))
+            p1 = self.field_to_pixel((float(tgt[0]), float(tgt[1])))
+            # Trim endpoints slightly so arrows start at robot edge & stop at hub rim
+            v = np.array([p1[0] - p0[0], p1[1] - p0[1]], float)
+            dist = float(np.hypot(v[0], v[1]))
+            if dist < 12.0:
+                continue
+            u = v / dist
+            a = (p0[0] + u[0] * 11.0, p0[1] + u[1] * 11.0)
+            b = (p1[0] - u[0] * 10.0, p1[1] - u[1] * 10.0)
+            if act == "shooting":
+                # Solid bright orange-gold shot stream + outer halo ring on shooter
+                cv2.arrowedLine(img, (int(a[0]), int(a[1])), (int(b[0]), int(b[1])),
+                                (20, 20, 20), 4, cv2.LINE_AA, tipLength=0.14)
+                cv2.arrowedLine(img, (int(a[0]), int(a[1])), (int(b[0]), int(b[1])),
+                                (0, 185, 255), 2, cv2.LINE_AA, tipLength=0.14)
+                cv2.circle(img, (int(p0[0]), int(p0[1])), 13, (0, 185, 255), 2, cv2.LINE_AA)
+            else:
+                # Dashed cyan-gold passing arc + cyan ring on passer
+                self._dashed_line(img, a, b, (20, 20, 20), thickness=3, on=8, off=6)
+                self._dashed_line(img, a, b, (240, 230, 40), thickness=2, on=8, off=6)
+                cv2.arrowedLine(img,
+                                (int(b[0] - u[0] * 14.0), int(b[1] - u[1] * 14.0)),
+                                (int(b[0]), int(b[1])),
+                                (240, 230, 40), 2, cv2.LINE_AA, tipLength=0.55)
+                cv2.circle(img, (int(p0[0]), int(p0[1])), 13, (240, 230, 40), 2, cv2.LINE_AA)
+
+    def render(self, tracks, floor_fuel: dict | None = None,
+               pieces=None, launches=None) -> np.ndarray:
+        use_clean = floor_fuel is not None or pieces is not None
+        img = (self._get_fuel_base() if use_clean else self._base).copy()
+        if floor_fuel is not None:
+            self._draw_floor_fuel(img, floor_fuel)
+        if pieces:
+            self._draw_pieces(img, pieces)
         if self._reference:
             # Ghost routes go on a separate layer blended at half opacity, so they
             # read as a translucent band the crisp live trail rides on top of.
@@ -235,6 +407,8 @@ class Radar:
             self._draw_reference_legend(img)
         for t in tracks:
             self._draw_trail(img, t)
+        if launches:
+            self._draw_launches(img, launches)
         for t in tracks:
             self._draw_track(img, t)
         return img

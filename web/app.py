@@ -1862,6 +1862,12 @@ class InferenceJob:
         self.field_tracker: Optional[FieldTracker] = None
         self.radar: Optional[Radar] = None
         self._radar_trails: dict = {}   # slot_id -> deque of recent filtered positions
+        self._floor_fuel_tracker = None
+        self._floor_fuel_frames: list = []
+        self._floor_fuel_persons: dict = {}
+        self._floor_fuel_persons_t: float = -1e9
+        self._fuel_launch_detector = None
+        self._fuel_launch_timeline: list = []
         self.field_tracking = False
         # Per-frame occlusion state. `_view_flags` feeds the NEXT frame's tracker
         # (view_occluded -> longer coast); `_occ` is this frame's full result and
@@ -6284,7 +6290,22 @@ class InferenceJob:
         for sid in list(self._radar_trails):
             if sid not in radar_seen_slots:
                 del self._radar_trails[sid]
-        radar_img = self.radar.render(radar_tracks)
+        _ff_payload = (
+            self._floor_fuel_tracker.radar_payload()
+            if getattr(self, "_floor_fuel_tracker", None) is not None
+            else None
+        )
+        _ff_launches = (
+            self._fuel_launch_detector.active_radar_actions()
+            if getattr(self, "_fuel_launch_detector", None) is not None
+            else None
+        )
+        radar_img = self.radar.render(
+            radar_tracks,
+            floor_fuel=_ff_payload,
+            pieces=(_ff_payload.get("pieces") if _ff_payload else None),
+            launches=_ff_launches,
+        )
         camera_panels = [
             self._camera_panel(v, frame, per_camera.get(v.name, []), track_outs,
                                record=(rec["corners"].setdefault(v.name, [])
@@ -6292,6 +6313,201 @@ class InferenceJob:
             for v in self.views if v.name != "main"
         ]
         return hud_draw.compose(annotated_frame, radar_img, camera_panels)
+
+    def _init_floor_fuel(self) -> None:
+        """Initialize the hybrid 2026 floor-fuel density + piece + launch tracker."""
+        self._floor_fuel_tracker = None
+        self._floor_fuel_frames = []
+        self._floor_fuel_persons = {}
+        self._floor_fuel_persons_t = -1e9
+        self._fuel_launch_detector = None
+        self._fuel_launch_timeline = []
+        if not bool(getattr(self.config, "floor_fuel_track", True)):
+            return
+        if self.field_model is None or not getattr(self, "views", None):
+            return
+        try:
+            from web.field.season import season_for_event
+            if season_for_event(self.event_key).year != 2026:
+                return
+            from web.field.floor_fuel import FloorFuelConfig, FloorFuelTracker, ViewSpec
+            from web.field.fuel_launch import FuelLaunchConfig, FuelLaunchDetector
+            from web.scouting import field_rules
+            rules = field_rules.auto_rules(2026)
+            az = rules.alliance_zone_x if rules else self.field_model.length_m / 3.0
+            specs = []
+            for v in self.views:
+                cal = v.calibration
+                if cal is None:
+                    continue
+                masks = list(getattr(v, "masks", ()) or ())
+                if v.name == "main":
+                    mw, mh = cal.image_size
+                    # Mask center scoreboard + corner score badges (leaving upper-left/right air clear for high arcs)
+                    masks.extend([
+                        (int(round(mw * 0.22)), 0, int(round(mw * 0.56)), int(round(mh * 0.18))),
+                        (0, 0, int(round(mw * 0.16)), int(round(mh * 0.11))),
+                        (int(round(mw * 0.84)), 0, int(round(mw * 0.16)), int(round(mh * 0.11))),
+                    ])
+                specs.append(ViewSpec(
+                    name=v.name, cal=cal, crop=getattr(v, "crop", None),
+                    masks=masks, is_corner=(v.name != "main"),
+                ))
+            if not specs:
+                return
+            dims = (self.field_model.length_m, self.field_model.width_m)
+            self._floor_fuel_tracker = FloorFuelTracker(
+                dims, specs,
+                config=FloorFuelConfig(yolo_piece_weights="models/fuel_yolo26s.pt"),
+                prisms=self.hub_prisms,
+                alliance_zone_x=az,
+            )
+            self._fuel_launch_detector = FuelLaunchDetector(
+                dims, specs, cfg=FuelLaunchConfig(), prisms=self.hub_prisms,
+                alliance_zone_x=az,
+            )
+            print(f"  [floor-fuel] hybrid + launch tracker active on {[s.name for s in specs]}")
+        except Exception as e:
+            self._floor_fuel_tracker = None
+            self._fuel_launch_detector = None
+            print(f"  [floor-fuel] disabled ({e})")
+
+    def _step_floor_fuel(self, frame_num: int, frame: np.ndarray,
+                         tracked_robot_boxes, per_camera, track_outs) -> None:
+        """Feed one decoded broadcast frame into the hybrid floor-fuel tracker."""
+        tr = getattr(self, "_floor_fuel_tracker", None)
+        if tr is None or frame is None:
+            return
+        try:
+            t_s = float(frame_num) / float(self.video_fps or 30.0)
+            view_frames = {}
+            for v in self.views:
+                if v.name in tr.view_maps:
+                    view_frames[v.name] = v.extract(frame)
+            if not view_frames:
+                return
+
+            rboxes = {name: [] for name in view_frames}
+            if "main" in rboxes:
+                for _sid, box in (tracked_robot_boxes or ()):
+                    if box is not None and len(box) >= 4:
+                        rboxes["main"].append(box[:4])
+            for vname, paired in (per_camera or {}).items():
+                if vname in rboxes and vname != "main":
+                    for det, _crop in (paired or ()):
+                        if getattr(det, "box", None) is not None:
+                            rboxes[vname].append(det.box[:4])
+
+            # Refresh foreground person masks across ALL views every 0.5 s
+            # (prevents yellow-shirted staff from leaking via main OR corner cams)
+            if getattr(self, "person_model", None) is not None and (t_s - self._floor_fuel_persons_t) >= 0.45:
+                names = list(view_frames.keys())
+                imgs = [view_frames[n] for n in names]
+                res_list = self.person_model(imgs, classes=[0], conf=0.30, verbose=False)
+                pboxes = {}
+                for n, r in zip(names, res_list or ()):
+                    pboxes[n] = (
+                        r.boxes.xyxy.cpu().numpy().tolist()
+                        if r is not None and r.boxes is not None else []
+                    )
+                self._floor_fuel_persons = pboxes
+                self._floor_fuel_persons_t = t_s
+
+            rpos = [
+                (float(t.pos[0]), float(t.pos[1]))
+                for t in (track_outs or ())
+                if getattr(t, "state", "") == "visible" and getattr(t, "pos", None) is not None
+            ]
+
+            t_match = period = remaining = None
+            periods = getattr(self, "match_periods", None)
+            if periods:
+                from web.scouting.clock import MatchClock
+                clk = MatchClock(periods).at(frame_num)
+                if clk is not None:
+                    period, t_match, remaining = clk
+
+            # Step oriented inter-field shooting/passing detector on the same crops
+            ldet = getattr(self, "_fuel_launch_detector", None)
+            active_launches = []
+            if ldet is not None:
+                track_by_sid = {t.slot_id: t for t in (track_outs or ()) if t.pos is not None}
+                robots_by_view = {name: [] for name in view_frames}
+                if "main" in robots_by_view:
+                    for sid, box in (tracked_robot_boxes or ()):
+                        t_obj = track_by_sid.get(sid)
+                        if box is None or len(box) < 4 or t_obj is None:
+                            continue
+                        st_obj = self._get_slot_track_if_exists(sid)
+                        team = self._get_display_team_number(st_obj) if st_obj is not None else None
+                        robots_by_view["main"].append({
+                            "key": str(team or self._slot_label(sid)),
+                            "alliance": str(t_obj.alliance or "blue"),
+                            "x": float(t_obj.pos[0]), "y": float(t_obj.pos[1]),
+                            "box": box[:4],
+                        })
+                for vname, paired in (per_camera or {}).items():
+                    if vname in robots_by_view and vname != "main":
+                        for det, _crop in (paired or ()):
+                            if getattr(det, "box", None) is None:
+                                continue
+                            t_obj = self._nearest_track_for_detection(det, track_outs)
+                            if t_obj is None or t_obj.pos is None:
+                                continue
+                            st_obj = self._get_slot_track_if_exists(t_obj.slot_id)
+                            team = self._get_display_team_number(st_obj) if st_obj is not None else None
+                            robots_by_view[vname].append({
+                                "key": str(team or self._slot_label(t_obj.slot_id)),
+                                "alliance": str(t_obj.alliance or "blue"),
+                                "x": float(t_obj.pos[0]), "y": float(t_obj.pos[1]),
+                                "box": det.box[:4],
+                            })
+                launch_states = ldet.update(
+                    t_s, view_frames, robots_by_view,
+                    person_boxes=self._floor_fuel_persons,
+                    all_robot_boxes=rboxes,
+                )
+                self._fuel_launch_timeline.append(
+                    (float(t_match) if t_match is not None else t_s, launch_states)
+                )
+                active_launches = ldet.active_radar_actions()
+
+            snap = tr.update(
+                frame_num=frame_num, t_s=t_s, view_frames=view_frames,
+                robot_boxes=rboxes, person_boxes=self._floor_fuel_persons,
+                robot_positions_m=rpos, t_match=t_match, period=period,
+                remaining=remaining,
+            )
+            if snap is not None:
+                snap["launches"] = active_launches
+                self._floor_fuel_frames.append(snap)
+        except Exception as e:
+            if not getattr(self, "_floor_fuel_err_logged", False):
+                self._floor_fuel_err_logged = True
+                print(f"  [floor-fuel] step error (further errors suppressed): {e}")
+
+    def _save_floor_fuel(self, out_dir: Path, summary: dict) -> None:
+        tr = getattr(self, "_floor_fuel_tracker", None)
+        frames = getattr(self, "_floor_fuel_frames", None)
+        if tr is None or not frames:
+            return
+        try:
+            from web.field.floor_fuel import save_floor_fuel
+            from web.field.fuel_launch import extract_volleys
+            season = getattr(self.field_model, "season", "") or "2026-rebuilt-welded"
+            doc = tr.build_document(
+                frames, season=season,
+                meta={"replay_id": self.job_id, "event_key": self.event_key,
+                      "match_key": self.match_key},
+            )
+            volleys = extract_volleys(getattr(self, "_fuel_launch_timeline", ()))
+            doc["volleys"] = volleys
+            p = save_floor_fuel(Path(out_dir) / "floor_fuel.json.gz", doc)
+            summary["floor_fuel_snapshots"] = len(frames)
+            summary["fuel_volleys"] = len(volleys)
+            print(f"[floor-fuel] saved {len(frames)} snapshots + {len(volleys)} volleys -> {p} ({p.stat().st_size / 1024:.1f} KB)")
+        except Exception as e:
+            print(f"[floor-fuel] save failed: {e}")
 
     def detect_hub_alliance(self, frame: np.ndarray) -> None:
         """Detect hub alliance colors from the surrounding field area.
@@ -8009,6 +8225,7 @@ class InferenceJob:
             # no-ops for their evidence (see call site's `center is not None`
             # guard).
             self._refresh_camera_centers()
+            self._init_floor_fuel()
         except Exception as e:
             self.error = f"Failed to initialize field tracking: {e}"
             print(f"  FIELD TRACKING DISABLED: {self.error}")
@@ -11352,6 +11569,10 @@ class InferenceJob:
                                         self._adjust_robot_scores_down(alliance, ocr_val)
                                         print(f"  OCR authoritative [{alliance}]: {current} -> {ocr_val} (corrected down)")
                 
+                with self._stage("loop.floor_fuel"):
+                    self._step_floor_fuel(
+                        frame_num, frame, tracked_robot_boxes, per_camera, track_outs)
+
                 with self._stage("loop.hud"):
                     # hud_post_render: what is drawn is also recorded (draw list).
                     _draw_line = {} if self._replay_draw_list else None
@@ -11736,6 +11957,7 @@ class InferenceJob:
                                   "frames -> /tmp/frc-tracker-trace.json")
                         except Exception as e:
                             print(f"[tracker-trace] write failed: {e}")
+                    self._save_floor_fuel(REPLAYS_DIR / self.job_id, summary)
                     artifacts = rec.finalize(
                         status=status,
                         summary=summary,

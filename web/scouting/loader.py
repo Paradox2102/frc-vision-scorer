@@ -401,21 +401,44 @@ def load_event(event_key: str, db_path=None) -> tuple:
                 mp = _meta_path(replay)
                 md.replay_dir = str(mp.parent) if mp else None
                 md.identity_segments = identity_segments(conn, md.replay_id)
+                md.floor_fuel = _load_floor_fuel_sidecar(mp.parent) if mp else None
                 matches.append(md)
         return matches, skipped
     finally:
         conn.close()
 
 
+def _floor_fuel_path(replay_dir: Path) -> Optional[Path]:
+    for name in ("floor_fuel.json.gz", "floor_fuel.json"):
+        cand = replay_dir / name
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _load_floor_fuel_sidecar(replay_dir: Path) -> Optional[dict]:
+    p = _floor_fuel_path(replay_dir)
+    if p is None:
+        return None
+    try:
+        from web.field.floor_fuel import load_floor_fuel
+        doc = load_floor_fuel(p)
+        return doc if isinstance(doc, dict) and doc.get("frames") else None
+    except Exception:
+        return None
+
+
 def source_fingerprint(event_key: str, db_path=None) -> tuple:
-    """Cheap cache key: the set of complete replays (+ their meta mtimes)."""
+    """Cheap cache key: the set of complete replays (+ their meta & floor_fuel mtimes)."""
     conn = sqlite3.connect(str(db_path or default_db_path()))
     try:
         out = []
         for match_key, rows in sorted(candidate_replays(conn, event_key).items()):
             for r in rows:
                 p = _meta_path(r)
-                out.append((r["id"], p.stat().st_mtime if p else 0.0))
+                ff = _floor_fuel_path(p.parent) if p else None
+                out.append((r["id"], p.stat().st_mtime if p else 0.0,
+                            ff.stat().st_mtime if ff else 0.0))
         return tuple(out)
     finally:
         conn.close()

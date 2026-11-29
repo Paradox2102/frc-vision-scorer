@@ -1490,6 +1490,13 @@ KNOBS = [
     # final (window) labels, not the live ones. HUD_POST_RENDER=0 to disable.
     Knob("hud_post_render", "HUD_POST_RENDER", bool, True,
          section="Streaming & output"),
+    # Hybrid floor-fuel density + cluster + individual piece tracking (2026 REBUILT,
+    # docs/superpowers/specs/2026-11-28-floor-fuel-tracking-design.md). Writes
+    # floor_fuel.json.gz alongside meta.json and overlays the hybrid heatmap +
+    # tracked pieces on the Radar map (live and post-rendered HUD). Active on
+    # calibrated 2026 jobs only; FLOOR_FUEL_TRACK=0 to disable.
+    Knob("floor_fuel_track", "FLOOR_FUEL_TRACK", bool, True,
+         section="Streaming & output"),
     # --- uploads (web/gdrive_upload.py) ---
     # When the job completes, upload the match's scouting export file and
     # refresh the event export in a Google Drive folder via rclone

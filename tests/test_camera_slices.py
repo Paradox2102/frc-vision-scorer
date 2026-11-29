@@ -431,16 +431,48 @@ def test_main_later_segment_resolved_and_adopted(app_mod, tmp_path, monkeypatch)
     assert log["gaps"] == [[150, 169]]
 
 
-def test_main_later_segment_kept_when_tags_hold(app_mod, tmp_path, monkeypatch):
+def test_main_later_segment_kept_after_returned_move(app_mod, tmp_path, monkeypatch):
     job, _ = _seg_job(app_mod, tmp_path)
     _fake_segments_module(monkeypatch, {
-        "main": _Segs("main", [(0, 149), (170, 299)], gaps=[(150, 169)])})
+        "main": _Segs("main", [(0, 149), (170, 299)], gaps=[(150, 169)],
+                      moves=[{"gap": (150, 169), "returned": True}])})
     monkeypatch.setattr(app_mod, "_main_tag_alignment", lambda *a: (0.05, 6))
     monkeypatch.setattr(app_mod.auto_calibrate, "resolve_moved_camera",
                         lambda *a, **k: pytest.fail("must not re-solve"))
     out = app_mod.InferenceJob._camera_segment_step(job)
     assert [s["status"] for s in out["main"]] == ["kept", "kept"]
     assert job.views[1].name == "main~1" and job.views[1].calibration is BASE
+
+
+def test_main_moved_segment_resolved_even_when_tags_hold(app_mod, tmp_path, monkeypatch):
+    """The main tag check passes an 8% zoom (2-4 far tags): a non-returned move is
+    re-solved first, whatever the tag check says."""
+    job, _ = _seg_job(app_mod, tmp_path)
+    _fake_segments_module(monkeypatch, {
+        "main": _Segs("main", [(0, 149), (170, 299)], gaps=[(150, 169)],
+                      moves=[{"gap": (150, 169), "returned": False}])})
+    monkeypatch.setattr(app_mod, "_main_tag_alignment", lambda *a: (0.31, 3))
+    solved = copy.deepcopy(MOVED)
+    monkeypatch.setattr(app_mod.auto_calibrate, "resolve_moved_camera",
+                        lambda *a, **k: _ready(solved))
+    out = app_mod.InferenceJob._camera_segment_step(job)
+    assert [s["status"] for s in out["main"]] == ["kept", "adopted"]
+    assert job.views[1].calibration is solved
+
+
+def test_main_failed_resolve_falls_back_to_tag_keep(app_mod, tmp_path, monkeypatch):
+    job, _ = _seg_job(app_mod, tmp_path)
+    _fake_segments_module(monkeypatch, {
+        "main": _Segs("main", [(0, 149), (170, 299)], gaps=[(150, 169)])})
+    monkeypatch.setattr(app_mod, "_main_tag_alignment", lambda *a: (0.05, 6))
+    monkeypatch.setattr(app_mod.auto_calibrate, "resolve_moved_camera",
+                        lambda *a, **k: SimpleNamespace(
+                            record={"status": "failed", "reason": "no tags"},
+                            calibration=None, overlay=None))
+    out = app_mod.InferenceJob._camera_segment_step(job)
+    assert [s["status"] for s in out["main"]] == ["kept", "kept"]
+    assert "fallback" in out["main"][1]["reason"]
+    assert job.views[1].calibration is BASE
 
 
 def test_main_segment_dropped_when_resolve_fails(app_mod, tmp_path, monkeypatch):

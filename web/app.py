@@ -824,6 +824,26 @@ def _retile_segment_indices(segs, moves) -> frozenset:
     return frozenset(out)
 
 
+def _returned_segment_indices(segs, moves) -> frozenset:
+    """camera_segments: indices of steady segments that start right after a move
+    the detector saw come back to the previous framing (``returned``: a bump and
+    settle back, or a transient occluder). The previous segment's calibration is
+    expected to hold there."""
+    out = set()
+    for m in moves or ():
+        if not m.get("returned"):
+            continue
+        g = m.get("gap") or (m.get("f_move_start"), m.get("f_move_end"))
+        try:
+            g0 = int(g[0])
+        except (TypeError, ValueError, IndexError):
+            continue
+        k = next((i for i, s in enumerate(segs) if int(s[0]) >= g0), None)
+        if k is not None and k > 0:
+            out.add(k)
+    return frozenset(out)
+
+
 def _view_active_until(view) -> Optional[int]:
     """A view's CameraView.active_until_frame (the first frame it no longer feeds
     tracking from), None when it has none (the whole match)."""
@@ -8621,7 +8641,8 @@ class InferenceJob:
             print(f"  [cam-segments] {v.name}: moved mid-match — steady segments {segs}, "
                   f"gaps {gaps}")
             if _is_main_cam(v):
-                slices, seg_out = self._segment_main(v, segs, gaps, retile)
+                slices, seg_out = self._segment_main(
+                    v, segs, gaps, retile, _returned_segment_indices(segs, cs.moves))
             else:
                 if not (getattr(cfg, "corner_per_match_calib", False) and self.match_key
                         and self.event_key):
@@ -8808,13 +8829,23 @@ class InferenceJob:
                 f"dropped for this match.")
         return slices, summaries
 
-    def _segment_main(self, v, segs, gaps, retile=frozenset()):
+    def _segment_main(self, v, segs, gaps, retile=frozenset(), returned=frozenset()):
         """Main camera moved mid-match. Segment 0 keeps the job's main calibration
-        (validated by the start-of-job drift check). Each later segment: tag check
-        of the previous segment's calibration on its own frames (CALIB_DRIFT_MAX_M,
-        >= CALIB_CHECK_MIN_TAGS tags) -> kept; else ``resolve_moved_camera`` on the
-        segment window -> adopted; else dropped (main inactive there; corners
-        still feed, the tracker coasts). Returns (slices, per-segment summaries)."""
+        (validated by the start-of-job drift check). Each later segment:
+
+        - after a move that ``returned`` to the previous framing, or after a
+          broadcast re-tile: tag check of the previous segment's calibration on its
+          own frames (CALIB_DRIFT_MAX_M, >= CALIB_CHECK_MIN_TAGS tags) -> kept; else
+          re-solved (re-tile: dropped, never re-solved);
+        - after any other detected move: ``resolve_moved_camera`` on the segment
+          window FIRST -> adopted. The main tag check cannot tell a moved main from
+          a still one (2-4 far tags; an unmoved 2026cur main scores 0.39-0.86 m, an
+          8% zoom 0.31-0.58 m, all under the 0.50 m gate), while the detector's
+          whole-background registration measured the move. Only a failed re-solve
+          falls back to the tag-check keep, else the segment is dropped (main
+          inactive there; corners still feed, the tracker coasts).
+
+        Returns (slices, per-segment summaries)."""
         cam = _cam_of(v)
         fps = float(self.video_fps or 30.0)
         event, mk = self.event_key, self.match_key
@@ -8841,10 +8872,21 @@ class InferenceJob:
                 metrics = {"check_best_m": (round(float(err), 3)
                                             if np.isfinite(err) else None),
                            "check_tags": int(ntags)}
-                if ntags >= CALIB_CHECK_MIN_TAGS and err <= CALIB_DRIFT_MAX_M:
+                holds = ntags >= CALIB_CHECK_MIN_TAGS and err <= CALIB_DRIFT_MAX_M
+                hold_reason = (f"previous calibration holds: {err:.2f} m over {ntags} "
+                               f"tags (gate {CALIB_DRIFT_MAX_M:.2f} m)")
+                resolve_first = k not in retile and k not in returned
+                if resolve_first:
+                    why = "moved (background registration)"
+                    status, cal, vid, reason, m2 = self._resolve_main_segment(
+                        v, seg, k == last_real, prev_vid, why, rejected, fps)
+                    metrics.update(m2)
+                    if cal is None and holds:
+                        status, cal, vid = "kept", prev_cal, prev_vid
+                        reason = f"{reason}; fallback: {hold_reason}"
+                elif holds:
                     status, cal, vid = "kept", prev_cal, prev_vid
-                    reason = (f"previous calibration holds: {err:.2f} m over {ntags} tags "
-                              f"(gate {CALIB_DRIFT_MAX_M:.2f} m)")
+                    reason = hold_reason
                 else:
                     why = (f"{err:.2f} m off over {ntags} tags" if ntags >= CALIB_CHECK_MIN_TAGS
                            else f"<{CALIB_CHECK_MIN_TAGS} tags to check")

@@ -497,3 +497,108 @@ def test_job_passes_same_view_knobs_and_ref_fn(app_mod, tmp_path, monkeypatch):
     app_mod.InferenceJob._corner_per_match_step(job2)
     r = seen["ref"]()
     assert r["image"] is not None and r["match_key"] == "evt_qm5"
+
+
+# ------------------------------------------------- registration transfer
+# camera_segments: a corner bumped mid-match is carried over from a trusted view
+# (rotation/zoom about the same centre) before any re-solve from its few tags.
+
+def _zs(zoom=1.2, dx=-40.0, dy=10.0, w=1920, h=1080):
+    cx, cy = (w - 1) / 2.0, (h - 1) / 2.0
+    return np.array([[zoom, 0, cx - zoom * cx + dx], [0, zoom, cy - zoom * cy + dy],
+                     [0, 0, 1]], float)
+
+
+def _tr_step(tmp_path, monkeypatch, *, checks, reg_ok=True, transfer=True, ref=None):
+    """corner_step with check_epoch answering from ``checks`` in call order (epoch,
+    then the transferred calibration), registration stubbed to a zoom/pan."""
+    seq = list(checks)
+    monkeypatch.setattr(cpm, "check_epoch", lambda *a, **k: (lambda b: {
+        "best_m": b, "n_tags": 0 if b is None else 3,
+        "min_tags_used": None if b is None else 3, "frames": 6,
+        "frames_used": 0 if b is None else 6})(seq.pop(0) if seq else None))
+    monkeypatch.setattr(ac, "median_frame", lambda *a, **k: np.zeros((36, 64, 3), np.uint8))
+    regs = []
+
+    def fake_reg(a, b, cfg=None, **k):
+        regs.append(1)
+        return {"ok": reg_ok, "H": _zs() if reg_ok else None, "inliers": 500 if reg_ok else 3,
+                "matches": 700, "disp_px": 90.0, "reason": None if reg_ok else "too few"}
+    monkeypatch.setattr(cpm.vreg, "register_views", fake_reg)
+    runs = []
+    monkeypatch.setattr(ac, "run_camera", lambda *a, **k: runs.append(1) or ac.AutoCalibResult(
+        ac.new_record("failed", "only 2 known tags found (need >= 3)"), None, None))
+    cfg = cpm.CornerStepConfig(detect_motion=False, transfer=transfer)
+    out = cpm.corner_step(_video(tmp_path), "evt_qm5", "corner_left", CROP, (), FM,
+                          _epoch(), (0, 29), 1.0, cfg, detect_fn=lambda f: {},
+                          roi_detect_fn=lambda f: {}, log=lambda m: None,
+                          ref_view_fn=_ref_fn(), transfer_ref=ref)
+    return out, len(runs), len(regs)
+
+
+def test_transfer_adopts_before_any_resolve(tmp_path, monkeypatch):
+    out, runs, _ = _tr_step(tmp_path, monkeypatch, checks=[None, None])
+    assert out.status == "adopted", out.reason
+    assert runs == 0 and out.metrics["method"] == "registration_transfer"
+    assert "registration transfer from epoch v0 calibration frame" in out.reason
+    assert "too few tags to check" in out.reason
+    assert abs(out.metrics["transfer_zoom"] - 1.2) < 1e-3
+    assert out.metrics["transfer_fit_p90_px"] < 0.1
+    np.testing.assert_allclose(out.calibration.camera_center, BASE.camera_center, atol=1e-6)
+
+
+def test_transfer_from_previous_segment_reference(tmp_path, monkeypatch):
+    prev = truth_pinhole_camera(target=(9.0, 4.0, 0.0))
+    ref = {"calibration": prev, "label": "segment 0 (0-99)",
+           "image_fn": lambda: np.zeros((36, 64, 3), np.uint8)}
+    out, runs, _ = _tr_step(tmp_path, monkeypatch, checks=[None, 0.04], ref=ref)
+    assert out.status == "adopted" and runs == 0
+    assert "from segment 0 (0-99)" in out.reason and "tags agree: 0.04 m" in out.reason
+    np.testing.assert_allclose(out.calibration.camera_center, prev.camera_center, atol=1e-6)
+
+
+def test_transfer_rejected_by_tags_falls_back_to_resolve(tmp_path, monkeypatch):
+    out, runs, _ = _tr_step(tmp_path, monkeypatch, checks=[0.6, 0.6])
+    assert out.status == "dropped" and runs == 1
+    assert "tags disagree" in out.metrics["transfer_reason"]
+
+
+def test_transfer_without_registration_falls_back(tmp_path, monkeypatch):
+    out, runs, regs = _tr_step(tmp_path, monkeypatch, checks=[None], reg_ok=False)
+    assert out.status == "dropped" and runs == 1 and regs == 1
+    assert out.metrics["transfer_reason"].startswith("registration failed")
+
+
+def test_transfer_off_is_old_behaviour(tmp_path, monkeypatch):
+    out, runs, regs = _tr_step(tmp_path, monkeypatch, checks=[0.6], transfer=False)
+    assert out.status == "dropped" and runs == 1 and regs == 0
+    assert "transfer_reason" not in out.metrics and "method" not in out.metrics
+
+
+def test_measurable_tags_keep_the_lens_resolve_first(tmp_path, monkeypatch):
+    """Tags measured the epoch off and a lens re-solve validates: that re-solve is
+    adopted and the transfer is never tried (no extra registration)."""
+    monkeypatch.setattr(cpm, "check_epoch", lambda *a, **k: {
+        "best_m": 0.6, "n_tags": 3, "min_tags_used": 3, "frames": 6, "frames_used": 6})
+    monkeypatch.setattr(ac, "median_frame", lambda *a, **k: np.zeros((36, 64, 3), np.uint8))
+    monkeypatch.setattr(cpm.vreg, "register_views",
+                        lambda *a, **k: pytest.fail("transfer must not run"))
+    monkeypatch.setattr(ac, "run_camera", lambda *a, **k: ac.AutoCalibResult(
+        ac.new_record("ready", "pose re-solve holds", metrics={}), MOVED, None))
+    out = cpm.corner_step(_video(tmp_path), "evt_qm5", "corner_left", CROP, (), FM,
+                          _epoch(), (0, 29), 1.0,
+                          cpm.CornerStepConfig(detect_motion=False, transfer=True),
+                          detect_fn=lambda f: {}, roi_detect_fn=lambda f: {},
+                          log=lambda m: None, ref_view_fn=_ref_fn())
+    assert out.status == "adopted" and "pose re-solve holds" in out.reason
+    assert "method" not in out.metrics
+
+
+def test_transfer_after_failed_lens_resolve_before_fresh_solve(tmp_path, monkeypatch):
+    fresh = []
+    monkeypatch.setattr(ac, "resolve_moved_camera", lambda *a, **k: fresh.append(1))
+    out, runs, regs = _tr_step(tmp_path, monkeypatch, checks=[0.6, 0.05])
+    assert out.status == "adopted" and runs == 1 and regs == 1 and fresh == []
+    assert out.metrics["method"] == "registration_transfer"
+    assert "only 2 known tags" in out.metrics["resolve_reason"]
+    assert "tags agree: 0.05 m" in out.reason

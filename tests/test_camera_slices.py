@@ -707,3 +707,35 @@ def test_small_main_move_bridged_slices_are_contiguous(app_mod, tmp_path, monkey
     assert job._camera_gaps["main"] == []
     assert [s["steady"] for s in out["main"]] == [[0, 149], [170, 299]]
     assert job._main_calib_at(155) is BASE and job._main_calib_at(165) is solved
+
+
+def test_later_corner_segment_transfers_from_the_previous_one(app_mod, tmp_path, monkeypatch):
+    """camera_segments_transfer (default on): each corner segment after the first gets
+    the last USED segment (its calibration + lazily its median) as the registration
+    transfer reference; a dropped segment is skipped; knob off -> cfg.transfer False."""
+    for knob, want in ((True, True), (False, False)):
+        job, v0 = _seg_job(app_mod, tmp_path, {"camera_segments_transfer": knob})
+        _fake_segments_module(monkeypatch, {
+            "corner_left": _Segs("corner_left", [(0, 99), (120, 199), (220, 299)],
+                                 gaps=[(100, 119), (200, 219)])})
+        seen = []
+        table = {(0, 99): "kept", (120, 199): "dropped", (220, 299): "adopted"}
+
+        def fake(video, mk, cam, crop, masks, fm, epoch, frange, fps, cfg, **k):
+            seen.append((tuple(frange), cfg.transfer, k.get("transfer_ref")))
+            st = table[tuple(frange)]
+            return cpm.CornerOutcome(st, f"fake {st}", epoch["version_id"],
+                                     copy.deepcopy(MOVED) if st == "adopted" else None,
+                                     {}, seconds=0.1)
+        monkeypatch.setattr(cpm, "corner_step", fake)
+        medians = []
+        monkeypatch.setattr(app_mod.auto_calibrate, "median_frame",
+                            lambda v, crop, t0, t1, n: medians.append((t0, t1)) or "img")
+        app_mod.InferenceJob._camera_segment_step(job)
+        assert [s[1] for s in seen] == [want] * 3
+        assert seen[0][2] is None                        # segment 0: epoch frame
+        r1, r2 = seen[1][2], seen[2][2]
+        assert r1["calibration"] is BASE and r1["label"] == "segment 0 (0-99)"
+        assert r2 is r1                                  # segment 1 was dropped
+        assert medians == [] and r1["image_fn"]() == "img"
+        assert medians == [(0.0, 9.9)]                   # lazily, over segment 0 only

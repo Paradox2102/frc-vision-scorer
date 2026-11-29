@@ -1108,6 +1108,14 @@ KNOBS = [
     # (a slow creep keeps its camera; a knock with blur is still cut). 0 = never.
     Knob("camera_segments_bridge_px", "CAMERA_SEGMENTS_BRIDGE_PX", float, 24.0,
          min=0.0, max=500.0, section="Fusion & field position"),
+    # A moved corner segment first tries a registration transfer
+    # (web/field/calib_transfer.py): the previous steady segment's calibration carried
+    # onto the new framing as a rotation/zoom about the same camera centre, measured
+    # by ORB across the whole view. A fresh solve from a corner's 2-3 tags fits them
+    # but can be ~1 m off at the far end (Manta sim: far-half median 0.83 m -> 0.13 m).
+    # Falls back to the re-solve chain when the fit / tags / pose do not hold.
+    Knob("camera_segments_transfer", "CAMERA_SEGMENTS_TRANSFER", bool, True,
+         section="Fusion & field position"),
     # Event lineup store (docs/superpowers/specs/2026-11-10-event-lineup-design.md):
     # window_labels' lineup card borrows rows, for teams this match did not
     # read at p >= 0.85 twice, from the anchors earlier matches of the event

@@ -8654,12 +8654,14 @@ class InferenceJob:
                       f"{frange[0]}-{frange[1]} (cutoff {eg['cutoff_s']:.1f} s, {eg['method']})")
         return frange, eg_log
 
-    def _corner_step_config(self, detect_motion: bool = True):
+    def _corner_step_config(self, detect_motion: bool = True, transfer: bool = False):
         """CornerStepConfig from the job's knobs. ``detect_motion`` False when
-        camera_segments already answered whether the camera moved."""
+        camera_segments already answered whether the camera moved; ``transfer`` turns
+        on the registration transfer (camera_segments segments)."""
         from web.field import corner_per_match as cpm
         cfg = self.config
         return cpm.CornerStepConfig(
+            transfer=bool(transfer),
             check_max_m=float(cfg.corner_check_max_m),
             resolve_max_m=float(cfg.corner_resolve_max_m),
             same_view_fallback=bool(getattr(cfg, "corner_same_view_fallback", True)),
@@ -8706,7 +8708,8 @@ class InferenceJob:
         return SimpleNamespace(epoch=epoch, prior=prior, rejected=rejected, alts=alts,
                                ref_view_fn=ref_view_fn)
 
-    def _run_corner_step(self, v, setup, frange, ccfg, judge, drop: bool):
+    def _run_corner_step(self, v, setup, frange, ccfg, judge, drop: bool,
+                         transfer_ref=None):
         """One ``corner_per_match.corner_step`` call for view ``v`` over
         ``frange``; an exception becomes a dropped / failed_kept outcome."""
         from web.field import corner_per_match as cpm
@@ -8715,7 +8718,8 @@ class InferenceJob:
             return cpm.corner_step(self.video_path, self.match_key, _cam_of(v), v.crop,
                                    v.masks, self.field_model, setup.epoch, frange, fps, ccfg,
                                    judge=judge, rejected=setup.rejected, drop_on_fail=drop,
-                                   alt_epochs=setup.alts, ref_view_fn=setup.ref_view_fn)
+                                   alt_epochs=setup.alts, ref_view_fn=setup.ref_view_fn,
+                                   transfer_ref=transfer_ref)
         except Exception as e:
             import traceback
             traceback.print_exc()
@@ -9012,9 +9016,12 @@ class InferenceJob:
         setup = self._corner_epoch_setup(cam, sel)
         if setup is None:
             return None, []
-        ccfg = self._corner_step_config(detect_motion=False)
+        ccfg = self._corner_step_config(
+            detect_motion=False,
+            transfer=bool(getattr(self.config, "camera_segments_transfer", True)))
         drop = bool(self.config.corner_drop_on_fail)
         slices, summaries, last_out, last_preview = [], [], None, None
+        prev_ref = None   # registration-transfer reference: the last used segment
         n = len(segs)
         # The framing the next match starts with: the last segment that is not
         # behind a broadcast re-tile (``_retile_segment_indices``).
@@ -9033,7 +9040,8 @@ class InferenceJob:
                                   "cameras): the calibration does not hold here and a "
                                   "re-tiled feed is never re-solved — segment dropped")
             else:
-                out = self._run_corner_step(v, setup, seg, ccfg, judge, drop)
+                out = self._run_corner_step(v, setup, seg, ccfg, judge, drop,
+                                            transfer_ref=prev_ref)
             if eg_log is not None:
                 out.metrics = {**(out.metrics or {}),
                                "endgame_cutoff_s": eg_log["cutoff_s"],
@@ -9057,6 +9065,8 @@ class InferenceJob:
                 cal = None
             if cal is not None:
                 slices.append(self._slice_view(v, k, self._active_window(k, seg), cal))
+                if k not in retile:
+                    prev_ref = self._segment_transfer_ref(v, k, seg, cal, ccfg)
             aw = self._active_window(k, seg)
             summaries.append({"from_frame": int(aw[0]), "until_frame": int(aw[1]) + 1,
                               "steady": [int(seg[0]), int(seg[1])],
@@ -9114,6 +9124,16 @@ class InferenceJob:
                 f"Camera '{cam}' moved mid-match and no steady segment calibrated; "
                 f"dropped for this match.")
         return slices, summaries
+
+    def _segment_transfer_ref(self, v, k: int, seg, cal, ccfg) -> dict:
+        """Registration-transfer reference for the segment after ``k``: segment k's
+        calibration and (lazily) its temporal median, both from THIS match."""
+        from web.field import auto_calibrate as _ac
+        fps = float(self.video_fps or 30.0)
+        video, crop, n = self.video_path, v.crop, ccfg.median_frames
+        return {"calibration": cal, "label": f"segment {k} ({seg[0]}-{seg[1]})",
+                "image_fn": lambda: _ac.median_frame(video, crop, seg[0] / fps,
+                                                     seg[1] / fps, n)}
 
     def _segment_main(self, v, segs, gaps, retile=frozenset(), returned=frozenset()):
         """Main camera moved mid-match. Segment 0 keeps the job's main calibration

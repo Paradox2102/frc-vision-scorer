@@ -37,7 +37,8 @@ def register_views(ref_bgr, img_bgr, *, n_features: Optional[int] = None,
                    ransac_px: Optional[float] = None,
                    cfg: Optional[RegistrationConfig] = None) -> dict:
     """Homography from ``ref_bgr`` to ``img_bgr`` (same camera crop). Returns
-    {"ok", "disp_px" (90th percentile shift of the RANSAC inlier features),
+    {"ok", "H" (3x3, ref -> img; absent when no homography was found), "disp_px"
+    (90th percentile shift of the RANSAC inlier features),
     "corner_disp_px" (max shift of the 4 crop corners + centre under the homography;
     diagnostic), "inliers", "matches", "spread" (inlier bbox / crop area), "reason"
     (why not ok, else None)}."""
@@ -70,6 +71,12 @@ def register_views(ref_bgr, img_bgr, *, n_features: Optional[int] = None,
         out["reason"] = "no homography"
         return out
     inl = mask.ravel().astype(bool)
+    out["H"] = H                      # ref pixels -> img pixels (calib_transfer)
+    # matched keypoints (cross-checked, before RANSAC) + the RANSAC inlier mask:
+    # calib_transfer fits its lens-aware rotation/zoom model to these directly
+    out["src_pts"] = src.reshape(-1, 2)
+    out["dst_pts"] = dst.reshape(-1, 2)
+    out["inlier_mask"] = mask.ravel().astype(bool)
     out["inliers"] = n_in = int(inl.sum())
     h, w = ref_bgr.shape[:2]
     pts = src.reshape(-1, 2)[inl]

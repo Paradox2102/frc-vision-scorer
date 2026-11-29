@@ -662,3 +662,48 @@ def test_never_steady_corner_is_dropped(app_mod, tmp_path, monkeypatch):
     assert [v.name for v in job.views] == ["main"]
     app_mod.InferenceJob._corner_per_match_step(job)
     assert [v.name for v in job.views] == ["main"]
+
+
+# ------------------------------------------------------------ small-move bridging
+
+def test_bridge_segment_windows(app_mod):
+    br = app_mod._bridge_segment_windows
+    segs, gaps = [(0, 99), (140, 299)], [(100, 139)]
+    small = [{"gap": (100, 139), "shift_px": 16.0, "settled": True}]
+    wins, rest = br(segs, gaps, small, 24.0)
+    assert wins == [(0, 119), (120, 299)] and rest == []
+    # big knock, unknown shift, re-tile, unsettled, or knob 0: still cut
+    for m in ({"shift_px": 93.0}, {"shift_px": None}, {"shift_px": 5.0, "all_cams": True},
+              {"shift_px": 5.0, "coincident": ["main"]}, {"shift_px": 5.0, "settled": False}):
+        w, r = br(segs, gaps, [{"gap": (100, 139), "settled": True, **m}], 24.0)
+        assert w == segs and r == gaps, m
+    assert br(segs, gaps, small, 0.0) == (segs, gaps)
+    # two moves merged in one gap: bridged only if both are small
+    two = [{"gap": (100, 115), "shift_px": 10.0}, {"gap": (116, 139), "shift_px": 40.0}]
+    assert br(segs, gaps, two, 24.0) == (segs, gaps)
+    # three segments, only the small gap bridged
+    segs3, gaps3 = [(0, 99), (140, 199), (230, 299)], [(100, 139), (200, 229)]
+    mv = [{"gap": (100, 139), "shift_px": 12.0}, {"gap": (200, 229), "shift_px": 80.0}]
+    assert br(segs3, gaps3, mv, 24.0) == ([(0, 119), (120, 199), (230, 299)], [(200, 229)])
+
+
+def test_small_main_move_bridged_slices_are_contiguous(app_mod, tmp_path, monkeypatch):
+    job, _ = _seg_job(app_mod, tmp_path)
+    _fake_segments_module(monkeypatch, {
+        "main": _Segs("main", [(0, 149), (170, 299)], gaps=[(150, 169)],
+                      moves=[{"gap": (150, 169), "shift_px": 16.0, "settled": True}])})
+    monkeypatch.setattr(app_mod, "_main_tag_alignment", lambda *a: (0.3, 3))
+    solved = copy.deepcopy(MOVED)
+    windows = []
+    monkeypatch.setattr(app_mod.auto_calibrate, "resolve_moved_camera",
+                        lambda video, mk, cam, crop, fm, versions, acfg, **k:
+                        windows.append(acfg.window) or _ready(solved))
+    out = app_mod.InferenceJob._camera_segment_step(job)
+    # calibration still solves on the steady segment only
+    assert windows == [(17.0, 29.9)]
+    assert [(v.name, v.active_from_frame, v.active_until_frame) for v in job.views[:2]] == [
+        ("main", 0, 160), ("main~1", 160, 300)]
+    assert job._main_view_at(155) is not None and job._main_view_at(165) is not None
+    assert job._camera_gaps["main"] == []
+    assert [s["steady"] for s in out["main"]] == [[0, 149], [170, 299]]
+    assert job._main_calib_at(155) is BASE and job._main_calib_at(165) is solved

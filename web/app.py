@@ -824,6 +824,46 @@ def _retile_segment_indices(segs, moves) -> frozenset:
     return frozenset(out)
 
 
+def _bridge_segment_windows(segs, gaps, moves, max_px: float):
+    """camera_segments: active windows for the steady segments, with SMALL moves
+    bridged. A gap whose every move settled, measured a shift <= ``max_px`` (crop
+    px) and is not a broadcast re-tile (all_cams / coincident) is split at its
+    midpoint between the two neighbouring slices instead of being cut: a slow
+    16 px creep of 2026cur qm41 main cut main for 7.4 s of auto (visible robots
+    4.84 -> 3.53 per frame), while either calibration is only a few px off there.
+    A quick knock (large shift, blurred frames) is still cut. Calibration keeps
+    using the steady segments; only the slices' active windows change.
+
+    Returns (windows, remaining_gaps): windows[k] = [from, until] inclusive."""
+    wins = [[int(a), int(b)] for a, b in segs]
+    if max_px is None or max_px <= 0 or len(segs) < 2:
+        return [tuple(w) for w in wins], [tuple(g) for g in gaps]
+    bridged = set()
+    for i in range(len(segs) - 1):
+        lo, hi = int(segs[i][1]), int(segs[i + 1][0])
+        inside = []
+        for m in moves or ():
+            g = m.get("gap") or (m.get("f_move_start"), m.get("f_move_end"))
+            try:
+                g0, g1 = int(g[0]), int(g[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if g0 > lo and g1 < hi:
+                inside.append(m)
+        if not inside:
+            continue
+        if all(m.get("shift_px") is not None and float(m["shift_px"]) <= max_px
+               and m.get("settled", True) and not m.get("all_cams")
+               and not m.get("coincident") for m in inside):
+            mid = (lo + hi) // 2
+            wins[i][1] = mid
+            wins[i + 1][0] = mid + 1
+            bridged.add((lo, hi))
+    rest = [tuple(g) for g in gaps
+            if not any(lo < int(g[0]) and int(g[1]) < hi for lo, hi in bridged)]
+    return [tuple(w) for w in wins], rest
+
+
 def _returned_segment_indices(segs, moves) -> frozenset:
     """camera_segments: indices of steady segments that start right after a move
     the detector saw come back to the previous framing (``returned``: a bump and
@@ -8638,6 +8678,13 @@ class InferenceJob:
             retile = _retile_segment_indices(segs, cs.moves)
             if retile:
                 crec["retile_segments"] = sorted(retile)
+            wins, cut_gaps = _bridge_segment_windows(
+                segs, gaps, cs.moves, float(getattr(cfg, "camera_segments_bridge_px", 0.0)))
+            self._seg_windows = dict(enumerate(wins))
+            if len(cut_gaps) != len(gaps):
+                crec["bridged_gaps"] = [list(g) for g in gaps if tuple(g) not in cut_gaps]
+                print(f"  [cam-segments] {v.name}: small move(s) bridged — slice windows "
+                      f"{wins}, cut gaps {cut_gaps}")
             print(f"  [cam-segments] {v.name}: moved mid-match — steady segments {segs}, "
                   f"gaps {gaps}")
             if _is_main_cam(v):
@@ -8657,7 +8704,7 @@ class InferenceJob:
             if slices is None:
                 crec["status"] = "unsliced"
                 continue
-            self._camera_gaps[v.name] = gaps
+            self._camera_gaps[v.name] = cut_gaps
             crec["status"] = "sliced"
             crec["slices"] = seg_out
             i = next(k for k, x in enumerate(self.views) if x is v)
@@ -8699,6 +8746,11 @@ class InferenceJob:
         return dataclass_replace(v, name=slice_name(cam, k), camera=cam,
                                  active_from_frame=frm, active_until_frame=until,
                                  calibration=calibration)
+
+    def _active_window(self, k: int, seg):
+        """Slice k's active window: the steady segment, widened over a bridged
+        small-move gap (``_bridge_segment_windows``)."""
+        return (getattr(self, "_seg_windows", None) or {}).get(k, seg)
 
     def _save_segment_version(self, camera: str, cal, seg, last: bool, method_last: str,
                               label_last: str, extra: dict) -> str:
@@ -8772,8 +8824,10 @@ class InferenceJob:
             else:
                 cal = None
             if cal is not None:
-                slices.append(self._slice_view(v, k, seg, cal))
-            summaries.append({"from_frame": int(seg[0]), "until_frame": int(seg[1]) + 1,
+                slices.append(self._slice_view(v, k, self._active_window(k, seg), cal))
+            aw = self._active_window(k, seg)
+            summaries.append({"from_frame": int(aw[0]), "until_frame": int(aw[1]) + 1,
+                              "steady": [int(seg[0]), int(seg[1])],
                               "status": out.status, "version_id": vid,
                               "reason": out.reason, "metrics": out.metrics,
                               "seconds": round(out.seconds, 1)})
@@ -8899,14 +8953,16 @@ class InferenceJob:
                             v, seg, k == last_real, prev_vid, why, rejected, fps)
                         metrics.update(m2)
             if cal is not None:
-                slices.append(self._slice_view(v, k, seg, cal))
+                slices.append(self._slice_view(v, k, self._active_window(k, seg), cal))
                 prev_cal, prev_vid = cal, vid
             else:
                 self._camera_segment_warnings.append(
                     f"Main camera moved mid-match: frames {seg[0]}-{seg[1]} could not be "
                     f"calibrated ({reason}); main is not used there (corners still feed).")
             secs = time.perf_counter() - t0
-            summaries.append({"from_frame": int(seg[0]), "until_frame": int(seg[1]) + 1,
+            aw = self._active_window(k, seg)
+            summaries.append({"from_frame": int(aw[0]), "until_frame": int(aw[1]) + 1,
+                              "steady": [int(seg[0]), int(seg[1])],
                               "status": status, "version_id": vid, "reason": reason,
                               "metrics": metrics, "seconds": round(secs, 1)})
             print(f"  [cam-segments] main segment {k} {seg[0]}-{seg[1]}: {status.upper()} "

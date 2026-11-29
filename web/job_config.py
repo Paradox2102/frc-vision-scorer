@@ -1103,6 +1103,11 @@ KNOBS = [
          max=200.0, section="Fusion & field position"),
     Knob("camera_segments_min_segment_s", "CAMERA_SEGMENTS_MIN_SEGMENT_S", float, 4.0,
          min=0.5, max=120.0, section="Fusion & field position"),
+    # A gap whose moves all measured <= this many crop px (settled, not a broadcast
+    # re-tile) is bridged: split between the neighbouring slices instead of cut
+    # (a slow creep keeps its camera; a knock with blur is still cut). 0 = never.
+    Knob("camera_segments_bridge_px", "CAMERA_SEGMENTS_BRIDGE_PX", float, 24.0,
+         min=0.0, max=500.0, section="Fusion & field position"),
     # Event lineup store (docs/superpowers/specs/2026-11-10-event-lineup-design.md):
     # window_labels' lineup card borrows rows, for teams this match did not
     # read at p >= 0.85 twice, from the anchors earlier matches of the event

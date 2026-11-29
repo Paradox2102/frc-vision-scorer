@@ -53,6 +53,9 @@ DEFAULT_FIELD_SEASON = DEFAULT_LAYOUT
 THUMB_MAX_DIFF = 2
 MISALIGNED_FRAC = 0.02              # more mismatches than this share aborts
 APPROX_NOTE = "approx boxes"
+# camera_segments: note on a panel / the main view while that camera is between
+# steady segments (= web.app.CAMERA_MOVING_NOTE).
+CAMERA_MOVING_NOTE = "camera moving"
 # Back-fill robot volume (spec section 6): 0.95 m x 0.95 m x 0.5 m.
 ROBOT_HALF_M = 0.475
 ROBOT_HEIGHT_M = 0.5
@@ -156,6 +159,49 @@ def _main_calibration(event_key, camera, version_id, match_key, warnings: list):
     return chosen["calibration"] if chosen else None
 
 
+def _segment_calibrations(event_key, camera, segments, warnings: list) -> list:
+    """camera_segments: [(from_frame, until_frame, CameraCalibration)] for
+    ``hud_static.calibration_segments`` (main framing per steady segment), each
+    loaded by its version id; a missing version is skipped with a warning."""
+    if not event_key or not segments:
+        return []
+    from web.field import store as field_store
+    versions = {v["version_id"]: v for v in
+                field_store.load_versions(event_key, camera or "main", include_rejected=True)}
+    out = []
+    for seg in segments:
+        v = versions.get(seg.get("version_id"))
+        if v is None:
+            warnings.append(f"calibration segment version {seg.get('version_id')!r} not "
+                            f"found: no wireframe on frames {seg.get('from_frame')}-"
+                            f"{seg.get('until_frame')}")
+            continue
+        out.append((seg.get("from_frame"), seg.get("until_frame"), v["calibration"]))
+    return out
+
+
+def _wire_cal_at(ctx, frame_num):
+    """The wireframe calibration at ``frame_num``: the main segment covering it
+    when the replay has ``calibration_segments`` (None in a main gap), else the
+    replay's one main calibration."""
+    segs = getattr(ctx, "wire_segments", None)
+    if not segs or frame_num is None:
+        return ctx.wire_cal
+    for f0, f1, cal in segs:
+        if (f0 is None or frame_num >= f0) and (f1 is None or frame_num < f1):
+            return cal
+    return None
+
+
+def _in_gap(ctx, camera, frame_num) -> bool:
+    if frame_num is None:
+        return False
+    for f0, f1 in (getattr(ctx, "camera_gaps", None) or {}).get(camera) or ():
+        if f0 <= frame_num <= f1:
+            return True
+    return False
+
+
 def _corner_views(event_key, match_key) -> list:
     """Corner views as the live job built them (calibrated cameras only),
     for a replay without hud_static: [{name, crop, masks}]."""
@@ -244,15 +290,18 @@ def build_backfill_lines(frames: list, cal, gco: float, view_wh) -> dict:
 
 
 def draw_frame(img: np.ndarray, line: Optional[dict], rows_by_slot: dict,
-               corr_by_label: dict, ctx: SimpleNamespace) -> np.ndarray:
+               corr_by_label: dict, ctx: SimpleNamespace,
+               frame_num: Optional[int] = None) -> np.ndarray:
     """One composed HUD frame from a decoded source frame, its draw-list line
-    (None = static layers only) and the final labels."""
+    (None = static layers only) and the final labels. ``frame_num`` (source
+    frame) picks the camera_segments wireframe calibration and gap notes."""
     line = line or {}
     flags = ctx.flags
     annotated = img[:ctx.overhead_height, :].copy()
-    if ctx.wire_cal is not None:
+    wire_cal = _wire_cal_at(ctx, frame_num)
+    if wire_cal is not None:
         try:
-            hud_draw.draw_field_wireframe(annotated, ctx.wire_cal, ctx.field_model)
+            hud_draw.draw_field_wireframe(annotated, wire_cal, ctx.field_model)
         except Exception:
             pass
     for b in line.get("hub_boxes") or []:
@@ -278,6 +327,8 @@ def draw_frame(img: np.ndarray, line: Optional[dict], rows_by_slot: dict,
         hud_draw.draw_hub(annotated, hb["x"], hb["y"], hb.get("alliance"))
     if ctx.ocr_regions:
         hud_draw.draw_ocr_regions(annotated, ctx.ocr_regions)
+    if _in_gap(ctx, "main", frame_num):
+        hud_draw.draw_note(annotated, CAMERA_MOVING_NOTE)
 
     from web.field.radar import RadarTrack
     tracks = []
@@ -313,6 +364,8 @@ def draw_frame(img: np.ndarray, line: Optional[dict], rows_by_slot: dict,
                                         if kind == "robot" else None)})
             ctx.phantoms += kind == "phantom"
         panel = hud_draw.extract_view(img, v["crop"], v.get("masks") or ())
+        if _in_gap(ctx, v["name"], frame_num):
+            hud_draw.draw_note(panel, CAMERA_MOVING_NOTE)
         panels.append(hud_draw.camera_panel(v["name"], panel, entries, flags,
                                             max_width=ctx.panel_max_width))
     out = hud_draw.compose(annotated, radar_img, panels)
@@ -432,12 +485,20 @@ def render_replay(replay_id: str, db_path=None) -> dict:
         refs = static.get("reference_paths") or []
         season = static.get("field_season")
         wire_cal = None
+        wire_segments = []
+        camera_gaps = {c: [(int(a), int(b)) for a, b in g]
+                       for c, g in (static.get("camera_gaps") or {}).items()}
         if static.get("field_wireframe_overlay"):
             wire_cal = _main_calibration(row.get("event_key") or static.get("event_key"),
                                          static.get("camera"), static.get("calibration_version"),
                                          row.get("match_key"), warnings)
             if wire_cal is None:
                 warnings.append("field wireframe skipped: main calibration not found")
+            if static.get("calibration_segments"):
+                # camera_segments: the wireframe follows the main framing by frame.
+                wire_segments = _segment_calibrations(
+                    row.get("event_key") or static.get("event_key"), static.get("camera"),
+                    static["calibration_segments"], warnings)
     else:
         approx = True
         flags = hud_draw.draw_flags()
@@ -451,6 +512,7 @@ def render_replay(replay_id: str, db_path=None) -> dict:
                                      (vw, overhead_height))
         views = _corner_views(row.get("event_key"), row.get("match_key"))
         ocr_regions, refs, season, wire_cal = {}, [], getattr(cal, "field_season", None), None
+        wire_segments, camera_gaps = [], {}
     if not season:
         from web.field.season import layout_for_event
         season = layout_for_event(row.get("event_key") or (static or {}).get("event_key"))
@@ -466,6 +528,7 @@ def render_replay(replay_id: str, db_path=None) -> dict:
                           ocr_regions=ocr_regions, wire_cal=wire_cal, field_model=field_model,
                           radar=radar, approx=approx, phantoms=0,
                           floor_fuel_lookup=fuel_lookup,
+                          wire_segments=wire_segments, camera_gaps=camera_gaps,
                           panel_max_width=int((static or {}).get("panel_max_width")
                                               or hud_draw.PANEL_MAX_WIDTH))
 
@@ -513,7 +576,8 @@ def render_replay(replay_id: str, db_path=None) -> dict:
                         raise RenderError(f"decode misaligned: {mismatches} of {hashed} "
                                           f"frames fail the main-view thumbnail check")
             rows_by_slot = {r.get("slot"): r for r in mf.get("robots") or []}
-            composed = draw_frame(img, line, rows_by_slot, corr_by_label, ctx)
+            composed = draw_frame(img, line, rows_by_slot, corr_by_label, ctx,
+                                  frame_num=target)
             if not rec.is_open:
                 rec.open_lazy(composed, fps, out_dir)
             rec.add_frame(composed, {})

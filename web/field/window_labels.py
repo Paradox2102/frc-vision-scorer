@@ -1286,7 +1286,12 @@ def _run_stage(frames, video_path, cal, session, params, frame_source, clock, st
     for w in windows:
         for k, i in enumerate(w.samples, 1):
             row = next(r for r in frames[i]["robots"] if r.get("slot") == w.slot)
-            tg = crops.target(cal, row["field_pos"], params.ground_center_offset_m)
+            # ``cal`` may be a callable frame_num -> calibration (camera_segments:
+            # main split into slices; None = main moving at that frame).
+            c = cal(int(frames[i]["frame_num"])) if callable(cal) else cal
+            if c is None:
+                continue
+            tg = crops.target(c, row["field_pos"], params.ground_center_offset_m)
             if tg is None or not crops.in_view(tg[0], tg[1], view_wh):
                 continue
             want.setdefault(int(frames[i]["frame_num"]), []).append((w.wid, k) + tg)

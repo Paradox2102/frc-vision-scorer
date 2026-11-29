@@ -38,6 +38,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 import numpy as np
+
+from web.field.view_names import is_main_camera
 from web.field.tracker import FieldDetection
 
 
@@ -416,14 +418,15 @@ def _merge(cluster, is_hub_occluded=None) -> FusedObservation:
     # less stable and must not drag a valid main-camera position across the field.
     # Hub-occluded views are removed from position_members when another camera
     # has line of sight, so corner geometry becomes authoritative behind the hub.
-    main_position_members = [c for c in position_members if c[0] == "main"]
+    # camera_segments: a main slice ("main~1") is main geometry too.
+    main_position_members = [c for c in position_members if is_main_camera(c[0])]
     if main_position_members:
         main_ws = np.array([c[3] for c in main_position_members], float)
         main_pos = np.array([c[1].pos for c in main_position_members], float)
         avg = (main_pos * main_ws[:, None]).sum(axis=0) / main_ws.sum()
     else:
         avg = (pos * ws[:, None]).sum(axis=0) / ws.sum()
-    main_members = [c for c in cluster if c[0] == "main"]
+    main_members = [c for c in cluster if is_main_camera(c[0])]
     # weighted color vote, ignoring "unknown"
     votes = {}
     for cam, det, crop, w in cluster:

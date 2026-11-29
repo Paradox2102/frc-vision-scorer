@@ -85,7 +85,7 @@ from web import reid
 from web.diagnostic import DiagnosticRecorder, NullRecorder
 from web.field import store as field_store
 from web.field.mask_tracker import TrackStopped
-from web.field.match_order import select_epoch
+from web.field.match_order import select_epoch, select_start_epoch
 from web.field.field_model import FieldModel
 from web.field import season as field_season_mod
 from web.field.calibration import (CameraCalibration, Calibrator, CalibrationError,
@@ -151,6 +151,7 @@ from web.field import field2d as field2d_mod
 from web.field.manta import overlay_paths_for_job
 from web.field.appearance_gallery import AppearanceGallery, classify_match
 from web.field.camera_view import load_views
+from web.field.view_names import camera_of as _cam_of, is_main_camera as _is_main_cam
 from web.field.view_stride import build_view_frame_plan, scale_frame_knob
 from web.field.fusion import fuse_detections, merge_same_id_observations
 from web.field.fused_track_id import FusedTrackRegistry
@@ -801,11 +802,111 @@ def _pad_clock_period(
     return item
 
 
+def _retile_segment_indices(segs, moves) -> frozenset:
+    """camera_segments: indices of steady segments that START right after a move
+    every camera made at once (``all_cams``) or with other cameras (``coincident``)
+    — a broadcast re-tile / cut (2026cascmp end-of-match layout switch, cabl
+    sponsor-tile swaps), not a re-aim. Such a segment shows a different feed:
+    it is checked against the existing calibration only, never re-solved or saved
+    (an adoption there would become the next match's epoch)."""
+    out = set()
+    for m in moves or ():
+        if not (m.get("all_cams") or m.get("coincident")):
+            continue
+        g = m.get("gap") or (m.get("f_move_start"), m.get("f_move_end"))
+        try:
+            g0 = int(g[0])
+        except (TypeError, ValueError, IndexError):
+            continue
+        k = next((i for i, s in enumerate(segs) if int(s[0]) >= g0), None)
+        if k is not None and k > 0:
+            out.add(k)
+    return frozenset(out)
+
+
+def _bridge_segment_windows(segs, gaps, moves, max_px: float):
+    """camera_segments: active windows for the steady segments, with SMALL moves
+    bridged. A gap whose every move settled, measured a shift <= ``max_px`` (crop
+    px) and is not a broadcast re-tile (all_cams / coincident) is split at its
+    midpoint between the two neighbouring slices instead of being cut: a slow
+    16 px creep of 2026cur qm41 main cut main for 7.4 s of auto (visible robots
+    4.84 -> 3.53 per frame), while either calibration is only a few px off there.
+    A quick knock (large shift, blurred frames) is still cut. Calibration keeps
+    using the steady segments; only the slices' active windows change.
+
+    Returns (windows, remaining_gaps): windows[k] = [from, until] inclusive."""
+    wins = [[int(a), int(b)] for a, b in segs]
+    if max_px is None or max_px <= 0 or len(segs) < 2:
+        return [tuple(w) for w in wins], [tuple(g) for g in gaps]
+    bridged = set()
+    for i in range(len(segs) - 1):
+        lo, hi = int(segs[i][1]), int(segs[i + 1][0])
+        inside = []
+        for m in moves or ():
+            g = m.get("gap") or (m.get("f_move_start"), m.get("f_move_end"))
+            try:
+                g0, g1 = int(g[0]), int(g[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if g0 > lo and g1 < hi:
+                inside.append(m)
+        if not inside:
+            continue
+        if all(m.get("shift_px") is not None and float(m["shift_px"]) <= max_px
+               and m.get("settled", True) and not m.get("all_cams")
+               and not m.get("coincident") for m in inside):
+            mid = (lo + hi) // 2
+            wins[i][1] = mid
+            wins[i + 1][0] = mid + 1
+            bridged.add((lo, hi))
+    rest = [tuple(g) for g in gaps
+            if not any(lo < int(g[0]) and int(g[1]) < hi for lo, hi in bridged)]
+    return [tuple(w) for w in wins], rest
+
+
+def _returned_segment_indices(segs, moves) -> frozenset:
+    """camera_segments: indices of steady segments that start right after a move
+    the detector saw come back to the previous framing (``returned``: a bump and
+    settle back, or a transient occluder). The previous segment's calibration is
+    expected to hold there."""
+    out = set()
+    for m in moves or ():
+        if not m.get("returned"):
+            continue
+        g = m.get("gap") or (m.get("f_move_start"), m.get("f_move_end"))
+        try:
+            g0 = int(g[0])
+        except (TypeError, ValueError, IndexError):
+            continue
+        k = next((i for i, s in enumerate(segs) if int(s[0]) >= g0), None)
+        if k is not None and k > 0:
+            out.add(k)
+    return frozenset(out)
+
+
 def _view_active_until(view) -> Optional[int]:
     """A view's CameraView.active_until_frame (the first frame it no longer feeds
     tracking from), None when it has none (the whole match)."""
     until = getattr(view, "active_until_frame", None)
     return int(until) if isinstance(until, (int, np.integer)) else None
+
+
+# camera_segments: HUD note on a camera panel / the main view while that camera is
+# between steady segments (web/hud_render.py draws the same text).
+CAMERA_MOVING_NOTE = "camera moving"
+
+
+def _view_active_from(view) -> Optional[int]:
+    """A view's CameraView.active_from_frame (the first frame it feeds tracking
+    from; camera_segments slices), None when it has none (from the start)."""
+    frm = getattr(view, "active_from_frame", None)
+    return int(frm) if isinstance(frm, (int, np.integer)) else None
+
+
+def _view_active_at(view, frame_num: int) -> bool:
+    """``view`` feeds tracking at ``frame_num`` ([active_from, active_until))."""
+    frm, until = _view_active_from(view), _view_active_until(view)
+    return (frm is None or frame_num >= frm) and (until is None or frame_num < until)
 
 
 def compute_active_windows(
@@ -2363,7 +2464,8 @@ class InferenceJob:
         - ``main`` (or unspecified view) uses ``self.model`` when it is shared
           with ``self.bumper_model`` and has a unified 5-class schema.
         """
-        if view_name is not None and view_name != "main":
+        # camera_segments: routing follows the physical camera ("main~1" is main).
+        if view_name is not None and not _is_main_cam(view_name):
             cm = getattr(self, "corner_model", None)
             cs = getattr(self, "corner_det_schema", None)
             if cm is not None and cs is not None and cs.is_unified:
@@ -2742,7 +2844,7 @@ class InferenceJob:
                 # Payload: per-box detector confidence (never read by TBD).
                 det_confs: dict = {}
                 seed_kwargs = {"conf_out": det_confs}
-                if view.name != "main":
+                if not _is_main_cam(view):
                     seed_kwargs["view_name"] = view.name
                 merged = self._robot_seed_candidates(img, **seed_kwargs)
                 export_h, export_w = img.shape[:2]
@@ -3124,6 +3226,8 @@ class InferenceJob:
             read_frames,
             overhead_height=self.overhead_height,
             views=([(v.name, v.extract, _view_active_until(v))
+                    if _view_active_from(v) is None else
+                    (v.name, v.extract, _view_active_until(v), _view_active_from(v))
                     for v in self.views]
                    if plan.gpu else []),
             ocr_frames=ocr_frames_for(frames, OCR_FRAME_INTERVAL),
@@ -3264,7 +3368,7 @@ class InferenceJob:
         # keep corner coverage; only the far half (weight 0) is discarded.
         weighted = []
         for det in field_dets:
-            w = corner_detection_weight(view.name, det.pos, self.field_dims)
+            w = corner_detection_weight(_cam_of(view), det.pos, self.field_dims)
             if w <= 0.0:
                 continue
             det.score = w
@@ -3534,23 +3638,34 @@ class InferenceJob:
         from web.field.bumper_colour import thresholds_from_config
         return thresholds_from_config(getattr(self, "config", None))
 
-    def _bumper_colour_main_view(self):
+    def _bumper_colour_main_view(self, frame_num: Optional[int] = None):
+        """The main view (``frame_num`` given + main split by camera_segments: the
+        main slice active at that frame, None in a gap)."""
+        if frame_num is not None and getattr(self, "_main_sliced", False):
+            return self._main_view_at(frame_num)
         return next((v for v in (getattr(self, "views", None) or [])
                      if v.name == "main"), None)
 
-    def _build_bumper_colour_background(self, n_frames: int = 40):
+    def _build_bumper_colour_background(self, n_frames: int = 40, view=None,
+                                        frame_range=None):
         """Blocking: decode ~n_frames main-view frames sampled evenly across the
         processed range (own VideoCapture, so the job's `cap` position is not
         disturbed) and build the static red/blue background mask. Returns
-        (mask_or_None, n_decoded, seconds)."""
+        (mask_or_None, n_decoded, seconds). ``view`` / ``frame_range``
+        (camera_segments): one main slice over its own window."""
         from web.field.bumper_colour import build_background
         t0 = time.perf_counter()
-        view = self._bumper_colour_main_view()
+        if view is None:
+            view = self._bumper_colour_main_view()
         ranges = list(getattr(self, "processing_ranges", None) or [])
         if view is None or not ranges:
             return None, 0, time.perf_counter() - t0
         lo = min(int(r[0]) for r in ranges)
         hi = max(int(r[1]) for r in ranges)
+        if frame_range is not None:
+            lo, hi = max(lo, int(frame_range[0])), min(hi, int(frame_range[1]))
+            if hi < lo:
+                return None, 0, time.perf_counter() - t0
         idxs = sorted({int(round(v)) for v in np.linspace(lo, hi, n_frames)})
         x, y, w, h = view.crop
         frames = []
@@ -3571,6 +3686,7 @@ class InferenceJob:
         A failure disables the read for this job (pipeline colours untouched)."""
         from web.field.bumper_colour import BumperColourStats
         self._bc_bg = None
+        self._bc_bg_by_view = None
         self._bc_ready = False
         self._bc_stats = BumperColourStats()
         mode = self._bumper_colour_mode()
@@ -3581,6 +3697,11 @@ class InferenceJob:
             await self._warn_degraded(
                 "bumper_color_read",
                 f"bumper_color_read={mode} needs a calibrated main view; read disabled.")
+            return
+        if getattr(self, "_main_sliced", False):
+            # camera_segments split main: one background per main slice (the
+            # static red/blue pixels move with the framing), picked by frame.
+            await self._setup_bumper_colour_read_sliced(mode)
             return
         try:
             mask, n, secs = await asyncio.to_thread(
@@ -3603,17 +3724,55 @@ class InferenceJob:
               f"{secs:.1f}s ({int(mask.sum())} static red/blue px masked) "
               f"hsv={self._bumper_colour_thresholds()}")
 
+    async def _setup_bumper_colour_read_sliced(self, mode: str) -> None:
+        """camera_segments: ``_setup_bumper_colour_read`` with main split into
+        slices — a background mask per main slice over its own window
+        (``_bc_bg_by_view``). A slice whose build fails reads with no
+        background mask (the read itself still runs)."""
+        t0 = time.perf_counter()
+        by_view, total = {}, 0
+        for v in [v for v in self.views if _is_main_cam(v)]:
+            frm, until = _view_active_from(v), _view_active_until(v)
+            rng = (frm if frm is not None else 0,
+                   (until - 1) if until is not None else 10 ** 12)
+            try:
+                mask, n, _secs = await asyncio.to_thread(
+                    self._build_bumper_colour_background, 40, v, rng)
+            except Exception as e:
+                print(f"  [bumper-colour] {v.name}: background build failed ({e})")
+                mask, n = None, 0
+            by_view[v.name] = mask
+            total += n
+        secs = time.perf_counter() - t0
+        if self.timings is not None:
+            self.timings["bumper_colour.bg_build"] = round(secs, 2)
+        if total == 0:
+            await self._warn_degraded(
+                "bumper_color_read",
+                "bumper colour background: no frames decoded; read disabled.")
+            return
+        self._bc_bg_by_view = by_view
+        self._bc_ready = True
+        print(f"  [bumper-colour] mode={mode}: per-main-slice backgrounds "
+              f"{ {k: (int(m.sum()) if m is not None else None) for k, m in by_view.items()} } "
+              f"from {total} frames in {secs:.1f}s")
+
     def _apply_bumper_colour_read(self, detections, composite_frame,
-                                  early: bool = False) -> None:
+                                  early: bool = False,
+                                  frame_num: Optional[int] = None) -> None:
         """Re-read main-backed detections' colour from this frame's main view
         (mutates the FieldDetection objects in place, so the fused observation,
-        tracker input, frame evidence and trace all see it). No-op when off."""
+        tracker input, frame evidence and trace all see it). No-op when off.
+        ``frame_num``: picks the main slice (and its background) when
+        camera_segments split main; no main slice active -> no read."""
         if not getattr(self, "_bc_ready", False) or composite_frame is None:
             return
         from web.field.bumper_colour import DEFAULT_OFFSET_M, apply_bumper_colour
-        view = self._bumper_colour_main_view()
+        view = self._bumper_colour_main_view(frame_num)
         if view is None:
             return
+        by_view = getattr(self, "_bc_bg_by_view", None)
+        bg = by_view.get(view.name) if by_view is not None else self._bc_bg
         x, y, w, h = view.crop
         main_bgr = composite_frame[y:y + h, x:x + w]   # view, no copy
         # pos is already pushed by ground_center_offset_m (main-backed fused
@@ -3623,7 +3782,7 @@ class InferenceJob:
         stats = self._bc_stats
         n_before = stats.c["reads"]
         apply_bumper_colour(self._bumper_colour_mode(), detections, main_bgr,
-                            view.calibration, self._bc_bg, offset, stats=stats,
+                            view.calibration, bg, offset, stats=stats,
                             th=self._bumper_colour_thresholds())
         if early:
             stats.c["early_reads"] += stats.c["reads"] - n_before
@@ -3816,7 +3975,10 @@ class InferenceJob:
         st["flags"] = flags
 
         occ = getattr(self, "_occ", None) or {}
-        main_occ = (getattr(self, "_occ_by_cam", None) or {}).get("main") or {}
+        # camera_segments: the main slice active this frame ("main~1" ...).
+        _occ_by_cam = getattr(self, "_occ_by_cam", None) or {}
+        main_occ = next((o for cam, o in _occ_by_cam.items() if _is_main_cam(cam)),
+                        None) or {}
         cfg = self.config
         ray_gate = bool(getattr(cfg, "vote_ray_gate", False))
         centers = getattr(self, "_camera_centers_xy", None) or {}
@@ -3826,13 +3988,13 @@ class InferenceJob:
                 continue
             evidence = obs.evidence
             if (occ.get(slot) or {}).get("bumper_occluded") and not any(
-                    cam != "main" and crop for cam, crop, _w, _p in evidence):
+                    not _is_main_cam(cam) and crop for cam, crop, _w, _p in evidence):
                 continue
             main_blocked = bool((main_occ.get(slot) or {}).get("bumper_occluded"))
             crops = []
             for cam, crop, _w, cam_pos in evidence:
                 src = getattr(crop, "src", None)
-                if not src or (cam == "main" and main_blocked):
+                if not src or (_is_main_cam(cam) and main_blocked):
                     continue
                 if ray_gate and cam_pos is not None:
                     center = centers.get(cam)
@@ -4569,7 +4731,8 @@ class InferenceJob:
             # stale relative to `fused`. That is acceptable: these flags only gate
             # crop preference (which camera to trust), not read correctness.
             if self._occ.get(slot_id, {}).get("bumper_occluded") and not any(
-                cam != "main" and crop_b64 for cam, crop_b64, _w, _pos in obs.evidence
+                not _is_main_cam(cam) and crop_b64
+                for cam, crop_b64, _w, _pos in obs.evidence
             ):
                 continue
 
@@ -5187,7 +5350,8 @@ class InferenceJob:
                            * (self.video_fps or 10.0))
                 try:
                     _ok = self.detection_archive.corroborates(
-                        "main", crop_frame, box, max_gap_frames=_gap)
+                        self._main_view_name_at(crop_frame), crop_frame, box,
+                        max_gap_frames=_gap)
                 except Exception:
                     # Mirror detection_archive.record()'s "telemetry must
                     # never break detection" contract: a gate failure must
@@ -6091,7 +6255,7 @@ class InferenceJob:
                                             _live_hud_flags(), box)
 
     def _camera_panel(self, view, composite_frame, paired, track_outs=None, max_width=720,
-                      record: Optional[list] = None) -> np.ndarray:
+                      record: Optional[list] = None, moving: bool = False) -> np.ndarray:
         """One corner-camera panel with live labels. ``record`` (a list, or
         None) receives the draw-list entry of every detection drawn."""
         track_outs = track_outs or []
@@ -6117,10 +6281,22 @@ class InferenceJob:
                 "box": [float(v) for v in e["box"][:4]],
                 "score": int(e["score"]) if e["score"] is not None else None,
                 "live_text": e["label"]} for e in entries)
-        return hud_draw.camera_panel(view.name, view.extract(composite_frame), entries,
+        panel = view.extract(composite_frame)
+        if moving:      # camera_segments: this camera is between steady segments
+            hud_draw.draw_note(panel, CAMERA_MOVING_NOTE)
+        # A camera_segments slice ("corner_left~1") is titled by its camera.
+        return hud_draw.camera_panel(_cam_of(view), panel, entries,
                                      _live_hud_flags(), max_width=max_width)
 
-    def _maybe_draw_field_wireframe(self, frame) -> None:
+    def _camera_in_gap(self, camera: str, frame_num: int) -> bool:
+        """camera_segments: ``camera`` is moving (between steady segments) at
+        ``frame_num`` (``_camera_gaps`` [f0, f1] inclusive)."""
+        for f0, f1 in (getattr(self, "_camera_gaps", None) or {}).get(camera, ()):
+            if f0 <= frame_num <= f1:
+                return True
+        return False
+
+    def _maybe_draw_field_wireframe(self, frame, frame_num: Optional[int] = None) -> None:
         """When the field_wireframe_overlay knob is on, draw the reprojected field
         (perimeter, grid, hubs, bumps, towers, trenches) onto the main-view frame.
         ``frame`` is crop-local (origin at the main crop's top-left), matching what
@@ -6128,10 +6304,12 @@ class InferenceJob:
         can make projection blow up, so a draw failure must never sink inference."""
         if not getattr(self.config, "field_wireframe_overlay", False):
             return
-        if self.calib is None or self.field_model is None:
+        # camera_segments: the main slice active at this frame (self.calib off).
+        cal = self._main_calib_at(frame_num) if frame_num is not None else self.calib
+        if cal is None or self.field_model is None:
             return
         try:
-            _draw_field_overlay(frame, self.calib, self.field_model)
+            _draw_field_overlay(frame, cal, self.field_model)
         except Exception as e:
             print(f"  [wireframe] overlay draw skipped: {e}")
 
@@ -6154,13 +6332,16 @@ class InferenceJob:
             return None
         mask = None
         for camera, det_id in obs.members:
-            if camera != "main" or "main" not in self.tracker_raw:
+            # camera_segments: a main slice ("main~1") has its own local index space.
+            if not _is_main_cam(camera) or camera not in self.tracker_raw:
                 continue
-            entry = self.tracker_raw["main"].get(local_idx, {}).get(det_id)
+            cam_idx = (local_idx if camera == "main" else
+                       self.tracker_view_source_to_local.get(camera, {}).get(frame_num))
+            entry = self.tracker_raw[camera].get(cam_idx, {}).get(det_id)
             if entry is not None:
                 mask2d = entry.get("mask")
                 if mask2d is not None:
-                    main_view = next((view for view in self.views if view.name == "main"), None)
+                    main_view = next((view for view in self.views if view.name == camera), None)
                     top_offset_px = 0
                     if main_view is not None:
                         top_crop_frac = (
@@ -6190,7 +6371,10 @@ class InferenceJob:
         # Optional verification pass: lay the reprojected field wireframe down
         # first so robot/ball/hub HUD draws on top of it (and it's baked into
         # both the live stream and the recorded replay).
-        self._maybe_draw_field_wireframe(annotated_frame)
+        self._maybe_draw_field_wireframe(annotated_frame, frame_num)
+        if self._camera_in_gap("main", frame_num):
+            hud_draw.draw_note(annotated_frame, CAMERA_MOVING_NOTE)
+        main_cal = self._main_calib_at(frame_num)
         track_by_slot = {t.slot_id: t for t in track_outs}
 
         # Ball / hub detection boxes. Robots come from the tracker slots below.
@@ -6222,7 +6406,7 @@ class InferenceJob:
                     if self.use_mask_tracker else None)
             hud_draw.draw_robot(
                 annotated_frame, box, robot.alliance, label, flags, slot_id=slot_id,
-                cal=self.calib, field_pos=(track.pos if track else robot.field_position),
+                cal=main_cal, field_pos=(track.pos if track else robot.field_position),
                 vel=track.vel if track else None, mask=mask)
             if rec is not None:
                 rec["main"].append({
@@ -6306,11 +6490,14 @@ class InferenceJob:
             pieces=(_ff_payload.get("pieces") if _ff_payload else None),
             launches=_ff_launches,
         )
+        # One panel per physical corner camera (camera_segments: the slice active
+        # at this frame), recorded under the camera's name.
         camera_panels = [
             self._camera_panel(v, frame, per_camera.get(v.name, []), track_outs,
-                               record=(rec["corners"].setdefault(v.name, [])
-                                       if rec is not None else None))
-            for v in self.views if v.name != "main"
+                               record=(rec["corners"].setdefault(_cam_of(v), [])
+                                       if rec is not None else None),
+                               moving=self._camera_in_gap(_cam_of(v), frame_num))
+            for v in self._panel_views(frame_num)
         ]
         return hud_draw.compose(annotated_frame, radar_img, camera_panels)
 
@@ -8092,7 +8279,9 @@ class InferenceJob:
                           f"camera '{self.camera}'. {_hint}")
             print(f"  FIELD TRACKING DISABLED: {self.error}")
             return False
-        chosen = select_epoch(versions, self.match_key)
+        # select_start_epoch: a re-run of a match whose main moved mid-match starts
+        # on the pre-move framing (camera_segments), not this match's post-move version.
+        chosen = select_start_epoch(versions, self.match_key)
         cal = chosen["calibration"]
         self._calib_version_id = chosen["version_id"]
         if self.match_key is None:
@@ -8272,24 +8461,36 @@ class InferenceJob:
                  if v.calibration is not None and v.calibration.camera_center is not None]
         if not posed:
             return
-        phases = [(None, posed)]
-        cuts = sorted({u for u in (_view_active_until(v) for v in posed) if u is not None})
-        for cut in cuts:
-            phases.append((cut, [v for v in posed
-                                 if _view_active_until(v) is None or cut < _view_active_until(v)]))
+        # Phase boundaries: every frame the posed view set changes — a view's
+        # active_until_frame (2025 endgame corner cutoff) and, for camera_segments
+        # slices, a slice's active_from_frame. The first phase holds the views
+        # active at the start of processing.
+        ranges = getattr(self, "processing_ranges", None) or []
+        first = int(ranges[0][0]) if ranges else None
+        cuts = {u for u in (_view_active_until(v) for v in posed) if u is not None}
+        cuts |= {f for f in (_view_active_from(v) for v in posed)
+                 if f is not None and (first is None or f > first)}
+
+        def _active_from_start(v):
+            f = _view_active_from(v)
+            return f is None or (first is not None and f <= first)
+        phases = [(None, [v for v in posed if _active_from_start(v)])]
+        for cut in sorted(cuts):
+            phases.append((cut, [v for v in posed if _view_active_at(v, cut)]))
         rec = {"phases": []}
         for from_frame, vs in phases:
             zone = self._blind_zone_for(vs)
             print(f"  [blind-zone] from frame {from_frame or 0}: {zone.describe()}")
             rec["phases"].append({"from_frame": from_frame, **zone.summary()})
-        self._blind_zone = self._blind_zone_for(posed)
+        self._blind_zone = self._blind_zone_for(phases[0][1] or posed)
         self.field_tracker.blind_zone = self._blind_zone
         self._blind_zone_record = rec
 
     def _blind_out_of_view(self, posed, view):
         """blind_zone_coast: resolve_occlusion's out_of_view callable for
         ``view`` (None when off). Switches the tracker's zone (re-acquisition
-        gate) when the posed view set changes (endgame corner cutoff)."""
+        gate) when the posed view set changes (endgame corner cutoff,
+        camera_segments slice boundaries)."""
         if (not getattr(self.config, "blind_zone_coast", False)
                 or not getattr(self, "_blind_zones", None)):
             return None
@@ -8355,8 +8556,11 @@ class InferenceJob:
         cut = int(eg["cutoff_frame"])
         names = []
         for v in getattr(self, "views", None) or []:
-            if v.name != "main":
-                v.active_until_frame = cut
+            if not _is_main_cam(v):
+                # Intersect with an existing window (camera_segments slice that
+                # already ends earlier), never widen it.
+                until = _view_active_until(v)
+                v.active_until_frame = cut if until is None else min(until, cut)
                 names.append(v.name)
         if names:
             print(f"  [endgame] corner views {names} feed tracking only before frame "
@@ -8364,35 +8568,59 @@ class InferenceJob:
 
     def _frame_views(self, frame_num: int) -> list:
         """The views that feed fusion / tracking / identity at ``frame_num`` (all of
-        them unless a view's ``active_until_frame`` has passed)."""
-        out = []
-        for v in self.views:
-            until = _view_active_until(v)
-            if until is None or frame_num < until:
-                out.append(v)
-        return out
+        them unless a view's ``active_until_frame`` has passed or, for a
+        camera_segments slice, its ``active_from_frame`` is still ahead)."""
+        return [v for v in self.views if _view_active_at(v, frame_num)]
 
-    def _corner_per_match_step(self) -> dict:
-        """corner_per_match_calib: decide each CORNER view's calibration for THIS
-        match before tracking (web/field/corner_per_match.py) — keep the covering
-        epoch when it checks out, else re-solve from this match's footage and adopt
-        it as a new version anchored at the match (used immediately), else drop the
-        corner view from this job (corner_drop_on_fail). With calib_auto_on_move a
-        corner no existing lens re-solves gets a fresh full solve before it is
-        dropped. Main is untouched (it has the drift check + calib_auto_on_move /
-        staged autofix). Logs every outcome per (event, camera,
-        match) for the calibrate page. Returns {camera: outcome summary}."""
-        self._corner_calib_outcomes = {}
-        cfg = getattr(self, "config", None)
-        if (not getattr(cfg, "corner_per_match_calib", False) or not self.match_key
-                or not self.event_key or not self.processing_ranges
-                or self.field_model is None):
-            return self._corner_calib_outcomes
-        corners = [v for v in self.views if v.name != "main"]
-        if not corners:
-            return self._corner_calib_outcomes
-        from web.field import corner_per_match as cpm
-        t0 = time.perf_counter()
+    # --- camera_segments: frame-specific main view / calibration -------------
+    def _main_view_at(self, frame_num: int):
+        """The main-camera view (slice) active at ``frame_num``, None in a main
+        gap (camera moving) or when there is no main view. Knob off: the main
+        view."""
+        for v in getattr(self, "views", None) or []:
+            if _is_main_cam(v) and _view_active_at(v, frame_num):
+                return v
+        return None
+
+    def _main_view_name_at(self, frame_num: int) -> str:
+        v = self._main_view_at(frame_num)
+        return v.name if v is not None else "main"
+
+    def _main_calib_at(self, frame_num: Optional[int] = None):
+        """The main calibration for a frame-specific consumer (HUD wireframe /
+        robot plane, drift monitor). ``self.calib`` unless camera_segments split
+        main (``_main_sliced``): then the active main slice's calibration, None
+        in a main gap."""
+        if frame_num is None or not getattr(self, "_main_sliced", False):
+            return self.calib
+        v = self._main_view_at(frame_num)
+        return v.calibration if v is not None else None
+
+    def _panel_views(self, frame_num: int) -> list:
+        """One view per physical corner camera for the HUD panels (in view
+        order): the slice active at ``frame_num``, else (a gap, or the 2025
+        endgame) the latest slice that started before it, else the first."""
+        out: dict = {}
+        for v in self.views:
+            if _is_main_cam(v):
+                continue
+            cam = _cam_of(v)
+            cur = out.get(cam)
+            if cur is None:
+                out[cam] = v
+                continue
+            if _view_active_at(cur, frame_num):
+                continue
+            frm = _view_active_from(v)
+            if _view_active_at(v, frame_num) or (frm is not None and frm <= frame_num):
+                out[cam] = v
+        return list(out.values())
+
+    def _corner_step_frange(self, log_tag: Optional[str] = "corner-calib"):
+        """The frame range the per-match corner step checks / re-solves on: the
+        processing range, cut before the endgame re-tile on an
+        endgame_layout_switch season (2025). Returns (frange, eg_log) where
+        eg_log is the cutoff summary for the per-match log (None: no cutoff)."""
         frange = (int(self.processing_ranges[0][0]), int(self.processing_ranges[-1][1]))
         # endgame_layout_switch seasons (2025): the corner crops/calibrations
         # describe the teleop framing only — the endgame re-tile would read as a
@@ -8406,53 +8634,119 @@ class InferenceJob:
                 frange = (frange[0], hi)
             eg_log = {k: eg[k] for k in ("cutoff_s", "method", "cutoff_frame", "endgame_t_s")
                       if k in eg}
-            print(f"  [corner-calib] endgame layout switch: corner check on frames "
-                  f"{frange[0]}-{frange[1]} (cutoff {eg['cutoff_s']:.1f} s, {eg['method']})")
-        fps = float(self.video_fps or 30.0)
-        ccfg = cpm.CornerStepConfig(
+            if log_tag:
+                print(f"  [{log_tag}] endgame layout switch: corner check on frames "
+                      f"{frange[0]}-{frange[1]} (cutoff {eg['cutoff_s']:.1f} s, {eg['method']})")
+        return frange, eg_log
+
+    def _corner_step_config(self, detect_motion: bool = True):
+        """CornerStepConfig from the job's knobs. ``detect_motion`` False when
+        camera_segments already answered whether the camera moved."""
+        from web.field import corner_per_match as cpm
+        cfg = self.config
+        return cpm.CornerStepConfig(
             check_max_m=float(cfg.corner_check_max_m),
             resolve_max_m=float(cfg.corner_resolve_max_m),
             same_view_fallback=bool(getattr(cfg, "corner_same_view_fallback", True)),
             same_view_max_px=float(getattr(cfg, "corner_same_view_max_px", 8.0)),
-            auto_full_solve=bool(getattr(cfg, "calib_auto_on_move", False)))
+            auto_full_solve=bool(getattr(cfg, "calib_auto_on_move", False)),
+            detect_motion=bool(detect_motion))
+
+    def _corner_epoch_setup(self, camera: str, sel: dict):
+        """The corner step's per-camera inputs for THIS match: the covering epoch
+        (or the job's selected version), the prior per-match log entry (operator
+        rejection), the fallback-lens alt epochs and the same-view reference
+        callable. None when the camera has no version at all."""
+        from web.field import corner_per_match as cpm
+        versions = field_store.load_versions(self.event_key, camera)
+        epoch = (next((x for x in versions if x["version_id"] == sel.get(camera)), None)
+                 or select_start_epoch(versions, self.match_key))
+        if epoch is None:
+            return None
+        prior = field_store.load_permatch_log(self.event_key, camera).get(self.match_key) or {}
+        rejected = prior.get("status") == "rejected"
+        # Fallback lens: the covering NON-per-match version (operator / event
+        # auto-calibration), in case a chain of per-match adoptions carries a
+        # poorly conditioned lens.
+        base = select_epoch([x for x in versions
+                             if (x.get("source") or {}).get("method") != "auto_per_match"],
+                            self.match_key)
+        alts = [base] if base is not None and base["version_id"] != epoch["version_id"] else []
+        # A re-run of a match whose camera moved: this match's earlier post-move
+        # adoption is a ready lens source for re-solving the later segment.
+        from web.field.match_order import is_mid_match_version
+        alts += [x for x in versions if is_mid_match_version(x, self.match_key)
+                 and x["version_id"] not in {epoch["version_id"]}
+                 | {a["version_id"] for a in alts}][-1:]
+        crop = next((v.crop for v in self.views if _cam_of(v) == camera), None)
+        # Same-view fallback reference: the epoch's calibration frame (median
+        # of its source match), cached per version so later jobs need no
+        # source video.
+        def ref_view_fn(ep=epoch, cam=camera, crop=crop, ev=self.event_key):
+            evid = ep["version_id"]
+            return cpm.reference_view(
+                ep, crop,
+                load_cached=lambda: field_store.load_refview(ev, cam, evid),
+                save_cached=lambda b: field_store.save_refview(ev, cam, evid, b))
+        return SimpleNamespace(epoch=epoch, prior=prior, rejected=rejected, alts=alts,
+                               ref_view_fn=ref_view_fn)
+
+    def _run_corner_step(self, v, setup, frange, ccfg, judge, drop: bool):
+        """One ``corner_per_match.corner_step`` call for view ``v`` over
+        ``frange``; an exception becomes a dropped / failed_kept outcome."""
+        from web.field import corner_per_match as cpm
+        fps = float(self.video_fps or 30.0)
+        try:
+            return cpm.corner_step(self.video_path, self.match_key, _cam_of(v), v.crop,
+                                   v.masks, self.field_model, setup.epoch, frange, fps, ccfg,
+                                   judge=judge, rejected=setup.rejected, drop_on_fail=drop,
+                                   alt_epochs=setup.alts, ref_view_fn=setup.ref_view_fn)
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            return cpm.CornerOutcome("dropped" if drop else "failed_kept",
+                                     f"corner step error: {type(e).__name__}: {e}",
+                                     setup.epoch["version_id"])
+
+    def _corner_per_match_step(self) -> dict:
+        """corner_per_match_calib: decide each CORNER view's calibration for THIS
+        match before tracking (web/field/corner_per_match.py) — keep the covering
+        epoch when it checks out, else re-solve from this match's footage and adopt
+        it as a new version anchored at the match (used immediately), else drop the
+        corner view from this job (corner_drop_on_fail). With calib_auto_on_move a
+        corner no existing lens re-solves gets a fresh full solve before it is
+        dropped. Main is untouched (it has the drift check + calib_auto_on_move /
+        staged autofix). Logs every outcome per (event, camera,
+        match) for the calibrate page. Returns {camera: outcome summary}.
+
+        camera_segments (``_camera_segment_step`` ran first): corners it already
+        split into slices are skipped (their per-segment outcomes are carried
+        over), and a corner it found steady is checked with motion detection off
+        (segmentation already answered that question)."""
+        self._corner_calib_outcomes = dict(getattr(self, "_segment_corner_outcomes", None) or {})
+        cfg = getattr(self, "config", None)
+        if (not getattr(cfg, "corner_per_match_calib", False) or not self.match_key
+                or not self.event_key or not self.processing_ranges
+                or self.field_model is None):
+            return self._corner_calib_outcomes
+        handled = getattr(self, "_segmented_cameras", None) or set()
+        answered = getattr(self, "_segmentation_answered", None) or set()
+        corners = [v for v in self.views if not _is_main_cam(v) and _cam_of(v) not in handled]
+        if not corners:
+            return self._corner_calib_outcomes
+        from web.field import corner_per_match as cpm
+        t0 = time.perf_counter()
+        frange, eg_log = self._corner_step_frange()
         drop = bool(cfg.corner_drop_on_fail)
         judge = _auto_calib_judge()
         sel = getattr(self, "_view_selection", None) or {}
         for v in corners:
-            versions = field_store.load_versions(self.event_key, v.name)
-            epoch = (next((x for x in versions if x["version_id"] == sel.get(v.name)), None)
-                     or select_epoch(versions, self.match_key))
-            if epoch is None:
+            setup = self._corner_epoch_setup(v.name, sel)
+            if setup is None:
                 continue
-            prior = field_store.load_permatch_log(self.event_key, v.name).get(self.match_key) or {}
-            rejected = prior.get("status") == "rejected"
-            # Fallback lens: the covering NON-per-match version (operator / event
-            # auto-calibration), in case a chain of per-match adoptions carries a
-            # poorly conditioned lens.
-            base = select_epoch([x for x in versions
-                                 if (x.get("source") or {}).get("method") != "auto_per_match"],
-                                self.match_key)
-            alts = [base] if base is not None and base["version_id"] != epoch["version_id"] else []
-            # Same-view fallback reference: the epoch's calibration frame (median
-            # of its source match), cached per version so later jobs need no
-            # source video.
-            def ref_view_fn(ep=epoch, cam=v.name, crop=v.crop, ev=self.event_key):
-                evid = ep["version_id"]
-                return cpm.reference_view(
-                    ep, crop,
-                    load_cached=lambda: field_store.load_refview(ev, cam, evid),
-                    save_cached=lambda b: field_store.save_refview(ev, cam, evid, b))
-            try:
-                out = cpm.corner_step(self.video_path, self.match_key, v.name, v.crop,
-                                      v.masks, self.field_model, epoch, frange, fps, ccfg,
-                                      judge=judge, rejected=rejected, drop_on_fail=drop,
-                                      alt_epochs=alts, ref_view_fn=ref_view_fn)
-            except Exception as e:
-                import traceback
-                traceback.print_exc()
-                out = cpm.CornerOutcome("dropped" if drop else "failed_kept",
-                                        f"corner step error: {type(e).__name__}: {e}",
-                                        epoch["version_id"])
+            epoch, prior, rejected = setup.epoch, setup.prior, setup.rejected
+            ccfg = self._corner_step_config(detect_motion=v.name not in answered)
+            out = self._run_corner_step(v, setup, frange, ccfg, judge, drop)
             if eg_log is not None:
                 out.metrics = {**(out.metrics or {}),
                                "endgame_cutoff_s": eg_log["cutoff_s"],
@@ -8504,6 +8798,461 @@ class InferenceJob:
         self.timings["corner_calib"] = round(time.perf_counter() - t0, 2)
         print(f"  Cameras active after corner step: {[v.name for v in self.views]}")
         return self._corner_calib_outcomes
+
+    # --- camera_segments: mid-match camera moves (view slices) -----------------
+    # docs/mid-match-camera-moves-2026-11.md sections 2-3.
+
+    def _camera_segment_step(self) -> dict:
+        """camera_segments knob: split every camera that moved DURING this match
+        into steady-segment view slices, each with its own calibration and active
+        window [active_from_frame, active_until_frame); the moving gap feeds
+        nothing. Runs before ``_corner_per_match_step`` (which then skips the
+        cameras handled here). Corners: ``corner_step`` per segment (motion
+        detection off); a failed segment drops only its slice. Main: segment 0
+        keeps the start-checked calibration; a later segment is tag-checked
+        against the previous segment's calibration, else re-solved
+        (``resolve_moved_camera``) on its own window, else dropped (main inactive
+        there). Returns {camera: summary}; knob off -> {} and nothing changes."""
+        self._camera_segments_record = None
+        self._segmented_cameras = set()
+        self._segmentation_answered = set()
+        self._segment_corner_outcomes = {}
+        self._camera_gaps = {}
+        self._main_calibration_segments = None
+        self._main_sliced = False
+        self._camera_segment_warnings = []
+        cfg = getattr(self, "config", None)
+        if (not getattr(cfg, "camera_segments", False) or not self.processing_ranges
+                or self.field_model is None or not getattr(self, "views", None)):
+            return {}
+        import importlib
+        csg = importlib.import_module("web.field.camera_segments")
+        t0 = time.perf_counter()
+        fps = float(self.video_fps or 30.0)
+        full = (int(self.processing_ranges[0][0]), int(self.processing_ranges[-1][1]))
+        corner_range, eg_log = self._corner_step_frange(log_tag=None)
+        seg_cfg = csg.SegmentConfig(
+            move_px=float(getattr(cfg, "camera_segments_move_px", 8.0)),
+            min_segment_s=float(getattr(cfg, "camera_segments_min_segment_s", 4.0)))
+        # Corners respect the endgame cutoff exactly like the corner step (2025:
+        # the re-tile is not a camera move); main is segmented over the whole
+        # processing range. One shared decode pass when the ranges agree.
+        groups = {}
+        for v in self.views:
+            rng = full if _is_main_cam(v) else corner_range
+            groups.setdefault(rng, {})[v.name] = (v.crop, v.masks)
+        found, errors = {}, []
+        for rng, cams in groups.items():
+            try:
+                found.update(csg.find_camera_segments(self.video_path, cams, rng, fps,
+                                                      cfg=seg_cfg) or {})
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                errors.append(f"{sorted(cams)}: {type(e).__name__}: {e}")
+        record = {"frame_range": list(full), "corner_frame_range": list(corner_range),
+                  "cameras": {}}
+        if eg_log is not None:
+            record["endgame_cutoff"] = eg_log
+        if errors:
+            record["errors"] = errors
+            self._camera_segment_warnings.append(
+                "camera segmentation failed (" + "; ".join(errors) + "); those cameras "
+                "run as before (a corner that moved is dropped).")
+        out = {}
+        judge = None
+        for v in list(self.views):
+            cs = found.get(v.name)
+            if cs is None:
+                continue
+            self._segmentation_answered.add(v.name)
+            segs = [(int(a), int(b)) for a, b in (cs.segments or [])]
+            gaps = [(int(a), int(b)) for a, b in (cs.gaps or [])]
+            crec = {"segments": [list(s) for s in segs], "gaps": [list(g) for g in gaps],
+                    # JSON-safe (numpy scalars from the segmenter -> Python)
+                    "moves": json.loads(json.dumps(
+                        list(cs.moves or []),
+                        default=lambda o: o.item() if hasattr(o, "item") else str(o))),
+                    "samples": int(cs.samples or 0),
+                    "seconds": round(float(cs.seconds or 0.0), 1)}
+            record["cameras"][v.name] = crec
+            if not cs.moved:
+                crec["status"] = "steady"
+                continue
+            if not segs:
+                crec["status"] = "no_steady_segment"
+                if _is_main_cam(v):
+                    print(f"  [cam-segments] {v.name}: moved with no steady segment — "
+                          f"main left as before")
+                else:
+                    self.views = [x for x in self.views if x is not v]
+                    self._segmented_cameras.add(v.name)
+                    self._camera_segment_warnings.append(
+                        f"Camera '{v.name}' never held still for "
+                        f"{seg_cfg.min_segment_s:.0f} s this match; dropped.")
+                    print(f"  [cam-segments] {v.name}: never steady — dropped")
+                continue
+            retile = _retile_segment_indices(segs, cs.moves)
+            if retile:
+                crec["retile_segments"] = sorted(retile)
+            wins, cut_gaps = _bridge_segment_windows(
+                segs, gaps, cs.moves, float(getattr(cfg, "camera_segments_bridge_px", 0.0)))
+            self._seg_windows = dict(enumerate(wins))
+            if len(cut_gaps) != len(gaps):
+                crec["bridged_gaps"] = [list(g) for g in gaps if tuple(g) not in cut_gaps]
+                print(f"  [cam-segments] {v.name}: small move(s) bridged — slice windows "
+                      f"{wins}, cut gaps {cut_gaps}")
+            print(f"  [cam-segments] {v.name}: moved mid-match — steady segments {segs}, "
+                  f"gaps {gaps}")
+            if _is_main_cam(v):
+                slices, seg_out = self._segment_main(
+                    v, segs, gaps, retile, _returned_segment_indices(segs, cs.moves))
+            else:
+                if not (getattr(cfg, "corner_per_match_calib", False) and self.match_key
+                        and self.event_key):
+                    crec["status"] = "not_calibrated"
+                    print(f"  [cam-segments] {v.name}: corner_per_match_calib off / no "
+                          f"match — not sliced")
+                    continue
+                if judge is None:
+                    judge = _auto_calib_judge()
+                slices, seg_out = self._segment_corner(v, segs, gaps, eg_log, judge,
+                                                       retile)
+            if slices is None:
+                crec["status"] = "unsliced"
+                continue
+            self._camera_gaps[v.name] = cut_gaps
+            crec["status"] = "sliced"
+            crec["slices"] = seg_out
+            i = next(k for k, x in enumerate(self.views) if x is v)
+            self.views = self.views[:i] + slices + self.views[i + 1:]
+            self._segmented_cameras.add(v.name)
+            out[v.name] = seg_out
+            if _is_main_cam(v):
+                self._main_sliced = True
+                self._main_calibration_segments = [
+                    {"from_frame": s["from_frame"], "until_frame": s["until_frame"],
+                     "version_id": s["version_id"]}
+                    for s in seg_out if s["status"] in ("kept", "adopted")]
+        self._refresh_camera_centers()
+        secs = time.perf_counter() - t0
+        record["seconds"] = round(secs, 1)
+        self._camera_segments_record = record
+        if self.timings is not None:
+            self.timings["camera_segments"] = round(secs, 2)
+        print(f"  [cam-segments] done in {secs:.1f}s; views: "
+              + ", ".join(f"{x.name}[{_view_active_from(x)},{_view_active_until(x)})"
+                          for x in self.views))
+        return out
+
+    @staticmethod
+    def _slice_view(v, k: int, seg, calibration):
+        """CameraView slice ``k`` of ``v``'s camera over steady segment ``seg``
+        ([f0, f1] inclusive): active on [f0, f1 + 1), intersected with any window
+        ``v`` already has (2025 endgame cutoff)."""
+        from web.field.view_names import slice_name
+        cam = _cam_of(v)
+        until = int(seg[1]) + 1
+        old_until = _view_active_until(v)
+        if old_until is not None:
+            until = min(until, old_until)
+        frm = int(seg[0])
+        old_from = _view_active_from(v)
+        if old_from is not None:
+            frm = max(frm, old_from)
+        return dataclass_replace(v, name=slice_name(cam, k), camera=cam,
+                                 active_from_frame=frm, active_until_frame=until,
+                                 calibration=calibration)
+
+    def _active_window(self, k: int, seg):
+        """Slice k's active window: the steady segment, widened over a bridged
+        small-move gap (``_bridge_segment_windows``)."""
+        return (getattr(self, "_seg_windows", None) or {}).get(k, seg)
+
+    def _save_segment_version(self, camera: str, cal, seg, last: bool, method_last: str,
+                              label_last: str, extra: dict) -> str:
+        """Persist one adopted segment calibration. The LAST segment's (the framing
+        the next match starts with) is the usual per-match version anchored at this
+        match (``method_last``); an earlier segment's is an "auto_segment" version
+        (never an epoch: select_epoch skips it; loaded by version id only)."""
+        from web.field.match_order import SEGMENT_METHOD
+        seg_info = {"match_key": self.match_key, "from_frame": int(seg[0]),
+                    "until_frame": int(seg[1]) + 1}
+        src = {**extra, "match_key": self.match_key, "segment": seg_info,
+               "method": method_last if last else SEGMENT_METHOD}
+        label = label_last if last else (
+            f"auto segment {seg_info['from_frame']}-{seg_info['until_frame']} "
+            f"(camera moved mid-match)")
+        return field_store.save_version(self.event_key, camera, cal,
+                                        start_match=self.match_key, label=label,
+                                        source=_version_source(self.event_key, camera, src))
+
+    def _segment_corner(self, v, segs, gaps, eg_log, judge, retile=frozenset()):
+        """Per-segment corner_step for a corner that moved mid-match. Returns
+        (slices, per-segment summaries); (None, ...) when the camera has no
+        version to check against (left as before)."""
+        from web.field import corner_per_match as cpm
+        cam = _cam_of(v)
+        sel = getattr(self, "_view_selection", None) or {}
+        setup = self._corner_epoch_setup(cam, sel)
+        if setup is None:
+            return None, []
+        ccfg = self._corner_step_config(detect_motion=False)
+        drop = bool(self.config.corner_drop_on_fail)
+        slices, summaries, last_out, last_preview = [], [], None, None
+        n = len(segs)
+        # The framing the next match starts with: the last segment that is not
+        # behind a broadcast re-tile (``_retile_segment_indices``).
+        last_real = max((i for i in range(n) if i not in retile), default=n - 1)
+        final_out = final_sum = None
+        for k, seg in enumerate(segs):
+            if k in retile:
+                # check-only: rejected=True makes corner_step keep or drop, never
+                # re-solve (so nothing is adopted or saved)
+                out = self._run_corner_step(v, SimpleNamespace(**{**vars(setup),
+                                                                  "rejected": True}),
+                                            seg, ccfg, judge, True)
+                if out.status != "kept":
+                    out.status = "dropped"
+                    out.reason = ("after a broadcast re-tile (moved with the other "
+                                  "cameras): the calibration does not hold here and a "
+                                  "re-tiled feed is never re-solved — segment dropped")
+            else:
+                out = self._run_corner_step(v, setup, seg, ccfg, judge, drop)
+            if eg_log is not None:
+                out.metrics = {**(out.metrics or {}),
+                               "endgame_cutoff_s": eg_log["cutoff_s"],
+                               "endgame_cutoff_method": eg_log["method"]}
+            last = k == last_real
+            vid = None
+            if out.status == "adopted":
+                vid = self._save_segment_version(
+                    cam, out.calibration, seg, last, "auto_per_match", cpm.LABEL, {
+                        "crop": [int(c) for c in v.crop], "auto_tags": out.auto_tags,
+                        "manual_tags": out.manual_tags, "metrics": out.metrics,
+                        "base_epoch": setup.epoch["version_id"]})
+                cal = out.calibration
+                if last:
+                    sel[cam] = vid
+            elif out.status in ("kept", "failed_kept"):
+                # as the corner step: a kept corner keeps the view's calibration
+                cal = v.calibration
+                vid = out.epoch_checked
+            else:
+                cal = None
+            if cal is not None:
+                slices.append(self._slice_view(v, k, self._active_window(k, seg), cal))
+            aw = self._active_window(k, seg)
+            summaries.append({"from_frame": int(aw[0]), "until_frame": int(aw[1]) + 1,
+                              "steady": [int(seg[0]), int(seg[1])],
+                              "status": out.status, "version_id": vid,
+                              "reason": out.reason, "metrics": out.metrics,
+                              "seconds": round(out.seconds, 1)})
+            print(f"  [cam-segments] {cam} segment {k} {seg[0]}-{seg[1]}: "
+                  f"{out.status.upper()} ({out.seconds:.0f}s) — {out.reason}")
+            if out.overlay is not None and k <= last_real:
+                last_preview = out.overlay
+            last_out = out
+            if k == last_real:
+                final_out, final_sum = out, summaries[-1]
+        self._view_selection = sel
+        preview = None
+        if last_preview is not None:
+            try:
+                preview = field_store.save_permatch_preview(
+                    self.event_key, cam, self.match_key,
+                    auto_calibrate.encode_jpeg(last_preview, 85))
+            except Exception as e:
+                print(f"  [cam-segments] {cam}: preview not saved: {e}")
+        # Per-match log: the LAST segment's outcome is the entry's status (the
+        # framing the next match starts with); every segment is listed.
+        last_out, last_sum = final_out or last_out, final_sum or summaries[-1]
+        entry = {"status": "rejected" if setup.rejected else last_out.status,
+                 "job_outcome": last_out.status,
+                 "version_id": last_sum["version_id"] if last_out.status == "adopted" else None,
+                 "epoch_checked": last_out.epoch_checked, "metrics": last_out.metrics,
+                 "reason": (f"camera moved mid-match: {n} steady segments, "
+                            f"{len(slices)} used; last segment: {last_out.reason}"),
+                 "preview": preview,
+                 "seconds": round(sum(s["seconds"] for s in summaries), 1),
+                 "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                 "segments": [{k: s[k] for k in ("from_frame", "until_frame", "status",
+                                                 "version_id", "reason")}
+                              for s in summaries],
+                 "gaps": [list(g) for g in gaps]}
+        if eg_log is not None:
+            entry["endgame_cutoff"] = eg_log
+        if setup.rejected:
+            prior = setup.prior
+            entry["rejected_version"] = prior.get("rejected_version") or prior.get("version_id")
+            entry["prev_status"] = prior.get("prev_status")
+            entry["rejected_at"] = prior.get("rejected_at")
+        field_store.save_permatch_entry(self.event_key, cam, self.match_key, entry)
+        self._segment_corner_outcomes[cam] = {
+            "status": last_out.status,
+            "version_id": last_sum["version_id"] if last_out.status != "dropped" else None,
+            "epoch_checked": last_out.epoch_checked, "reason": entry["reason"],
+            "metrics": last_out.metrics, "seconds": entry["seconds"],
+            "segments": entry["segments"], "gaps": entry["gaps"]}
+        if not slices:
+            self._camera_segment_warnings.append(
+                f"Camera '{cam}' moved mid-match and no steady segment calibrated; "
+                f"dropped for this match.")
+        return slices, summaries
+
+    def _segment_main(self, v, segs, gaps, retile=frozenset(), returned=frozenset()):
+        """Main camera moved mid-match. Segment 0 keeps the job's main calibration
+        (validated by the start-of-job drift check). Each later segment:
+
+        - after a move that ``returned`` to the previous framing, or after a
+          broadcast re-tile: tag check of the previous segment's calibration on its
+          own frames (CALIB_DRIFT_MAX_M, >= CALIB_CHECK_MIN_TAGS tags) -> kept; else
+          re-solved (re-tile: dropped, never re-solved);
+        - after any other detected move: ``resolve_moved_camera`` on the segment
+          window FIRST -> adopted. The main tag check cannot tell a moved main from
+          a still one (2-4 far tags; an unmoved 2026cur main scores 0.39-0.86 m, an
+          8% zoom 0.31-0.58 m, all under the 0.50 m gate), while the detector's
+          whole-background registration measured the move. Only a failed re-solve
+          falls back to the tag-check keep, else the segment is dropped (main
+          inactive there; corners still feed, the tracker coasts).
+
+        Returns (slices, per-segment summaries)."""
+        cam = _cam_of(v)
+        fps = float(self.video_fps or 30.0)
+        event, mk = self.event_key, self.match_key
+        prior = (field_store.load_permatch_log(event, cam).get(mk) or {}) if (event and mk) else {}
+        rejected = prior.get("status") == "rejected"
+        slices, summaries = [], []
+        prev_cal, prev_vid = v.calibration, getattr(self, "_calib_version_id", None)
+        n = len(segs)
+        last_real = max((i for i in range(n) if i not in retile), default=n - 1)
+        for k, seg in enumerate(segs):
+            t0 = time.perf_counter()
+            metrics: dict = {}
+            if k == 0:
+                status, cal, vid = "kept", prev_cal, prev_vid
+                reason = "first segment: the start-of-job drift check covers it"
+            else:
+                nchk = max(1, CALIB_CHECK_SAMPLE_FRAMES)
+                try:
+                    err, ntags = _main_tag_alignment(self.video_path, v, seg, prev_cal,
+                                                     self.field_model, nchk)
+                except Exception as e:
+                    err, ntags = float("inf"), 0
+                    print(f"  [cam-segments] main segment {k}: tag check error: {e}")
+                metrics = {"check_best_m": (round(float(err), 3)
+                                            if np.isfinite(err) else None),
+                           "check_tags": int(ntags)}
+                holds = ntags >= CALIB_CHECK_MIN_TAGS and err <= CALIB_DRIFT_MAX_M
+                hold_reason = (f"previous calibration holds: {err:.2f} m over {ntags} "
+                               f"tags (gate {CALIB_DRIFT_MAX_M:.2f} m)")
+                resolve_first = k not in retile and k not in returned
+                if resolve_first:
+                    why = "moved (background registration)"
+                    status, cal, vid, reason, m2 = self._resolve_main_segment(
+                        v, seg, k == last_real, prev_vid, why, rejected, fps)
+                    metrics.update(m2)
+                    if cal is None and holds:
+                        status, cal, vid = "kept", prev_cal, prev_vid
+                        reason = f"{reason}; fallback: {hold_reason}"
+                elif holds:
+                    status, cal, vid = "kept", prev_cal, prev_vid
+                    reason = hold_reason
+                else:
+                    why = (f"{err:.2f} m off over {ntags} tags" if ntags >= CALIB_CHECK_MIN_TAGS
+                           else f"<{CALIB_CHECK_MIN_TAGS} tags to check")
+                    if k in retile:
+                        status, cal, vid = "dropped", None, None
+                        reason = (f"after a broadcast re-tile ({why}): a re-tiled feed is "
+                                  f"never re-solved")
+                    else:
+                        status, cal, vid, reason, m2 = self._resolve_main_segment(
+                            v, seg, k == last_real, prev_vid, why, rejected, fps)
+                        metrics.update(m2)
+            if cal is not None:
+                slices.append(self._slice_view(v, k, self._active_window(k, seg), cal))
+                prev_cal, prev_vid = cal, vid
+            else:
+                self._camera_segment_warnings.append(
+                    f"Main camera moved mid-match: frames {seg[0]}-{seg[1]} could not be "
+                    f"calibrated ({reason}); main is not used there (corners still feed).")
+            secs = time.perf_counter() - t0
+            aw = self._active_window(k, seg)
+            summaries.append({"from_frame": int(aw[0]), "until_frame": int(aw[1]) + 1,
+                              "steady": [int(seg[0]), int(seg[1])],
+                              "status": status, "version_id": vid, "reason": reason,
+                              "metrics": metrics, "seconds": round(secs, 1)})
+            print(f"  [cam-segments] main segment {k} {seg[0]}-{seg[1]}: {status.upper()} "
+                  f"({secs:.0f}s) — {reason}")
+        if event and mk and n > 1:
+            seg_list = [{k2: s[k2] for k2 in ("from_frame", "until_frame", "status",
+                                              "version_id", "reason")} for s in summaries]
+            gaps = [list(g) for g in gaps]
+            if getattr(self, "_calib_move_warning", None) and prior:
+                # This job's start-of-job auto-on-move entry: keep it, add segments.
+                field_store.update_permatch_entry(event, cam, mk, segments=seg_list,
+                                                  gaps=gaps)
+            else:
+                last = summaries[-1]
+                field_store.save_permatch_entry(event, cam, mk, {
+                    "status": "rejected" if rejected else last["status"],
+                    "job_outcome": last["status"],
+                    "version_id": last["version_id"] if last["status"] == "adopted" else None,
+                    "epoch_checked": getattr(self, "_calib_version_id", None),
+                    "metrics": last["metrics"],
+                    "reason": (f"camera moved mid-match: {n} steady segments, "
+                               f"{len(slices)} used; last segment: {last['reason']}"),
+                    "preview": None, "seconds": round(sum(s["seconds"] for s in summaries), 1),
+                    "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "segments": seg_list, "gaps": gaps,
+                    **({"rejected_version": prior.get("rejected_version")
+                        or prior.get("version_id"),
+                        "prev_status": prior.get("prev_status"),
+                        "rejected_at": prior.get("rejected_at")} if rejected else {})})
+        return slices, summaries
+
+    def _resolve_main_segment(self, v, seg, last: bool, base_vid, why: str,
+                              rejected: bool, fps: float):
+        """``resolve_moved_camera`` on one main segment's window. Returns (status,
+        calibration or None, version_id, reason, metrics)."""
+        cam = _cam_of(v)
+        if rejected:
+            return ("dropped", None, None, f"{why}; this match's automatic recalibration "
+                    f"was rejected by the operator", {})
+        if not (self.event_key and self.match_key):
+            return "dropped", None, None, f"{why}; no event/match to calibrate", {}
+        window = (seg[0] / fps, seg[1] / fps)
+        acfg = dataclass_replace(_auto_calib_cfg(cam, self.field_model), window=window)
+        res, err = None, None
+        try:
+            res = auto_calibrate.resolve_moved_camera(
+                self.video_path, self.match_key, cam, v.crop, self.field_model,
+                field_store.load_versions(self.event_key, cam), acfg,
+                masks=list(v.masks or ()), judge=_auto_calib_judge())
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            err = f"{type(e).__name__}: {e}"
+        rec = res.record if res is not None else {}
+        m = rec.get("metrics") or {}
+        metrics = {"n_tags": m.get("n_tags"), "rms_px": m.get("rms_px"),
+                   "val_best_m": m.get("val_gate_best_m"), "method": rec.get("method")}
+        if err is not None or res is None or rec.get("status") != "ready" or res.calibration is None:
+            reason = (f"auto-calibration error: {err}" if err is not None
+                      else rec.get("reason") or "no result")
+            return "dropped", None, None, f"{why}; re-solve failed: {reason}", metrics
+        cal = res.calibration
+        old = v.calibration
+        cal.masks = list(getattr(old, "masks", None) or [])
+        cal.robot_track_top_crop = getattr(old, "robot_track_top_crop", 0.0)
+        vid = self._save_segment_version(
+            cam, cal, seg, last, "auto_on_move", "auto: camera moved mid-match", {
+                "crop": [int(c) for c in v.crop], "auto_tags": rec.get("auto_tags") or {},
+                "manual_tags": rec.get("manual_tags") or [], "metrics": metrics,
+                "base_epoch": base_vid, "attempts": rec.get("attempts") or [],
+                "timestamp": rec.get("timestamp")})
+        return ("adopted", cal, vid, f"{why}; re-solved on the segment: "
+                f"{rec.get('reason') or 'ready'}", metrics)
 
     def _mirror_event_to_replay(self) -> None:
         """Mirror the most recently appended scoring event into the replay recorder."""
@@ -8591,6 +9340,9 @@ class InferenceJob:
         bz = getattr(self, "_blind_zone_record", None)
         if bz:               # blind_zone_coast: the camera blind zone(s) used
             out["blind_zone"] = bz
+        cs = getattr(self, "_camera_segments_record", None)
+        if cs:               # camera_segments: per-camera steady segments / slices
+            out["camera_segments"] = cs
         return out
 
     def _new_replay_recorder(self) -> ReplayRecorder:
@@ -8610,15 +9362,26 @@ class InferenceJob:
                                             and self.calib is not None
                                             and self.field_model is not None),
             "overhead_height": int(self.overhead_height),
-            "views": [{"name": v.name, "crop": [int(c) for c in v.crop],
+            # One entry per physical corner camera (camera_segments slices share
+            # their camera's crop/masks): the first slice of each.
+            "views": [{"name": _cam_of(v), "crop": [int(c) for c in v.crop],
                        "masks": [[int(c) for c in m] for m in v.masks]}
-                      for v in self.views if v.name != "main"],
+                      for v in self.views
+                      if not _is_main_cam(v)
+                      and v is next(x for x in self.views if _cam_of(x) == _cam_of(v))],
             "panel_max_width": hud_draw.PANEL_MAX_WIDTH,
             "reference_paths": list(self._radar_reference_paths),
             "event_key": self.event_key,
             "camera": self.camera,
             "calibration_version": getattr(self, "_calib_version_id", None),
             "field_season": getattr(self.calib, "field_season", None),
+            # camera_segments (absent otherwise, so old replays are unchanged):
+            # the main framing per steady segment, and each camera's moving gaps.
+            **({"calibration_segments": list(self._main_calibration_segments)}
+               if getattr(self, "_main_calibration_segments", None) else {}),
+            **({"camera_gaps": {c: [[int(a), int(b)] for a, b in g]
+                                for c, g in self._camera_gaps.items() if g}}
+               if any((getattr(self, "_camera_gaps", None) or {}).values()) else {}),
         }
 
     async def _apply_window_labels(self, rec, summary: dict, timings: dict) -> None:
@@ -8693,8 +9456,12 @@ class InferenceJob:
                 borrowed=borrowed,
                 this_colors={**{t: "red" for t in red}, **{t: "blue" for t in blue}})
             try:
+                # camera_segments split main: the main calibration by frame
+                # (None in a main gap -> that sample is skipped).
+                stage_cal = (self._main_calib_at if getattr(self, "_main_sliced", False)
+                             else cal)
                 result = await asyncio.to_thread(
-                    wl.run_window_labels, rec.frames, str(self.video_path), cal,
+                    wl.run_window_labels, rec.frames, str(self.video_path), stage_cal,
                     self._window_label_session(), params)
             except asyncio.CancelledError:
                 # The worker thread outlives the cancelled await; it checks
@@ -9512,6 +10279,13 @@ class InferenceJob:
                 # calib_auto_on_move adopted a fresh calibration for a moved main camera
                 await self._warn_degraded("calib_moved", _move_warn)
             self._raise_if_stopped()  # phase boundary: after calibration check
+            # Mid-match camera moves (knob camera_segments, default off: no-op):
+            # split a camera that moved during the match into steady-segment view
+            # slices with their own calibrations; the corner step skips them.
+            await asyncio.to_thread(self._camera_segment_step)
+            for _seg_warn in getattr(self, "_camera_segment_warnings", None) or []:
+                await self._warn_degraded("camera_segments", _seg_warn)
+            self._raise_if_stopped()  # phase boundary: after camera segmentation
             # Per-match corner calibration (knob corner_per_match_calib): keep /
             # re-solve+adopt / drop each corner view before tracking uses it.
             await asyncio.to_thread(self._corner_per_match_step)
@@ -9784,25 +10558,44 @@ class InferenceJob:
                     corner_dense_frames = int(round(
                         self.config.corner_dense_seconds
                         * self.video_fps / self.frame_skip))
-                view_plans = {
-                    v.name: build_view_frame_plan(
-                        all_frames,
-                        prompt_local_idx,
-                        1 if v.name == "main" else corner_stride,
-                        dense_frames=0 if v.name == "main" else corner_dense_frames,
-                        # a view inactive from the endgame cutoff on (2025
-                        # corners) is never tracked past it
-                        end_frame=_view_active_until(v),
-                    )
-                    for v in self.views
+                view_plans = {}
+                for v in list(self.views):
+                    try:
+                        view_plans[v.name] = build_view_frame_plan(
+                            all_frames,
+                            prompt_local_idx,
+                            1 if _is_main_cam(v) else corner_stride,
+                            dense_frames=0 if _is_main_cam(v) else corner_dense_frames,
+                            # a view inactive from the endgame cutoff on (2025
+                            # corners) is never tracked past it
+                            end_frame=_view_active_until(v),
+                            # camera_segments slice: never tracked before its
+                            # window; seeds at its own prompt inside it
+                            start_frame=_view_active_from(v),
+                        )
+                    except ValueError as e:
+                        # A slice whose window keeps no tracked frame feeds
+                        # nothing: leave it out of the job.
+                        print(f"  [{self.tracker_tag}] View {v.name}: {e}; dropped")
+                        self.views = [x for x in self.views if x is not v]
+                # Per-view SAM prompt (seed) source frame: the global prompt
+                # frame, or a camera_segments slice's own (nearest kept frame
+                # inside its window).
+                view_prompt_frames = {
+                    name: plan.source_frames[plan.prompt_idx]
+                    for name, plan in view_plans.items()
                 }
+                for name, pf in view_prompt_frames.items():
+                    if pf != prompt_frame:
+                        print(f"  [{self.tracker_tag}] View {name}: seeding at source "
+                              f"frame {pf} (slice window)")
                 self.tracker_view_source_to_local = {
                     name: plan.source_to_local
                     for name, plan in view_plans.items()
                 }
                 if corner_stride > 1:
                     for v in self.views:
-                        if v.name != "main":
+                        if not _is_main_cam(v):
                             print(
                                 f"  [{self.tracker_tag}] View {v.name}: corner stride "
                                 f"{corner_stride} (dense head {corner_dense_frames}) -> "
@@ -9856,13 +10649,16 @@ class InferenceJob:
                         if not ok:
                             break
                         if fpos in export_frame_set:
-                            is_prompt = (fpos == prompt_frame)
                             for view in self.views:
                                 # Decimated views skip frames outside their
                                 # plan (prompt frame is always in-plan).
                                 view_local_idx = view_plans[view.name].source_to_local.get(fpos)
                                 if view_local_idx is None:
                                     continue
+                                # Per view: a camera_segments slice seeds at its
+                                # own prompt frame (== prompt_frame otherwise).
+                                view_prompt_frame = view_prompt_frames[view.name]
+                                is_prompt = (fpos == view_prompt_frame)
                                 try:
                                     crop = view.extract(fr)
                                     # Exclude the airspace at the top of the view from robot
@@ -9890,7 +10686,7 @@ class InferenceJob:
                                             seed_motion_grays = (
                                                 view_prev_gray.get(view.name),
                                                 cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY))
-                                        elif fpos < prompt_frame:
+                                        elif fpos < view_prompt_frame:
                                             view_prev_gray[view.name] = cv2.cvtColor(
                                                 crop, cv2.COLOR_BGR2GRAY)
 
@@ -9901,11 +10697,15 @@ class InferenceJob:
                                             crop, motion_grays=seed_motion_grays,
                                             blobs_allowed=blob_window_open(
                                                 max(0.0,
-                                                    (prompt_frame - prompt_source_frame)
+                                                    (view_prompt_frame - prompt_source_frame)
                                                     / max(self.video_fps, 1e-6)),
                                                 self.config.motion_blob_window_s),
                                             zone_probe=self._make_start_zone_probe(
-                                                view, top_crop_px, 0.0),
+                                                view, top_crop_px,
+                                                0.0 if view_prompt_frame == prompt_frame
+                                                else max(0.0, (view_prompt_frame
+                                                               - prompt_source_frame)
+                                                         / max(self.video_fps, 1e-6))),
                                             view_name=view.name)
                                         full_boxes = [
                                             (
@@ -10043,8 +10843,11 @@ class InferenceJob:
                     # A view that ends early (active_until_frame) averages over
                     # its own span only.
                     view_until = _view_active_until(view)
-                    view_span = (len(all_frames) if view_until is None else
-                                 max(1, sum(1 for f in all_frames if f < view_until)))
+                    view_from = _view_active_from(view)
+                    view_span = (len(all_frames)
+                                 if view_until is None and view_from is None else
+                                 max(1, sum(1 for f in all_frames
+                                            if _view_active_at(view, f))))
                     view_stride = view_span / max(1, len(view_plan.source_frames))
                     prompt_boxes_scaled = view_prompt_boxes[view.name]
                     self.tracker_obj_color[view.name] = {
@@ -10853,7 +11656,8 @@ class InferenceJob:
                 early_dt = self.frame_skip / (self.video_fps or 30.0)
                 # bumper_color_read: every early det is main-backed (box set).
                 self._apply_bumper_colour_read(
-                    early_field_dets, early_ocr_frame, early=True)
+                    early_field_dets, early_ocr_frame, early=True,
+                    frame_num=early_ocr_source_frame)
                 early_outs = self.field_tracker.update(early_field_dets, {}, early_dt, frame_num=early_ocr_source_frame)
                 if TRACKER_TRACE:
                     # Replay input (scripts/replay_field_tracker.py): this
@@ -11078,7 +11882,7 @@ class InferenceJob:
                                     cal, cal.image_to_field(uv),
                                     self.config.ground_center_offset_m)
                                 corner_weight = corner_detection_weight(
-                                    view.name, xy, self.field_dims
+                                    _cam_of(view), xy, self.field_dims
                                 )
                                 if corner_weight <= 0.0:
                                     continue
@@ -11170,7 +11974,8 @@ class InferenceJob:
                             person_evidence_boxes_by_cam[view.name] = person_boxes_all
                     else:
                         for view in frame_views:
-                            pre = detections if view.name == "main" else None
+                            # overhead YOLO = main-camera pixels (any main slice)
+                            pre = detections if _is_main_cam(view) else None
                             paired, pboxes, raw_pboxes = self._detect_view(
                                 view,
                                 frame,
@@ -11182,7 +11987,7 @@ class InferenceJob:
                             person_evidence_boxes_by_cam[view.name] = raw_pboxes
 
                 with self._stage("loop.fuse_track"):
-                    weights = {v.name: (CORNER_VOTE_WEIGHT if v.name != "main" else 1.0)
+                    weights = {v.name: (CORNER_VOTE_WEIGHT if not _is_main_cam(v) else 1.0)
                                for v in frame_views}
                     camera_centers = {
                         v.name: v.calibration.camera_center
@@ -11245,7 +12050,8 @@ class InferenceJob:
                     # id matching still uses the pipeline colour.
                     if getattr(self, "_bc_ready", False):
                         with self._stage("loop.bumper_colour"):
-                            self._apply_bumper_colour_read(field_dets, frame)
+                            self._apply_bumper_colour_read(field_dets, frame,
+                                                           frame_num=frame_num)
                     dt = self.frame_skip / (self.video_fps or 30.0)
                     portals = (self._portal_state
                                if self.config.occlusion_portal else None)
@@ -11330,7 +12136,8 @@ class InferenceJob:
                         self._record_frame_evidence(
                             fused,
                             frame_num,
-                            person_evidence_boxes_by_cam.get("main", []),
+                            person_evidence_boxes_by_cam.get(
+                                self._main_view_name_at(frame_num), []),
                         )
                     except Exception as e:
                         await self._warn_degraded(
@@ -11340,7 +12147,8 @@ class InferenceJob:
                         )
                     await self._sync_identity_registry_frame(
                         fused, ev_list, track_outs,
-                        main_person_boxes=person_evidence_boxes_by_cam.get("main", []),
+                        main_person_boxes=person_evidence_boxes_by_cam.get(
+                            self._main_view_name_at(frame_num), []),
                         log_frame_num=frame_num)
 
                     # 5. Resolve occlusion from every posed camera and merge: a track
@@ -11385,9 +12193,9 @@ class InferenceJob:
                             if slot is None:
                                 continue
                             for cam, det_id in obs.members:
-                                if cam != "main":
+                                if not _is_main_cam(cam):
                                     continue
-                                md = next((d for (d, _) in per_camera.get("main", [])
+                                md = next((d for (d, _) in per_camera.get(cam, [])
                                            if d.track_id == det_id), None)
                                 if md is not None and md.robot_crop_b64:
                                     slot_to_robot_crop[slot] = md.robot_crop_b64
@@ -11505,11 +12313,14 @@ class InferenceJob:
                 with self._stage("loop.drift_monitor"):
                     if (self._drift_monitor is not None and not self._drift_warned
                             and self._drift_monitor.due(current_match_time)):
-                        main_view = next((v for v in self.views if v.name == "main"), None)
-                        if main_view is not None:
+                        # camera_segments: the main slice active at this frame
+                        # with its own calibration (none in a main gap).
+                        main_view = self._main_view_at(frame_num)
+                        _drift_cal = self._main_calib_at(frame_num)
+                        if main_view is not None and _drift_cal is not None:
                             main_crop = main_view.extract(frame)
                             detected = detect_tags(main_crop)
-                            err_m, ntags = tag_alignment_error(self.calib, detected, self.field_model)
+                            err_m, ntags = tag_alignment_error(_drift_cal, detected, self.field_model)
                             self._drift_monitor.record(current_match_time, err_m, ntags)
                             if self._drift_monitor.drifted:
                                 self._drift_warned = True

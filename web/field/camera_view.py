@@ -7,6 +7,11 @@ import numpy as np
 
 from web.field.composite_layout import load_layout
 from web.field import store as field_store
+from web.field.match_order import is_segment_version
+
+# camera_segments slice naming (re-exported for callers of this module).
+from web.field.view_names import (  # noqa: E402,F401
+    MAIN_CAMERA, SLICE_SEP, camera_of, is_main_camera, slice_name)
 
 
 @dataclass
@@ -20,9 +25,21 @@ class CameraView:
     # endgame (Season.endgame_layout_switch, 2025): after it their pixels no
     # longer match the crop/calibration. The HUD still shows the raw panel.
     active_until_frame: Optional[int] = None
+    # First source frame this view feeds tracking from (None: from the start).
+    # Set on camera_segments slices: a camera that moved mid-match becomes one
+    # view per steady segment, active on [active_from_frame, active_until_frame).
+    active_from_frame: Optional[int] = None
+    # Physical camera this view is a slice of (None: the view IS the camera,
+    # ``name``). Use ``physical_camera`` / ``camera_of`` to read it.
+    camera: Optional[str] = None
+
+    @property
+    def physical_camera(self) -> str:
+        return self.camera or self.name
 
     def active_at(self, frame_num: int) -> bool:
-        return self.active_until_frame is None or frame_num < self.active_until_frame
+        return ((self.active_from_frame is None or frame_num >= self.active_from_frame)
+                and (self.active_until_frame is None or frame_num < self.active_until_frame))
 
     def extract(self, composite_frame: np.ndarray) -> np.ndarray:
         x, y, w, h = self.crop
@@ -57,7 +74,10 @@ def load_views(event_key: str, selection: dict | None = None) -> list["CameraVie
             if selection and name in selection:
                 chosen = next((v for v in versions if v["version_id"] == selection[name]), None)
             if chosen is None:
-                chosen = max(versions,
+                # camera_segments "auto_segment" versions describe one window of
+                # one match only: never the latest-version default.
+                pool = [v for v in versions if not is_segment_version(v)] or versions
+                chosen = max(pool,
                              key=lambda v: (v.get("created_at") or "", v.get("version_id") or ""))
             cal = chosen["calibration"]
         else:

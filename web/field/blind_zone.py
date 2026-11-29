@@ -33,6 +33,8 @@ from typing import Optional, Sequence
 import cv2
 import numpy as np
 
+from web.field.view_names import is_main_camera
+
 BLIND_ZONE_CELL_M = 0.25
 # Optional second probe height (top_probe_m): require a point this far up
 # (bumper top / lower frame) in frame too. Default OFF in the job knob: hand GT
@@ -269,7 +271,7 @@ def compute_blind_zone(views, field_dims, *, margin_px: float = 0.0,
         tc = float(getattr(cal, "robot_track_top_crop", 0.0) or 0.0) if top_crop else 0.0
         useful[v.name] = view_useful_grid(
             cal, xs, ys, margin_px=margin_px,
-            min_range_m=(0.0 if v.name == "main" else corner_min_range_m),
+            min_range_m=(0.0 if is_main_camera(v) else corner_min_range_m),
             masks=tuple(getattr(v, "masks", ()) or ()), top_crop_frac=tc,
             image_size=(iw, ih), top_probe_m=top_probe_m)
     return BlindZone(xs=xs, ys=ys, cell_m=cell_m, useful=useful, margin_m=margin_m,

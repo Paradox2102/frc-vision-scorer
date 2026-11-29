@@ -93,9 +93,11 @@ class AnalysisPrefetcher:
             (decoded exactly as the loop decodes them).
         overhead_height: rows of the composite frame the loop calls the
             overhead crop (``frame[:overhead_height]``).
-        views: ``[(view_name, extract_fn)]`` or ``[(view_name, extract_fn,
-            active_until_frame)]`` in loop order; a view is skipped from its
-            ``active_until_frame`` on (None: never), as the loop skips it.
+        views: ``[(view_name, extract_fn)]``, ``[(view_name, extract_fn,
+            active_until_frame)]`` or ``[(view_name, extract_fn,
+            active_until_frame, active_from_frame)]`` in loop order; a view is
+            skipped from its ``active_until_frame`` on and before its
+            ``active_from_frame`` (None: never), as the loop skips it.
         ocr_frames: source frames the loop will OCR (``ocr_frames_for``).
         ocr_fn: ``fn(overhead_frame, alliance) -> int | None`` (thread-safe).
         setup_gpu: optional zero-arg callable run in the worker thread,
@@ -206,9 +208,12 @@ class AnalysisPrefetcher:
                 if main_det_fn is not None:
                     self._main[frame_num] = main_det_fn(overhead)
                 if person_fn is not None:
-                    for name, extract, *until in self._views:
-                        if until and until[0] is not None and frame_num >= until[0]:
+                    for name, extract, *window in self._views:
+                        if window and window[0] is not None and frame_num >= window[0]:
                             continue
+                        if (len(window) > 1 and window[1] is not None
+                                and frame_num < window[1]):
+                            continue   # camera_segments slice not active yet
                         self._person[(frame_num, name)] = person_fn(extract(frame))
                 if frame_num in self._ocr_frames:
                     for alliance in OCR_ALLIANCES:

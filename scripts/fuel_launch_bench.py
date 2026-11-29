@@ -224,15 +224,18 @@ def run_sim(out_dir: Path, max_s: float = 0.0) -> dict:
     s_any = np.maximum(s_shot, s_pass)
 
     volleys = extract_volleys(timeline)
+    s_thr = cfg.net_shoot_thresh if det._net_model is not None else cfg.shoot_thresh
+    p_thr = cfg.net_pass_thresh if det._net_model is not None else cfg.pass_thresh
     return {
         "match": "sim_qm8",
         "elapsed_s": round(elapsed, 2),
         "ms_per_step": round(1000.0 * elapsed / max(n_steps, 1), 1),
         "n_robot_seconds": len(all_keys),
         "n_volleys": len(volleys),
-        "shooting": _ap_and_f1(y_shot, s_shot, cfg.shoot_thresh),
-        "passing": _ap_and_f1(y_pass, s_pass, cfg.pass_thresh),
-        "any_launch": _ap_and_f1(y_any, s_any, cfg.shoot_thresh),
+        "using_net": det._net_model is not None,
+        "shooting": _ap_and_f1(y_shot, s_shot, s_thr),
+        "passing": _ap_and_f1(y_pass, s_pass, p_thr),
+        "any_launch": _ap_and_f1(y_any, s_any, s_thr),
     }
 
 
@@ -402,14 +405,17 @@ def run_real_gt(gt_path: Path, out_dir: Path, person_model=None) -> dict:
     y_any = np.array([1 if gt_sec_state.get(k) in ("firing", "passing") else 0 for k in scored_keys], int)
     s_any = np.array([max(float(np.mean(sec_shoot[k])), float(np.mean(sec_pass[k]))) for k in scored_keys], float)
 
+    s_thr = cfg.net_shoot_thresh if det._net_model is not None else cfg.shoot_thresh
+    p_thr = cfg.net_pass_thresh if det._net_model is not None else cfg.pass_thresh
     return {
         "match": match_key,
         "elapsed_s": round(elapsed, 2),
         "ms_per_step": round(1000.0 * elapsed / max(n_steps, 1), 1),
         "scored_robot_seconds": len(scored_keys),
-        "shooting": _ap_and_f1(y_sh, s_sh, cfg.shoot_thresh),
-        "passing": _ap_and_f1(y_pa, s_pa, cfg.pass_thresh),
-        "any_launch": _ap_and_f1(y_any, s_any, cfg.shoot_thresh),
+        "using_net": det._net_model is not None,
+        "shooting": _ap_and_f1(y_sh, s_sh, s_thr),
+        "passing": _ap_and_f1(y_pa, s_pa, p_thr),
+        "any_launch": _ap_and_f1(y_any, s_any, s_thr),
     }
 
 

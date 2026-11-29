@@ -208,7 +208,7 @@ def run_replay(args) -> dict:
             floor_needed.add(meta_fns[j])
     needed_set = set(meta_fns) if launch_det is not None else floor_needed
 
-    start_fn = min(needed_set)
+    start_fn = max(0, min(needed_set) - 1)
     end_fn = max(needed_set)
     if start_fn > 0:
         cap.set(cv2.CAP_PROP_POS_FRAMES, start_fn)
@@ -217,9 +217,19 @@ def run_replay(args) -> dict:
     launch_timeline = []
     cached_pboxes: dict[str, list] = {}
     last_p_t = -1e9
+    prev_full_bgr = None
+    prev_full_fi = -999
     fi = start_fn
     while fi <= end_fn:
         if fi not in needed_set:
+            if (fi + 1) in needed_set:
+                ok_p, full_p = cap.read()
+                if not ok_p:
+                    break
+                prev_full_bgr = full_p
+                prev_full_fi = fi
+                fi += 1
+                continue
             if not cap.grab():
                 break
             fi += 1
@@ -229,9 +239,15 @@ def run_replay(args) -> dict:
             break
 
         view_frames = {}
+        prev_view_frames = {}
+        has_adj_prev = (prev_full_bgr is not None and prev_full_fi == fi - 1)
         for v in views:
             cx, cy, cw, ch = v.crop
             view_frames[v.name] = full_bgr[cy:cy + ch, cx:cx + cw]
+            if has_adj_prev:
+                prev_view_frames[v.name] = prev_full_bgr[cy:cy + ch, cx:cx + cw]
+        prev_full_bgr = full_bgr
+        prev_full_fi = fi
 
         t_s = float(fi) / vid_fps
         mrec = meta_by_fn.get(fi) or {}
@@ -294,6 +310,8 @@ def run_replay(args) -> dict:
             lstates = launch_det.update(
                 t_s, view_frames, robots_by_view,
                 person_boxes=pboxes, all_robot_boxes=rboxes,
+                prev_view_frames=(prev_view_frames if has_adj_prev else None),
+                prev_dt_s=(1.0 / vid_fps if has_adj_prev else None),
             )
             launch_timeline.append((float(t_match) if t_match is not None else t_s, lstates))
             active_launches = launch_det.active_radar_actions()

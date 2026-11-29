@@ -111,11 +111,14 @@ def build_launch_clip(
     static_masks: Sequence[Sequence[float]] = (),
     cfg: Optional[FuelLaunchConfig] = None,
     size: int = CLIP_SIZE,
+    prev_frames_bgr: Optional[Sequence[Optional[np.ndarray]]] = None,
 ) -> np.ndarray:
     """Build a ``(18, size, size)`` uint8 (0..255) domain-invariant motion clip.
 
     ``frames_bgr`` and ``robot_boxes`` should have length ``CLIP_T`` (5); if
-    shorter, the closest edge frame is repeated.
+    shorter, the closest edge frame is repeated. When ``prev_frames_bgr[i]`` is
+    provided (for progressive 60p videos where scanlines are not interlaced),
+    compares ``(prev_frames_bgr[i], frames_bgr[i])`` directly.
     """
     cfg = cfg or FuelLaunchConfig()
     air_cfg = _air_fuel_cfg(cfg)
@@ -149,15 +152,21 @@ def build_launch_clip(
 
     for ti, fi in enumerate(idxs):
         bgr = frames_bgr[fi]
-        crop = _extract_crop_padded(bgr, cx1, cy1, cx2, cy2)
-        even = crop[0::2]
-        odd = crop[1::2]
-        nh = min(len(even) - 1, len(odd))
-        if nh >= 2:
-            f0 = cv2.addWeighted(even[:nh], 0.5, even[1:nh + 1], 0.5, 0.0)
-            f1 = odd[:nh]
+        pbgr = prev_frames_bgr[fi] if (prev_frames_bgr is not None and fi < len(prev_frames_bgr)) else None
+        if pbgr is not None:
+            # Progressive 60p frame pair (exact 1/60 s apart!)
+            f0 = _extract_crop_padded(pbgr, cx1, cy1, cx2, cy2)
+            f1 = _extract_crop_padded(bgr, cx1, cy1, cx2, cy2)
         else:
-            f0 = f1 = crop
+            crop = _extract_crop_padded(bgr, cx1, cy1, cx2, cy2)
+            even = crop[0::2]
+            odd = crop[1::2]
+            nh = min(len(even) - 1, len(odd))
+            if nh >= 2:
+                f0 = cv2.addWeighted(even[:nh], 0.5, even[1:nh + 1], 0.5, 0.0)
+                f1 = odd[:nh]
+            else:
+                f0 = f1 = crop
 
         f0_rs = cv2.resize(f0, (size, size), interpolation=cv2.INTER_AREA)
         f1_rs = cv2.resize(f1, (size, size), interpolation=cv2.INTER_AREA)

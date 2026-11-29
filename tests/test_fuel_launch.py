@@ -243,3 +243,53 @@ def test_yolo_piece_detector_projects_and_merges_with_mock_model():
     assert len(pts) == 2
     xs = sorted(p[0] for p in pts)
     assert abs(xs[0] - 6.0) < 0.15 and abs(xs[1] - 9.0) < 0.15
+
+
+def test_progressive_60p_detection_and_clip_builder():
+    from web.field.fuel_launch import is_interlaced_frame
+    from web.field.fuel_launch_net import build_launch_clip
+
+    L, W = 16.54, 8.07
+    cal = _make_side_cal(L, W)
+    w, h = cal.image_size
+
+    # Verify interlaced vs progressive frame discriminator
+    f_prev = np.full((360, 640, 3), 50, np.uint8)
+    f_curr = np.full((360, 640, 3), 50, np.uint8)
+    cv2.circle(f_prev, (300, 210), 12, (20, 220, 240), -1)
+    cv2.circle(f_curr, (320, 180), 12, (20, 220, 240), -1)
+    assert is_interlaced_frame(_weave_fields(f_prev, f_curr)) is True
+    assert is_interlaced_frame(f_curr) is False
+
+    # Verify progressive LaunchDetector uses prev_view_frames instead of identical scanlines
+    cfg = FuelLaunchConfig(use_net=False, smooth_window_s=0.4, shoot_thresh=0.4, pass_thresh=0.4)
+    det = FuelLaunchDetector((L, W), [ViewSpec("main", cal)], cfg=cfg, alliance_zone_x=4.03)
+    uA, vA = cal.field_to_image((2.5, 4.0, 0.35))
+    boxA = [uA - 35, vA - 35, uA + 35, vA + 35]
+
+    clips_frames, clips_prev, clips_boxes = [], [], []
+    for i in range(5):
+        t = i * 0.1
+        f0 = np.full((h, w, 3), 45, np.uint8)
+        f1 = np.full((h, w, 3), 45, np.uint8)
+        cv2.circle(f0, (int(uA + 8), int(vA - 60)), 7, (20, 225, 240), -1)
+        cv2.circle(f1, (int(uA + 22), int(vA - 86)), 7, (20, 225, 240), -1)
+        st = det.update(
+            t, {"main": f1},
+            {"main": [{"key": "3128", "alliance": "blue", "x": 2.5, "y": 4.0, "box": boxA}]},
+            prev_view_frames={"main": f0}, prev_dt_s=1.0 / 60.0,
+        )
+        clips_frames.append(f1)
+        clips_prev.append(f0)
+        clips_boxes.append(boxA)
+
+    assert st["3128"]["action"] == "shooting"
+
+    # Progressive build_launch_clip must produce strong non-zero yellow motion channels when prev_frames_bgr is given
+    clip_prog = build_launch_clip(clips_frames, clips_boxes, dx_tgt=100.0, prev_frames_bgr=clips_prev)
+    clip_no_prev = build_launch_clip(clips_frames, clips_boxes, dx_tgt=100.0)
+    assert clip_prog.shape == (18, 96, 96)
+    # Channels 0..4 (ball in prev only) and 5..9 (ball in curr only) should vastly exceed scanline fringe
+    assert int(clip_prog[:5].sum()) > 5000
+    assert int(clip_prog[5:10].sum()) > 5000
+    assert int(clip_prog[:10].sum()) > 5 * int(clip_no_prev[:10].sum())

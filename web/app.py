@@ -6560,7 +6560,8 @@ class InferenceJob:
             print(f"  [floor-fuel] disabled ({e})")
 
     def _step_floor_fuel(self, frame_num: int, frame: np.ndarray,
-                         tracked_robot_boxes, per_camera, track_outs) -> None:
+                         tracked_robot_boxes, per_camera, track_outs,
+                         prev_frame: Optional[np.ndarray] = None) -> None:
         """Feed one decoded broadcast frame into the hybrid floor-fuel tracker."""
         tr = getattr(self, "_floor_fuel_tracker", None)
         if tr is None or frame is None:
@@ -6649,10 +6650,16 @@ class InferenceJob:
                                 "x": float(t_obj.pos[0]), "y": float(t_obj.pos[1]),
                                 "box": det.box[:4],
                             })
+                prev_vf = (
+                    {v.name: v.extract(prev_frame) for v in self.views if v.name in tr.view_maps}
+                    if prev_frame is not None else None
+                )
                 launch_states = ldet.update(
                     t_s, view_frames, robots_by_view,
                     person_boxes=self._floor_fuel_persons,
                     all_robot_boxes=rboxes,
+                    prev_view_frames=prev_vf,
+                    prev_dt_s=1.0 / float(self.video_fps or 60.0),
                 )
                 self._fuel_launch_timeline.append(
                     (float(t_match) if t_match is not None else t_s, launch_states)
@@ -11726,6 +11733,8 @@ class InferenceJob:
             # site below then takes its original inline path).
             _pf = self._analysis_prefetch
             _MISS = _PREFETCH_MISS
+            _prev_raw_frame = None
+            _prev_raw_fn = -2
             while True:
                 with self._stage("loop.decode"):
                     ret, frame = cap.read()
@@ -11735,6 +11744,9 @@ class InferenceJob:
                     break
                 
                 if frame_num not in analysis_frame_set:
+                    if (frame_num + 1) in analysis_frame_set:
+                        _prev_raw_frame = frame
+                        _prev_raw_fn = frame_num
                     frame_num += 1
                     continue
 
@@ -12382,7 +12394,15 @@ class InferenceJob:
                 
                 with self._stage("loop.floor_fuel"):
                     self._step_floor_fuel(
-                        frame_num, frame, tracked_robot_boxes, per_camera, track_outs)
+                        frame_num, frame, tracked_robot_boxes, per_camera, track_outs,
+                        prev_frame=(_prev_raw_frame if _prev_raw_fn == frame_num - 1 else None),
+                    )
+                if (frame_num + 1) in analysis_frame_set:
+                    _prev_raw_frame = frame.copy()
+                    _prev_raw_fn = frame_num
+                else:
+                    _prev_raw_frame = None
+                    _prev_raw_fn = -2
 
                 with self._stage("loop.hud"):
                     # hud_post_render: what is drawn is also recorded (draw list).

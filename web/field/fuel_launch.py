@@ -83,8 +83,8 @@ class FuelLaunchConfig:
     smooth_window_s: float = 0.85
     shoot_thresh: float = 0.22        # classical smoothed tracklets/sample threshold
     pass_thresh: float = 0.25
-    net_shoot_thresh: float = 0.62    # LaunchNet probability threshold when weights loaded
-    net_pass_thresh: float = 0.52
+    net_shoot_thresh: float = 0.38    # calibrated streaming LaunchNet shooting threshold
+    net_pass_thresh: float = 0.26     # calibrated streaming LaunchNet passing threshold
     defender_suppress_dist_m: float = 2.60  # suppress passing FP when guarding active opp shooter
     use_net: bool = True
     net_weights: str = "models/fuel_launch_net.pt"
@@ -140,6 +140,22 @@ def _score_yellow_pixels(bgr_flat: np.ndarray, cfg: FuelLaunchConfig) -> np.ndar
     return score_yellow_fuel(patch, _air_fuel_cfg(cfg)).reshape(n)
 
 
+def is_interlaced_frame(bgr: np.ndarray, min_comb_frac: float = 0.00015) -> bool:
+    """Return True if ``bgr`` has genuine inter-field motion combing (30i woven
+    into 60p), False if progressive (even & odd scanlines captured simultaneously)."""
+    even = bgr[0::2]
+    odd = bgr[1::2]
+    nh = min(len(even) - 1, len(odd))
+    if nh < 4:
+        return False
+    e_mid = cv2.addWeighted(even[:nh], 0.5, even[1:nh + 1], 0.5, 0.0)
+    d_inter = cv2.absdiff(e_mid, odd[:nh]).max(axis=2)
+    d_edge = cv2.absdiff(even[:nh], even[1:nh + 1]).max(axis=2)
+    comb = ((d_inter >= 24) & (d_inter.astype(np.int16) > d_edge.astype(np.int16) + 14)).astype(np.uint8)
+    er = cv2.erode(comb, np.ones((2, 3), np.uint8))
+    return float(er.mean()) >= min_comb_frac
+
+
 def extract_field_tracklets(
     bgr: np.ndarray,
     cfg: FuelLaunchConfig,
@@ -151,28 +167,31 @@ def extract_field_tracklets(
     """Extract oriented rising airborne ball tracklets ``[(u0, v0, du, dv), ...]``
     normalized to a 1/60 s field step, plus the actual ``dt_s`` used.
 
-    Fast interlaced path compares vertically aligned half-height fields:
-      ``f0_mid = 0.5 * (bgr[0::2][:-1] + bgr[0::2][1:])`` vs ``f1 = bgr[1::2][:nh]``
-    both sitting on exact full-frame row coordinates ``2*k + 1`` (zero vertical
-    aliasing, zero ``cv2.warpAffine``, half the pixels -> ~5x faster than full-res
-    deinterlacing). Falls back to ``(prev_bgr, bgr)`` if the frame is progressive.
+    Auto-detects interlaced 30i vs progressive 60p video via eroded vertical comb
+    detection (``is_interlaced_frame``):
+      * Interlaced: compares vertically aligned half-height fields ``(f0_mid, f1)``
+        (1/60 s apart, zero ``warpAffine``).
+      * Progressive: compares ``(prev_bgr, bgr)`` (1/60 s apart when fed adjacent
+        60p frames, or ``dt_prev_s`` otherwise).
     """
     h, w = bgr.shape[:2]
     even = bgr[0::2]
     odd = bgr[1::2]
     nh = min(len(even) - 1, len(odd))
+    use_interlaced = False
+    f0_half = f1_half = diff_inter = None
     if nh >= 4:
-        # Align even field onto odd-row spatial centers (2*k + 1) with C++ SIMD
         f0_half = cv2.addWeighted(even[:nh], 0.5, even[1:nh + 1], 0.5, 0.0)
         f1_half = odd[:nh]
         diff_inter = cv2.absdiff(f0_half, f1_half).max(axis=2)
-        inter_frac = float((diff_inter >= cfg.motion_diff_min).mean())
-    else:
-        f0_half = f1_half = diff_inter = None
-        inter_frac = 0.0
+        if prev_bgr is None:
+            use_interlaced = True
+        else:
+            d_edge = cv2.absdiff(even[:nh], even[1:nh + 1]).max(axis=2)
+            comb = ((diff_inter >= cfg.motion_diff_min) & (diff_inter.astype(np.int16) > d_edge.astype(np.int16) + 14)).astype(np.uint8)
+            use_interlaced = float(cv2.erode(comb, np.ones((2, 3), np.uint8)).mean()) >= 0.00015
 
-    # Check if frame genuinely has inter-field motion (interlaced broadcast)
-    if diff_inter is not None and (inter_frac >= 0.0004 or prev_bgr is None):
+    if use_interlaced and diff_inter is not None:
         a, b = f0_half, f1_half
         diff = diff_inter
         dt_s = 1.0 / 60.0
@@ -457,14 +476,19 @@ class FuelLaunchDetector:
         robots_by_view: Mapping[str, Sequence[dict]],
         person_boxes: Optional[Mapping[str, Sequence]] = None,
         all_robot_boxes: Optional[Mapping[str, Sequence]] = None,
+        prev_view_frames: Optional[Mapping[str, np.ndarray]] = None,
+        prev_dt_s: Optional[float] = None,
     ) -> dict[str, dict]:
         """Process one multi-view frame and return per-robot smoothed launch state.
 
         ``robots_by_view[view_name]`` is a list of dicts:
         ``{"key": team_or_slot, "alliance": "red"|"blue", "x": m, "y": m, "box": [x1,y1,x2,y2]}``.
+        Optionally pass ``prev_view_frames`` (e.g. ``frame[fi - 1]`` at ``prev_dt_s = 1/60``)
+        so progressive 60p videos get exact 1/60 s motion pairs identical to interlaced 30i.
         """
         person_boxes = person_boxes or {}
         all_robot_boxes = all_robot_boxes or {}
+        prev_view_frames = prev_view_frames or {}
         per_robot_shoot: dict[str, float] = {}
         per_robot_pass: dict[str, float] = {}
         robot_meta: dict[str, tuple[float, float, str]] = {}
@@ -478,9 +502,15 @@ class FuelLaunchDetector:
             if bgr.shape[1] != w or bgr.shape[0] != h:
                 bgr = cv2.resize(bgr, (w, h), interpolation=cv2.INTER_AREA)
 
-            prev = self._prev_frames.get(vname)
-            prev_bgr = prev[1] if prev is not None else None
-            dt_prev = (float(t_s) - prev[0]) if prev is not None else (1.0 / 30.0)
+            if vname in prev_view_frames and prev_view_frames[vname] is not None:
+                prev_bgr = prev_view_frames[vname]
+                if prev_bgr.shape[1] != w or prev_bgr.shape[0] != h:
+                    prev_bgr = cv2.resize(prev_bgr, (w, h), interpolation=cv2.INTER_AREA)
+                dt_prev = float(prev_dt_s) if prev_dt_s is not None else (1.0 / 60.0)
+            else:
+                prev = self._prev_frames.get(vname)
+                prev_bgr = prev[1] if prev is not None else None
+                dt_prev = (float(t_s) - prev[0]) if prev is not None else (1.0 / 30.0)
             self._prev_frames[vname] = (float(t_s), bgr)
 
             rlist = list(robots_by_view.get(vname) or ())
@@ -519,8 +549,15 @@ class FuelLaunchDetector:
             main_by_r = {r["key"]: r for r in main_rlist if r.get("box") is not None}
             main_other = list(all_robot_boxes.get("main") or [r["box"] for r in main_rlist if r.get("box") is not None])
             main_other.extend(person_boxes.get("main") or ())
+            main_prev = prev_view_frames.get("main")
+            if main_prev is not None and (main_prev.shape[1] != mw or main_prev.shape[0] != mh):
+                main_prev = cv2.resize(main_prev, (mw, mh), interpolation=cv2.INTER_AREA)
+            main_is_inter = is_interlaced_frame(mbgr) if main_prev is not None else True
             if (float(t_s) - self._net_last_t) >= 0.16 or not self._net_buf:
-                self._net_buf.append({"bgr": mbgr, "by_r": main_by_r, "other": main_other})
+                self._net_buf.append({
+                    "bgr": mbgr, "prev_bgr": (None if main_is_inter else main_prev),
+                    "by_r": main_by_r, "other": main_other,
+                })
                 self._net_last_t = float(t_s)
             if len(self._net_buf) >= 2 and main_by_r:
                 import torch
@@ -528,12 +565,13 @@ class FuelLaunchDetector:
                 static_masks = list(getattr(v_main.cal, "masks", ()) or ()) + list(v_main.masks or ())
                 clips, scs, keys = [], [], []
                 for rk, rcur in main_by_r.items():
-                    frs, rbs, obs = [], [], []
+                    frs, pfrs, rbs, obs = [], [], [], []
                     for item in self._net_buf:
                         rr = item["by_r"].get(rk)
                         if rr is None:
                             continue
                         frs.append(item["bgr"])
+                        pfrs.append(item["prev_bgr"])
                         rbs.append(rr["box"])
                         obs.append([b for b in item["other"] if b != rr["box"]])
                     if len(frs) < 2:
@@ -547,7 +585,8 @@ class FuelLaunchDetector:
                     bh = max(16.0, rbs[mid][3] - rbs[mid][1])
                     dx_tgt = (tgt_uv[0] - rcx) if tgt_uv is not None else (-100.0 if al == "blue" else 100.0)
                     clips.append(build_launch_clip(frs, rbs, dx_tgt, other_boxes_per_frame=obs,
-                                                   static_masks=static_masks, cfg=self.cfg))
+                                                   static_masks=static_masks, cfg=self.cfg,
+                                                   prev_frames_bgr=pfrs))
                     cl_max = min(max(per_robot_shoot.get(rk, 0.0), per_robot_pass.get(rk, 0.0)), 3.0) / 3.0
                     scs.append([0.0, 0.0, 0.0, 0.0, min(bh / 300.0, 1.0), 1.0, cl_max, 0.0])
                     keys.append(rk)

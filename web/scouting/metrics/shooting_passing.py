@@ -193,7 +193,9 @@ class ShootingPassingMetric(Metric):
                 if tb.get("totalPoints") is not None:
                     al_totals[al] = float(tb["totalPoints"])
                 elif (pa.get("alliance_totals") or {}).get(al) is not None:
-                    al_totals[al] = float(pa["alliance_totals"][al])
+                    v = pa["alliance_totals"][al]
+                    # older live-pipeline sidecars store {auto_points, teleop_points, total_points}
+                    al_totals[al] = float(v.get("total_points") or 0.0) if isinstance(v, dict) else float(v)
                 else:
                     al_totals[al] = sum(
                         float(r.get("total_points") or 0.0)

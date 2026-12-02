@@ -6548,11 +6548,11 @@ class InferenceJob:
                 masks = list(getattr(v, "masks", ()) or ())
                 if v.name == "main":
                     mw, mh = cal.image_size
-                    # Mask center scoreboard + corner score badges (leaving upper-left/right air clear for high arcs)
+                    # Mask only animated center clock/score digits + corner counters (keep hopper sky clear!)
                     masks.extend([
-                        (int(round(mw * 0.22)), 0, int(round(mw * 0.56)), int(round(mh * 0.18))),
-                        (0, 0, int(round(mw * 0.16)), int(round(mh * 0.11))),
-                        (int(round(mw * 0.84)), 0, int(round(mw * 0.16)), int(round(mh * 0.11))),
+                        (int(round(mw * 0.35)), 0, int(round(mw * 0.30)), int(round(mh * 0.18))),
+                        (0, 0, int(round(mw * 0.14)), int(round(mh * 0.14))),
+                        (int(round(mw * 0.86)), 0, int(round(mw * 0.14)), int(round(mh * 0.14))),
                     ])
                 specs.append(ViewSpec(
                     name=v.name, cal=cal, crop=getattr(v, "crop", None),

@@ -192,22 +192,25 @@ def _choose_multi_robot_weights(
     ambig_frac = float(win_balls["ambiguity_frac"])
 
     # Tier 2A: Direct high-Hz visual fire-rate / ball-count separation
+    # Require >=2 active shooters with clean visual counts (if only 1 of 2+ active shooters
+    # has clean balls, the other(s) are likely occluded/merged — fall through to solo_cal / M13).
     n_with_clean = sum(1 for r in active_robots if float(clean_by_r.get(r, 0.0)) > 0.0)
+    max_ambig = min(cfg.max_ambiguity_frac, 0.38) if period == "auto" else cfg.max_ambiguity_frac
     if (
         total_clean >= cfg.min_direct_balls
-        and ambig_frac <= cfg.max_ambiguity_frac
-        and (n_with_clean >= 2 or (n_with_clean == 1 and total_clean >= max(4.0, cfg.min_direct_balls * 2.0)))
+        and ambig_frac <= max_ambig
+        and n_with_clean >= 2
     ):
-        # Smooth tiny floor if a second detected shooter had 0 clean balls due to brief occlusion
-        # while still letting a clearly dominant fire rate win strongly
         raw_w = {}
         for r in active_robots:
             cb = float(clean_by_r.get(r, 0.0))
-            if cb > 0.0:
+            if r in solo_rates:
+                # Rescue dense rapid-fire streams (e.g. merged double-barrel bursts) where visual
+                # blob counting severely under-counts a robot's already-calibrated solo fire rate.
+                exp_b = solo_rates[r] * max(float(active_s.get(r, 0.2)), 0.2)
+                raw_w[r] = max(cb, 0.35 * exp_b) if cb > 0.0 else (0.35 * exp_b)
+            elif cb > 0.0:
                 raw_w[r] = cb
-            elif r in solo_rates:
-                # Blend small solo prior for briefly occluded teammate
-                raw_w[r] = 0.25 * solo_rates[r] * max(active_s.get(r, 0.2), 0.2)
             else:
                 raw_w[r] = 0.35
         tot = sum(raw_w.values())
@@ -367,7 +370,7 @@ def attribute_match_points(
                 prev_scores[al] = iv
 
     # Helper: gather active & soft shooting evidence for an alliance in [t0, t1]
-    def _window_evidence(t_now: float, al: str, lat_max: float) -> tuple[dict[str, float], dict[str, float], dict]:
+    def _window_evidence(t_now: float, al: str, lat_max: float) -> tuple[dict[str, float], dict[str, float], dict, float]:
         w0 = t_now - lat_max
         w1 = t_now - cfg.latency_min_s
         if w1 < w0:
@@ -375,10 +378,13 @@ def attribute_match_points(
         rset = roster_set[al]
         active_s: dict[str, float] = defaultdict(float)
         soft_s: dict[str, float] = defaultdict(float)
+        unlabelled_s = 0.0
         for t_eff, rk, ral, act, sc, dt in flat_launch:
             if ral != al or t_eff < w0 or t_eff > w1:
                 continue
             if has_explicit_roster[al] and rk not in rset:
+                if act == "shooting" or sc >= cfg.shoot_active_thresh:
+                    unlabelled_s += dt
                 continue
             if act == "shooting" or sc >= cfg.shoot_active_thresh:
                 active_s[rk] += dt
@@ -392,22 +398,23 @@ def attribute_match_points(
         for rb, cnt in wb["clean_by_r"].items():
             if cnt >= 4.0 and rb not in active_s:
                 active_s[rb] = max(active_s[rb], 0.45)
-        return dict(active_s), dict(soft_s), wb
+        return dict(active_s), dict(soft_s), wb, unlabelled_s
 
     # PASS 1: Inspect every increment, resolve solo shooters first & calibrate empirical solo fire rates
     solo_pts_acc: dict[str, float] = defaultdict(float)
     solo_s_acc: dict[str, float] = defaultdict(float)
     solo_intervals_counted: dict[str, float] = defaultdict(float)  # last t_end per robot to avoid double counting dt
-    prepped: list[tuple[dict, dict[str, float], dict[str, float], dict]] = []
+    prepped: list[tuple[dict, dict[str, float], dict[str, float], dict, float]] = []
 
     for inc in increments:
-        act_s, soft_s, wb = _window_evidence(inc["t"], inc["alliance"], cfg.latency_max_s)
+        act_s, soft_s, wb, unlab_s = _window_evidence(inc["t"], inc["alliance"], cfg.latency_max_s)
         if not act_s and not soft_s and wb["total_hub_balls"] <= 0.0:
             # Try slightly wider latency window (broadcast scoreboard sometimes lags 3.5-4.5s)
-            act_s, soft_s, wb = _window_evidence(inc["t"], inc["alliance"], cfg.latency_expand_max_s)
-        prepped.append((inc, act_s, soft_s, wb))
+            act_s, soft_s, wb, unlab_s = _window_evidence(inc["t"], inc["alliance"], cfg.latency_expand_max_s)
+        prepped.append((inc, act_s, soft_s, wb, unlab_s))
 
-        if len(act_s) == 1:
+        # Only calibrate solo rate when no unlabelled same-alliance slot is co-shooting!
+        if len(act_s) == 1 and unlab_s < 0.35:
             r_only = next(iter(act_s))
             solo_pts_acc[r_only] += float(inc["delta"])
             # Track non-overlapping wall time covered by solo increments
@@ -434,7 +441,7 @@ def attribute_match_points(
     non_fuel_pts: dict[str, float] = {"blue": 0.0, "red": 0.0}
     attributed_events: list[dict] = []
 
-    for inc, act_s, soft_s, wb in prepped:
+    for inc, act_s, soft_s, wb, unlab_s in prepped:
         al = inc["alliance"]
         delta = float(inc["delta"])
         period = inc["period"]
@@ -444,7 +451,26 @@ def attribute_match_points(
         weights: dict[str, float] = {}
         method = "unattributed"
 
-        if len(act_s) == 1:
+        if len(act_s) == 1 and unlab_s >= 0.6 and len(roster[al]) >= 2:
+            # An unlabelled teammate is co-shooting alongside the 1 labelled shooter:
+            # avoid giving 100% as fake solo; split using duration + Match13 xP / solo prior
+            r_only = next(iter(act_s))
+            others = [r for r in roster[al] if r != r_only]
+            xp_w, used_m13 = match13.xp_ratios(
+                roster[al], match13_xp,
+                period=("auto" if period == "auto" else "teleop"),
+                min_xp=cfg.match13_min_xp,
+            )
+            r_dur = max(float(act_s[r_only]), 0.2)
+            # Share unlabelled shooting duration across other teammates weighted by xP
+            o_xp_sum = sum(xp_w.get(o, 1.0) for o in others) or 1.0
+            raw_w = {r_only: xp_w.get(r_only, 1.0) * r_dur}
+            for o in others:
+                raw_w[o] = xp_w.get(o, 1.0) * (unlab_s * (xp_w.get(o, 1.0) / o_xp_sum))
+            tot_w = sum(raw_w.values()) or 1.0
+            weights = {r: v / tot_w for r, v in raw_w.items()}
+            method = "match13_xp" if used_m13 else "duration_fallback"
+        elif len(act_s) == 1:
             r_only = next(iter(act_s))
             weights = {r_only: 1.0}
             method = "solo"

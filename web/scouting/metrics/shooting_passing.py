@@ -478,6 +478,9 @@ class ShootingPassingMetric(Metric):
                 "mean_pass_volley_s": ranking.r(tot_pa_s / float(tot_pa_v), 2) if tot_pa_v > 0 else None,
                 "shots_counted_per_match": ranking.r(float(np.mean(sh_b_vals)), 1),
                 "passes_counted_per_match": ranking.r(float(np.mean(pa_b_vals)), 1),
+                "estimated_balls_fed_per_match": ranking.r(
+                    pa_s_pm * (float(np.median(rate_vals)) if rate_vals else 4.5), 1
+                ),
                 "points_per_shooting_s": ranking.r(tot_pts_sum / tot_sh_s, 2) if tot_sh_s >= 1.0 else None,
                 "shoot_dist_mean_m": ranking.r(float(np.mean(sdists)), 2) if sdists else None,
                 "shoot_dist_min_m": ranking.r(float(min(sdists)), 2) if sdists else None,

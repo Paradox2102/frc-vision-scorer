@@ -35,6 +35,7 @@ from scipy.optimize import linear_sum_assignment
 from web.field.floor_fuel import FloorFuelConfig, ViewSpec, score_yellow_fuel
 from web.field.fuel_launch import (
     FuelLaunchConfig,
+    _absdiff_max,
     _hub_targets_2026,
     is_interlaced_frame,
     project_robot_fallback_box,
@@ -93,13 +94,13 @@ class AirborneTrackerConfig:
     hub_rim_radius_m: float = 0.62
     hopper_tol_mult: float = 1.65     # generous acceptance around top hopper entrance
     hopper_min_radius_px: float = 38.0
-    hopper_extrap_s: float = 0.45     # forward ballistic lookahead into hopper entrance
+    hopper_extrap_s: float = 0.72     # forward ballistic lookahead into hopper entrance (covers high arcs)
     corridor_up_m: float = 3.60
     origin_max_d_norm: float = 1.85
-    origin_ambig_margin: float = 0.35  # 2nd same-alliance shooter within 0.35*bw => ambiguous
+    origin_ambig_margin: float = 0.45  # 2nd same-alliance shooter within 0.45*bw along backward ray => ambiguous
     min_launch_rise_px: float = 12.0   # ball must genuinely arc upward (kills hub-exit falling balls!)
     min_launch_rise_px_s: float = 85.0
-    dedup_window_s: float = 0.055     # dedup cross-view / split-fragment events on same robot
+    dedup_window_s: float = 0.055     # dedup cross-view duplicates (same-view requires spatial overlap)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -475,7 +476,7 @@ class AirborneBallTracker:
         if a_roi.shape != b_roi.shape:
             a_roi = cv2.resize(a_roi, (mw, mh), interpolation=cv2.INTER_AREA)
 
-        diff = cv2.absdiff(a_roi, b_roi).max(axis=2)
+        diff = _absdiff_max(a_roi, b_roi)
         allow = np.ones((mh, mw), np.uint8)
         inv_ys = 1.0 / y_scale
         for m in static_masks or ():
@@ -490,9 +491,10 @@ class AirborneBallTracker:
                 continue
             bx0 = max(0, int(box[0]) - rx0)
             bx1 = min(mw, int(box[2]) - rx0)
-            # Keep the top 10% lip of robot boxes unmasked so balls leaving the shooter are caught early
+            # Keep the top 15% lip of robot boxes unmasked so balls leaving the shooter are caught early,
+            # while masking balls bouncing inside the robot's hopper/chassis (prevents internal blob explosion)
             bh = max(1.0, float(box[3]) - float(box[1]))
-            by0_px = float(box[1]) + 0.10 * bh
+            by0_px = float(box[1]) + 0.15 * bh
             by0 = max(0, int((by0_px - ry0 - y_offset) * inv_ys))
             by1 = min(mh, int((float(box[3]) - ry0) * inv_ys) + 1)
             if bx1 > bx0 and by1 > by0:
@@ -590,9 +592,10 @@ class AirborneBallTracker:
                 if vu0 * sgn < -120.0:
                     continue
 
-            # Ballistic backward trace over tau in [0, 0.25 s] to find closest pass to robot top
+            # Ballistic backward trace over tau in [0, 0.42 s] to find closest pass to robot top
+            # (long enough to trace back past a background robot to a foreground launcher!)
             best_tau_d = 1e9
-            for tau in (0.0, 0.03, 0.06, 0.10, 0.14, 0.18, 0.24):
+            for tau in (0.0, 0.03, 0.06, 0.10, 0.14, 0.18, 0.24, 0.32, 0.42):
                 ub = u0 - vu0 * tau
                 vb = v0 - vv0 * tau + 0.5 * tr.g_px * (tau ** 2)
                 du_n = abs(ub - rcx) / bw
@@ -657,7 +660,7 @@ class AirborneBallTracker:
             dx_to_hub = hu - tr.u
             moving_toward = (abs(dx_to_hub) < rx * 1.1) or (tr.vu * dx_to_hub > -40.0 * abs(dx_to_hub))
             if moving_toward:
-                for dt_f in (0.04, 0.08, 0.14, 0.20, 0.28, 0.36, self.cfg.hopper_extrap_s):
+                for dt_f in (0.04, 0.08, 0.14, 0.20, 0.28, 0.36, 0.46, 0.58, self.cfg.hopper_extrap_s):
                     pu = tr.u + tr.vu * dt_f
                     pv = tr.v + tr.vv * dt_f + 0.5 * tr.g_px * (dt_f ** 2)
                     d = math.hypot((pu - hu) / rx, (pv - hv) / ry)
@@ -673,6 +676,12 @@ class AirborneBallTracker:
                 tr.origin_alliance = best_al
             if tr.origin_kind == "airborne":
                 tr.origin_kind = "shooting"
+            elif tr.origin_kind == "passing" and tr.origin_xy is not None and tr.origin_alliance in ("blue", "red"):
+                # Balls genuinely arcing into the HUB from near the alliance/hub line are shots, not passes!
+                ox = tr.origin_xy[0]
+                ax = ox if tr.origin_alliance == "blue" else (self.L - ox)
+                if ax <= (self.alliance_zone_x + 1.65):
+                    tr.origin_kind = "shooting"
 
     def _finalize_track(self, tr: _BallTrack, vspec: ViewSpec) -> Optional[CountedBallEvent]:
         if tr.emitted:
@@ -705,12 +714,17 @@ class AirborneBallTracker:
             if abs(u0 - hu) < rx * 0.75 and v0 > hv + ry * 0.35:
                 return None
 
-        # Deduplicate across views OR split track fragments from the same robot within dedup_window_s
-        for rt, rrob, ral, rview in self._recent_emitted[-32:]:
-            if abs(t0 - rt) <= self.cfg.dedup_window_s:
+        # Deduplicate cross-view duplicates (dedup_window_s) and same-view rapid track-fragment
+        # splits (0.035s => still allows up to ~28.5 balls/s per robot for dual-barrel shooters!)
+        for rt, ru, rv, rrob, ral, rview in self._recent_emitted[-32:]:
+            dt_d = abs(t0 - rt)
+            if rview != tr.view and dt_d <= self.cfg.dedup_window_s:
                 if tr.origin_robot is not None and rrob == tr.origin_robot:
                     return None
-                if rview != tr.view and tr.origin_robot is None and tr.origin_alliance == ral:
+                if tr.origin_robot is None and tr.origin_alliance == ral:
+                    return None
+            elif rview == tr.view and dt_d <= 0.035:
+                if tr.origin_robot is not None and rrob == tr.origin_robot:
                     return None
 
         # Estimate ball multiplicity for merged double-ball blobs in dense streams
@@ -758,7 +772,7 @@ class AirborneBallTracker:
         )
         self._next_event_id += 1
         self.events.append(ev)
-        self._recent_emitted.append((float(t0), ev.robot, ev.alliance, ev.view))
+        self._recent_emitted.append((float(t0), float(u0), float(v0), ev.robot, ev.alliance, ev.view))
         if len(self._recent_emitted) > 64:
             self._recent_emitted = self._recent_emitted[-64:]
         return ev

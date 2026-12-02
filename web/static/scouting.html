@@ -1255,8 +1255,8 @@ const RANK_TABS = [
      get: t => t.shots_counted_per_match, show: t => num(t.shots_counted_per_match, 1)},
     {id: 'ps', label: 'Pass s/m', title: 'Visual passing / feeding duration per match',
      get: t => t.passing_s_per_match, show: t => fmtS(t.passing_s_per_match)},
-    {id: 'pb', label: 'Passes/m', title: 'High-Hz counted passing balls per match',
-     get: t => t.passes_counted_per_match, show: t => num(t.passes_counted_per_match, 1)},
+    {id: 'pb', label: 'Est. fed/m', title: 'Estimated balls fed per match (passing_s × calibrated fire rate)',
+     get: t => t.estimated_balls_fed_per_match, show: t => num(t.estimated_balls_fed_per_match, 1)},
     {id: 'rng', label: 'Range', title: 'Mean distance from HUB while shooting (metres)',
      get: t => t.shoot_dist_mean_m, show: t => t.shoot_dist_mean_m != null ? `${num(t.shoot_dist_mean_m, 2)} m` : '—'},
     {id: 'sh', label: 'Share', title: "Mean share of alliance's HUB score contributed by this robot",
@@ -1645,8 +1645,8 @@ function renderShootingPassing() {
       </div>
       <div class="sc-kpi">
         <div class="sc-kpi-lbl"><span>Passing / feeding</span><span>${num(tm.pass_volleys_per_match, 1)} vol/m</span></div>
-        <div class="sc-kpi-val">${fmtS(tm.passing_s_per_match)}</div>
-        <div class="sc-kpi-sub">${num(tm.passes_counted_per_match, 1)} high-Hz passes/m${tm.pass_dist_mean_m != null ? ` · ${num(tm.pass_dist_mean_m, 1)}m` : ''}</div>
+        <div class="sc-kpi-val">${tm.estimated_balls_fed_per_match != null ? `~${num(tm.estimated_balls_fed_per_match, 0)} fed/m` : fmtS(tm.passing_s_per_match)}</div>
+        <div class="sc-kpi-sub">${fmtS(tm.passing_s_per_match)} passing${tm.pass_dist_mean_m != null ? ` · ${num(tm.pass_dist_mean_m, 1)}m` : ''}</div>
       </div>
       <div class="sc-kpi">
         <div class="sc-kpi-lbl"><span>HUB shoot range</span><span>ev med ${num(evSum.median_shoot_dist_m, 2)}m</span></div>

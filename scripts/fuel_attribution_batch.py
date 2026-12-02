@@ -95,12 +95,13 @@ def analyze_match(
         ctx["event_key"] = event_key
     if not ctx["match_key"]:
         ctx["match_key"] = match_key
-    roster_alliance = ffr._load_roster_alliance(replay_id, db_path)
-    if not roster_alliance:
-        roster_alliance = {
-            **{t: "blue" for t in ctx["alliances"].get("blue") or ()},
-            **{t: "red" for t in ctx["alliances"].get("red") or ()},
-        }
+    roster_alliance = {
+        **{t: "blue" for t in ctx["alliances"].get("blue") or ()},
+        **{t: "red" for t in ctx["alliances"].get("red") or ()},
+    }
+    if len(roster_alliance) < 6:
+        for t, al in ffr._load_roster_alliance(replay_id, db_path).items():
+            roster_alliance.setdefault(t, al)
 
     # Main view only: LaunchNet & 60 Hz airborne tracker both operate on main view (5x faster!)
     views = ffr._load_replay_views(meta, main_only=True)

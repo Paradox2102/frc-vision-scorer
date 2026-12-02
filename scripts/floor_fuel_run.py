@@ -99,7 +99,7 @@ def _load_replay_context(replay_id: str, db_path: Path) -> dict:
                             if mr["alliance"] in by_al and tn:
                                 by_al[mr["alliance"]].append(tn)
                         for al in ("blue", "red"):
-                            if by_al[al] and not out["alliances"][al]:
+                            if by_al[al] and (len(by_al[al]) >= len(out["alliances"][al])):
                                 out["alliances"][al] = by_al[al]
                     if m["tba_blue_hub_total"] is not None or m["tba_red_hub_total"] is not None:
                         out["tba_hub_scores"] = {
@@ -129,14 +129,23 @@ def _load_replay_context(replay_id: str, db_path: Path) -> dict:
                 try:
                     ms = json.loads(cand.read_text())
                     hit = next((m for m in ms if m.get("key") == mk), None)
-                    if hit and isinstance(hit.get("score_breakdown"), dict):
-                        bd = hit["score_breakdown"]
-                        if "blue" in bd and "red" in bd:
-                            out["tba_hub_scores"] = {
-                                "blue": dict(bd["blue"].get("hubScore") or {}),
-                                "red": dict(bd["red"].get("hubScore") or {}),
-                            }
-                            break
+                    if hit:
+                        # Authoritative 3-robot TBA alliances if DB lineup was incomplete
+                        tba_als = hit.get("alliances") or {}
+                        for al in ("blue", "red"):
+                            tkeys = (tba_als.get(al) or {}).get("team_keys") or ()
+                            parsed = [hud_labels.norm_team(k) for k in tkeys]
+                            parsed = [t for t in parsed if t]
+                            if len(parsed) >= 3 and len(out["alliances"][al]) < 3:
+                                out["alliances"][al] = parsed
+                        if isinstance(hit.get("score_breakdown"), dict):
+                            bd = hit["score_breakdown"]
+                            if "blue" in bd and "red" in bd:
+                                out["tba_hub_scores"] = {
+                                    "blue": dict(bd["blue"].get("hubScore") or {}),
+                                    "red": dict(bd["red"].get("hubScore") or {}),
+                                }
+                        break
                 except Exception:
                     pass
     return out
@@ -164,31 +173,70 @@ def _resolve_continuous_slot_teams(
                 tn = None
             by_slot.setdefault(str(s), []).append((fn, float(fp[0]), float(fp[1]), tn))
 
-    resolved: dict[tuple[int, str], str] = {}
     max_gap_f = max(1.0, max_gap_s * vid_fps)
-    for slot, rows in by_slot.items():
-        n = len(rows)
-        # Break into continuous tracklets where neither time nor position jumped
-        seg_start = 0
-        while seg_start < n:
-            seg_end = seg_start + 1
-            while seg_end < n:
-                f0, x0, y0, _ = rows[seg_end - 1]
-                f1, x1, y1, _ = rows[seg_end]
-                if (f1 - f0) > max_gap_f or math.hypot(x1 - x0, y1 - y0) > max_jump_m:
-                    break
-                seg_end += 1
-            seg = rows[seg_start:seg_end]
-            labelled = [(i, r[3]) for i, r in enumerate(seg) if r[3] is not None]
-            if labelled:
-                for i, (fn, _x, _y, tn) in enumerate(seg):
-                    if tn is not None:
-                        resolved[(fn, slot)] = tn
-                    else:
-                        # Nearest labelled index inside this continuous segment
-                        best_j, best_t = min(labelled, key=lambda p: abs(p[0] - i))
-                        resolved[(fn, slot)] = best_t
-            seg_start = seg_end
+
+    def _propagate_segments(seed: dict[tuple[int, str], str]) -> dict[tuple[int, str], str]:
+        out: dict[tuple[int, str], str] = dict(seed)
+        for slot, rows in by_slot.items():
+            n = len(rows)
+            seg_start = 0
+            while seg_start < n:
+                seg_end = seg_start + 1
+                while seg_end < n:
+                    f0, x0, y0, _ = rows[seg_end - 1]
+                    f1, x1, y1, _ = rows[seg_end]
+                    if (f1 - f0) > max_gap_f or math.hypot(x1 - x0, y1 - y0) > max_jump_m:
+                        break
+                    seg_end += 1
+                seg = rows[seg_start:seg_end]
+                labelled = [
+                    (i, out.get((r[0], slot)) or r[3])
+                    for i, r in enumerate(seg)
+                    if (out.get((r[0], slot)) or r[3]) is not None
+                ]
+                if labelled:
+                    for i, (fn, _x, _y, tn) in enumerate(seg):
+                        cur = out.get((fn, slot)) or tn
+                        if cur is not None:
+                            out[(fn, slot)] = cur
+                        else:
+                            _best_j, best_t = min(labelled, key=lambda p: abs(p[0] - i))
+                            out[(fn, slot)] = best_t
+                seg_start = seg_end
+        return out
+
+    resolved = _propagate_segments({})
+
+    # Pigeonhole alliance elimination: when 2 of 3 alliance roster teams are already
+    # assigned on other slots in a frame, the 3rd unresolved alliance slot MUST be the
+    # remaining roster team. Then propagate newly recovered labels along continuous segments.
+    al_roster = {
+        "blue": sorted(t for t, a in roster_alliance.items() if a == "blue"),
+        "red": sorted(t for t, a in roster_alliance.items() if a == "red"),
+    }
+    added_pigeonhole = False
+    for fn, mrec in meta_by_fn.items():
+        for al, r_teams in al_roster.items():
+            if len(r_teams) != 3:
+                continue
+            pref = "B" if al == "blue" else "R"
+            al_slots = []
+            for r in mrec.get("robots") or ():
+                s = str(r.get("slot") or "")
+                if s.upper().startswith(pref) and r.get("field_pos"):
+                    al_slots.append(s)
+            if not al_slots:
+                continue
+            assigned = {s: resolved.get((fn, s)) for s in al_slots}
+            known_teams = {t for t in assigned.values() if t in r_teams}
+            unassigned_slots = [s for s in al_slots if assigned[s] is None]
+            if len(known_teams) == 2 and len(unassigned_slots) == 1:
+                rem_team = next(t for t in r_teams if t not in known_teams)
+                resolved[(fn, unassigned_slots[0])] = rem_team
+                added_pigeonhole = True
+
+    if added_pigeonhole:
+        resolved = _propagate_segments(resolved)
     return resolved
 
 
@@ -254,11 +302,12 @@ def _load_replay_views(meta: dict, main_only: bool = False) -> list[ViewSpec]:
 
     mw, mh = main_cal.image_size
     main_crop = tuple(main_cal.crop_region) if main_cal.crop_region else (0, 0, int(mw), int(mh))
-    # Mask center scoreboard + corner score badges (leaving upper-left/right air clear for high arcs)
+    # Mask only the animated center clock/score digits + corner counters
+    # (keep upper-left/right sky directly above Blue & Red hoppers unmasked for high-arc shots!)
     main_masks = list(main_cal.masks or ()) + [
-        (int(round(mw * 0.22)), 0, int(round(mw * 0.56)), int(round(mh * 0.18))),
-        (0, 0, int(round(mw * 0.16)), int(round(mh * 0.11))),
-        (int(round(mw * 0.84)), 0, int(round(mw * 0.16)), int(round(mh * 0.11))),
+        (int(round(mw * 0.35)), 0, int(round(mw * 0.30)), int(round(mh * 0.18))),
+        (0, 0, int(round(mw * 0.14)), int(round(mh * 0.14))),
+        (int(round(mw * 0.86)), 0, int(round(mw * 0.14)), int(round(mh * 0.14))),
     ]
     views = [ViewSpec(name="main", cal=main_cal, crop=main_crop, masks=main_masks, is_corner=False)]
 
@@ -304,12 +353,14 @@ def run_replay(args) -> dict:
     summary = meta.get("summary") or {}
     video_path = _resolve_video(args.replay, Path(args.db), args.video)
     ctx = _load_replay_context(args.replay, Path(args.db))
-    roster_alliance = _load_roster_alliance(args.replay, Path(args.db))
-    if not roster_alliance:
-        roster_alliance = {
-            **{t: "blue" for t in ctx["alliances"].get("blue") or ()},
-            **{t: "red" for t in ctx["alliances"].get("red") or ()},
-        }
+    # Authoritative alliance map from match_robots/TBA first, filling any gaps from replays table
+    roster_alliance = {
+        **{t: "blue" for t in ctx["alliances"].get("blue") or ()},
+        **{t: "red" for t in ctx["alliances"].get("red") or ()},
+    }
+    if len(roster_alliance) < 6:
+        for t, al in _load_roster_alliance(args.replay, Path(args.db)).items():
+            roster_alliance.setdefault(t, al)
     views = _load_replay_views(meta, main_only=args.main_only)
 
     season_stem = (summary.get("hud_static") or {}).get("field_season") or "2026-rebuilt-welded"

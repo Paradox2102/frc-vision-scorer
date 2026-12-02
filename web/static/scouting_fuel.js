@@ -512,7 +512,7 @@ const COLS = [
    get: dtOf, html: true, show: t => { const v = dtOf(t); return v == null ? '—' : `<span class="fh-bar" aria-hidden="true"><i style="width:${Math.round(clamp(v, 0, 1) * 100)}%"></i></span>${pct(v)}`; }},
   {id: 'ds', label: 'Dense share', title: `Share of intake from dense piles (local density ≥ ${Math.round(DENSE_MIN * 100)}% floor covered)`,
    get: t => pick(t, 'dense_share', 'dense_share_per_match'), show: t => pct(pick(t, 'dense_share', 'dense_share_per_match'))},
-  {id: 'bmin', label: 'Balls/min', title: '≈ balls per active minute on the field', get: t => pick(t, 'balls_per_min', 'balls_per_min_per_match'), show: t => num(pick(t, 'balls_per_min', 'balls_per_min_per_match'), 2)},
+  {id: 'bmin', label: 'Balls/tracked min', title: '≈ balls per minute the robot was tracked (camera-visible), not per match minute', get: t => pick(t, 'balls_per_min', 'balls_per_min_per_match'), show: t => num(pick(t, 'balls_per_min', 'balls_per_min_per_match'), 2)},
   {id: 'b10', label: 'Balls/10 m', title: '≈ balls per 10 m driven (harvest efficiency per distance)', get: t => pick(t, 'balls_per_10m', 'balls_per_10m_per_match'), show: t => num(pick(t, 'balls_per_10m', 'balls_per_10m_per_match'), 2)},
 ];
 function dtOf(t) { return pick(t, 'density_targeting', 'density_targeting_per_match'); }
@@ -694,7 +694,7 @@ function renderDrill() {
     tile('steals / match', num(pick(t, 'steal_balls_per_match')), pct(stealShare(t)), "≈ balls per match taken from the opponent's alliance zone (and share of all intake)"),
     tile('density targeting', pct(dtOf(t)), '', 'Percentile of local fuel density at its pickups (100% = always the densest pile on the field)'),
     tile('dense share', pct(pick(t, 'dense_share', 'dense_share_per_match')), '', 'Share of intake from dense piles'),
-    tile('balls / min', num(pick(t, 'balls_per_min', 'balls_per_min_per_match'), 2), '', '≈ balls per active minute'),
+    tile('balls / tracked min', num(pick(t, 'balls_per_min', 'balls_per_min_per_match'), 2), '', '≈ balls per minute the robot was tracked (camera-visible), not per match minute'),
     tile(pick(t, 'path_m_per_match') != null ? `balls / 10 m · ${Math.round(pick(t, 'path_m_per_match'))} m driven/match` : 'balls / 10 m',
          num(pick(t, 'balls_per_10m', 'balls_per_10m_per_match'), 2), '', '≈ balls per 10 m driven, and metres driven per match'),
   ].join('');

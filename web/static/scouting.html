@@ -338,10 +338,12 @@
         <div id="heatBody"></div>
         <p class="sc-note" id="heatNote"></p>
       </section>
+      <div id="fuelRoot" hidden></div>
     </main>
   </div>
 </div>
 
+<script src="/static/scouting_fuel.js?v=20261202"></script>
 <script>
 'use strict';
 const PALETTE = ['--cat-1','--cat-2','--cat-3','--cat-4','--cat-5','--cat-6','--cat-7','--cat-8']
@@ -547,6 +549,7 @@ async function selectEvent(eventKey, wantTeam) {
   $('heatPanel').style.display = S.metrics.includes('shift_heatmap') ? '' : 'none';
   $('autoPanel').style.display = S.metrics.includes('auto_paths') ? '' : 'none';
   $('spPanel').style.display = S.metrics.includes('shooting_passing') ? '' : 'none';
+  window.FuelUI?.event(eventKey, S.metrics, ev.year);
   loadRankings(eventKey, evTok);
   renderTeams();
   const t = S.teams.find(x => String(x.team_number) === String(wantTeam))
@@ -581,6 +584,7 @@ async function selectTeam(team) {
   const tok = ++S.token;
   S.team = team; S.sel = null; S.open = new Set();
   renderTeams(); setURL();
+  window.FuelUI?.team(team);
   if ($('rankPanel').style.display !== 'none') renderRankings();
   if ($('spPanel').style.display !== 'none') renderShootingPassing();
   const active = $('teamList').querySelector('.sc-team.active');

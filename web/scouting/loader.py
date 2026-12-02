@@ -407,6 +407,7 @@ def load_event(event_key: str, db_path=None) -> tuple:
                     event_key, match_key, mp.parent if mp else None, md.floor_fuel,
                 )
                 matches.append(md)
+        attach_floor_fuel(event_key, matches)
         return matches, skipped
     finally:
         conn.close()
@@ -493,7 +494,8 @@ def _load_floor_fuel_sidecar(replay_dir: Path) -> Optional[dict]:
 
 
 def source_fingerprint(event_key: str, db_path=None) -> tuple:
-    """Cheap cache key: the set of complete replays (+ their meta, floor_fuel & fuel_attribution mtimes)."""
+    """Cheap cache key: the set of complete replays (+ their meta, floor_fuel & fuel_attribution
+    mtimes) and the floor-fuel back-fill docs."""
     conn = sqlite3.connect(str(db_path or default_db_path()))
     try:
         out = []
@@ -505,7 +507,8 @@ def source_fingerprint(event_key: str, db_path=None) -> tuple:
                 ff = _floor_fuel_path(p.parent) if p else None
                 out.append((r["id"], p.stat().st_mtime if p else 0.0,
                             ff.stat().st_mtime if ff else 0.0, fa_m))
-        return tuple(out)
+        from web.scouting import floor_fuel_store
+        return tuple(out) + floor_fuel_store.backfill_fingerprint(event_key)
     finally:
         conn.close()
 
@@ -514,12 +517,7 @@ def source_fingerprint(event_key: str, db_path=None) -> tuple:
 # Matches without a replay sidecar fall back to the batch back-fill
 # (data/floor_fuel/<event>/<match>.json.gz, floor_fuel_store.resolve), and
 # every match records the doc it uses (MatchData.floor_fuel_path, read by the
-# fuel playback endpoint). Wrappers rather than edits inside load_event /
-# source_fingerprint so they merge cleanly with other work in those bodies.
-_load_event_replays = load_event
-_source_fingerprint_replays = source_fingerprint
-
-
+# fuel playback endpoint).
 def attach_floor_fuel(event_key: str, matches: list) -> None:
     """Resolve + load (compact) each match's floor-fuel doc; missing compact
     caches are built in parallel first."""
@@ -532,15 +530,3 @@ def attach_floor_fuel(event_key: str, matches: list) -> None:
     for md in matches:
         if md.floor_fuel is None and md.floor_fuel_path:
             md.floor_fuel = floor_fuel_store.load_compact(md.floor_fuel_path)
-
-
-def load_event(event_key: str, db_path=None) -> tuple:  # noqa: F811
-    matches, skipped = _load_event_replays(event_key, db_path)
-    attach_floor_fuel(event_key, matches)
-    return matches, skipped
-
-
-def source_fingerprint(event_key: str, db_path=None) -> tuple:  # noqa: F811
-    from web.scouting import floor_fuel_store
-    return (_source_fingerprint_replays(event_key, db_path)
-            + floor_fuel_store.backfill_fingerprint(event_key))

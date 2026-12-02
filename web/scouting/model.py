@@ -88,6 +88,9 @@ class MatchData:
     replay_dir: Optional[str] = None              # web/replays/<replay_id> (draw log)
     identity_segments: list = field(default_factory=list)  # provenance.identity_segments rows
     cameras: dict = field(default_factory=dict)   # provenance.match_cameras(summary)
+    # The full floor-fuel doc ``floor_fuel`` (its compact form, see
+    # floor_fuel_store.py) came from: replay sidecar or data/floor_fuel back-fill.
+    floor_fuel_path: Optional[str] = None
     # Hybrid floor-fuel tracking sidecar (floor_fuel.json.gz in replay_dir), or None.
     floor_fuel: Optional[dict] = None
     # Shooting/passing & point attribution payload (from floor_fuel sidecar or

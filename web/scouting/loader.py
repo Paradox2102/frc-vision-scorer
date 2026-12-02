@@ -486,9 +486,8 @@ def _load_floor_fuel_sidecar(replay_dir: Path) -> Optional[dict]:
     if p is None:
         return None
     try:
-        from web.field.floor_fuel import load_floor_fuel
-        doc = load_floor_fuel(p)
-        return doc if isinstance(doc, dict) and doc.get("frames") else None
+        from web.scouting import floor_fuel_store     # compact + disk-cached form
+        return floor_fuel_store.load_compact(p)
     except Exception:
         return None
 
@@ -509,3 +508,39 @@ def source_fingerprint(event_key: str, db_path=None) -> tuple:
         return tuple(out)
     finally:
         conn.close()
+
+
+# ----------------------------------------------------------------- floor-fuel back-fill
+# Matches without a replay sidecar fall back to the batch back-fill
+# (data/floor_fuel/<event>/<match>.json.gz, floor_fuel_store.resolve), and
+# every match records the doc it uses (MatchData.floor_fuel_path, read by the
+# fuel playback endpoint). Wrappers rather than edits inside load_event /
+# source_fingerprint so they merge cleanly with other work in those bodies.
+_load_event_replays = load_event
+_source_fingerprint_replays = source_fingerprint
+
+
+def attach_floor_fuel(event_key: str, matches: list) -> None:
+    """Resolve + load (compact) each match's floor-fuel doc; missing compact
+    caches are built in parallel first."""
+    from web.scouting import floor_fuel_store
+    for md in matches:
+        p = floor_fuel_store.resolve(md.replay_dir, event_key, md.match_key)
+        md.floor_fuel_path = str(p) if p else None
+    floor_fuel_store.prebuild(md.floor_fuel_path for md in matches
+                              if md.floor_fuel is None and md.floor_fuel_path)
+    for md in matches:
+        if md.floor_fuel is None and md.floor_fuel_path:
+            md.floor_fuel = floor_fuel_store.load_compact(md.floor_fuel_path)
+
+
+def load_event(event_key: str, db_path=None) -> tuple:  # noqa: F811
+    matches, skipped = _load_event_replays(event_key, db_path)
+    attach_floor_fuel(event_key, matches)
+    return matches, skipped
+
+
+def source_fingerprint(event_key: str, db_path=None) -> tuple:  # noqa: F811
+    from web.scouting import floor_fuel_store
+    return (_source_fingerprint_replays(event_key, db_path)
+            + floor_fuel_store.backfill_fingerprint(event_key))

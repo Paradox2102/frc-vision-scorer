@@ -144,11 +144,11 @@ def match_row(m, timeline: Optional[dict], paths: bool = True,
         ff = m.floor_fuel
         frames = ff.get("frames") or []
         if paths:
-            ff_frames = frames
+            ff_frames = [_ff_frame_cells(fr) for fr in frames]
         else:
             # Compact export: keep zones, clusters & pieces, omit per-cell grids
             ff_frames = [
-                {k: v for k, v in fr.items() if k != "cells"}
+                {k: v for k, v in fr.items() if k != "cells" and not k.startswith("_")}
                 for fr in frames
             ]
         row["floor_fuel"] = {
@@ -161,6 +161,17 @@ def match_row(m, timeline: Optional[dict], paths: bool = True,
             "frames": ff_frames,
         }
     return row
+
+
+def _ff_frame_cells(fr: dict) -> dict:
+    """A floor-fuel frame for JSON. The loader's compact frames
+    (floor_fuel_store.py) carry uint8 grids ``_d_u8`` / ``_c_u8`` instead of
+    ``cells``; those are dropped, not re-expanded (all 2026cur matches have
+    back-fill docs: ~4 MB of cells each). Per-cell grids of one match:
+    GET /api/scouting/{event}/fuel/{match}/playback."""
+    if "_d_u8" not in fr:
+        return fr
+    return {k: v for k, v in fr.items() if not k.startswith("_")}
 
 
 # ----------------------------------------------------------------- robot paths

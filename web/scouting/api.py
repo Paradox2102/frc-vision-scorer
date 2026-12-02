@@ -11,6 +11,9 @@
   GET /api/scouting/{event}/match/{match_key}   one match: lineup, timeline, robot paths,
                                                 unidentified tracks + the camera
                                                 calibrations it used (?team=N for one robot)
+  GET /api/scouting/{event}/fuel/{match_key}/playback
+                                                floor-fuel playback for one match: density
+                                                frames, clusters, pieces, robots, pickups
   GET /api/scouting/field-image/{year}[/meta]   AdvantageScope field2d jpg + its corner pixels
   GET  /api/scouting/roborecon/status           RoboRecon connection/auth check (no token echoed)
   POST /api/scouting/{event}/push-roborecon     push metric envelopes to RoboRecon
@@ -28,7 +31,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 
 from web.scouting import export, geometry, loader, registry, timeline
 
@@ -220,6 +223,34 @@ def _match_sync(event_key: str, match_key: str, team: Optional[int]) -> dict:
 @router.get("/{event_key}/match/{match_key}")
 async def match_export(event_key: str, match_key: str, team: Optional[int] = None):
     return await asyncio.to_thread(_match_sync, event_key, match_key, team)
+
+
+# ----------------------------------------------------------------- fuel playback
+def _fuel_playback_sync(event_key: str, match_key: str, params: dict) -> dict:
+    from web.scouting import fuel_playback
+    matches, skipped = _load(event_key)
+    md = next((m for m in matches if m.match_key == match_key), None)
+    if md is None:
+        why = next((s.get("reason") for s in skipped if s.get("match_key") == match_key), None)
+        raise HTTPException(404, f"{match_key}: {why}" if why
+                            else f"no analysed match {match_key!r} in {event_key}")
+    try:
+        return fuel_playback.playback(md, params)
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+
+
+@router.get("/{event_key}/fuel/{match_key}/playback")
+async def fuel_playback(event_key: str, match_key: str, request: Request):
+    """One match's floor fuel frame by frame + robots, pickups and team totals
+    (params: the fuel_harvest metric's, e.g. ?pickup_radius_m=1.2)."""
+    metric = _check_metric(event_key, "fuel_harvest")
+    params = registry.merged_params(metric, _params_from_query(metric, request.query_params))
+    body, gz = await asyncio.to_thread(_fuel_playback_sync, event_key, match_key, params)
+    if "gzip" in (request.headers.get("accept-encoding") or "").lower():
+        return Response(gz, media_type="application/json",
+                        headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
+    return Response(body, media_type="application/json")
 
 
 # ----------------------------------------------------------------- RoboRecon push

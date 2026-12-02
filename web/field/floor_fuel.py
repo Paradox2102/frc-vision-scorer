@@ -1034,7 +1034,17 @@ class FloorFuelTracker:
 
 def decode_grid(frame_rec: dict, nx: int, ny: int,
                 density_scale: float = 255.0) -> tuple[np.ndarray, np.ndarray]:
-    """Reconstruct dense (ny, nx) float32 (density, confidence) grids from a frame record."""
+    """Reconstruct dense (ny, nx) float32 (density, confidence) grids from a frame record.
+
+    Compact frames (web/scouting/floor_fuel_store.py) carry the grids as uint8
+    (ny, nx) arrays ``_d_u8`` / ``_c_u8`` instead of sparse ``cells``."""
+    d_u8 = frame_rec.get("_d_u8")
+    if d_u8 is not None and getattr(d_u8, "shape", None) == (ny, nx):
+        inv = 1.0 / max(float(density_scale), 1.0)
+        c_u8 = frame_rec.get("_c_u8")
+        conf = (np.asarray(c_u8, np.float32) * inv if c_u8 is not None
+                else np.zeros((ny, nx), np.float32))
+        return np.asarray(d_u8, np.float32) * inv, conf
     density = np.zeros((ny, nx), np.float32)
     conf = np.zeros((ny, nx), np.float32)
     scale = max(float(density_scale), 1.0)

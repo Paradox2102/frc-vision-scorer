@@ -154,6 +154,69 @@
   .sc-ep-list > div { display:flex; flex-wrap:wrap; gap:0.3rem 0.6rem; align-items:center; }
   .sc-ep-list .mk { font-weight:600; min-width:2.6rem; }
 
+  /* ---- shooting & passing analytics ---- */
+  #rankTabs { display:flex; flex-wrap:nowrap; overflow-x:auto; scrollbar-width:none; gap:0.25rem; }
+  #rankTabs::-webkit-scrollbar { display:none; }
+  #rankTabs .sc-chip[aria-selected="true"] { position:relative; }
+  #rankTabs .sc-chip[aria-selected="true"]::after {
+    content:''; position:absolute; inset:auto 8px -1px; border-bottom:2px solid var(--primary);
+  }
+  .sc-sp-panel { container-type:inline-size; }
+  .sc-role { display:inline-block; font-size:0.68rem; font-weight:600; padding:0.06rem 0.42rem;
+             border-radius:999px; text-transform:capitalize; letter-spacing:0.02em; }
+  .sc-role.scorer { background:rgba(245,158,11,0.16); color:#fbbf24; border:1px solid rgba(245,158,11,0.45); }
+  .sc-role.hybrid { background:rgba(25,158,112,0.16); color:#34d399; border:1px solid rgba(25,158,112,0.45); }
+  .sc-role.feeder { background:rgba(56,189,248,0.16); color:#38bdf8; border:1px solid rgba(56,189,248,0.45); }
+  .sc-role.support { background:rgba(138,147,168,0.16); color:#a0a8c0; border:1px solid rgba(138,147,168,0.38); }
+
+  .sc-kpi-grid { display:grid; grid-template-columns:repeat(6, minmax(0, 1fr)); gap:0.55rem; margin-bottom:0.75rem; }
+  .sc-kpi { background:var(--bg-tertiary); border:1px solid var(--border); border-radius:calc(var(--radius) - 2px);
+            padding:0.55rem 0.65rem; display:flex; flex-direction:column; gap:0.15rem; min-width:0; }
+  .sc-kpi-lbl { font-size:0.71rem; color:var(--text-secondary); text-transform:uppercase;
+                letter-spacing:0.04em; display:flex; justify-content:space-between; align-items:center; gap:0.25rem; }
+  .sc-kpi-val { font-size:clamp(1.05rem, 1.4vw, 1.38rem); font-weight:700; color:var(--foreground);
+                font-variant-numeric:tabular-nums; line-height:1.2; }
+  .sc-kpi-sub { font-size:0.73rem; color:var(--text-secondary); font-variant-numeric:tabular-nums; line-height:1.3; }
+  .sc-kpi-rank { font-size:0.68rem; font-weight:600; color:#9cc8ff; background:rgba(59,130,246,0.14);
+                 border:1px solid rgba(59,130,246,0.35); border-radius:999px; padding:0.02rem 0.38rem; }
+  .sc-conf-bar { display:flex; height:8px; border-radius:4px; overflow:hidden; background:#0d1220;
+                 margin:0.22rem 0 0.15rem; gap:1px; }
+  .sc-conf-seg { height:100%; }
+
+  .sc-sp-maps { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:0.75rem; margin-bottom:0.75rem; }
+  .sc-sp-card { background:var(--bg-tertiary); border:1px solid var(--border); border-radius:calc(var(--radius) - 2px);
+                padding:0.55rem 0.65rem; min-width:0; display:flex; flex-direction:column; gap:0.35rem; }
+  .sc-sp-card-head { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:0.35rem; }
+  .sc-sp-card-head h3 { font-size:0.84rem; font-weight:600; color:var(--foreground); }
+  .sc-sp-card-head small { font-size:0.73rem; color:var(--text-secondary); font-variant-numeric:tabular-nums; }
+
+  .sc-sp-charts { display:grid; grid-template-columns:1.35fr 1fr 0.95fr; gap:0.75rem; margin-bottom:0.45rem; }
+  .sc-chart-wrap { position:relative; min-width:0; width:100%; }
+  .sc-chart-wrap canvas { display:block; width:100%; border-radius:4px; }
+  .sc-chart-legend { display:flex; flex-wrap:wrap; gap:0.55rem; font-size:0.72rem; color:var(--text-secondary);
+                     align-items:center; }
+  .sc-dot-leg { display:inline-flex; align-items:center; gap:0.25rem; }
+  .sc-dot-leg i { width:9px; height:9px; border-radius:2px; display:inline-block; }
+  .sc-dot-leg i.round { border-radius:50%; }
+  .sc-dot-leg i.line { height:2px; width:12px; border-radius:1px; }
+
+  .sc-scatter-box { margin-top:0.75rem; background:var(--bg-tertiary); border:1px solid var(--border);
+                    border-radius:calc(var(--radius) - 2px); padding:0.6rem 0.75rem; }
+  .sc-scatter-head { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between;
+                     gap:0.45rem 0.75rem; margin-bottom:0.45rem; }
+  .sc-scatter-head h3 { font-size:0.86rem; font-weight:600; }
+
+  @container (max-width: 1080px) {
+    .sc-kpi-grid { grid-template-columns:repeat(3, minmax(0, 1fr)); }
+    .sc-sp-charts { grid-template-columns:repeat(2, minmax(0, 1fr)); }
+    .sc-sp-charts > :first-child { grid-column:1 / -1; }
+  }
+  @container (max-width: 720px) {
+    .sc-kpi-grid { grid-template-columns:repeat(2, minmax(0, 1fr)); }
+    .sc-sp-maps { grid-template-columns:minmax(0, 1fr); }
+    .sc-sp-charts { grid-template-columns:minmax(0, 1fr); }
+  }
+
   @media (max-width: 1100px) {
     .sc-auto-body { grid-template-columns:minmax(0,1fr); }
     .sc-list { max-height:none; }
@@ -199,7 +262,49 @@
           </div>
         </div>
         <div class="sc-table-wrap" id="rankBody"></div>
+        <div class="sc-scatter-box" id="spScatterBox" style="display:none">
+          <div class="sc-scatter-head">
+            <h3>Event shooting &amp; passing landscape</h3>
+            <div class="sc-chips" id="spScatterPresets" role="tablist" aria-label="Scatter plot view">
+              <button type="button" class="sc-chip on" role="tab" aria-selected="true" data-preset="pts_rate">Points vs Fire Rate</button>
+              <button type="button" class="sc-chip" role="tab" aria-selected="false" data-preset="shoot_pass">Shooting vs Passing</button>
+              <button type="button" class="sc-chip" role="tab" aria-selected="false" data-preset="auto_teleop">Auto vs Teleop</button>
+              <button type="button" class="sc-chip" role="tab" aria-selected="false" data-preset="range_eff">Range vs Efficiency</button>
+            </div>
+            <div class="sc-chart-legend">
+              <span class="sc-dot-leg"><i class="round" style="background:#f59e0b"></i>Scorer</span>
+              <span class="sc-dot-leg"><i class="round" style="background:#199e70"></i>Hybrid</span>
+              <span class="sc-dot-leg"><i class="round" style="background:#38bdf8"></i>Feeder</span>
+              <span class="sc-dot-leg"><i class="round" style="background:#8a93a8"></i>Support</span>
+            </div>
+          </div>
+          <div class="sc-chart-wrap" id="spScatterWrap">
+            <canvas id="spScatterCanvas" role="img" aria-label="Event shooting and passing scatter chart"></canvas>
+            <div class="sc-tip" id="spScatterTip"></div>
+          </div>
+        </div>
         <p class="sc-note" id="rankNote"></p>
+      </section>
+
+      <section class="sc-panel sc-sp-panel" id="spPanel" style="display:none">
+        <div class="sc-panel-head">
+          <h2 id="spTitle">Shooting &amp; passing</h2>
+          <span class="sc-sub" id="spSub"></span>
+          <div class="sc-controls">
+            <label title="Show individual shooting & passing volley locations sized by duration/points"><input type="checkbox" id="optSpDots" checked> Volley markers</label>
+            <select class="sc-select" id="spMapMode" aria-label="Heatmap scope">
+              <option value="team">Selected team</option>
+              <option value="event">Event-wide hotspots</option>
+            </select>
+            <select class="sc-select" id="spTrendOverlay" aria-label="Match trend line overlay">
+              <option value="rate">Line: Fire rate (b/s)</option>
+              <option value="pass">Line: Passing (s/match)</option>
+              <option value="share">Line: Alliance share (%)</option>
+            </select>
+          </div>
+        </div>
+        <div id="spBody"></div>
+        <p class="sc-note" id="spNote"></p>
       </section>
 
       <section class="sc-panel" id="autoPanel">
@@ -448,11 +553,12 @@ async function selectEvent(eventKey, wantTeam) {
   $('eventStatus').innerHTML = parts.join(' · ');
   $('heatPanel').style.display = S.metrics.includes('shift_heatmap') ? '' : 'none';
   $('autoPanel').style.display = S.metrics.includes('auto_paths') ? '' : 'none';
+  $('spPanel').style.display = S.metrics.includes('shooting_passing') ? '' : 'none';
   loadRankings(eventKey, evTok);
   renderTeams();
   const t = S.teams.find(x => String(x.team_number) === String(wantTeam))
          || S.teams.find(x => x.n_labelled > 0) || S.teams[0];
-  if (t) selectTeam(t.team_number); else { setURL(); renderAuto(); renderHeat(); }
+  if (t) selectTeam(t.team_number); else { setURL(); renderAuto(); renderHeat(); renderShootingPassing(); }
 }
 
 function renderTeams() {
@@ -483,10 +589,12 @@ async function selectTeam(team) {
   S.team = team; S.sel = null; S.open = new Set();
   renderTeams(); setURL();
   if ($('rankPanel').style.display !== 'none') renderRankings();
+  if ($('spPanel').style.display !== 'none') renderShootingPassing();
   const active = $('teamList').querySelector('.sc-team.active');
   if (active) active.scrollIntoView({block: 'nearest'});
   $('autoTitle').textContent = `Auto paths — ${team}`;
   $('heatTitle').textContent = `Shift heatmaps — ${team}`;
+  $('spTitle').textContent = `Shooting & passing — ${team}`;
   $('autoSub').textContent = 'loading…'; $('heatSub').textContent = 'loading…';
   const ek = encodeURIComponent(S.event);
   const want = [];
@@ -1132,6 +1240,31 @@ const COMMON_COLS = [
    get: t => t.coverage, show: t => pct(t.coverage)},
 ];
 const RANK_TABS = [
+  {key: 'shooting_passing', label: 'Shooting & Passing', noCoverage: true, cols: [
+    {id: 'role', label: 'Role', title: 'Derived play style from shooting vs passing volume',
+     get: t => t.role_profile || '', html: true,
+     show: t => `<span class="sc-role ${esc(t.role_profile || 'support')}">${esc(t.role_profile || '—')}</span>`},
+    {id: 'score', label: 'Pts/m', title: 'Rank score: attributed HUB points per match (auto + teleop, TBA-reconciled)',
+     get: t => t.total_points_per_match, show: t => num(t.total_points_per_match, 1), score: true},
+    {id: 'ap', label: 'Auto', title: 'Attributed auto HUB points per match',
+     get: t => t.auto_points_per_match, show: t => num(t.auto_points_per_match, 1)},
+    {id: 'tp', label: 'Teleop', title: 'Attributed teleop HUB points per match',
+     get: t => t.teleop_points_per_match, show: t => num(t.teleop_points_per_match, 1)},
+    {id: 'fr', label: 'Fire rate', title: 'Median estimated shooting fire rate (balls/sec)',
+     get: t => t.fire_rate_bps, show: t => t.fire_rate_bps != null ? `${num(t.fire_rate_bps, 2)}/s` : '—'},
+    {id: 'ss', label: 'Shoot s/m', title: 'Visual shooting duration per match',
+     get: t => t.shooting_s_per_match, show: t => fmtS(t.shooting_s_per_match)},
+    {id: 'sb', label: 'Shots/m', title: 'High-Hz counted hub-bound balls per match',
+     get: t => t.shots_counted_per_match, show: t => num(t.shots_counted_per_match, 1)},
+    {id: 'ps', label: 'Pass s/m', title: 'Visual passing / feeding duration per match',
+     get: t => t.passing_s_per_match, show: t => fmtS(t.passing_s_per_match)},
+    {id: 'pb', label: 'Passes/m', title: 'High-Hz counted passing balls per match',
+     get: t => t.passes_counted_per_match, show: t => num(t.passes_counted_per_match, 1)},
+    {id: 'rng', label: 'Range', title: 'Mean distance from HUB while shooting (metres)',
+     get: t => t.shoot_dist_mean_m, show: t => t.shoot_dist_mean_m != null ? `${num(t.shoot_dist_mean_m, 2)} m` : '—'},
+    {id: 'sh', label: 'Share', title: "Mean share of alliance's HUB score contributed by this robot",
+     get: t => t.alliance_score_share, show: t => pct(t.alliance_score_share)},
+  ]},
   {key: 'movement', label: 'Movement', cols: [
     {id: 'score', label: 'Avg speed', title: 'Rank score: average speed over all tracked time = moving share × mean speed while moving (m/s)',
      get: t => t.avg_speed_mps, show: t => num(t.avg_speed_mps), score: true},
@@ -1184,8 +1317,9 @@ const RANK_TABS = [
        ? `<button class="sc-ep-btn" data-ep="${t.team_number}" aria-expanded="${S.rankOpen.has(t.team_number)}">${S.rankOpen.has(t.team_number) ? '▾' : '▸'} ${t.episode_list.length}</button>` : '—', html: true},
   ]},
 ];
-try { S.rankTab = localStorage.getItem('scouting.rankTab') || 'movement'; } catch (_) { S.rankTab = 'movement'; }
+try { S.rankTab = localStorage.getItem('scouting.rankTab') || 'shooting_passing'; } catch (_) { S.rankTab = 'shooting_passing'; }
 S.rank = {}; S.rankSort = {}; S.rankOpen = new Set();
+S.spPreset = 'pts_rate'; S.spScatterHits = [];
 
 async function loadRankings(eventKey, tok) {
   const tabs = RANK_TABS.filter(t => S.metrics.includes(t.key));
@@ -1194,12 +1328,14 @@ async function loadRankings(eventKey, tok) {
   if (!tabs.length) return;
   if (!tabs.some(t => t.key === S.rankTab)) S.rankTab = tabs[0].key;
   renderRankings();
+  renderShootingPassing();
   const ek = encodeURIComponent(eventKey);
   await Promise.all(tabs.map(async t => {
     const env = await getJSON(`/api/scouting/${ek}/metric/${t.key}`).catch(e => ({error: e.message}));
     if (tok !== S.evToken) return;
     S.rank[t.key] = env;
     if (t.key === S.rankTab) renderRankings();
+    if (t.key === 'shooting_passing') renderShootingPassing();
   }));
 }
 
@@ -1211,14 +1347,25 @@ function renderRankings() {
   const tabs = RANK_TABS.filter(t => S.metrics.includes(t.key));
   if (!tabs.length) return;
   $('rankTabs').innerHTML = tabs.map(t =>
-    `<button class="sc-chip${t.key === S.rankTab ? ' on' : ''}" role="tab" data-tab="${t.key}" aria-selected="${t.key === S.rankTab}">${esc(t.label)}</button>`).join('');
+    `<button type="button" class="sc-chip${t.key === S.rankTab ? ' on' : ''}" role="tab" data-tab="${t.key}" aria-selected="${t.key === S.rankTab}">${esc(t.label)}</button>`).join('');
   const tab = tabs.find(t => t.key === S.rankTab) || tabs[0];
   const env = S.rank[tab.key], body = $('rankBody');
-  if (!env) { body.innerHTML = '<div class="sc-empty" style="padding:1rem">Computing…</div>'; $('rankSub').textContent = ''; $('rankNote').textContent = ''; return; }
-  if (env.error) { body.innerHTML = `<div class="sc-empty" style="padding:1rem">Could not compute: ${esc(env.error)}</div>`; return; }
+  const scatterBox = $('spScatterBox');
+  if (!env) {
+    body.innerHTML = '<div class="sc-empty" style="padding:1rem">Computing…</div>';
+    $('rankSub').textContent = ''; $('rankNote').textContent = '';
+    scatterBox.style.display = 'none';
+    return;
+  }
+  if (env.error) {
+    body.innerHTML = `<div class="sc-empty" style="padding:1rem">Could not compute: ${esc(env.error)}</div>`;
+    scatterBox.style.display = 'none';
+    return;
+  }
+  const tailCols = tab.noCoverage ? [COMMON_COLS[0]] : COMMON_COLS;
   const cols = [{id: 'rank', label: '#', title: "The metric's rank (teams with no counted match are unranked)", get: t => t.rank, show: t => t.rank ?? '—', cls: 'rk'},
                 {id: 'team', label: 'Team', get: t => t.team_number, show: t => t.team_number, cls: 'team left'},
-                ...tab.cols, ...COMMON_COLS];
+                ...tab.cols, ...tailCols];
   const st = rankSortState(tab.key), col = cols.find(c => c.id === st.id) || cols[0];
   const rows = Object.values(env.teams || {});
   rows.sort((a, b) => {
@@ -1242,12 +1389,23 @@ function renderRankings() {
     if (tab.key === 'bump_stuck' && S.rankOpen.has(t.team_number)) tr += episodeRow(t, cols.length);
     return tr;
   }).join('');
-  body.innerHTML = `<table class="sc-table sc-rank"><thead>${head}</thead><tbody>${html}</tbody></table>`;
+  body.innerHTML = rows.length
+    ? `<table class="sc-table sc-rank"><thead>${head}</thead><tbody>${html}</tbody></table>`
+    : '<div class="sc-empty" style="padding:1rem">No data for this metric at this event yet.</div>';
   const ranked = rows.filter(t => t.rank != null).length, low = rows.filter(t => t.low_data).length;
-  $('rankSub').textContent = `${rows.length} teams · ${ranked} ranked · ${low} with < ${minM} counted matches (greyed)`;
+  $('rankSub').textContent = tab.key === 'shooting_passing'
+    ? `${rows.length} teams · ${env.n_matches_with_data ?? 0} matches attributed · event avg ${num(env.event_summary?.mean_total_points, 1)} pts/m`
+    : `${rows.length} teams · ${ranked} ranked · ${low} with < ${minM} counted matches (greyed)`;
   const extra = tab.key === 'movement' && env.event_stats?.held_frac != null
     ? ` At this event ${pct(env.event_stats.held_frac)} of labelled robot time was held (frozen) positions that ended somewhere else and is excluded as unknown; frozen stretches where the robot was still in the same place afterwards (${fmtS(env.event_stats.held_kept_s)}) count as stationary.` : '';
-  $('rankNote').textContent = (env.legend || '') + extra + ' Click a row to show that team below; click a header to re-sort.';
+  $('rankNote').textContent = (env.legend || '') + extra + ' Click a row (or scatter dot) to inspect that team below; click a header to re-sort.';
+
+  if (tab.key === 'shooting_passing' && (env.event_summary?.scatter || []).length) {
+    scatterBox.style.display = '';
+    drawSpScatter();
+  } else {
+    scatterBox.style.display = 'none';
+  }
 }
 
 function episodeRow(t, span) {
@@ -1284,11 +1442,758 @@ $('rankBody').addEventListener('click', e => {
   if (row) selectTeam(+row.dataset.team);
 });
 
+// ------------------------------------------------------------------ shooting & passing visuals
+const ROLE_COLOR = {scorer: '#f59e0b', hybrid: '#199e70', feeder: '#38bdf8', support: '#8a93a8'};
+const SHOOT_SEQ = ['#5c2808','#7c340a','#9a400c','#b45309','#d97706','#f59e0b','#fbbf24','#fcd34d','#fde68a','#fef3c7'];
+const PASS_SEQ  = ['#0e4444','#115e59','#0f766e','#0d9488','#14b8a6','#2dd4bf','#5eead4','#99f6e4','#ccfbf1','#e6fffa'];
+const SHIFT_SHORT = {auto: 'Auto', transition: 'Trans', shift1: 'S1', shift2: 'S2', shift3: 'S3', shift4: 'S4', endgame: 'End'};
+
+function rampColour(ramp, t) {
+  return ramp[Math.max(0, Math.min(ramp.length - 1, Math.round(t * (ramp.length - 1))))];
+}
+function medianOf(arr) {
+  if (!arr.length) return null;
+  const s = [...arr].sort((a, b) => a - b);
+  const m = Math.floor(s.length / 2);
+  return s.length % 2 ? s[m] : 0.5 * (s[m - 1] + s[m]);
+}
+function clampTip(tip, wrap, cx, cy) {
+  tip.style.display = 'block';
+  const maxL = Math.max(4, wrap.clientWidth - tip.offsetWidth - 6);
+  const left = Math.max(4, Math.min(cx + 12, maxL));
+  const top = cy + tip.offsetHeight + 18 > wrap.clientHeight
+    ? Math.max(4, cy - tip.offsetHeight - 10)
+    : cy + 12;
+  tip.style.left = `${left}px`;
+  tip.style.top = `${top}px`;
+}
+
+// ---- Event Landscape Scatter Plot
+const SP_PRESETS = {
+  pts_rate:    {xKey: 'fire_rate',  yKey: 'total_pts',  xLbl: 'Fire rate (balls/s)',       yLbl: 'Total pts / match',    xFmt: v => `${v.toFixed(1)}/s`, yFmt: v => `${v.toFixed(0)}p`},
+  shoot_pass:  {xKey: 'shooting_s', yKey: 'passing_s',  xLbl: 'Shooting time (s / match)', yLbl: 'Passing time (s / match)', xFmt: v => `${v.toFixed(0)}s`,  yFmt: v => `${v.toFixed(0)}s`},
+  auto_teleop: {xKey: 'auto_pts',   yKey: 'teleop_pts', xLbl: 'Auto pts / match',          yLbl: 'Teleop pts / match',   xFmt: v => `${v.toFixed(0)}p`,  yFmt: v => `${v.toFixed(0)}p`},
+  range_eff:   {xKey: 'shoot_dist', yKey: 'pts_per_s',  xLbl: 'Mean shoot range (m from HUB)', yLbl: 'Scoring rate (pts / shoot s)', xFmt: v => `${v.toFixed(1)}m`, yFmt: v => `${v.toFixed(1)}`},
+};
+
+function drawSpScatter() {
+  const env = S.rank.shooting_passing;
+  const box = $('spScatterBox');
+  if (!env || env.error || box.style.display === 'none') return;
+  const ptsRaw = (env.event_summary?.scatter || []);
+  const pr = SP_PRESETS[S.spPreset] || SP_PRESETS.pts_rate;
+  const pts = ptsRaw.filter(d => d[pr.xKey] != null && d[pr.yKey] != null && Number.isFinite(d[pr.xKey]) && Number.isFinite(d[pr.yKey]));
+  const wrap = $('spScatterWrap'), cv = $('spScatterCanvas');
+  const cssW = Math.max(280, wrap.clientWidth);
+  const cssH = Math.min(270, Math.max(195, Math.round(cssW * 0.25)));
+  const ctx = sizeCanvas(cv, cssW, cssH);
+  ctx.fillStyle = '#0e1320'; ctx.fillRect(0, 0, cssW, cssH);
+
+  const pad = {l: 50, r: 20, t: 16, b: 34};
+  const pw = cssW - pad.l - pad.r, ph = cssH - pad.t - pad.b;
+  if (!pts.length || pw <= 20 || ph <= 20) {
+    ctx.fillStyle = '#8a93a8'; ctx.font = '12px Inter, system-ui, sans-serif';
+    ctx.fillText('Not enough data for this view.', pad.l, pad.t + 24);
+    S.spScatterHits = [];
+    return;
+  }
+
+  const xs = pts.map(d => d[pr.xKey]), ys = pts.map(d => d[pr.yKey]);
+  const xMin0 = Math.min(...xs), xMax0 = Math.max(...xs);
+  const yMin0 = Math.min(...ys), yMax0 = Math.max(...ys);
+  const xPad = Math.max(0.25, (xMax0 - xMin0) * 0.08);
+  const yPad = Math.max(0.5, (yMax0 - yMin0) * 0.10);
+  const xMin = Math.max(0, xMin0 - xPad), xMax = xMax0 + xPad;
+  const yMin = Math.max(0, yMin0 - yPad), yMax = yMax0 + yPad;
+  const toX = v => pad.l + ((v - xMin) / Math.max(1e-6, xMax - xMin)) * pw;
+  const toY = v => pad.t + ph - ((v - yMin) / Math.max(1e-6, yMax - yMin)) * ph;
+
+  // Grid & axes
+  ctx.strokeStyle = 'rgba(160,168,192,0.12)'; ctx.lineWidth = 1;
+  ctx.font = '10px Inter, system-ui, sans-serif'; ctx.fillStyle = '#8a93a8';
+  for (let i = 0; i <= 4; i++) {
+    const f = i / 4;
+    const gx = pad.l + f * pw, gy = pad.t + f * ph;
+    ctx.beginPath(); ctx.moveTo(gx, pad.t); ctx.lineTo(gx, pad.t + ph); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(pad.l, gy); ctx.lineTo(pad.l + pw, gy); ctx.stroke();
+    const xv = xMin + f * (xMax - xMin), yv = yMax - f * (yMax - yMin);
+    ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+    ctx.fillText(pr.xFmt(xv), gx, pad.t + ph + 4);
+    ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+    ctx.fillText(pr.yFmt(yv), pad.l - 6, gy);
+  }
+  // Axis titles
+  ctx.fillStyle = '#a0a8c0'; ctx.font = '600 10.5px Inter, system-ui, sans-serif';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
+  ctx.fillText(pr.xLbl, pad.l + pw / 2, cssH - 2);
+  ctx.save(); ctx.translate(12, pad.t + ph / 2); ctx.rotate(-Math.PI / 2);
+  ctx.textAlign = 'center'; ctx.textBaseline = 'top'; ctx.fillText(pr.yLbl, 0, 0); ctx.restore();
+
+  // Median quadrant lines
+  const mx = medianOf(xs), my = medianOf(ys);
+  ctx.save(); ctx.setLineDash([4, 4]); ctx.strokeStyle = 'rgba(232,234,240,0.22)'; ctx.lineWidth = 1;
+  if (mx != null) { const x = toX(mx); ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + ph); ctx.stroke(); }
+  if (my != null) { const y = toY(my); ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(pad.l + pw, y); ctx.stroke(); }
+  ctx.restore();
+
+  // Draw dots (selected team last on top)
+  const sorted = [...pts].sort((a, b) => (a.team === S.team ? 1 : b.team === S.team ? -1 : (b.rank ?? 999) - (a.rank ?? 999)));
+  const hits = [];
+  for (const d of sorted) {
+    const cx = toX(d[pr.xKey]), cy = toY(d[pr.yKey]);
+    const isSel = d.team === S.team;
+    const rad = isSel ? 7.5 : Math.max(4, Math.min(6.8, 3.2 + Math.sqrt(d.n_matches || 1) * 0.9));
+    const col = ROLE_COLOR[d.role] || '#8a93a8';
+    ctx.beginPath(); ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+    ctx.fillStyle = col;
+    ctx.globalAlpha = isSel ? 1 : (d.low_data ? 0.35 : 0.78);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+    if (isSel) {
+      ctx.lineWidth = 2.5; ctx.strokeStyle = '#ffffff'; ctx.stroke();
+      ctx.beginPath(); ctx.arc(cx, cy, rad + 4, 0, Math.PI * 2);
+      ctx.lineWidth = 1.5; ctx.strokeStyle = 'rgba(255,255,255,0.55)'; ctx.stroke();
+    } else {
+      ctx.lineWidth = 1; ctx.strokeStyle = 'rgba(10,14,26,0.85)'; ctx.stroke();
+    }
+    if (isSel || (d.rank != null && d.rank <= 5)) {
+      ctx.font = isSel ? '700 11px Inter, system-ui, sans-serif' : '600 9.5px Inter, system-ui, sans-serif';
+      ctx.textAlign = cx > pad.l + pw * 0.82 ? 'right' : 'left';
+      ctx.textBaseline = 'middle';
+      const lx = cx > pad.l + pw * 0.82 ? cx - rad - 4 : cx + rad + 4;
+      ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(10,14,26,0.9)';
+      ctx.strokeText(String(d.team), lx, cy);
+      ctx.fillStyle = isSel ? '#ffffff' : '#dce3f0';
+      ctx.fillText(String(d.team), lx, cy);
+    }
+    hits.push({d, cx, cy, rad: Math.max(rad + 4, 10)});
+  }
+  S.spScatterHits = hits;
+}
+
+$('spScatterPresets').addEventListener('click', e => {
+  const b = e.target.closest('.sc-chip[data-preset]');
+  if (!b) return;
+  S.spPreset = b.dataset.preset;
+  $('spScatterPresets').querySelectorAll('.sc-chip').forEach(c => {
+    const on = c.dataset.preset === S.spPreset;
+    c.classList.toggle('on', on);
+    c.setAttribute('aria-selected', String(on));
+  });
+  drawSpScatter();
+});
+function hitScatter(cx, cy) {
+  let best = null, bestD = 1e9;
+  for (const h of S.spScatterHits) {
+    const d = Math.hypot(cx - h.cx, cy - h.cy);
+    if (d <= h.rad && d < bestD) { bestD = d; best = h; }
+  }
+  return best;
+}
+$('spScatterCanvas').addEventListener('mousemove', e => {
+  const r = e.currentTarget.getBoundingClientRect();
+  const cx = e.clientX - r.left, cy = e.clientY - r.top;
+  const hit = hitScatter(cx, cy), tip = $('spScatterTip');
+  e.currentTarget.style.cursor = hit ? 'pointer' : 'default';
+  if (!hit) { tip.style.display = 'none'; return; }
+  const d = hit.d;
+  tip.innerHTML = `<b>#${d.rank ?? '—'} Team ${d.team}</b> · <span class="sc-role ${esc(d.role)}">${esc(d.role)}</span><br>` +
+    `<b>${num(d.total_pts, 1)} pts/m</b> (Auto ${num(d.auto_pts, 1)} · Teleop ${num(d.teleop_pts, 1)}) · ${d.n_matches} matches<br>` +
+    `Fire rate ${d.fire_rate != null ? num(d.fire_rate, 2) + ' b/s' : '—'} · Shoot ${fmtS(d.shooting_s)} · Pass ${fmtS(d.passing_s)} · Range ${d.shoot_dist != null ? num(d.shoot_dist, 2) + ' m' : '—'}`;
+  clampTip(tip, $('spScatterWrap'), cx, cy);
+});
+$('spScatterCanvas').addEventListener('mouseleave', () => { $('spScatterTip').style.display = 'none'; });
+$('spScatterCanvas').addEventListener('click', e => {
+  const r = e.currentTarget.getBoundingClientRect();
+  const hit = hitScatter(e.clientX - r.left, e.clientY - r.top);
+  if (hit) selectTeam(hit.d.team);
+});
+
+// ---- Team Shooting & Passing Panel
+function spEnv() {
+  const env = S.rank.shooting_passing;
+  return env && !env.error ? env : null;
+}
+function spTeam() {
+  const env = spEnv();
+  return env && env.teams ? env.teams[String(S.team)] : null;
+}
+
+function renderShootingPassing() {
+  const panel = $('spPanel'), body = $('spBody');
+  if (!S.metrics.includes('shooting_passing')) { panel.style.display = 'none'; return; }
+  panel.style.display = '';
+  $('spTitle').textContent = S.team != null ? `Shooting & passing — ${S.team}` : 'Shooting & passing';
+  const env = S.rank.shooting_passing;
+  if (!env) {
+    $('spSub').textContent = 'loading…';
+    body.innerHTML = '<div class="sc-empty">Loading shooting &amp; passing analytics…</div>';
+    $('spNote').textContent = '';
+    return;
+  }
+  if (env.error) {
+    $('spSub').textContent = '';
+    body.innerHTML = `<div class="sc-empty">Could not compute: ${esc(env.error)}</div>`;
+    return;
+  }
+  const tm = spTeam();
+  if (!tm) {
+    $('spSub').textContent = `${env.n_matches_with_data ?? 0} matches with attribution`;
+    body.innerHTML = `<div class="sc-empty">No shooting &amp; passing data for Team ${esc(S.team ?? '—')} at this event.</div>`;
+    $('spNote').textContent = '';
+    return;
+  }
+
+  const totalTeams = Object.keys(env.teams || {}).length;
+  const evSum = env.event_summary || {};
+  $('spSub').innerHTML = `Rank <b>#${tm.rank ?? '—'}</b> of ${totalTeams} · ${tm.n_matches} match${tm.n_matches === 1 ? '' : 'es'} · ` +
+    `<span class="sc-role ${esc(tm.role_profile)}">${esc(tm.role_profile)}</span>`;
+
+  const mb = tm.method_breakdown || {};
+  const pSolo = Math.round((mb.solo || 0) * 100);
+  const pRate = Math.round((mb.fire_rate || 0) * 100);
+  const pM13  = Math.round((mb.match13_xp || 0) * 100);
+  const pOth  = Math.max(0, 100 - pSolo - pRate - pM13);
+  const mode = $('spMapMode').value;
+
+  body.innerHTML = `
+    <div class="sc-kpi-grid">
+      <div class="sc-kpi">
+        <div class="sc-kpi-lbl"><span>Attributed pts/m</span><span class="sc-kpi-rank">#${tm.rank ?? '—'} / ${totalTeams}</span></div>
+        <div class="sc-kpi-val">${num(tm.total_points_per_match, 1)}</div>
+        <div class="sc-kpi-sub">Auto <b>${num(tm.auto_points_per_match, 1)}</b> · Teleop <b>${num(tm.teleop_points_per_match, 1)}</b> · ±${num(tm.points_std, 1)}</div>
+      </div>
+      <div class="sc-kpi">
+        <div class="sc-kpi-lbl"><span>Fire rate</span><span>${tm.alliance_score_share != null ? pct(tm.alliance_score_share) + ' share' : ''}</span></div>
+        <div class="sc-kpi-val">${tm.fire_rate_bps != null ? num(tm.fire_rate_bps, 2) + ' b/s' : '—'}</div>
+        <div class="sc-kpi-sub">${tm.solo_fire_rate_bps != null ? `Solo ${num(tm.solo_fire_rate_bps, 2)}/s · ` : ''}${tm.points_per_shooting_s != null ? `${num(tm.points_per_shooting_s, 1)} pts/shoot s` : `Event med ${num(evSum.median_fire_rate_bps, 2)}/s`}</div>
+      </div>
+      <div class="sc-kpi">
+        <div class="sc-kpi-lbl"><span>Shooting volume</span><span>${num(tm.shot_volleys_per_match, 1)} vol/m</span></div>
+        <div class="sc-kpi-val">${fmtS(tm.shooting_s_per_match)}</div>
+        <div class="sc-kpi-sub">${num(tm.shots_counted_per_match, 1)} high-Hz shots/m${tm.mean_shot_volley_s != null ? ` · ${num(tm.mean_shot_volley_s, 1)}s/vol` : ''}</div>
+      </div>
+      <div class="sc-kpi">
+        <div class="sc-kpi-lbl"><span>Passing / feeding</span><span>${num(tm.pass_volleys_per_match, 1)} vol/m</span></div>
+        <div class="sc-kpi-val">${fmtS(tm.passing_s_per_match)}</div>
+        <div class="sc-kpi-sub">${num(tm.passes_counted_per_match, 1)} high-Hz passes/m${tm.pass_dist_mean_m != null ? ` · ${num(tm.pass_dist_mean_m, 1)}m` : ''}</div>
+      </div>
+      <div class="sc-kpi">
+        <div class="sc-kpi-lbl"><span>HUB shoot range</span><span>ev med ${num(evSum.median_shoot_dist_m, 2)}m</span></div>
+        <div class="sc-kpi-val">${tm.shoot_dist_mean_m != null ? num(tm.shoot_dist_mean_m, 2) + ' m' : '—'}</div>
+        <div class="sc-kpi-sub">${tm.shoot_dist_min_m != null ? `Min ${num(tm.shoot_dist_min_m, 1)}m · Max ${num(tm.shoot_dist_max_m, 1)}m` : 'No shoot locations'}</div>
+      </div>
+      <div class="sc-kpi" title="How attributed points were resolved: direct Solo shooter, High-Hz Fire Rate / Solo-Cal split, or Match13 xP fallback">
+        <div class="sc-kpi-lbl"><span>Attribution mix</span><span>${pSolo + pRate}% direct</span></div>
+        <div class="sc-conf-bar">
+          <div class="sc-conf-seg" style="width:${pSolo}%;background:#22c55e" title="Solo: ${pSolo}%"></div>
+          <div class="sc-conf-seg" style="width:${pRate}%;background:#38bdf8" title="High-Hz / Solo-Cal rate: ${pRate}%"></div>
+          <div class="sc-conf-seg" style="width:${pM13}%;background:#c084fc" title="Match13 xP: ${pM13}%"></div>
+          <div class="sc-conf-seg" style="width:${pOth}%;background:#64748b" title="Other: ${pOth}%"></div>
+        </div>
+        <div class="sc-kpi-sub"><span style="color:#4ade80">Solo ${pSolo}%</span> · <span style="color:#38bdf8">Rate ${pRate}%</span> · <span style="color:#d8b4fe">M13 ${pM13}%</span></div>
+      </div>
+    </div>
+
+    <div class="sc-sp-maps">
+      <div class="sc-sp-card">
+        <div class="sc-sp-card-head">
+          <h3>Shooting locations ${mode === 'event' ? '(Event-wide)' : `— ${tm.team_number}`}</h3>
+          <small>${tm.mean_shoot_pos ? `Mean (${num(tm.mean_shoot_pos[0], 1)}m, ${num(tm.mean_shoot_pos[1], 1)}m) · ` : ''}<span class="sc-legend"><span>low</span><span class="bar" style="width:66px;background:linear-gradient(90deg,${SHOOT_SEQ.join(',')})"></span><span>hot</span></span></small>
+        </div>
+        <div class="sc-chart-wrap" id="spShootWrap">
+          <canvas id="spShootHeat" role="img" aria-label="Shooting locations field heatmap"></canvas>
+          <div class="sc-tip" id="spShootTip"></div>
+        </div>
+      </div>
+      <div class="sc-sp-card">
+        <div class="sc-sp-card-head">
+          <h3>Passing &amp; feeding locations ${mode === 'event' ? '(Event-wide)' : `— ${tm.team_number}`}</h3>
+          <small>${tm.mean_pass_pos ? `Mean (${num(tm.mean_pass_pos[0], 1)}m, ${num(tm.mean_pass_pos[1], 1)}m) · ` : ''}<span class="sc-legend"><span>low</span><span class="bar" style="width:66px;background:linear-gradient(90deg,${PASS_SEQ.join(',')})"></span><span>hot</span></span></small>
+        </div>
+        <div class="sc-chart-wrap" id="spPassWrap">
+          <canvas id="spPassHeat" role="img" aria-label="Passing and feeding locations field heatmap"></canvas>
+          <div class="sc-tip" id="spPassTip"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="sc-sp-charts">
+      <div class="sc-sp-card">
+        <div class="sc-sp-card-head">
+          <h3>Match-by-match scoring</h3>
+          <div class="sc-chart-legend">
+            <span class="sc-dot-leg"><i style="background:#3987e5"></i>Auto</span>
+            <span class="sc-dot-leg"><i style="background:#f59e0b"></i>Teleop</span>
+            <span class="sc-dot-leg"><i class="line" style="background:#f472b6"></i><span id="spTrendLegLbl">Fire rate</span></span>
+          </div>
+        </div>
+        <div class="sc-chart-wrap" id="spTrendWrap">
+          <canvas id="spTrendCanvas" role="img" aria-label="Match by match attributed points and fire rate chart"></canvas>
+          <div class="sc-tip" id="spTrendTip"></div>
+        </div>
+      </div>
+      <div class="sc-sp-card">
+        <div class="sc-sp-card-head">
+          <h3>Points by game phase</h3>
+          <div class="sc-chart-legend">
+            <span class="sc-dot-leg"><i style="background:#3987e5"></i>Team ${tm.team_number}</span>
+            <span class="sc-dot-leg"><i style="background:#475569"></i>Event avg</span>
+          </div>
+        </div>
+        <div class="sc-chart-wrap" id="spPhaseWrap">
+          <canvas id="spPhaseCanvas" role="img" aria-label="Average points scored by 2026 match phase"></canvas>
+          <div class="sc-tip" id="spPhaseTip"></div>
+        </div>
+      </div>
+      <div class="sc-sp-card">
+        <div class="sc-sp-card-head">
+          <h3>HUB distance profile</h3>
+          <div class="sc-chart-legend">
+            <span class="sc-dot-leg"><i style="background:#f59e0b"></i>Team %</span>
+            <span class="sc-dot-leg"><i class="line" style="background:#94a3b8"></i>Event %</span>
+          </div>
+        </div>
+        <div class="sc-chart-wrap" id="spRangeWrap">
+          <canvas id="spRangeCanvas" role="img" aria-label="Distribution of shooting distances from the HUB"></canvas>
+          <div class="sc-tip" id="spRangeTip"></div>
+        </div>
+      </div>
+    </div>
+
+    ${spPerMatchTable(tm)}
+  `;
+
+  drawSpHeatmap('shoot', tm, env);
+  drawSpHeatmap('pass', tm, env);
+  drawSpTrend(tm, env);
+  drawSpPhase(tm, env);
+  drawSpRange(tm, env);
+
+  $('spNote').innerHTML =
+    `Field heatmaps use alliance perspective (own wall on left, HUB crosshair at x = ${env.hub_pos_alliance?.[0] ?? 4.62} m with 2/3/4/5 m range rings). ` +
+    `White diamond = team mean ${mode === 'event' ? 'spot (overlaid on event hotspots)' : 'launch location'}. ` +
+    `Hover any chart or heatmap cell for exact match, distance, and coordinate readouts.`;
+}
+
+function spPerMatchTable(tm) {
+  const ms = tm.matches || [];
+  if (!ms.length) return '';
+  const head = `<tr><th>Match</th><th>Auto</th><th>Teleop</th><th>Total</th><th>Share</th><th>Fire rate</th><th>Shoot (vol)</th><th>Shots</th><th>Pass (vol)</th><th>Passes</th><th>Range</th><th>TBA</th></tr>`;
+  const rows = ms.map(m => `<tr>
+    <td>${esc(matchLabel(m))} ${allianceChip(m)}</td>
+    <td>${num(m.auto_points, 1)}</td>
+    <td>${num(m.teleop_points, 1)}</td>
+    <td><b>${num(m.total_points, 1)}</b></td>
+    <td>${pct(m.alliance_share)}</td>
+    <td>${m.fire_rate_bps != null ? num(m.fire_rate_bps, 2) + '/s' : '—'}</td>
+    <td>${fmtS(m.shooting_s)} (${m.n_shot_volleys ?? 0})</td>
+    <td>${m.shots_counted ?? 0}</td>
+    <td>${fmtS(m.passing_s)} (${m.n_pass_volleys ?? 0})</td>
+    <td>${m.passes_counted ?? 0}</td>
+    <td>${m.shoot_dist_mean_m != null ? num(m.shoot_dist_mean_m, 2) + ' m' : '—'}</td>
+    <td>${m.reconciled_with_tba ? '✓' : 'OCR'}</td>
+  </tr>`).join('');
+  return `<details class="sc-details"><summary>Per-match shooting &amp; passing breakdown (${ms.length} matches)</summary><div style="overflow-x:auto"><table class="sc-table" style="width:100%"><thead>${head}</thead><tbody>${rows}</tbody></table></div></details>`;
+}
+
+function drawSpHeatmap(kind, tm, env) {
+  const isShoot = kind === 'shoot';
+  const wrap = $(isShoot ? 'spShootWrap' : 'spPassWrap');
+  const cv = $(isShoot ? 'spShootHeat' : 'spPassHeat');
+  const tip = $(isShoot ? 'spShootTip' : 'spPassTip');
+  if (!wrap || !cv) return;
+  const field = S.field[S.year] || {};
+  const g = env.grid || {cell_m: 0.5, field_m: fieldDims()};
+  const [L, W] = g.field_m || fieldDims();
+  const cell = g.cell_m || 0.5;
+  const cssW = Math.max(220, wrap.clientWidth);
+  const mp = makeMapper(field, L, W, cssW, 0);
+  const ctx = sizeCanvas(cv, cssW, mp.cssH);
+
+  ctx.fillStyle = '#0e1320'; ctx.fillRect(0, 0, mp.cssW, mp.cssH);
+  if (field.grey) ctx.drawImage(field.grey, 0, 0, mp.cssW, mp.cssH);
+
+  // Zone dividers
+  const z = env.zones || {own_max_x: L / 3, opp_min_x: 2 * L / 3};
+  ctx.strokeStyle = 'rgba(232,234,240,0.30)'; ctx.setLineDash([3, 3]); ctx.lineWidth = 1;
+  for (const zx of [z.own_max_x, z.opp_min_x]) {
+    const [hx] = mp.to(zx, 0);
+    ctx.beginPath(); ctx.moveTo(hx, 0); ctx.lineTo(hx, mp.cssH); ctx.stroke();
+  }
+  ctx.setLineDash([]);
+
+  // HUB distance rings (2m, 3m, 4m, 5m) on shooting map
+  const [hubAx, hubAy] = env.hub_pos_alliance || [4.62, W / 2];
+  const [hcx, hcy] = mp.to(hubAx, hubAy);
+  const pxPerM = Math.abs(mp.to(1, 0)[0] - mp.to(0, 0)[0]);
+  if (isShoot) {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(251,191,36,0.22)'; ctx.setLineDash([2, 4]); ctx.lineWidth = 1;
+    ctx.font = '600 9px Inter, system-ui, sans-serif'; ctx.fillStyle = 'rgba(251,191,36,0.55)';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
+    for (const rM of [2, 3, 4, 5]) {
+      const rPx = rM * pxPerM;
+      ctx.beginPath(); ctx.arc(hcx, hcy, rPx, Math.PI * 0.5, Math.PI * 1.5); ctx.stroke();
+      const lx = hcx - rPx + 10;
+      if (lx > 12) ctx.fillText(`${rM}m`, hcx - rPx + 2, hcy - 2);
+    }
+    ctx.restore();
+  }
+
+  // Heatmap cells
+  const mode = $('spMapMode').value;
+  const cells = mode === 'event'
+    ? ((isShoot ? env.event_summary?.shoot_cells : env.event_summary?.pass_cells) || [])
+    : ((isShoot ? tm.shoot_cells : tm.pass_cells) || []);
+  const ramp = isShoot ? SHOOT_SEQ : PASS_SEQ;
+  const vals = cells.map(c => c[2]).filter(v => v > 0).sort((a, b) => a - b);
+  const totalV = vals.reduce((a, b) => a + b, 0) || 1;
+  const vmax = vals.length ? vals[Math.min(vals.length - 1, Math.floor(0.96 * (vals.length - 1)))] : 1;
+
+  for (const [ix, iy, v] of cells) {
+    if (v <= 0) continue;
+    const t = Math.sqrt(Math.min(1, v / Math.max(1e-6, vmax)));
+    const [x0, y0] = mp.to(ix * cell, Math.min(W, (iy + 1) * cell));
+    const [x1, y1] = mp.to(Math.min(L, (ix + 1) * cell), iy * cell);
+    ctx.globalAlpha = 0.35 + 0.58 * t;
+    ctx.fillStyle = rampColour(ramp, t);
+    ctx.fillRect(x0, y0, Math.max(1, x1 - x0), Math.max(1, y1 - y0));
+  }
+  ctx.globalAlpha = 1;
+
+  // Optional individual volley markers
+  const showDots = $('optSpDots').checked;
+  if (showDots && mode === 'team') {
+    const vols = (isShoot ? tm.shoot_volleys : tm.pass_volleys) || [];
+    for (const v of vols) {
+      const [vx, vy] = mp.to(v[0], v[1]);
+      const rad = Math.max(2.5, Math.min(7, 2.2 + Math.sqrt(v[2] || 0.5) * 1.4));
+      ctx.beginPath(); ctx.arc(vx, vy, rad, 0, Math.PI * 2);
+      ctx.fillStyle = isShoot ? 'rgba(255,230,130,0.45)' : 'rgba(153,246,228,0.45)';
+      ctx.fill();
+      ctx.lineWidth = 1; ctx.strokeStyle = isShoot ? '#fbbf24' : '#2dd4bf'; ctx.stroke();
+    }
+  }
+
+  // HUB target crosshair
+  ctx.save();
+  ctx.strokeStyle = '#fbbf24'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.arc(hcx, hcy, 5.5, 0, Math.PI * 2); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(hcx - 8, hcy); ctx.lineTo(hcx + 8, hcy); ctx.moveTo(hcx, hcy - 8); ctx.lineTo(hcx, hcy + 8); ctx.stroke();
+  ctx.font = '700 8.5px Inter, system-ui, sans-serif'; ctx.fillStyle = '#fde68a';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+  ctx.fillText('HUB', hcx, hcy + 8);
+  ctx.restore();
+
+  // Mean team spot diamond
+  const mpos = isShoot ? tm.mean_shoot_pos : tm.mean_pass_pos;
+  if (mpos && mpos.length >= 2) {
+    const [mx, my] = mp.to(mpos[0], mpos[1]);
+    ctx.save(); ctx.translate(mx, my); ctx.rotate(Math.PI / 4);
+    ctx.fillStyle = '#ffffff'; ctx.fillRect(-4.5, -4.5, 9, 9);
+    ctx.lineWidth = 2; ctx.strokeStyle = isShoot ? '#d97706' : '#0d9488'; ctx.strokeRect(-4.5, -4.5, 9, 9);
+    ctx.restore();
+  }
+
+  // Own wall stripe
+  const [wx] = mp.to(0, 0);
+  ctx.fillStyle = 'rgba(232,234,240,0.55)'; ctx.fillRect(wx, 0, 3, mp.cssH);
+
+  // Interactive hover tooltip
+  const cellMap = new Map(cells.map(c => [`${c[0]},${c[1]}`, c[2]]));
+  cv.onmousemove = e => {
+    const r = cv.getBoundingClientRect();
+    const cx = e.clientX - r.left, cy = e.clientY - r.top;
+    const [fx, fy] = mp.from(cx, cy);
+    const ix = Math.floor(fx / cell), iy = Math.floor(fy / cell);
+    const hit = cellMap.get(`${ix},${iy}`) || 0;
+    const dHub = Math.hypot(fx - hubAx, fy - hubAy);
+    tip.innerHTML = `<b>(${fx.toFixed(1)} m, ${fy.toFixed(1)} m)</b> · ${dHub.toFixed(2)} m from HUB<br>` +
+      (hit > 0 ? `${hit.toFixed(0)} ${isShoot ? 'shot' : 'pass'} samples (${(100 * hit / totalV).toFixed(1)}% of map)` : `No ${isShoot ? 'shooting' : 'passing'} samples here`);
+    clampTip(tip, wrap, cx, cy);
+  };
+  cv.onmouseleave = () => { tip.style.display = 'none'; };
+}
+
+function drawSpTrend(tm, env) {
+  const wrap = $('spTrendWrap'), cv = $('spTrendCanvas'), tip = $('spTrendTip');
+  if (!wrap || !cv) return;
+  const ms = tm.matches || [];
+  const overlay = $('spTrendOverlay').value;
+  const legEl = $('spTrendLegLbl');
+  if (legEl) legEl.textContent = overlay === 'pass' ? 'Passing s' : overlay === 'share' ? 'Alliance %' : 'Fire rate';
+
+  const cssW = Math.max(240, wrap.clientWidth), cssH = 205;
+  const ctx = sizeCanvas(cv, cssW, cssH);
+  ctx.fillStyle = '#0e1320'; ctx.fillRect(0, 0, cssW, cssH);
+  if (!ms.length) return;
+
+  const pad = {l: 36, r: 38, t: 16, b: 28};
+  const pw = cssW - pad.l - pad.r, ph = cssH - pad.t - pad.b;
+  const maxPts = Math.max(20, ...ms.map(m => m.total_points || 0), env.event_summary?.mean_total_points || 0) * 1.12;
+  const lineVal = m => overlay === 'pass' ? (m.passing_s ?? null)
+    : overlay === 'share' ? (m.alliance_share != null ? m.alliance_share * 100 : null)
+    : (m.fire_rate_bps ?? null);
+  const lVals = ms.map(lineVal).filter(v => v != null);
+  const maxLine = Math.max(overlay === 'share' ? 60 : 5, ...lVals) * 1.18;
+  const toY = v => pad.t + ph - (v / maxPts) * ph;
+  const toYL = v => pad.t + ph - (v / maxLine) * ph;
+
+  // Horizontal grid + Y ticks
+  ctx.strokeStyle = 'rgba(160,168,192,0.12)'; ctx.lineWidth = 1;
+  ctx.font = '10px Inter, system-ui, sans-serif';
+  for (let i = 0; i <= 4; i++) {
+    const f = i / 4, gy = pad.t + f * ph;
+    ctx.beginPath(); ctx.moveTo(pad.l, gy); ctx.lineTo(pad.l + pw, gy); ctx.stroke();
+    ctx.fillStyle = '#8a93a8'; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+    ctx.fillText(String(Math.round(maxPts * (1 - f))), pad.l - 5, gy);
+    ctx.fillStyle = '#f472b6'; ctx.textAlign = 'left';
+    const lv = maxLine * (1 - f);
+    ctx.fillText(overlay === 'share' ? `${Math.round(lv)}%` : overlay === 'pass' ? `${lv.toFixed(0)}s` : `${lv.toFixed(1)}`, pad.l + pw + 4, gy);
+  }
+
+  // Event average dashed line
+  const evAvg = env.event_summary?.mean_total_points;
+  if (evAvg != null && evAvg > 0) {
+    const ey = toY(evAvg);
+    ctx.save(); ctx.setLineDash([4, 4]); ctx.strokeStyle = 'rgba(232,234,240,0.32)'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(pad.l, ey); ctx.lineTo(pad.l + pw, ey); ctx.stroke();
+    ctx.fillStyle = 'rgba(232,234,240,0.55)'; ctx.font = '9px Inter, system-ui, sans-serif';
+    ctx.textAlign = 'right'; ctx.textBaseline = 'bottom';
+    ctx.fillText(`ev avg ${evAvg.toFixed(0)}`, pad.l + pw - 2, ey - 2);
+    ctx.restore();
+  }
+
+  // Bars
+  const slotW = pw / ms.length;
+  const barW = Math.max(4, Math.min(26, slotW * 0.66));
+  const labelStride = Math.max(1, Math.ceil(ms.length / Math.floor(pw / 32)));
+  const cols = [];
+  ms.forEach((m, i) => {
+    const cx = pad.l + (i + 0.5) * slotW;
+    const x0 = cx - barW / 2;
+    const a = m.auto_points || 0, t = m.teleop_points || 0, tot = a + t;
+    const yBase = pad.t + ph;
+    const yAuto = toY(a), yTot = toY(tot);
+    ctx.fillStyle = '#3987e5';
+    ctx.fillRect(x0, yAuto, barW, Math.max(0, yBase - yAuto));
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillRect(x0, yTot, barW, Math.max(0, yAuto - yTot));
+    if (i % labelStride === 0 || i === ms.length - 1) {
+      ctx.fillStyle = '#8a93a8'; ctx.font = '9.5px Inter, system-ui, sans-serif';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+      ctx.fillText(matchLabel(m), cx, pad.t + ph + 6);
+    }
+    cols.push({m, cx, x0: pad.l + i * slotW, x1: pad.l + (i + 1) * slotW});
+  });
+
+  // Overlay line
+  ctx.beginPath();
+  let started = false;
+  ms.forEach((m, i) => {
+    const lv = lineVal(m);
+    if (lv == null) { started = false; return; }
+    const cx = pad.l + (i + 0.5) * slotW, cy = toYL(lv);
+    if (!started) { ctx.moveTo(cx, cy); started = true; } else ctx.lineTo(cx, cy);
+  });
+  ctx.strokeStyle = '#f472b6'; ctx.lineWidth = 2; ctx.stroke();
+  ms.forEach((m, i) => {
+    const lv = lineVal(m);
+    if (lv == null) return;
+    const cx = pad.l + (i + 0.5) * slotW, cy = toYL(lv);
+    ctx.beginPath(); ctx.arc(cx, cy, 3, 0, Math.PI * 2);
+    ctx.fillStyle = '#f472b6'; ctx.fill();
+    ctx.lineWidth = 1; ctx.strokeStyle = '#0e1320'; ctx.stroke();
+  });
+
+  cv.onmousemove = e => {
+    const r = cv.getBoundingClientRect();
+    const cx = e.clientX - r.left, cy = e.clientY - r.top;
+    const hit = cols.find(c => cx >= c.x0 && cx <= c.x1);
+    if (!hit) { tip.style.display = 'none'; return; }
+    const m = hit.m;
+    tip.innerHTML = `<b>${esc(matchLabel(m))}</b> · ${m.alliance === 'red' ? 'Red' : 'Blue'}${m.station ? ' ' + m.station : ''}<br>` +
+      `<b>${num(m.total_points, 1)} pts</b> (Auto ${num(m.auto_points, 1)} · Teleop ${num(m.teleop_points, 1)}) · ${pct(m.alliance_share)} of alliance<br>` +
+      `Fire rate ${m.fire_rate_bps != null ? num(m.fire_rate_bps, 2) + ' b/s' : '—'} · Shoot ${fmtS(m.shooting_s)} (${m.shots_counted}b) · Pass ${fmtS(m.passing_s)} (${m.passes_counted}b)`;
+    clampTip(tip, wrap, cx, cy);
+  };
+  cv.onmouseleave = () => { tip.style.display = 'none'; };
+}
+
+function drawSpPhase(tm, env) {
+  const wrap = $('spPhaseWrap'), cv = $('spPhaseCanvas'), tip = $('spPhaseTip');
+  if (!wrap || !cv) return;
+  const shifts = env.shifts || ['auto', 'transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame'];
+  const tmSh = tm.shift_points || {};
+  const evSh = env.event_summary?.shift_points_avg || {};
+
+  const cssW = Math.max(220, wrap.clientWidth), cssH = 205;
+  const ctx = sizeCanvas(cv, cssW, cssH);
+  ctx.fillStyle = '#0e1320'; ctx.fillRect(0, 0, cssW, cssH);
+
+  const pad = {l: 34, r: 10, t: 18, b: 28};
+  const pw = cssW - pad.l - pad.r, ph = cssH - pad.t - pad.b;
+  const maxV = Math.max(10, ...shifts.map(s => Math.max(tmSh[s] || 0, evSh[s] || 0))) * 1.18;
+  const toY = v => pad.t + ph - (v / maxV) * ph;
+
+  ctx.strokeStyle = 'rgba(160,168,192,0.12)'; ctx.lineWidth = 1;
+  ctx.font = '10px Inter, system-ui, sans-serif'; ctx.fillStyle = '#8a93a8';
+  for (let i = 0; i <= 4; i++) {
+    const f = i / 4, gy = pad.t + f * ph;
+    ctx.beginPath(); ctx.moveTo(pad.l, gy); ctx.lineTo(pad.l + pw, gy); ctx.stroke();
+    ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+    ctx.fillText(String(Math.round(maxV * (1 - f))), pad.l - 5, gy);
+  }
+
+  const slotW = pw / shifts.length;
+  const bw = Math.max(5, Math.min(16, slotW * 0.34));
+  const hits = [];
+  shifts.forEach((sk, i) => {
+    const cx = pad.l + (i + 0.5) * slotW;
+    const tv = tmSh[sk] || 0, ev = evSh[sk] || 0;
+    const yBase = pad.t + ph;
+    // Event bar (right) & Team bar (left)
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(cx + 1, toY(ev), bw, Math.max(0, yBase - toY(ev)));
+    ctx.fillStyle = sk === 'auto' ? '#3987e5' : sk === 'endgame' ? '#199e70' : '#f59e0b';
+    ctx.fillRect(cx - bw - 1, toY(tv), bw, Math.max(0, yBase - toY(tv)));
+    if (tv >= 1) {
+      ctx.fillStyle = '#e8eaf0'; ctx.font = '600 9px Inter, system-ui, sans-serif';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
+      ctx.fillText(tv >= 10 ? tv.toFixed(0) : tv.toFixed(1), cx - bw / 2 - 1, toY(tv) - 2);
+    }
+    ctx.fillStyle = '#8a93a8'; ctx.font = '9.5px Inter, system-ui, sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+    ctx.fillText(SHIFT_SHORT[sk] || sk, cx, pad.t + ph + 6);
+    hits.push({sk, tv, ev, x0: pad.l + i * slotW, x1: pad.l + (i + 1) * slotW});
+  });
+
+  cv.onmousemove = e => {
+    const r = cv.getBoundingClientRect();
+    const cx = e.clientX - r.left, cy = e.clientY - r.top;
+    const hit = hits.find(h => cx >= h.x0 && cx <= h.x1);
+    if (!hit) { tip.style.display = 'none'; return; }
+    const diff = hit.tv - hit.ev;
+    tip.innerHTML = `<b>${esc(SHIFT_SHORT[hit.sk] || hit.sk)}</b><br>` +
+      `Team ${tm.team_number}: <b>${hit.tv.toFixed(1)} pts/m</b><br>` +
+      `Event avg: ${hit.ev.toFixed(1)} pts/m (${diff >= 0 ? '+' : ''}${diff.toFixed(1)})`;
+    clampTip(tip, wrap, cx, cy);
+  };
+  cv.onmouseleave = () => { tip.style.display = 'none'; };
+}
+
+function drawSpRange(tm, env) {
+  const wrap = $('spRangeWrap'), cv = $('spRangeCanvas'), tip = $('spRangeTip');
+  if (!wrap || !cv) return;
+  const labels = env.dist_bins_m || ['0–1m','1–2m','2–3m','3–4m','4–5m','5–6m','6–7m','7m+'];
+  const tHist = tm.shoot_dist_hist || labels.map(() => 0);
+  const eHist = env.event_summary?.dist_hist || labels.map(() => 0);
+  const tSum = tHist.reduce((a, b) => a + b, 0);
+  const eSum = eHist.reduce((a, b) => a + b, 0) || 1;
+  const tFrac = tHist.map(v => tSum > 0 ? v / tSum : 0);
+  const eFrac = eHist.map(v => v / eSum);
+
+  const cssW = Math.max(210, wrap.clientWidth), cssH = 205;
+  const ctx = sizeCanvas(cv, cssW, cssH);
+  ctx.fillStyle = '#0e1320'; ctx.fillRect(0, 0, cssW, cssH);
+
+  const pad = {l: 34, r: 10, t: 18, b: 28};
+  const pw = cssW - pad.l - pad.r, ph = cssH - pad.t - pad.b;
+  if (!tSum) {
+    ctx.fillStyle = '#8a93a8'; ctx.font = '12px Inter, system-ui, sans-serif';
+    ctx.fillText('No shooting range samples.', pad.l, pad.t + 26);
+    return;
+  }
+  const maxF = Math.max(0.20, ...tFrac, ...eFrac) * 1.15;
+  const toY = f => pad.t + ph - (f / maxF) * ph;
+
+  ctx.strokeStyle = 'rgba(160,168,192,0.12)'; ctx.lineWidth = 1;
+  ctx.font = '10px Inter, system-ui, sans-serif'; ctx.fillStyle = '#8a93a8';
+  for (let i = 0; i <= 4; i++) {
+    const f = i / 4, gy = pad.t + f * ph;
+    ctx.beginPath(); ctx.moveTo(pad.l, gy); ctx.lineTo(pad.l + pw, gy); ctx.stroke();
+    ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+    ctx.fillText(`${Math.round(maxF * (1 - f) * 100)}%`, pad.l - 5, gy);
+  }
+
+  const slotW = pw / labels.length;
+  const bw = Math.max(6, slotW * 0.68);
+  const hits = [];
+  labels.forEach((lbl, i) => {
+    const cx = pad.l + (i + 0.5) * slotW;
+    const yBase = pad.t + ph;
+    ctx.fillStyle = 'rgba(245,158,11,0.82)';
+    ctx.fillRect(cx - bw / 2, toY(tFrac[i]), bw, Math.max(0, yBase - toY(tFrac[i])));
+    ctx.fillStyle = '#8a93a8'; ctx.font = '9px Inter, system-ui, sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+    ctx.fillText(lbl.replace('m', ''), cx, pad.t + ph + 6);
+    hits.push({lbl, tf: tFrac[i], ef: eFrac[i], n: tHist[i], x0: pad.l + i * slotW, x1: pad.l + (i + 1) * slotW});
+  });
+
+  // Event distribution line
+  ctx.beginPath();
+  labels.forEach((_, i) => {
+    const cx = pad.l + (i + 0.5) * slotW, cy = toY(eFrac[i]);
+    if (i === 0) ctx.moveTo(cx, cy); else ctx.lineTo(cx, cy);
+  });
+  ctx.strokeStyle = '#94a3b8'; ctx.lineWidth = 1.8; ctx.stroke();
+
+  // Mean range vertical marker
+  if (tm.shoot_dist_mean_m != null) {
+    const xm = pad.l + (Math.min(labels.length - 0.1, Math.max(0, tm.shoot_dist_mean_m)) / labels.length) * pw;
+    ctx.save(); ctx.setLineDash([3, 3]); ctx.strokeStyle = '#fde68a'; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(xm, pad.t); ctx.lineTo(xm, pad.t + ph); ctx.stroke();
+    ctx.fillStyle = '#fde68a'; ctx.font = '700 9.5px Inter, system-ui, sans-serif';
+    ctx.textAlign = xm > pad.l + pw * 0.72 ? 'right' : 'left'; ctx.textBaseline = 'top';
+    ctx.fillText(`avg ${tm.shoot_dist_mean_m.toFixed(2)}m`, xm + (xm > pad.l + pw * 0.72 ? -4 : 4), pad.t + 2);
+    ctx.restore();
+  }
+
+  cv.onmousemove = e => {
+    const r = cv.getBoundingClientRect();
+    const cx = e.clientX - r.left, cy = e.clientY - r.top;
+    const hit = hits.find(h => cx >= h.x0 && cx <= h.x1);
+    if (!hit) { tip.style.display = 'none'; return; }
+    tip.innerHTML = `<b>${esc(hit.lbl)} from HUB</b><br>` +
+      `Team ${tm.team_number}: <b>${(hit.tf * 100).toFixed(1)}%</b> (${hit.n} samples)<br>` +
+      `Event avg: ${(hit.ef * 100).toFixed(1)}%`;
+    clampTip(tip, wrap, cx, cy);
+  };
+  cv.onmouseleave = () => { tip.style.display = 'none'; };
+}
+
+$('optSpDots').addEventListener('change', renderShootingPassing);
+$('spMapMode').addEventListener('change', renderShootingPassing);
+$('spTrendOverlay').addEventListener('change', () => {
+  const env = spEnv(), tm = spTeam();
+  if (env && tm) drawSpTrend(tm, env);
+});
+
+// Keyboard ArrowLeft/ArrowRight navigation for tablists
+for (const tl of [$('rankTabs'), $('spScatterPresets')]) {
+  tl.addEventListener('keydown', e => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    const tabs = [...tl.querySelectorAll('[role="tab"]')];
+    const i = tabs.indexOf(document.activeElement);
+    if (i < 0) return;
+    e.preventDefault();
+    const next = tabs[(i + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length];
+    next.focus(); next.click();
+    next.scrollIntoView({block: 'nearest', inline: 'nearest'});
+  });
+}
+
 // ------------------------------------------------------------------ resize
 let resizeTimer = null;
 new ResizeObserver(() => {
   clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(() => { drawAuto(); if (heatTeam()) renderHeat(); }, 120);
+  resizeTimer = setTimeout(() => {
+    drawAuto();
+    if (heatTeam()) renderHeat();
+    if ($('spScatterBox').style.display !== 'none') drawSpScatter();
+    if (spTeam()) renderShootingPassing();
+  }, 120);
 }).observe($('autoWrap'));
 
 init();

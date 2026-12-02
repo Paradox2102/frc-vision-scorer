@@ -183,9 +183,10 @@ def run_sim(out_dir: Path, max_s: float = 0.0) -> dict:
 
         states = det.update(t_match, vframes, robots_by_view, all_robot_boxes=all_rboxes)
         timeline.append((t_match, states))
-        sec = int(t_match)
         for rn in robot_names:
             st = states.get(rn)
+            lag = float(st.get("t_lag_s", 0.0)) if st else 0.0
+            sec = int(max(0.0, t_match - lag))
             sec_shoot[(rn, sec)].append(st["shoot_score"] if st else 0.0)
             sec_pass[(rn, sec)].append(st["pass_score"] if st else 0.0)
 
@@ -250,6 +251,7 @@ def run_real_gt(gt_path: Path, out_dir: Path, person_model=None) -> dict:
     replay_dir = REPO / "web" / "replays" / replay_id
     meta = json.loads((replay_dir / "meta.json").read_text())
     video_path = ffr._resolve_video(replay_id, REPO / "frc_scorer.db", None)
+    roster_al = ffr._load_roster_alliance(replay_id, REPO / "frc_scorer.db")
     views = ffr._load_replay_views(meta, main_only=False)
     draw_by_fn = ffr._load_draw_by_frame(replay_dir / "draw.jsonl.gz")
     meta_by_fn = {int(f["frame_num"]): f for f in meta["frames"] if "frame_num" in f}
@@ -316,17 +318,21 @@ def run_real_gt(gt_path: Path, out_dir: Path, person_model=None) -> dict:
         mrec = meta_by_fn[fi]
         drec = draw_by_fn.get(fi) or {}
 
-        # Map slot -> (team, alliance, x, y)
+        # Map slot -> (team, alliance, x, y) using authoritative roster alliance
+        from web import hud_labels
         slot_info = {}
+        team_info = {}
         for r in mrec.get("robots") or ():
             if r.get("slot") and r.get("team_number") and r.get("field_pos"):
-                slot_info[r["slot"]] = (
-                    str(r["team_number"]), str(r.get("alliance") or "blue"),
-                    float(r["field_pos"][0]), float(r["field_pos"][1]),
-                )
+                tn = hud_labels.norm_team(r["team_number"]) or str(r["team_number"])
+                al = roster_al.get(tn) or str(r.get("alliance") or "blue")
+                info = (tn, al, float(r["field_pos"][0]), float(r["field_pos"][1]))
+                slot_info[r["slot"]] = info
+                team_info[tn] = info
 
         robots_by_view = {v.name: [] for v in views}
         all_rboxes = {v.name: [] for v in views}
+        seen_main = set()
         for e in drec.get("main") or ():
             box = e.get("box")
             if not box:
@@ -335,9 +341,16 @@ def run_real_gt(gt_path: Path, out_dir: Path, person_model=None) -> dict:
                 all_rboxes["main"].append(box)
                 info = slot_info.get(e.get("slot"))
                 if info:
+                    seen_main.add(info[0])
                     robots_by_view["main"].append({
                         "key": info[0], "alliance": info[1], "x": info[2], "y": info[3], "box": box,
                     })
+        # Include occluded/ghosted robots with box=None so FuelLaunchDetector projects fallback boxes
+        for tn, (_tn, al, rx, ry) in team_info.items():
+            if tn not in seen_main:
+                robots_by_view["main"].append({
+                    "key": tn, "alliance": al, "x": rx, "y": ry, "box": None,
+                })
         for cname, entries in (drec.get("corners") or {}).items():
             if cname not in robots_by_view:
                 continue
@@ -354,8 +367,9 @@ def run_real_gt(gt_path: Path, out_dir: Path, person_model=None) -> dict:
 
         states = det.update(t_s, vframes, robots_by_view,
                             person_boxes=cached_pboxes, all_robot_boxes=all_rboxes)
-        sec = int(fi / fps_gt)
         for team, st in states.items():
+            lag = float(st.get("t_lag_s", 0.0))
+            sec = int(max(0.0, t_s - lag))
             sec_shoot[(team, sec)].append(st["shoot_score"])
             sec_pass[(team, sec)].append(st["pass_score"])
 

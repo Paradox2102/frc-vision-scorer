@@ -156,6 +156,8 @@ def match_row(m, timeline: Optional[dict], paths: bool = True,
             "sample_hz": ff.get("sample_hz"),
             "grid": ff.get("grid"),
             "volleys": ff.get("volleys") or [],
+            "ball_tracking": ff.get("ball_tracking"),
+            "point_attribution": ff.get("point_attribution"),
             "frames": ff_frames,
         }
     return row

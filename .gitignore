@@ -134,6 +134,9 @@ log.md
 
 # Cached Manta scouting API responses (3128 data; fetched, not source)
 data/manta_cache/
+# Cached Match13 API responses & batch fuel attribution outputs (fetched/generated, not source)
+data/match13_cache/
+data/fuel_attribution/
 
 # Match replay artifacts (recorded HUD videos + metadata, large/user data)
 web/replays/

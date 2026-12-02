@@ -1,0 +1,397 @@
+"""Unit tests for adaptive 60 Hz airborne ball tracking, Match13 xP, and point attribution."""
+from __future__ import annotations
+
+import json
+import math
+
+import cv2
+import numpy as np
+
+from tests.test_fuel_launch import _make_side_cal, _weave_fields
+from web import match13
+from web.field.airborne_ball_tracker import (
+    AirborneBallTracker,
+    AirborneTrackerConfig,
+    CountedBallEvent,
+)
+from web.field.floor_fuel import ViewSpec
+from web.field.score_attribution import (
+    AttributionConfig,
+    attribute_live_increment,
+    attribute_match_points,
+    enrich_volleys_with_balls,
+)
+
+
+def _render_parabolic_balls_60hz(
+    cal,
+    launches: list[tuple[float, tuple[float, float, float], tuple[float, float, float]]],
+    t_end: float = 1.6,
+    fps: float = 60.0,
+) -> list[tuple[float, np.ndarray]]:
+    """Render 3-D parabolic yellow balls at 60 Hz into synthetic broadcast frames.
+
+    Each entry in ``launches`` is ``(t0, (x0, y0, z0), (vx, vy, vz))`` in WPILib metres.
+    """
+    w, h = cal.image_size
+    n_frames = int(round(t_end * fps))
+    g = 9.81
+    out = []
+    for k in range(n_frames):
+        t = k / fps
+        img = np.full((h, w, 3), 42, np.uint8)
+        for t0, (x0, y0, z0), (vx, vy, vz) in launches:
+            dt = t - t0
+            if dt < 0.0 or dt > 0.75:
+                continue
+            x = x0 + vx * dt
+            y = y0 + vy * dt
+            z = z0 + vz * dt - 0.5 * g * (dt ** 2)
+            if z < 0.25:
+                continue
+            uv = cal.field_to_image_visible((x, y, z), margin_px=0.0, image_size=(w, h))
+            if uv is not None:
+                cv2.circle(img, (int(round(uv[0])), int(round(uv[1]))), 7, (20, 225, 245), -1)
+        out.append((t, img))
+    return out
+
+
+def test_airborne_tracker_sleeps_when_idle_and_counts_hub_bound_balls_at_60hz():
+    L, W = 16.54, 8.07
+    cal = _make_side_cal(L, W)
+    tracker = AirborneBallTracker((L, W), [ViewSpec("main", cal)], cfg=AirborneTrackerConfig(), alliance_zone_x=4.03)
+
+    # Blue robot at (2.2, 4.0) firing 4 balls into blue hub opening at (4.62, 4.03, 1.85)
+    # Solve ballistic velocity for flight time T = 0.50 s from z0 = 0.90 m to z1 = 1.85 m:
+    T = 0.50
+    vx = (4.62 - 2.2) / T
+    vy = (4.03 - 4.0) / T
+    vz = (1.85 - 0.90 + 0.5 * 9.81 * T * T) / T
+
+    uR, vR = cal.field_to_image((2.2, 4.0, 0.35))
+    boxR = [uR - 32, vR - 32, uR + 32, vR + 32]
+    robots = {"main": [{"key": "3128", "alliance": "blue", "x": 2.2, "y": 4.0, "box": boxR}]}
+
+    # Idle before trigger -> stays asleep
+    assert not tracker.update_launch_state(
+        0.0, {"3128": {"robot": "3128", "alliance": "blue", "action": "idle", "shoot_score": 0.05, "pass_score": 0.0}}, robots
+    )
+    assert not tracker.is_high_hz_active(0.05)
+
+    # Trigger shooting -> wakes up at 60 Hz!
+    assert tracker.update_launch_state(
+        0.05, {"3128": {"robot": "3128", "alliance": "blue", "action": "shooting", "shoot_score": 0.85, "pass_score": 0.0}}, robots
+    )
+    assert tracker.is_high_hz_active(0.10)
+
+    # Fire 4 balls spaced 0.22 s apart toward the hopper entrance on top
+    launches = [(0.10 + i * 0.22, (2.2, 4.0, 0.90), (vx, vy, vz)) for i in range(4)]
+    frames = _render_parabolic_balls_60hz(cal, launches, t_end=1.45, fps=60.0)
+    for t, img in frames:
+        if int(round(t * 60)) % 6 == 0 and t <= 0.95:
+            tracker.update_launch_state(
+                t, {"3128": {"robot": "3128", "alliance": "blue", "action": "shooting", "shoot_score": 0.85, "pass_score": 0.0}}, robots
+            )
+        tracker.step_raw_frame(t, {"main": img})
+    tracker.flush()
+
+    summ = tracker.summary()
+    assert summ["high_hz_steps"] > 50
+    # Every launched ball arcs right into the projected hub top opening -> counted for 3128
+    assert summ["shots_by_robot"].get("3128", 0) >= 3
+    assert summ["clean_shots_by_robot"].get("3128", 0) >= 3
+    assert summ["hub_balls_by_alliance"]["blue"] >= 3
+
+
+def test_airborne_tracker_handles_interlaced_30i_duplicate_frames():
+    L, W = 16.54, 8.07
+    cal = _make_side_cal(L, W)
+    tracker = AirborneBallTracker((L, W), [ViewSpec("main", cal)], cfg=AirborneTrackerConfig(), alliance_zone_x=4.03)
+
+    T = 0.50
+    vx = (4.62 - 2.2) / T
+    vz = (1.85 - 0.90 + 0.5 * 9.81 * T * T) / T
+    uR, vR = cal.field_to_image((2.2, 4.0, 0.35))
+    robots = {"main": [{"key": "3128", "alliance": "blue", "x": 2.2, "y": 4.0, "box": [uR - 32, vR - 32, uR + 32, vR + 32]}]}
+    tracker.update_launch_state(
+        0.0, {"3128": {"robot": "3128", "alliance": "blue", "action": "shooting", "shoot_score": 0.9, "pass_score": 0.0}}, robots
+    )
+
+    # Render 60 Hz fields, weave into 30i pairs, and duplicate each woven frame (like YouTube 30i-in-60p)
+    fields = _render_parabolic_balls_60hz(
+        cal, [(0.10, (2.2, 4.0, 0.90), (vx, 0.0, vz)), (0.36, (2.2, 4.0, 0.90), (vx, 0.0, vz))],
+        t_end=1.1, fps=60.0,
+    )
+    for idx in range(0, len(fields) - 1, 2):
+        t0, f0 = fields[idx]
+        t1, f1 = fields[idx + 1]
+        woven = _weave_fields(f0, f1)
+        # Feed unique woven frame + duplicate frame right after
+        tracker.step_raw_frame(t0, {"main": woven})
+        tracker.step_raw_frame(t1, {"main": woven.copy()})
+    tracker.flush()
+
+    assert tracker.summary()["shots_by_robot"].get("3128", 0) >= 2
+
+
+def test_airborne_tracker_separates_two_shooters_and_flags_overlap_ambiguity():
+    L, W = 16.54, 8.07
+    cal = _make_side_cal(L, W)
+    T = 0.50
+    vz = (1.85 - 0.90 + 0.5 * 9.81 * T * T) / T
+
+    # Case A: Two well-separated blue shooters (x=1.4 vs x=3.1) -> unambiguous separation
+    tr_sep = AirborneBallTracker((L, W), [ViewSpec("main", cal)], cfg=AirborneTrackerConfig(), alliance_zone_x=4.03)
+    uA, vA = cal.field_to_image((1.4, 4.0, 0.35))
+    uB, vB = cal.field_to_image((3.1, 4.0, 0.35))
+    robots_sep = {"main": [
+        {"key": "125", "alliance": "blue", "x": 1.4, "y": 4.0, "box": [uA - 30, vA - 30, uA + 30, vA + 30]},
+        {"key": "3128", "alliance": "blue", "x": 3.1, "y": 4.0, "box": [uB - 30, vB - 30, uB + 30, vB + 30]},
+    ]}
+    st_sep = {
+        "125": {"robot": "125", "alliance": "blue", "action": "shooting", "shoot_score": 0.9, "pass_score": 0.0},
+        "3128": {"robot": "3128", "alliance": "blue", "action": "shooting", "shoot_score": 0.9, "pass_score": 0.0},
+    }
+    tr_sep.update_launch_state(0.0, st_sep, robots_sep)
+    launches = [
+        (0.08, (1.4, 4.0, 0.90), ((4.62 - 1.4) / T, 0.0, vz)),
+        (0.32, (1.4, 4.0, 0.90), ((4.62 - 1.4) / T, 0.0, vz)),
+        (0.18, (3.1, 4.0, 0.90), ((4.62 - 3.1) / T, 0.0, vz)),
+    ]
+    for t, img in _render_parabolic_balls_60hz(cal, launches, t_end=1.2, fps=60.0):
+        tr_sep.step_raw_frame(t, {"main": img})
+    tr_sep.flush()
+    s_sep = tr_sep.summary()
+    assert s_sep["clean_shots_by_robot"].get("125", 0) >= 2
+    assert s_sep["clean_shots_by_robot"].get("3128", 0) >= 1
+
+    # Case B: Two teammates parked right on top of each other along camera line-of-sight -> ambiguous!
+    tr_amb = AirborneBallTracker((L, W), [ViewSpec("main", cal)], cfg=AirborneTrackerConfig(), alliance_zone_x=4.03)
+    u1, v1 = cal.field_to_image((2.2, 3.8, 0.35))
+    u2, v2 = cal.field_to_image((2.25, 4.2, 0.35))
+    robots_amb = {"main": [
+        {"key": "125", "alliance": "blue", "x": 2.2, "y": 3.8, "box": [u1 - 30, v1 - 30, u1 + 30, v1 + 30]},
+        {"key": "3128", "alliance": "blue", "x": 2.25, "y": 4.2, "box": [u2 - 30, v2 - 30, u2 + 30, v2 + 30]},
+    ]}
+    tr_amb.update_launch_state(0.0, st_sep, robots_amb)
+    for t, img in _render_parabolic_balls_60hz(cal, [(0.10, (2.2, 4.0, 0.90), ((4.62 - 2.2) / T, 0.0, vz))], t_end=1.0, fps=60.0):
+        tr_amb.step_raw_frame(t, {"main": img})
+    tr_amb.flush()
+    assert tr_amb.summary()["ambiguous_hub_balls_by_alliance"]["blue"] >= 1
+
+
+def test_airborne_tracker_caps_hz_to_video_fps():
+    L, W = 16.54, 8.07
+    cal = _make_side_cal(L, W)
+    T = 0.50
+    vx = (4.62 - 2.2) / T
+    vy = (4.03 - 4.0) / T
+    vz = (1.85 - 0.90 + 0.5 * 9.81 * T * T) / T
+    uR, vR = cal.field_to_image((2.2, 4.0, 0.35))
+    robots = {"main": [{"key": "3128", "alliance": "blue", "x": 2.2, "y": 4.0, "box": [uR - 32, vR - 32, uR + 32, vR + 32]}]}
+    shoot_state = {"3128": {"robot": "3128", "alliance": "blue", "action": "shooting", "shoot_score": 0.9, "pass_score": 0.0}}
+    launches = [(0.10 + i * 0.28, (2.2, 4.0, 0.90), (vx, vy, vz)) for i in range(3)]
+
+    # 1) 24 fps and 30 fps videos must cap effective_hz at native video_fps and still track shots cleanly
+    for vid_fps in (24.0, 30.0):
+        tr = AirborneBallTracker(
+            (L, W), [ViewSpec("main", cal)], cfg=AirborneTrackerConfig(target_hz=60.0),
+            alliance_zone_x=4.03, video_fps=vid_fps,
+        )
+        assert tr.video_fps == vid_fps
+        assert tr.effective_hz == vid_fps
+        assert tr.effective_min_track_hits == 3
+        assert tr.effective_max_missed_steps == 2
+        assert tr.lookback_frames == max(3, int(round(tr.cfg.lookback_s * vid_fps)))
+
+        tr.update_launch_state(0.0, shoot_state, robots)
+        frames = _render_parabolic_balls_60hz(cal, launches, t_end=1.40, fps=vid_fps)
+        for t, img in frames:
+            if t <= 0.95:
+                tr.update_launch_state(t, shoot_state, robots)
+            tr.step_raw_frame(t, {"main": img})
+        tr.flush()
+
+        s = tr.summary()
+        assert s["video_fps"] == vid_fps
+        assert s["effective_hz"] == vid_fps
+        assert s["high_hz_steps"] <= len(frames) - 1
+        assert s["shots_by_robot"].get("3128", 0) >= 3
+        assert s["hub_balls_by_alliance"]["blue"] >= 3
+
+    # 2) 120 fps video caps to target_hz=60 and throttles steps to <= 60 Hz
+    tr120 = AirborneBallTracker(
+        (L, W), [ViewSpec("main", cal)], cfg=AirborneTrackerConfig(target_hz=60.0),
+        alliance_zone_x=4.03,
+    )
+    assert tr120.set_video_fps(120.0) == 60.0
+    assert tr120.video_fps == 120.0
+    assert tr120.effective_hz == 60.0
+    tr120.update_launch_state(0.0, shoot_state, robots)
+    frames120 = _render_parabolic_balls_60hz(cal, launches[:2], t_end=1.10, fps=120.0)
+    for t, img in frames120:
+        if t <= 0.85:
+            tr120.update_launch_state(t, shoot_state, robots)
+        tr120.step_raw_frame(t, {"main": img})
+    tr120.flush()
+    s120 = tr120.summary()
+    assert s120["video_fps"] == 120.0
+    assert s120["effective_hz"] == 60.0
+    assert s120["high_hz_steps"] <= int(round(1.10 * 60.0)) + 2
+    assert s120["shots_by_robot"].get("3128", 0) >= 2
+
+
+def test_match13_cache_and_xp_ratios(tmp_path):
+    match13.clear_cache()
+    payload = {
+        "eventKey": "2026test",
+        "matches": [
+            {
+                "key": "2026test_qm1",
+                "teams": {
+                    "254": {"xTelePre": 240.0, "xTelePost": 260.0, "xAutoPre": 70.0, "xpPre": 310.0},
+                    "3128": {"xTelePre": 80.0, "xTelePost": 90.0, "xAutoPre": 30.0, "xpPre": 110.0},
+                },
+            }
+        ],
+    }
+    (tmp_path / "match13_2026test_matches.json").write_text(json.dumps(payload))
+    xp = match13.get_match_team_xp("2026test", "2026test_qm1", allow_network=False, cache_dir=tmp_path)
+    assert xp["254"]["teleop_xp"] == 240.0
+    assert xp["3128"]["teleop_xp"] == 80.0
+
+    ratios, used = match13.xp_ratios(["254", "3128"], xp, period="teleop")
+    assert used is True
+    assert abs(ratios["254"] - 0.75) < 1e-6
+    assert abs(ratios["3128"] - 0.25) < 1e-6
+
+    auto_ratios, used_a = match13.xp_ratios(["254", "3128"], xp, period="auto")
+    assert used_a is True
+    assert abs(auto_ratios["254"] - 0.70) < 1e-6
+
+    # Missing Match13 -> uniform fallback
+    eq, used_none = match13.xp_ratios(["254", "3128"], {}, period="teleop")
+    assert used_none is False
+    assert abs(eq["254"] - 0.5) < 1e-6
+
+
+def test_score_attribution_tiered_cascade_solo_direct_solocal_and_match13_xp():
+    # Scenario covering ALL 4 tiers in one match:
+    #  1) t=10..15s: Solo shooter 254 scores 40 pts (calibrates ~8 bps)
+    #  2) t=20..25s: Solo shooter 3128 scores 20 pts (calibrates ~4 bps)
+    #  3) t=35..40s: Simultaneous 254 + 3128 with CLEAN 60Hz ball separation (254=12, 3128=4) -> 16 pts -> Tier 2A (12 vs 4)
+    #  4) t=50..55s: Simultaneous 254 + 3128 with AMBIGUOUS overlap -> 18 pts -> Tier 2B solo-cal (~2:1 -> 12 vs 6)
+    #  5) t=65..70s: Simultaneous 3128 + 6800 (6800 has NO solo cal!) with AMBIGUOUS overlap & balls in air -> 20 pts
+    #     -> Tier 3 Match13 teleop xP ratio (3128=150, 6800=50 -> 3:1 -> 15 vs 5)!
+    #  6) t=90s: +20 endgame climb while NOBODY shooting and 0 balls in air -> ignored as non-fuel!
+    launch_tl = []
+    for k in range(0, 950):
+        t = k * 0.1
+        st = {
+            "254": {"alliance": "blue", "action": "idle", "shoot_score": 0.05, "t_lag_s": 0.0},
+            "3128": {"alliance": "blue", "action": "idle", "shoot_score": 0.05, "t_lag_s": 0.0},
+            "6800": {"alliance": "blue", "action": "idle", "shoot_score": 0.05, "t_lag_s": 0.0},
+        }
+        if 10.0 <= t <= 15.0:
+            st["254"]["action"] = "shooting"; st["254"]["shoot_score"] = 0.90
+        if 20.0 <= t <= 25.0:
+            st["3128"]["action"] = "shooting"; st["3128"]["shoot_score"] = 0.90
+        if 35.0 <= t <= 40.0:
+            st["254"]["action"] = "shooting"; st["254"]["shoot_score"] = 0.90
+            st["3128"]["action"] = "shooting"; st["3128"]["shoot_score"] = 0.90
+        if 50.0 <= t <= 55.0:
+            st["254"]["action"] = "shooting"; st["254"]["shoot_score"] = 0.90
+            st["3128"]["action"] = "shooting"; st["3128"]["shoot_score"] = 0.90
+        if 65.0 <= t <= 70.0:
+            st["3128"]["action"] = "shooting"; st["3128"]["shoot_score"] = 0.90
+            st["6800"]["action"] = "shooting"; st["6800"]["shoot_score"] = 0.90
+        launch_tl.append((t, st))
+
+    # Build OCR score timeline (lagged ~1.0s behind launches)
+    score_tl = [(0.0, {"blue": 0, "red": 0}, "teleop", 140.0)]
+    cur = 0
+    for t_sc, delta, rem in [
+        (12.0, 16, 128.0), (14.0, 16, 126.0), (16.0, 8, 124.0),   # solo 254 = +40
+        (22.0, 8, 118.0), (24.0, 8, 116.0), (26.0, 4, 114.0),     # solo 3128 = +20
+        (38.0, 16, 102.0),                                         # direct 60Hz fire rate = +16 (12 vs 4)
+        (53.0, 18, 87.0),                                          # solo-cal fire rate = +18 (12 vs 6)
+        (68.0, 20, 72.0),                                          # Match13 xP fallback = +20 (15 vs 5)
+        (90.0, 20, 10.0),                                          # endgame climb = +20 (ignored!)
+    ]:
+        cur += delta
+        score_tl.append((t_sc, {"blue": cur, "red": 0}, "teleop", rem))
+
+    ball_events = []
+    eid = 1
+    # Clean 60Hz balls during t=35.5..37.5: 12 for 254, 4 for 3128
+    for i in range(12):
+        ball_events.append(CountedBallEvent(
+            eid, 35.5 + i * 0.15, 36.0 + i * 0.15, "main", "shooting", "blue", "254", False, True, 0.3, 1, 10, 0.2
+        )); eid += 1
+    for i in range(4):
+        ball_events.append(CountedBallEvent(
+            eid, 35.6 + i * 0.40, 36.1 + i * 0.40, "main", "shooting", "blue", "3128", False, True, 0.3, 1, 10, 0.2
+        )); eid += 1
+    # Ambiguous balls during t=50.5..52.5 and t=65.5..67.5 (total balls in air present, but ambiguous!)
+    for t_b in (51.0, 51.4, 51.8, 66.0, 66.4, 66.8):
+        ball_events.append(CountedBallEvent(
+            eid, t_b, t_b + 0.5, "main", "shooting", "blue", "3128", True, True, 0.4, 1, 8, 0.5
+        )); eid += 1
+
+    m13_xp = {
+        "254": {"teleop_xp": 250.0, "auto_xp": 60.0},
+        "3128": {"teleop_xp": 150.0, "auto_xp": 40.0},
+        "6800": {"teleop_xp": 50.0, "auto_xp": 20.0},
+    }
+
+    res = attribute_match_points(
+        launch_tl, score_tl,
+        ball_events=ball_events,
+        match13_xp=m13_xp,
+        alliances={"blue": ["254", "3128", "6800"], "red": []},
+    )
+    r254 = res["robots"]["254"]
+    r3128 = res["robots"]["3128"]
+    r6800 = res["robots"]["6800"]
+
+    assert res["alliance_totals"]["blue"]["non_fuel_ignored"] == 20.0
+    assert res["method_totals"]["solo"] == 60.0
+    assert res["method_totals"]["fire_rate_direct"] == 16.0
+    assert res["method_totals"]["fire_rate_solo_cal"] == 18.0
+    assert res["method_totals"]["match13_xp"] == 20.0
+
+    # Expected totals:
+    # 254: 40 (solo) + 12 (direct) + 12 (solo_cal) = 64
+    # 3128: 20 (solo) + 4 (direct) + 6 (solo_cal) + 15 (match13) = 45
+    # 6800: 5 (match13) = 5
+    assert abs(r254["total_points"] - 64.0) <= 1.5
+    assert abs(r3128["total_points"] - 45.0) <= 1.5
+    assert abs(r6800["total_points"] - 5.0) <= 1.0
+
+    # Verify live helper returns Match13 xP split for ambiguous overlap at t=68s
+    w_live, m_live = attribute_live_increment(
+        "blue", 68.0, 20, launch_tl, ball_tracker=None, solo_rates={}, match13_xp=m13_xp, period="teleop",
+    )
+    assert m_live == "match13_xp"
+    assert abs(w_live["3128"] - 0.75) < 0.02
+    assert abs(w_live["6800"] - 0.25) < 0.02
+
+    # Verify TBA reconciliation enforces exact official alliance fuel total
+    res_tba = attribute_match_points(
+        launch_tl, score_tl,
+        ball_events=ball_events,
+        tba_hub_scores={"blue": {"autoCount": 0, "teleopCount": 100}, "red": {"autoCount": 0, "teleopCount": 0}},
+        match13_xp=m13_xp,
+        alliances={"blue": ["254", "3128", "6800"], "red": []},
+    )
+    assert res_tba["reconciled_with_tba"] is True
+    assert abs(res_tba["alliance_totals"]["blue"]["total_points"] - 100.0) <= 0.2
+
+    # Verify volley enrichment attaches ball counts, fire rate, and attributed points
+    volleys = [
+        {"robot": "254", "alliance": "blue", "action": "shooting", "t_start": 35.0, "t_end": 40.0, "duration_s": 5.0},
+    ]
+    enriched = enrich_volleys_with_balls(volleys, ball_events, res)
+    assert enriched[0]["balls_counted"] == 12
+    assert enriched[0]["fire_rate_bps"] == 2.4
+    assert enriched[0]["attributed_points"] == 12.0

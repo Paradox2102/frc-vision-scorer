@@ -80,12 +80,15 @@ class FuelLaunchConfig:
     dir_align_tol_px: float = 4.0     # small tolerance for steep vertical launches
 
     # Temporal smoothing & volley extraction
-    smooth_window_s: float = 0.85
+    smooth_window_s: float = 0.85     # classical-only smoothing window
+    net_smooth_window_s: float = 0.25 # LaunchNet already spans a 5-frame (~0.64 s) clip; avoid double-smoothing lag
     shoot_thresh: float = 0.22        # classical smoothed tracklets/sample threshold
     pass_thresh: float = 0.25
-    net_shoot_thresh: float = 0.38    # calibrated streaming LaunchNet shooting threshold
-    net_pass_thresh: float = 0.26     # calibrated streaming LaunchNet passing threshold
-    defender_suppress_dist_m: float = 2.60  # suppress passing FP when guarding active opp shooter
+    net_shoot_thresh: float = 0.42    # calibrated streaming LaunchNet shooting threshold
+    net_pass_thresh: float = 0.34     # calibrated streaming LaunchNet passing threshold
+    high_hz_shoot_trigger: float = 0.24  # early trigger to crank up 60 Hz ball tracking
+    high_hz_pass_trigger: float = 0.22
+    defender_suppress_dist_m: float = 3.20  # suppress passing FP when guarding active opp shooter
     use_net: bool = True
     net_weights: str = "models/fuel_launch_net.pt"
     min_volley_s: float = 0.30
@@ -222,7 +225,15 @@ def extract_field_tracklets(
         ry1 = min(mh, int(y2 * inv_ys) + 1)
         allow[ry0:ry1, max(0, x1):min(w, x2)] = 0
 
-    moving = (diff >= cfg.motion_diff_min) & (allow > 0)
+    # Fast BGR yellow superset pre-filter: a moving yellow ball pixel in either `a` or `b`
+    # always satisfies R>=55, G>=50, R>B+10, G>B+8; skips ~95% of non-yellow motion pixels!
+    def _ycand(img: np.ndarray) -> np.ndarray:
+        b0 = img[:, :, 0]
+        g0 = img[:, :, 1]
+        r0 = img[:, :, 2]
+        return (r0 >= 55) & (g0 >= 50) & (cv2.subtract(r0, b0) >= 10) & (cv2.subtract(g0, b0) >= 8)
+
+    moving = (diff >= cfg.motion_diff_min) & (allow > 0) & (_ycand(a) | _ycand(b))
     my_i, mx_i = np.nonzero(moving)
     if len(mx_i) == 0:
         return [], dt_s
@@ -279,6 +290,35 @@ def extract_field_tracklets(
             tracklets.append((u0, v0, du, dv))
 
     return tracklets, dt_s
+
+
+def project_robot_fallback_box(
+    cal,
+    x: float,
+    y: float,
+    image_size: Optional[tuple[int, int]] = None,
+    half_size_m: float = 0.42,
+    height_m: float = 0.85,
+) -> Optional[list[float]]:
+    """Project a 3-D robot bounding prism into image coords when its 2-D box is
+    temporarily occluded/ghosted (so arcs rising ABOVE the robot are still caught)."""
+    w, h = image_size or cal.image_size
+    pts = []
+    for dx in (-half_size_m, half_size_m):
+        for dy in (-half_size_m, half_size_m):
+            for dz in (0.0, height_m):
+                uv = cal.field_to_image_visible((x + dx, y + dy, dz), margin_px=20.0, image_size=(w, h))
+                if uv is not None:
+                    pts.append(uv)
+    if len(pts) < 4:
+        return None
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    x1, x2 = max(0.0, min(xs)), min(float(w), max(xs))
+    y1, y2 = max(0.0, min(ys)), min(float(h), max(ys))
+    if (x2 - x1) < 12.0 or (y2 - y1) < 12.0:
+        return None
+    return [x1, y1, x2, y2]
 
 
 def _hub_targets_2026(field_dims: tuple, prisms: Sequence, hub_z_m: float) -> dict[str, tuple[float, float, float]]:
@@ -539,6 +579,7 @@ class FuelLaunchDetector:
 
         # Optional batched LaunchNet scoring on the rolling 5-frame main-view buffer
         net_probs: dict[str, float] = {}
+        net_lags: dict[str, float] = {}
         if self._net_model is not None and "main" in view_frames and "main" in self.views:
             v_main = self.views["main"]
             mw, mh = v_main.cal.image_size
@@ -546,7 +587,19 @@ class FuelLaunchDetector:
             if mbgr.shape[1] != mw or mbgr.shape[0] != mh:
                 mbgr = cv2.resize(mbgr, (mw, mh), interpolation=cv2.INTER_AREA)
             main_rlist = list(robots_by_view.get("main") or ())
-            main_by_r = {r["key"]: r for r in main_rlist if r.get("box") is not None}
+            main_by_r = {}
+            for r in main_rlist:
+                box = r.get("box")
+                if box is None:
+                    box = project_robot_fallback_box(v_main.cal, float(r["x"]), float(r["y"]), (mw, mh))
+                if box is not None:
+                    main_by_r[r["key"]] = {**r, "box": box}
+            # Also backfill robots seen in other views (or meta) that were occluded in main
+            for rk, (rx, ry, al) in robot_meta.items():
+                if rk not in main_by_r:
+                    fb = project_robot_fallback_box(v_main.cal, rx, ry, (mw, mh))
+                    if fb is not None:
+                        main_by_r[rk] = {"key": rk, "alliance": al, "x": rx, "y": ry, "box": fb, "fallback": True}
             main_other = list(all_robot_boxes.get("main") or [r["box"] for r in main_rlist if r.get("box") is not None])
             main_other.extend(person_boxes.get("main") or ())
             main_prev = prev_view_frames.get("main")
@@ -555,6 +608,7 @@ class FuelLaunchDetector:
             main_is_inter = is_interlaced_frame(mbgr) if main_prev is not None else True
             if (float(t_s) - self._net_last_t) >= 0.16 or not self._net_buf:
                 self._net_buf.append({
+                    "t": float(t_s),
                     "bgr": mbgr, "prev_bgr": (None if main_is_inter else main_prev),
                     "by_r": main_by_r, "other": main_other,
                 })
@@ -563,9 +617,9 @@ class FuelLaunchDetector:
                 import torch
                 from web.field.fuel_launch_net import build_launch_clip
                 static_masks = list(getattr(v_main.cal, "masks", ()) or ()) + list(v_main.masks or ())
-                clips, scs, keys = [], [], []
+                clips, scs, keys, lags = [], [], [], []
                 for rk, rcur in main_by_r.items():
-                    frs, pfrs, rbs, obs = [], [], [], []
+                    frs, pfrs, rbs, obs, ts_clip, meta_clip = [], [], [], [], [], []
                     for item in self._net_buf:
                         rr = item["by_r"].get(rk)
                         if rr is None:
@@ -574,11 +628,14 @@ class FuelLaunchDetector:
                         pfrs.append(item["prev_bgr"])
                         rbs.append(rr["box"])
                         obs.append([b for b in item["other"] if b != rr["box"]])
+                        ts_clip.append(float(item["t"]))
+                        meta_clip.append(rr)
                     if len(frs) < 2:
                         continue
                     mid = len(frs) // 2
-                    al = str(rcur.get("alliance") or "blue")
-                    rx, ry = float(rcur["x"]), float(rcur["y"])
+                    rmid = meta_clip[mid]
+                    al = str(rmid.get("alliance") or rcur.get("alliance") or "blue")
+                    rx, ry = float(rmid["x"]), float(rmid["y"])
                     _kd, tgt3 = self._robot_target_3d(al, rx, ry)
                     tgt_uv = v_main.cal.field_to_image_visible(tgt3, margin_px=600.0, image_size=(mw, mh))
                     rcx = 0.5 * (rbs[mid][0] + rbs[mid][2])
@@ -588,23 +645,26 @@ class FuelLaunchDetector:
                                                    static_masks=static_masks, cfg=self.cfg,
                                                    prev_frames_bgr=pfrs))
                     cl_max = min(max(per_robot_shoot.get(rk, 0.0), per_robot_pass.get(rk, 0.0)), 3.0) / 3.0
-                    scs.append([0.0, 0.0, 0.0, 0.0, min(bh / 300.0, 1.0), 1.0, cl_max, 0.0])
+                    has_real = 0.0 if rmid.get("fallback") else 1.0
+                    scs.append([0.0, 0.0, 0.0, 0.0, min(bh / 300.0, 1.0), has_real, cl_max, 0.0])
                     keys.append(rk)
+                    lags.append(max(0.0, float(t_s) - float(np.mean(ts_clip))))
                 if clips:
                     with torch.no_grad():
                         xb = torch.from_numpy(np.stack(clips).astype(np.float32) / 255.0).to(self._net_device)
                         sb = torch.from_numpy(np.array(scs, np.float32)).to(self._net_device)
                         ps = torch.sigmoid(self._net_model(xb, sb)).cpu().numpy()
-                    for rk, p in zip(keys, ps.tolist()):
+                    for rk, p, lag in zip(keys, ps.tolist(), lags):
                         net_probs[rk] = float(p)
+                        net_lags[rk] = float(lag)
 
-        # Update rolling temporal window per robot
-        win = float(self.cfg.smooth_window_s)
+        # Update rolling temporal window per robot (avoid double-smoothing LaunchNet's 5-frame clip)
         use_net_scoring = self._net_model is not None
+        win = float(self.cfg.net_smooth_window_s if use_net_scoring else self.cfg.smooth_window_s)
         s_thr = self.cfg.net_shoot_thresh if use_net_scoring else self.cfg.shoot_thresh
         p_thr = self.cfg.net_pass_thresh if use_net_scoring else self.cfg.pass_thresh
 
-        raw_scores: dict[str, tuple[float, float, str, tuple[float, float, float]]] = {}
+        raw_scores: dict[str, tuple[float, float, str, tuple[float, float, float], float]] = {}
         for rk, (rx, ry, alliance) in robot_meta.items():
             kind, tgt3 = self._robot_target_3d(alliance, rx, ry)
             hist = self._history.setdefault(rk, deque())
@@ -623,20 +683,22 @@ class FuelLaunchDetector:
                 hist.popleft()
             mean_s = float(np.mean([h[1] for h in hist]))
             mean_p = float(np.mean([h[2] for h in hist]))
-            raw_scores[rk] = (mean_s, mean_p, kind, tgt3)
+            win_lag = 0.5 * (float(t_s) - float(hist[0][0])) if len(hist) >= 2 else 0.0
+            eff_lag = net_lags.get(rk, 0.0) + win_lag
+            raw_scores[rk] = (mean_s, mean_p, kind, tgt3, eff_lag)
 
         # Opponent-zone defender-conflict filter: suppress passing FP when a robot
-        # deep inside the opponent's alliance zone is right next to an active opponent shooter.
+        # deep inside the opponent's alliance zone is near an active opponent shooter.
         active_shooters = [
             (rk, robot_meta[rk][0], robot_meta[rk][1], robot_meta[rk][2])
-            for rk, (ms, _mp, _kd, _t3) in raw_scores.items()
-            if ms >= s_thr * 0.70
+            for rk, (ms, _mp, _kd, _t3, _lg) in raw_scores.items()
+            if ms >= s_thr * 0.65
         ]
         states: dict[str, dict] = {}
         for rk, (rx, ry, alliance) in robot_meta.items():
-            mean_s, mean_p, kind, tgt3 = raw_scores[rk]
+            mean_s, mean_p, kind, tgt3, eff_lag = raw_scores[rk]
             ax = rx if alliance == "blue" else (self.L - rx)
-            if kind == "passing" and ax > (self.L - self.alliance_zone_x - 0.5) and mean_p > 0.0:
+            if kind == "passing" and ax > (self.L - self.alliance_zone_x - 0.8) and mean_p > 0.0:
                 if any(
                     sal != alliance and math.hypot(rx - sx, ry - sy) <= self.cfg.defender_suppress_dist_m
                     for _sk, sx, sy, sal in active_shooters
@@ -656,9 +718,25 @@ class FuelLaunchDetector:
                 "pass_score": round(mean_p, 3),
                 "action": action,
                 "target": [round(tgt3[0], 2), round(tgt3[1], 2)],
+                "t_lag_s": round(eff_lag, 3),
             }
         self._last_states = states
         return states
+
+    def needs_high_hz(self) -> bool:
+        """Return True when any robot is actively launching or near the launch
+        threshold so the caller can crank up ball tracking to 60 Hz."""
+        use_net = self._net_model is not None
+        s_trig = self.cfg.high_hz_shoot_trigger if use_net else (self.cfg.shoot_thresh * 0.7)
+        p_trig = self.cfg.high_hz_pass_trigger if use_net else (self.cfg.pass_thresh * 0.7)
+        for st in self._last_states.values():
+            if st.get("action") in ("shooting", "passing"):
+                return True
+            if float(st.get("shoot_score") or 0.0) >= s_trig:
+                return True
+            if float(st.get("pass_score") or 0.0) >= p_trig:
+                return True
+        return False
 
     def active_radar_actions(self) -> list[dict]:
         """Currently active shooting/passing robots for Radar arc rendering."""
@@ -670,8 +748,12 @@ class FuelLaunchDetector:
 
 def extract_volleys(timeline: Sequence[tuple[float, dict[str, dict]]],
                     min_volley_s: float = 0.30,
-                    merge_gap_s: float = 0.80) -> list[dict]:
-    """Collapse per-frame robot states into clean shooting/passing volley intervals."""
+                    merge_gap_s: float = 0.80,
+                    compensate_lag: bool = True,
+                    field_dims: tuple[float, float] = (16.541, 8.069)) -> list[dict]:
+    """Collapse per-frame robot states into clean shooting/passing volley intervals,
+    preserving robot locations throughout each volley."""
+    L, W = float(field_dims[0]), float(field_dims[1])
     by_robot: dict[str, list[tuple[float, dict]]] = {}
     for t_s, st_map in timeline:
         for rk, st in st_map.items():
@@ -685,18 +767,21 @@ def extract_volleys(timeline: Sequence[tuple[float, dict[str, dict]]],
         for t, st in pts:
             act = st["action"]
             score = float(st["shoot_score"] if act == "shooting" else st["pass_score"])
+            lag = float(st.get("t_lag_s") or 0.0) if compensate_lag else 0.0
             if cur is not None and cur["action"] == act and (t - cur["t_end"]) <= merge_gap_s:
                 cur["t_end"] = t
                 cur["scores"].append(score)
-                cur["xs"].append(st["x"])
-                cur["ys"].append(st["y"])
+                cur["lags"].append(lag)
+                cur["ts"].append(t)
+                cur["xs"].append(float(st["x"]))
+                cur["ys"].append(float(st["y"]))
             else:
                 if cur is not None:
                     volleys.append(cur)
                 cur = {
                     "robot": rk, "alliance": st["alliance"], "action": act,
-                    "t_start": t, "t_end": t, "scores": [score],
-                    "xs": [st["x"]], "ys": [st["y"]],
+                    "t_start": t, "t_end": t, "scores": [score], "lags": [lag],
+                    "ts": [t], "xs": [float(st["x"])], "ys": [float(st["y"])],
                     "target": st["target"],
                 }
         if cur is not None:
@@ -707,15 +792,37 @@ def extract_volleys(timeline: Sequence[tuple[float, dict[str, dict]]],
         dur = v["t_end"] - v["t_start"]
         if dur < min_volley_s:
             continue
+        med_lag = float(np.median(v["lags"])) if v["lags"] else 0.0
+        t_start = max(0.0, v["t_start"] - med_lag)
+        t_end = max(t_start + dur, v["t_end"] - med_lag)
+        mx, my = float(np.mean(v["xs"])), float(np.mean(v["ys"]))
+        is_red = str(v["alliance"]).lower() == "red"
+        max_x, max_y = (L - mx, W - my) if is_red else (mx, my)
+        tgt = v.get("target") or [4.62, W * 0.5]
+        dists = [math.hypot(x - float(tgt[0]), y - float(tgt[1])) for x, y in zip(v["xs"], v["ys"])]
+        # Subsample robot positions every ~0.5 s throughout the volley
+        pos_samples = []
+        last_pt = -1e9
+        for pt, px, py in zip(v["ts"], v["xs"], v["ys"]):
+            t_eff = max(0.0, pt - med_lag)
+            if (t_eff - last_pt) >= 0.45 or not pos_samples:
+                ax, ay = (L - px, W - py) if is_red else (px, py)
+                pos_samples.append([round(t_eff, 2), round(px, 2), round(py, 2), round(ax, 2), round(ay, 2)])
+                last_pt = t_eff
         out.append({
             "robot": v["robot"],
             "alliance": v["alliance"],
             "action": v["action"],
-            "t_start": round(v["t_start"], 2),
-            "t_end": round(v["t_end"], 2),
+            "t_start": round(t_start, 2),
+            "t_end": round(t_end, 2),
             "duration_s": round(dur, 2),
             "mean_score": round(float(np.mean(v["scores"])), 3),
-            "mean_pos": [round(float(np.mean(v["xs"])), 2), round(float(np.mean(v["ys"])), 2)],
+            "mean_pos": [round(mx, 2), round(my, 2)],
+            "mean_pos_alliance": [round(max_x, 2), round(max_y, 2)],
+            "start_pos": [round(v["xs"][0], 2), round(v["ys"][0], 2)],
+            "end_pos": [round(v["xs"][-1], 2), round(v["ys"][-1], 2)],
+            "mean_dist_to_target_m": round(float(np.mean(dists)), 2) if dists else None,
+            "positions": pos_samples,
             "target": v["target"],
         })
     out.sort(key=lambda x: (x["t_start"], x["robot"]))

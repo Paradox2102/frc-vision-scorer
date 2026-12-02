@@ -356,6 +356,8 @@ def draw_frame(img: np.ndarray, line: Optional[dict], rows_by_slot: dict,
         fn = line.get("frame_num")
         if fn is not None:
             radar_fuel = fuel_lookup(int(fn))
+    if radar_fuel and radar_fuel.get("ball_hud"):
+        hud_draw.draw_ball_tracking_overlay(annotated, radar_fuel["ball_hud"])
     radar_img = ctx.radar.render(
         tracks,
         floor_fuel=radar_fuel,
@@ -386,9 +388,14 @@ def draw_frame(img: np.ndarray, line: Optional[dict], rows_by_slot: dict,
     return out
 
 
-def _load_floor_fuel_lookup(out_dir: Path):
+def _load_floor_fuel_lookup(
+    out_dir: Path,
+    source_fps: float = 60.0,
+    main_size: Optional[tuple[int, int]] = None,
+    cal_size: Optional[tuple[int, int]] = None,
+):
     """If ``floor_fuel.json.gz`` (or ``.json``) sits in ``out_dir``, return a
-    fast callable ``frame_num -> {"density": (ny, nx), "clusters": [...]}``;
+    fast callable ``frame_num -> {"density", "clusters", "pieces", "launches", "ball_hud"}``;
     else None."""
     import bisect
     path = None
@@ -413,6 +420,156 @@ def _load_floor_fuel_lookup(out_dir: Path):
     except Exception:
         return None
 
+    # Optional 60 Hz ball-tracking & live point-attribution HUD state
+    bt = doc.get("ball_tracking") or {}
+    pa = doc.get("point_attribution") or {}
+    has_ball_hud = bool(bt.get("events") or pa.get("robots"))
+    bt_events = sorted(bt.get("events") or (), key=lambda e: float(e.get("t_launch", 0.0)))
+    bt_t_launch = [float(e.get("t_launch", 0.0)) for e in bt_events]
+    pa_events = sorted(pa.get("events") or (), key=lambda e: float(e.get("t", 0.0)))
+    pa_ts = [float(e.get("t", 0.0)) for e in pa_events]
+    pa_robots = pa.get("robots") or {}
+    air_samples = bt.get("air_samples") or ()
+    air_ts = [float(s[0]) for s in air_samples]
+    hopper_regions = bt.get("hopper_regions") or {}
+
+    # Scale from calibration image_size -> annotated_frame pixel coords
+    sx = sy = 1.0
+    if main_size and cal_size and cal_size[0] > 0 and cal_size[1] > 0:
+        sx = float(main_size[0]) / float(cal_size[0])
+        sy = float(main_size[1]) / float(cal_size[1])
+    fps_s = float(source_fps) if source_fps and source_fps > 1.0 else 60.0
+    raw_eff_hz = bt.get("effective_hz")
+    eff_hz = (
+        float(raw_eff_hz)
+        if raw_eff_hz is not None and float(raw_eff_hz) > 0.0
+        else min(60.0, fps_s)
+    )
+
+    # Pre-group roster teams per alliance for crisp 3-row cards
+    roster_by_al: dict[str, list[str]] = {"blue": [], "red": []}
+    for rk, rec in pa_robots.items():
+        al = rec.get("alliance")
+        if al in roster_by_al:
+            roster_by_al[al].append(str(rk))
+
+    # Precompute cumulative point-attribution totals at each pa_event index (O(1) lookup per frame!)
+    cum_pts_at: list[dict[str, float]] = [{}]
+    running_pts: dict[str, float] = {}
+    for ae in pa_events:
+        for rk, val in (ae.get("splits") or {}).items():
+            running_pts[str(rk)] = running_pts.get(str(rk), 0.0) + float(val)
+        cum_pts_at.append(dict(running_pts))
+
+    # Precompute cumulative 60 Hz hub-bound ball counts at each bt_event index
+    cum_shots_at: list[dict[str, int]] = [{}]
+    cum_al_balls_at: list[dict[str, int]] = [{"blue": 0, "red": 0}]
+    run_sh: dict[str, int] = {}
+    run_al_b = {"blue": 0, "red": 0}
+    for ev in bt_events:
+        if ev.get("hub_bound"):
+            m = int(ev.get("mult") or 1)
+            al = ev.get("alliance")
+            if al in run_al_b:
+                run_al_b[al] += m
+            rb = ev.get("robot")
+            if rb is not None and ev.get("kind") == "shooting":
+                run_sh[str(rb)] = run_sh.get(str(rb), 0) + m
+        cum_shots_at.append(dict(run_sh))
+        cum_al_balls_at.append(dict(run_al_b))
+
+    def _build_ball_hud(frame_num: int, launches: list) -> Optional[dict]:
+        if not has_ball_hud:
+            return None
+        t_now = float(frame_num) / fps_s
+        # Active balls in [t_now - 0.65, t_now + 0.05]
+        lo = bisect.bisect_left(bt_t_launch, t_now - 0.85)
+        hi = bisect.bisect_right(bt_t_launch, t_now + 0.04)
+        active_balls = []
+        hopper_flash = {"blue": False, "red": False}
+        for k in range(lo, hi):
+            ev = bt_events[k]
+            tl = float(ev.get("t_launch", 0.0))
+            te = float(ev.get("t_end", tl + 0.25))
+            if t_now > te + 0.32:
+                continue
+            dur = max(0.05, te - tl)
+            prog = max(0.15, min(1.0, (t_now - tl) / dur))
+            if ev.get("hub_bound") and ev.get("alliance") in hopper_flash:
+                if (te - 0.05) <= t_now <= (te + 0.25):
+                    hopper_flash[ev["alliance"]] = True
+            active_balls.append({
+                "pts": ev.get("pts") or (),
+                "kind": ev.get("kind", "shooting"),
+                "hub_bound": bool(ev.get("hub_bound")),
+                "ambiguous": bool(ev.get("ambiguous")),
+                "robot": ev.get("robot"),
+                "progress": prog,
+                "show_tag": (t_now - tl) <= 0.30,
+            })
+
+        # Cumulative attributed points & 60 Hz shots up to t_now
+        pi = bisect.bisect_right(pa_ts, t_now)
+        pts_now = cum_pts_at[pi]
+        bi = bisect.bisect_right(bt_t_launch, t_now)
+        shots_now = cum_shots_at[bi]
+        al_balls_now = cum_al_balls_at[bi]
+
+        # Most recent attribution method per alliance within last 3.5 s
+        recent_method = {"blue": "", "red": ""}
+        for k in range(pi - 1, -1, -1):
+            ae = pa_events[k]
+            if (t_now - float(ae.get("t", 0.0))) > 3.5:
+                break
+            al = ae.get("alliance")
+            if al in recent_method and not recent_method[al] and ae.get("method") != "non_fuel_ignored":
+                recent_method[al] = str(ae.get("method") or "")
+
+        # Active launches map
+        act_by_r = {str(ln.get("robot") or ""): str(ln.get("action") or "idle") for ln in (launches or ())}
+
+        cards = {}
+        for al in ("blue", "red"):
+            rks = roster_by_al[al]
+            if not rks:
+                continue
+            rows = []
+            for rk in rks:
+                rec = pa_robots.get(rk) or {}
+                rows.append({
+                    "robot": rk,
+                    "points": round(float(pts_now.get(rk, 0.0)), 1),
+                    "shots_60hz": int(shots_now.get(rk, 0)),
+                    "rate_bps": rec.get("estimated_fire_rate_bps"),
+                    "action": act_by_r.get(rk, "idle"),
+                })
+            rows.sort(key=lambda r: (-r["points"], -r["shots_60hz"], r["robot"]))
+            cards[al] = {
+                "total_points": round(sum(r["points"] for r in rows), 1),
+                "hub_balls_60hz": int(al_balls_now.get(al, 0)),
+                "recent_method": recent_method[al],
+                "robots": rows,
+            }
+
+        air_b = air_r = 0
+        if air_ts:
+            ai = bisect.bisect_right(air_ts, t_now) - 1
+            if 0 <= ai < len(air_samples) and abs(t_now - air_ts[ai]) <= 0.45:
+                air_b = int(air_samples[ai][1])
+                air_r = int(air_samples[ai][2])
+
+        return {
+            "scale_x": sx,
+            "scale_y": sy,
+            "effective_hz": eff_hz,
+            "hopper_regions": hopper_regions,
+            "hopper_flash": hopper_flash,
+            "active_balls": active_balls,
+            "cards": cards,
+            "air_blue": air_b,
+            "air_red": air_r,
+        }
+
     cache: dict[int, dict] = {}
 
     def lookup(frame_num: int):
@@ -432,6 +589,8 @@ def _load_floor_fuel_lookup(out_dir: Path):
             if len(cache) > 64:
                 cache.clear()
             cache[i] = hit
+        if has_ball_hud:
+            return {**hit, "ball_hud": _build_ball_hud(int(frame_num), hit["launches"])}
         return hit
 
     return lookup
@@ -535,7 +694,11 @@ def render_replay(replay_id: str, db_path=None) -> dict:
     radar = Radar(field_model.length_m, field_model.width_m, field_model=field_model)
     if refs:
         radar.set_reference_paths([SimpleNamespace(**r) for r in refs])
-    fuel_lookup = _load_floor_fuel_lookup(out_dir)
+    src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 60.0)
+    cal_sz = tuple(wire_cal.image_size) if wire_cal is not None else None
+    fuel_lookup = _load_floor_fuel_lookup(
+        out_dir, source_fps=src_fps, main_size=(vw, overhead_height), cal_size=cal_sz,
+    )
     roster_alliance = hud_labels.roster_alliance_map(
         row.get("blue_teams"), row.get("red_teams"))
     ctx = SimpleNamespace(flags=flags, overhead_height=overhead_height, views=views,

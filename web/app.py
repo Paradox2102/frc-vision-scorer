@@ -1969,6 +1969,14 @@ class InferenceJob:
         self._floor_fuel_persons_t: float = -1e9
         self._fuel_launch_detector = None
         self._fuel_launch_timeline: list = []
+        self._fuel_launch_video_timeline: list = []
+        self._airborne_ball_tracker = None
+        self._fuel_score_timeline: list = []
+        self._match13_xp: dict = {}
+        self._high_hz_ring: deque = deque(maxlen=15)
+        self._high_hz_was_active: bool = False
+        self._live_solo_pts: dict = {}
+        self._live_solo_s: dict = {}
         self.field_tracking = False
         # Per-frame occlusion state. `_view_flags` feeds the NEXT frame's tracker
         # (view_occluded -> longer coast); `_occ` is this frame's full result and
@@ -6502,13 +6510,21 @@ class InferenceJob:
         return hud_draw.compose(annotated_frame, radar_img, camera_panels)
 
     def _init_floor_fuel(self) -> None:
-        """Initialize the hybrid 2026 floor-fuel density + piece + launch tracker."""
+        """Initialize the hybrid 2026 floor-fuel density + piece + launch + 60Hz ball tracker."""
         self._floor_fuel_tracker = None
         self._floor_fuel_frames = []
         self._floor_fuel_persons = {}
         self._floor_fuel_persons_t = -1e9
         self._fuel_launch_detector = None
         self._fuel_launch_timeline = []
+        self._fuel_launch_video_timeline = []
+        self._airborne_ball_tracker = None
+        self._fuel_score_timeline = []
+        self._match13_xp = {}
+        self._high_hz_ring = deque(maxlen=15)
+        self._high_hz_was_active = False
+        self._live_solo_pts = {}
+        self._live_solo_s = {}
         if not bool(getattr(self.config, "floor_fuel_track", True)):
             return
         if self.field_model is None or not getattr(self, "views", None):
@@ -6517,8 +6533,10 @@ class InferenceJob:
             from web.field.season import season_for_event
             if season_for_event(self.event_key).year != 2026:
                 return
+            from web.field.airborne_ball_tracker import AirborneBallTracker, AirborneTrackerConfig
             from web.field.floor_fuel import FloorFuelConfig, FloorFuelTracker, ViewSpec
             from web.field.fuel_launch import FuelLaunchConfig, FuelLaunchDetector
+            from web import match13
             from web.scouting import field_rules
             rules = field_rules.auto_rules(2026)
             az = rules.alliance_zone_x if rules else self.field_model.length_m / 3.0
@@ -6553,11 +6571,131 @@ class InferenceJob:
                 dims, specs, cfg=FuelLaunchConfig(), prisms=self.hub_prisms,
                 alliance_zone_x=az,
             )
-            print(f"  [floor-fuel] hybrid + launch tracker active on {[s.name for s in specs]}")
+            self._airborne_ball_tracker = AirborneBallTracker(
+                dims, specs, cfg=AirborneTrackerConfig(), prisms=self.hub_prisms,
+                alliance_zone_x=az,
+                video_fps=(float(self.video_fps) if getattr(self, "video_fps", 0) else None),
+            )
+            self._high_hz_ring = deque(maxlen=self._airborne_ball_tracker.lookback_frames)
+            try:
+                self._match13_xp = match13.get_match_team_xp(
+                    self.event_key or "", self.match_key, allow_network=True,
+                )
+            except Exception:
+                self._match13_xp = {}
+            print(
+                f"  [floor-fuel] hybrid + launch + airborne tracker (max {self._airborne_ball_tracker.effective_hz:.0f}Hz) active on {[s.name for s in specs]}"
+                + (f" (Match13 xP loaded: {len(self._match13_xp)} teams)" if self._match13_xp else "")
+            )
         except Exception as e:
             self._floor_fuel_tracker = None
             self._fuel_launch_detector = None
+            self._airborne_ball_tracker = None
             print(f"  [floor-fuel] disabled ({e})")
+
+    def _step_airborne_high_hz(self, frame_num: int, frame: np.ndarray) -> None:
+        """Feed one raw video frame into the adaptive high-Hz airborne ball tracker."""
+        ab = getattr(self, "_airborne_ball_tracker", None)
+        tr = getattr(self, "_floor_fuel_tracker", None)
+        if ab is None or tr is None or frame is None:
+            return
+        try:
+            t_s = float(frame_num) / float(self.video_fps or 30.0)
+            if not ab.is_high_hz_active(t_s):
+                return
+            if ab.cfg.main_only_high_hz and "main" in ab.views:
+                v_main = next((v for v in self.views if v.name == "main"), None)
+                view_frames = {"main": v_main.extract(frame)} if v_main is not None else {}
+            else:
+                view_frames = {
+                    v.name: v.extract(frame)
+                    for v in self.views
+                    if v.name in ab.views
+                }
+            if view_frames:
+                ab.step_raw_frame(t_s, view_frames)
+        except Exception:
+            pass
+
+    def _attribute_ocr_delta(self, alliance: str, delta: int, frame_num: int,
+                             processed_frame_num: int, timestamp: float) -> bool:
+        """Attribute an OCR-confirmed score delta using active shooters, 60 Hz ball
+        counts/fire rates, solo calibration, and Match13 teleop xP ratios.
+
+        Returns True when attributed cleanly; False to fall back to legacy path.
+        """
+        if delta <= 0 or not getattr(self, "_fuel_launch_video_timeline", None):
+            return False
+        try:
+            from web.field.score_attribution import attribute_live_increment
+            t_clock = float(timestamp)
+            period = "teleop"
+            periods = getattr(self, "match_periods", None)
+            if periods:
+                from web.scouting.clock import MatchClock
+                clk = MatchClock(periods).at(frame_num)
+                if clk is not None:
+                    period = str(clk[0] or "teleop").lower()
+            solo_rates = {
+                rk: max(0.8, min(22.0, self._live_solo_pts[rk] / self._live_solo_s[rk]))
+                for rk in self._live_solo_pts
+                if self._live_solo_s.get(rk, 0.0) >= 1.5 and self._live_solo_pts[rk] >= 4.0
+            }
+            weights, method = attribute_live_increment(
+                alliance, t_clock, delta,
+                self._fuel_launch_video_timeline,
+                ball_tracker=getattr(self, "_airborne_ball_tracker", None),
+                solo_rates=solo_rates,
+                match13_xp=getattr(self, "_match13_xp", None),
+                period=period,
+            )
+            if not weights:
+                return False
+            # Update live solo calibration when a single robot is shooting
+            if method == "solo" and len(weights) == 1:
+                rk_only = next(iter(weights))
+                self._live_solo_pts[rk_only] = self._live_solo_pts.get(rk_only, 0.0) + float(delta)
+                self._live_solo_s[rk_only] = self._live_solo_s.get(rk_only, 0.0) + 0.5
+            # Map robot keys (team number or slot label) to RobotTrack objects
+            key_to_robot = {}
+            for r in self.robot_tracks.values():
+                if r.team_number:
+                    key_to_robot[str(r.team_number)] = r
+                ident = self.identity_registry.identities.get(r.robot_id)
+                if ident and ident.active_slot is not None:
+                    key_to_robot[self._slot_label(ident.active_slot)] = r
+            matched = [(rk, w, key_to_robot[rk]) for rk, w in weights.items() if rk in key_to_robot]
+            if not matched:
+                return False
+            w_sum = sum(w for _, w, _ in matched)
+            if w_sum <= 0.0:
+                return False
+            # Largest-remainder integer allocation summing exactly to delta
+            exact = [(r, delta * (w / w_sum)) for _, w, r in matched]
+            alloc = [[r, int(math.floor(val)), val - math.floor(val)] for r, val in exact]
+            rem = delta - sum(x[1] for x in alloc)
+            alloc.sort(key=lambda x: -x[2])
+            for i in range(rem):
+                alloc[i % len(alloc)][1] += 1
+            conf = "high" if method in ("solo", "fire_rate_direct", "fire_rate_solo_cal") else "medium"
+            for r, pts, _frac in alloc:
+                if pts <= 0:
+                    continue
+                r.scores += pts
+                for _ in range(pts):
+                    self.scoring_events.append(ScoringEvent(
+                        frame_num=processed_frame_num, timestamp=timestamp, alliance=alliance,
+                        robot_id=r.robot_id, team_number=r.team_number,
+                        confidence=conf, distance_to_hub=0.0,
+                    ))
+                    self._mirror_event_to_replay()
+            summary_str = ", ".join(
+                f"{r.team_number or r.robot_id}:+{pts}" for r, pts, _ in alloc if pts > 0
+            )
+            print(f"  LAUNCH/60Hz attribution [{alliance}] ({method}): {summary_str}")
+            return True
+        except Exception:
+            return False
 
     def _step_floor_fuel(self, frame_num: int, frame: np.ndarray,
                          tracked_robot_boxes, per_camera, track_outs,
@@ -6626,10 +6764,12 @@ class InferenceJob:
                 track_by_sid = {t.slot_id: t for t in (track_outs or ()) if t.pos is not None}
                 robots_by_view = {name: [] for name in view_frames}
                 if "main" in robots_by_view:
+                    seen_main_sids = set()
                     for sid, box in (tracked_robot_boxes or ()):
                         t_obj = track_by_sid.get(sid)
                         if box is None or len(box) < 4 or t_obj is None:
                             continue
+                        seen_main_sids.add(sid)
                         st_obj = self._get_slot_track_if_exists(sid)
                         team = self._get_display_team_number(st_obj) if st_obj is not None else None
                         t_str = str(team) if team and team != "AMBIGUOUS" else None
@@ -6639,6 +6779,20 @@ class InferenceJob:
                             "alliance": str(al or t_obj.alliance or "blue"),
                             "x": float(t_obj.pos[0]), "y": float(t_obj.pos[1]),
                             "box": box[:4],
+                        })
+                    # Include occluded/coasting tracks with box=None so FuelLaunchDetector projects fallback boxes
+                    for sid, t_obj in track_by_sid.items():
+                        if sid in seen_main_sids or getattr(t_obj, "state", "") == "empty":
+                            continue
+                        st_obj = self._get_slot_track_if_exists(sid)
+                        team = self._get_display_team_number(st_obj) if st_obj is not None else None
+                        t_str = str(team) if team and team != "AMBIGUOUS" else None
+                        al = roster_al.get(t_str) if t_str else None
+                        robots_by_view["main"].append({
+                            "key": str(t_str or self._slot_label(sid)),
+                            "alliance": str(al or t_obj.alliance or "blue"),
+                            "x": float(t_obj.pos[0]), "y": float(t_obj.pos[1]),
+                            "box": None,
                         })
                 for vname, paired in (per_camera or {}).items():
                     if vname in robots_by_view and vname != "main":
@@ -6667,12 +6821,40 @@ class InferenceJob:
                     person_boxes=self._floor_fuel_persons,
                     all_robot_boxes=rboxes,
                     prev_view_frames=prev_vf,
-                    prev_dt_s=1.0 / float(self.video_fps or 60.0),
+                    prev_dt_s=1.0 / float(self.video_fps or 30.0),
                 )
                 self._fuel_launch_timeline.append(
                     (float(t_match) if t_match is not None else t_s, launch_states)
                 )
+                self._fuel_launch_video_timeline.append((float(t_s), launch_states))
+                self._fuel_score_timeline.append(
+                    (float(t_s), dict(self.alliance_scores), period, remaining)
+                )
                 active_launches = ldet.active_radar_actions()
+
+                # Adaptive high-Hz airborne ball tracking (capped to video FPS): wake up & replay lookback ring on burst start
+                ab = getattr(self, "_airborne_ball_tracker", None)
+                if ab is not None:
+                    now_active = ab.update_launch_state(
+                        t_s, launch_states, robots_by_view,
+                        person_boxes=self._floor_fuel_persons,
+                        all_robot_boxes=rboxes,
+                    )
+                    if now_active and not self._high_hz_was_active and self._high_hz_ring:
+                        vid_fps = float(self.video_fps or 30.0)
+                        for b_fn, b_frame in list(self._high_hz_ring):
+                            b_vf = {v.name: v.extract(b_frame) for v in self.views if v.name in ab.views}
+                            if b_vf:
+                                ab.step_raw_frame(float(b_fn) / vid_fps, b_vf)
+                        self._high_hz_ring.clear()
+                    if now_active:
+                        ab.step_raw_frame(
+                            t_s, view_frames,
+                            robots_by_view=robots_by_view,
+                            person_boxes=self._floor_fuel_persons,
+                            all_robot_boxes=rboxes,
+                        )
+                    self._high_hz_was_active = now_active
 
             snap = tr.update(
                 frame_num=frame_num, t_s=t_s, view_frames=view_frames,
@@ -6696,18 +6878,76 @@ class InferenceJob:
         try:
             from web.field.floor_fuel import save_floor_fuel
             from web.field.fuel_launch import extract_volleys
+            from web.field.score_attribution import attribute_match_points, enrich_volleys_with_balls
             season = getattr(self.field_model, "season", "") or "2026-rebuilt-welded"
             doc = tr.build_document(
                 frames, season=season,
                 meta={"replay_id": self.job_id, "event_key": self.event_key,
                       "match_key": self.match_key},
             )
+            ab = getattr(self, "_airborne_ball_tracker", None)
+            ball_summary = None
+            ball_events = ()
+            air_samples = ()
+            if ab is not None:
+                ab.flush()
+                ball_summary = ab.summary()
+                ball_events = ab.events
+                air_samples = ab.air_samples
+                doc["ball_tracking"] = ball_summary
+
+            # Two-pass actual-score point attribution (solo -> 60Hz fire rate -> solo cal -> Match13 xP)
+            attribution = None
+            v_tl = getattr(self, "_fuel_launch_video_timeline", ())
+            s_tl = getattr(self, "_fuel_score_timeline", ())
+            if v_tl and s_tl:
+                attribution = attribute_match_points(
+                    v_tl, s_tl,
+                    ball_events=ball_events,
+                    air_samples=air_samples,
+                    match13_xp=getattr(self, "_match13_xp", None),
+                    alliances={
+                        "blue": list(getattr(self, "match_blue_teams", None) or ()),
+                        "red": list(getattr(self, "match_red_teams", None) or ()),
+                    },
+                )
+                doc["point_attribution"] = attribution
+
             volleys = extract_volleys(getattr(self, "_fuel_launch_timeline", ()))
+            if ball_events or attribution:
+                # Match-time volleys enriched with ball counts & attributed points
+                t_off = 0.0
+                if v_tl and getattr(self, "_fuel_launch_timeline", None):
+                    t_off = float(v_tl[0][0]) - float(self._fuel_launch_timeline[0][0])
+                shifted_events = [
+                    {**ev.to_dict(), "t_launch": ev.t_launch - t_off, "t_end": ev.t_end - t_off}
+                    for ev in ball_events
+                ]
+                shifted_attr = None
+                if attribution:
+                    shifted_attr = {
+                        **attribution,
+                        "events": [
+                            {**ae, "t": float(ae["t"]) - t_off}
+                            for ae in attribution.get("events", ())
+                        ],
+                    }
+                volleys = enrich_volleys_with_balls(volleys, shifted_events, shifted_attr)
             doc["volleys"] = volleys
+
             p = save_floor_fuel(Path(out_dir) / "floor_fuel.json.gz", doc)
             summary["floor_fuel_snapshots"] = len(frames)
             summary["fuel_volleys"] = len(volleys)
-            print(f"[floor-fuel] saved {len(frames)} snapshots + {len(volleys)} volleys -> {p} ({p.stat().st_size / 1024:.1f} KB)")
+            if ball_summary is not None:
+                summary["airborne_high_hz_steps"] = ball_summary["high_hz_steps"]
+                summary["airborne_hub_balls"] = ball_summary["hub_balls_by_alliance"]
+            if attribution is not None:
+                summary["point_attribution"] = attribution["alliance_totals"]
+            print(
+                f"[floor-fuel] saved {len(frames)} snapshots + {len(volleys)} volleys"
+                + (f" + {ball_summary['total_events']} 60Hz balls ({ball_summary['high_hz_steps']} steps)" if ball_summary else "")
+                + f" -> {p} ({p.stat().st_size / 1024:.1f} KB)"
+            )
         except Exception as e:
             print(f"[floor-fuel] save failed: {e}")
 
@@ -10185,6 +10425,10 @@ class InferenceJob:
             self.total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
             if self.video_fps and self.video_fps > 0:
                 self.frame_skip = max(1, int(round(self.video_fps / 10.0)))
+                if getattr(self, "_airborne_ball_tracker", None) is not None:
+                    eff_hz = self._airborne_ball_tracker.set_video_fps(self.video_fps)
+                    self._high_hz_ring = deque(maxlen=self._airborne_ball_tracker.lookback_frames)
+                    print(f"  [floor-fuel] airborne ball tracking capped at {eff_hz:.1f} Hz (video FPS = {self.video_fps:.2f})")
             else:
                 self.frame_skip = FRAME_SKIP
             print(f"Using dynamic frame_skip = {self.frame_skip} for video FPS = {self.video_fps}")
@@ -11778,6 +12022,14 @@ class InferenceJob:
                     if (frame_num + 1) in analysis_frame_set:
                         _prev_raw_frame = frame
                         _prev_raw_fn = frame_num
+                    ab = getattr(self, "_airborne_ball_tracker", None)
+                    if ab is not None:
+                        _t_raw = float(frame_num) / float(self.video_fps or 30.0)
+                        if ab.is_high_hz_active(_t_raw):
+                            with self._stage("loop.airborne_60hz"):
+                                self._step_airborne_high_hz(frame_num, frame)
+                        else:
+                            self._high_hz_ring.append((frame_num, frame))
                     frame_num += 1
                     continue
 
@@ -12410,11 +12662,14 @@ class InferenceJob:
                                 current = self.alliance_scores[alliance]
                                 if ocr_val != current:
                                     if ocr_val > current:
-                                        # OCR says we undercounted — add missing goals and attribute each.
+                                        # OCR says we undercounted — add missing goals and attribute.
                                         missing = ocr_val - current
                                         timestamp = frame_num / self.video_fps
-                                        for _ in range(missing):
-                                            self.attribute_score(alliance, processed_frame_num, timestamp)
+                                        if not self._attribute_ocr_delta(
+                                            alliance, missing, frame_num, processed_frame_num, timestamp
+                                        ):
+                                            for _ in range(missing):
+                                                self.attribute_score(alliance, processed_frame_num, timestamp)
                                         self.alliance_scores[alliance] = ocr_val
                                         print(f"  OCR authoritative [{alliance}]: {current} -> {ocr_val} (+{missing} attributed)")
                                     elif ocr_val < current:

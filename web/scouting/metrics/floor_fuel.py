@@ -209,6 +209,13 @@ class FloorFuelMetric(Metric):
                     pass_s_by_team[t_id] += dur
                     pass_v_by_team[t_id] += 1
 
+            # Per-team point attribution & 60 Hz ball counts (when present in sidecar)
+            pa_doc = ff.get("point_attribution") or {}
+            pa_robots = pa_doc.get("robots") or {}
+            bt_doc = ff.get("ball_tracking") or {}
+            bt_shots = bt_doc.get("shots_by_robot") or {}
+            bt_passes = bt_doc.get("passes_by_robot") or {}
+
             # Per-team attribution within each alliance
             for alliance in ("blue", "red"):
                 roster_teams = [int(t) for t in (md.alliances.get(alliance) or []) if t is not None]
@@ -245,6 +252,7 @@ class FloorFuelMetric(Metric):
                         attr_feed = 0.0
                     else:
                         attr_feed = None
+                    pa_r = pa_robots.get(str(t)) or {}
                     team_rows[t].append({
                         **ranking.match_head(md, alliance, station),
                         "inactive_feed_s": ranking.r(fs, 1),
@@ -253,6 +261,12 @@ class FloorFuelMetric(Metric):
                         "passing_s": ranking.r(ps, 1),
                         "n_shot_volleys": shot_v_by_team.get(t, 0),
                         "n_pass_volleys": pass_v_by_team.get(t, 0),
+                        "shots_counted_60hz": pa_r.get("shots_counted_60hz", bt_shots.get(str(t))),
+                        "passes_counted_60hz": pa_r.get("passes_counted_60hz", bt_passes.get(str(t))),
+                        "estimated_fire_rate_bps": pa_r.get("estimated_fire_rate_bps"),
+                        "attributed_auto_points": pa_r.get("auto_points"),
+                        "attributed_teleop_points": pa_r.get("teleop_points"),
+                        "attributed_total_points": pa_r.get("total_points"),
                         "auto_neutral_entered": auto_neutral_by_team[t],
                         "auto_neutral_cleared_m2": (
                             ranking.r(auto_cleared, 3) if auto_neutral_by_team[t] else None
@@ -285,6 +299,10 @@ class FloorFuelMetric(Metric):
             own_vals = [r["active_own_zone_m2"] for r in rows if r["active_own_zone_m2"] is not None]
             shoot_vals = [r["shooting_s"] for r in rows if r.get("shooting_s") is not None]
             pass_vals = [r["passing_s"] for r in rows if r.get("passing_s") is not None]
+            auto_pts_vals = [r["attributed_auto_points"] for r in rows if r.get("attributed_auto_points") is not None]
+            tele_pts_vals = [r["attributed_teleop_points"] for r in rows if r.get("attributed_teleop_points") is not None]
+            tot_pts_vals = [r["attributed_total_points"] for r in rows if r.get("attributed_total_points") is not None]
+            rate_vals = [r["estimated_fire_rate_bps"] for r in rows if r.get("estimated_fire_rate_bps") is not None]
             n_counted = len(rows)
             teams[str(t)] = {
                 "team_number": int(t),
@@ -294,6 +312,10 @@ class FloorFuelMetric(Metric):
                 "feeding_inflow_m2_per_match": ranking.r(np.mean(feed_vals), 3) if feed_vals else None,
                 "shooting_s_per_match": ranking.r(np.mean(shoot_vals), 1) if shoot_vals else None,
                 "passing_s_per_match": ranking.r(np.mean(pass_vals), 1) if pass_vals else None,
+                "attributed_auto_points_per_match": ranking.r(np.mean(auto_pts_vals), 1) if auto_pts_vals else None,
+                "attributed_teleop_points_per_match": ranking.r(np.mean(tele_pts_vals), 1) if tele_pts_vals else None,
+                "attributed_total_points_per_match": ranking.r(np.mean(tot_pts_vals), 1) if tot_pts_vals else None,
+                "estimated_fire_rate_bps": ranking.r(np.mean(rate_vals), 2) if rate_vals else None,
                 "auto_neutral_clear_m2": ranking.r(np.mean(auto_vals), 3) if auto_vals else None,
                 "active_own_zone_m2": ranking.r(np.mean(own_vals), 3) if own_vals else None,
                 "matches": rows,

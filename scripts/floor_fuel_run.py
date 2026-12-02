@@ -19,6 +19,7 @@ import json
 import sqlite3
 import sys
 import time
+from collections import deque
 from pathlib import Path
 
 import cv2
@@ -28,8 +29,9 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from web import hud_labels
+from web import hud_labels, match13
 from web.field import store as field_store
+from web.field.airborne_ball_tracker import AirborneBallTracker, AirborneTrackerConfig
 from web.field.field_model import FieldModel
 from web.field.floor_fuel import (
     FloorFuelConfig,
@@ -39,11 +41,155 @@ from web.field.floor_fuel import (
     score_yellow_fuel,
 )
 from web.field.fuel_launch import FuelLaunchConfig, FuelLaunchDetector, extract_volleys
+from web.field.score_attribution import attribute_match_points, enrich_volleys_with_balls
 from web.field.match_order import select_epoch
 from web.field.occlusion import hub_prisms
 from web.field.radar import Radar, RadarTrack
 from web.scouting import field_rules
 from web.scouting.clock import MatchClock
+
+
+def _load_replay_context(replay_id: str, db_path: Path) -> dict:
+    """Load event_key, match_key, alliance rosters, and TBA hub scores from DB / local cache."""
+    out: dict = {
+        "event_key": "", "match_key": "",
+        "alliances": {"blue": [], "red": []},
+        "tba_hub_scores": None,
+    }
+    if not db_path.is_file():
+        return out
+    try:
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT event_key, match_key, blue_teams, red_teams FROM replays WHERE id = ?",
+            (replay_id,),
+        ).fetchone()
+        if row:
+            out["event_key"] = str(row["event_key"] or "")
+            out["match_key"] = str(row["match_key"] or "")
+            for al, col in (("blue", "blue_teams"), ("red", "red_teams")):
+                raw = row[col]
+                if raw:
+                    try:
+                        vals = json.loads(raw) if isinstance(raw, str) and raw.startswith("[") else str(raw).split(",")
+                    except ValueError:
+                        vals = str(raw).split(",")
+                    out["alliances"][al] = [
+                        hud_labels.norm_team(v) for v in vals if hud_labels.norm_team(v)
+                    ]
+            if out["match_key"]:
+                m = conn.execute(
+                    "SELECT id, tba_blue_hub_total, tba_red_hub_total, tba_blue_hub_auto, "
+                    "tba_red_hub_auto, tba_blue_hub_teleop, tba_red_hub_teleop "
+                    "FROM matches WHERE tba_match_key = ?",
+                    (out["match_key"],),
+                ).fetchone()
+                if m:
+                    # Prefer authoritative TBA match_robots lineup when replays.blue_teams is null/empty
+                    mr_rows = conn.execute(
+                        "SELECT alliance, position, team_number FROM match_robots "
+                        "WHERE match_id = ? ORDER BY position",
+                        (m["id"],),
+                    ).fetchall()
+                    if mr_rows:
+                        by_al = {"blue": [], "red": []}
+                        for mr in mr_rows:
+                            tn = hud_labels.norm_team(mr["team_number"])
+                            if mr["alliance"] in by_al and tn:
+                                by_al[mr["alliance"]].append(tn)
+                        for al in ("blue", "red"):
+                            if by_al[al] and not out["alliances"][al]:
+                                out["alliances"][al] = by_al[al]
+                    if m["tba_blue_hub_total"] is not None or m["tba_red_hub_total"] is not None:
+                        out["tba_hub_scores"] = {
+                            "blue": {
+                                "totalCount": m["tba_blue_hub_total"],
+                                "autoCount": m["tba_blue_hub_auto"],
+                                "teleopCount": m["tba_blue_hub_teleop"],
+                            },
+                            "red": {
+                                "totalCount": m["tba_red_hub_total"],
+                                "autoCount": m["tba_red_hub_auto"],
+                                "teleopCount": m["tba_red_hub_teleop"],
+                            },
+                        }
+        conn.close()
+    except Exception:
+        pass
+    # Enrich with full per-shift TBA breakdown if cached locally
+    ev = out["event_key"]
+    mk = out["match_key"]
+    if ev and mk:
+        for cand in (
+            REPO / "data" / "tba_cache" / f"tba_matches_{ev}.json",
+            REPO / "docs" / "blog" / "cmp" / "data" / f"tba_matches_{ev}.json",
+        ):
+            if cand.is_file():
+                try:
+                    ms = json.loads(cand.read_text())
+                    hit = next((m for m in ms if m.get("key") == mk), None)
+                    if hit and isinstance(hit.get("score_breakdown"), dict):
+                        bd = hit["score_breakdown"]
+                        if "blue" in bd and "red" in bd:
+                            out["tba_hub_scores"] = {
+                                "blue": dict(bd["blue"].get("hubScore") or {}),
+                                "red": dict(bd["red"].get("hubScore") or {}),
+                            }
+                            break
+                except Exception:
+                    pass
+    return out
+
+
+def _resolve_continuous_slot_teams(
+    meta_by_fn: dict[int, dict],
+    roster_alliance: dict[str, str],
+    vid_fps: float,
+    max_gap_s: float = 2.5,
+    max_jump_m: float = 2.2,
+) -> dict[tuple[int, str], str]:
+    """Fill missing/off-roster ``team_number`` labels on continuous slot tracklets
+    from the nearest labelled frame on the same slot (forward + backward pass)."""
+    import math
+    by_slot: dict[str, list[tuple[int, float, float, str | None]]] = {}
+    for fn in sorted(meta_by_fn):
+        for r in meta_by_fn[fn].get("robots") or ():
+            s = r.get("slot")
+            fp = r.get("field_pos")
+            if not s or not fp:
+                continue
+            tn = hud_labels.norm_team(r.get("team_number"))
+            if roster_alliance and tn not in roster_alliance:
+                tn = None
+            by_slot.setdefault(str(s), []).append((fn, float(fp[0]), float(fp[1]), tn))
+
+    resolved: dict[tuple[int, str], str] = {}
+    max_gap_f = max(1.0, max_gap_s * vid_fps)
+    for slot, rows in by_slot.items():
+        n = len(rows)
+        # Break into continuous tracklets where neither time nor position jumped
+        seg_start = 0
+        while seg_start < n:
+            seg_end = seg_start + 1
+            while seg_end < n:
+                f0, x0, y0, _ = rows[seg_end - 1]
+                f1, x1, y1, _ = rows[seg_end]
+                if (f1 - f0) > max_gap_f or math.hypot(x1 - x0, y1 - y0) > max_jump_m:
+                    break
+                seg_end += 1
+            seg = rows[seg_start:seg_end]
+            labelled = [(i, r[3]) for i, r in enumerate(seg) if r[3] is not None]
+            if labelled:
+                for i, (fn, _x, _y, tn) in enumerate(seg):
+                    if tn is not None:
+                        resolved[(fn, slot)] = tn
+                    else:
+                        # Nearest labelled index inside this continuous segment
+                        best_j, best_t = min(labelled, key=lambda p: abs(p[0] - i))
+                        resolved[(fn, slot)] = best_t
+            seg_start = seg_end
+    return resolved
 
 
 def _load_roster_alliance(replay_id: str, db_path: Path) -> dict[str, str]:
@@ -157,7 +303,13 @@ def run_replay(args) -> dict:
     meta = json.loads((replay_dir / "meta.json").read_text())
     summary = meta.get("summary") or {}
     video_path = _resolve_video(args.replay, Path(args.db), args.video)
+    ctx = _load_replay_context(args.replay, Path(args.db))
     roster_alliance = _load_roster_alliance(args.replay, Path(args.db))
+    if not roster_alliance:
+        roster_alliance = {
+            **{t: "blue" for t in ctx["alliances"].get("blue") or ()},
+            **{t: "red" for t in ctx["alliances"].get("red") or ()},
+        }
     views = _load_replay_views(meta, main_only=args.main_only)
 
     season_stem = (summary.get("hud_static") or {}).get("field_season") or "2026-rebuilt-welded"
@@ -182,6 +334,15 @@ def run_replay(args) -> dict:
                            prisms=prisms, alliance_zone_x=az)
         if not args.no_launches else None
     )
+    airborne = (
+        AirborneBallTracker((fm.length_m, fm.width_m), views, cfg=AirborneTrackerConfig(),
+                            prisms=prisms, alliance_zone_x=az)
+        if (launch_det is not None and not getattr(args, "no_high_hz", False)) else None
+    )
+    m13_xp = (
+        match13.get_match_team_xp(ctx["event_key"], ctx["match_key"], allow_network=False)
+        if ctx["event_key"] else {}
+    )
 
     draw_by_fn = _load_draw_by_frame(replay_dir / "draw.jsonl.gz")
     meta_by_fn = {int(f["frame_num"]): f for f in (meta.get("frames") or ()) if "frame_num" in f}
@@ -195,12 +356,15 @@ def run_replay(args) -> dict:
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise RuntimeError(f"Could not open video {video_path}")
-    vid_fps = cap.get(cv2.CAP_PROP_FPS) or 60.0
+    vid_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    if airborne is not None:
+        airborne.set_video_fps(vid_fps)
 
     # Walk the meta frames (usually ~10 fps or ~5 fps)
     meta_fns = sorted(meta_by_fn)
     if not meta_fns:
         raise RuntimeError("No frames in meta.json")
+    slot_team_fill = _resolve_continuous_slot_teams(meta_by_fn, roster_alliance, vid_fps)
 
     radar = Radar(fm.length_m, fm.width_m, px_per_m=56, field_model=fm) if args.diag_dir else None
     diag_dir = Path(args.diag_dir) if args.diag_dir else None
@@ -234,19 +398,42 @@ def run_replay(args) -> dict:
 
     snapshots = []
     launch_timeline = []
+    launch_video_timeline = []
+    score_timeline = []
     cached_pboxes: dict[str, list] = {}
     last_p_t = -1e9
     prev_full_bgr = None
     prev_full_fi = -999
+    high_hz_ring: deque = deque(maxlen=(airborne.lookback_frames if airborne is not None else 15))
+    high_hz_was_active = False
     fi = start_fn
     while fi <= end_fn:
         if fi not in needed_set:
-            if (fi + 1) in needed_set:
+            t_raw = float(fi) / vid_fps
+            need_high = airborne is not None and airborne.is_high_hz_active(t_raw)
+            need_prev = (fi + 1) in needed_set
+            if need_high or need_prev:
                 ok_p, full_p = cap.read()
                 if not ok_p:
                     break
-                prev_full_bgr = full_p
-                prev_full_fi = fi
+                if need_high:
+                    if airborne.cfg.main_only_high_hz:
+                        v_main = next((v for v in views if v.name == "main"), views[0])
+                        vf_raw = {
+                            v_main.name: full_p[
+                                v_main.crop[1]:v_main.crop[1] + v_main.crop[3],
+                                v_main.crop[0]:v_main.crop[0] + v_main.crop[2],
+                            ]
+                        }
+                    else:
+                        vf_raw = {
+                            v.name: full_p[v.crop[1]:v.crop[1] + v.crop[3], v.crop[0]:v.crop[0] + v.crop[2]]
+                            for v in views
+                        }
+                    airborne.step_raw_frame(t_raw, vf_raw)
+                if need_prev:
+                    prev_full_bgr = full_p
+                    prev_full_fi = fi
                 fi += 1
                 continue
             if not cap.grab():
@@ -274,26 +461,41 @@ def run_replay(args) -> dict:
 
         # Robot boxes from draw.jsonl.gz (non-ghost boxes) + field positions from meta.json
         slot_info = {}
+        team_info = {}
         for r in (mrec.get("robots") or ()):
             if not (r.get("slot") and r.get("field_pos")):
                 continue
             tn = hud_labels.norm_team(r.get("team_number"))
+            if roster_alliance and tn not in roster_alliance:
+                tn = slot_team_fill.get((fi, str(r["slot"])))
+            elif tn is None:
+                tn = slot_team_fill.get((fi, str(r["slot"])))
             al = (roster_alliance.get(tn) if tn else None) or str(r.get("alliance") or "blue")
-            slot_info[r["slot"]] = (
+            info = (
                 str(tn or r["slot"]),
                 al,
                 float(r["field_pos"][0]), float(r["field_pos"][1]),
             )
+            slot_info[r["slot"]] = info
+            team_info[info[0]] = info
         rboxes = {v.name: [] for v in views}
         robots_by_view = {v.name: [] for v in views}
+        seen_main = set()
         for e in drec.get("main") or ():
             if e.get("box") and not e.get("ghost"):
                 rboxes["main"].append(e["box"])
                 info = slot_info.get(e.get("slot"))
                 if info:
+                    seen_main.add(info[0])
                     robots_by_view["main"].append({
                         "key": info[0], "alliance": info[1], "x": info[2], "y": info[3], "box": e["box"],
                     })
+        # Include occluded/ghosted robots with box=None so FuelLaunchDetector projects fallback boxes
+        for rk, (_rk, al, rx, ry) in team_info.items():
+            if rk not in seen_main:
+                robots_by_view["main"].append({
+                    "key": rk, "alliance": al, "x": rx, "y": ry, "box": None,
+                })
         for cname, entries in (drec.get("corners") or {}).items():
             if cname in rboxes:
                 for e in entries or ():
@@ -335,7 +537,29 @@ def run_replay(args) -> dict:
                 prev_dt_s=(1.0 / vid_fps if has_adj_prev else None),
             )
             launch_timeline.append((float(t_match) if t_match is not None else t_s, lstates))
+            launch_video_timeline.append((float(t_s), lstates))
+            if mrec.get("scores"):
+                score_timeline.append((float(t_s), dict(mrec["scores"]), period, remaining))
             active_launches = launch_det.active_radar_actions()
+
+            if airborne is not None:
+                now_active = airborne.update_launch_state(
+                    t_s, lstates, robots_by_view,
+                    person_boxes=pboxes, all_robot_boxes=rboxes,
+                )
+                if now_active and not high_hz_was_active and high_hz_ring:
+                    for b_ts, b_vf in list(high_hz_ring):
+                        airborne.step_raw_frame(b_ts, b_vf)
+                    high_hz_ring.clear()
+                if now_active:
+                    airborne.step_raw_frame(
+                        t_s, view_frames,
+                        robots_by_view=robots_by_view,
+                        person_boxes=pboxes, all_robot_boxes=rboxes,
+                    )
+                else:
+                    high_hz_ring.append((t_s, {k: im.copy() for k, im in view_frames.items()}))
+                high_hz_was_active = now_active
 
         if fi not in floor_needed:
             fi += 1
@@ -408,12 +632,46 @@ def run_replay(args) -> dict:
     out_path = Path(args.out) if args.out else (replay_dir / "floor_fuel.json.gz")
     doc = tracker.build_document(
         snapshots, season=season_stem,
-        meta={"replay_id": args.replay, "video_path": str(video_path)},
+        meta={"replay_id": args.replay, "video_path": str(video_path),
+              "event_key": ctx["event_key"], "match_key": ctx["match_key"]},
     )
+    ball_summary = None
+    ball_events = ()
+    air_samples = ()
+    if airborne is not None:
+        airborne.flush()
+        ball_summary = airborne.summary()
+        ball_events = airborne.events
+        air_samples = airborne.air_samples
+        doc["ball_tracking"] = ball_summary
+
+    attribution = None
+    if launch_video_timeline and score_timeline:
+        attribution = attribute_match_points(
+            launch_video_timeline, score_timeline,
+            ball_events=ball_events,
+            air_samples=air_samples,
+            tba_hub_scores=ctx["tba_hub_scores"],
+            match13_xp=m13_xp,
+            alliances=ctx["alliances"],
+        )
+        doc["point_attribution"] = attribution
+
     volleys = extract_volleys(launch_timeline) if launch_det is not None else []
+    if volleys and (ball_events or attribution):
+        t_off = float(launch_video_timeline[0][0]) - float(launch_timeline[0][0]) if (launch_video_timeline and launch_timeline) else 0.0
+        shifted_events = [
+            {**ev.to_dict(), "t_launch": ev.t_launch - t_off, "t_end": ev.t_end - t_off}
+            for ev in ball_events
+        ]
+        shifted_attr = (
+            {**attribution, "events": [{**ae, "t": float(ae["t"]) - t_off} for ae in attribution.get("events", ())]}
+            if attribution else None
+        )
+        volleys = enrich_volleys_with_balls(volleys, shifted_events, shifted_attr)
     doc["volleys"] = volleys
     save_floor_fuel(out_path, doc)
-    return {
+    res = {
         "replay_id": args.replay,
         "out_path": str(out_path),
         "n_snapshots": len(snapshots),
@@ -421,6 +679,13 @@ def run_replay(args) -> dict:
         "elapsed_s": round(elapsed, 2),
         "file_kb": round(out_path.stat().st_size / 1024.0, 1),
     }
+    if ball_summary is not None:
+        res["high_hz_steps"] = ball_summary["high_hz_steps"]
+        res["hub_balls_60hz"] = ball_summary["hub_balls_by_alliance"]
+    if attribution is not None:
+        res["point_attribution"] = attribution["robots"]
+        res["attribution_methods"] = attribution["method_totals"]
+    return res
 
 
 def main():
@@ -441,6 +706,7 @@ def main():
     ap.add_argument("--main-only", action="store_true")
     ap.add_argument("--persons", action="store_true", help="Run yolo26n.pt person masking")
     ap.add_argument("--no-launches", action="store_true", help="Disable shooting/passing detector")
+    ap.add_argument("--no-high-hz", action="store_true", help="Disable adaptive 60 Hz airborne ball tracker")
     ap.add_argument("--no-yolo-pieces", action="store_true", help="Use BEV peaks instead of models/fuel_yolo26s.pt")
     args = ap.parse_args()
 

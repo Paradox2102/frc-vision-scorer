@@ -586,3 +586,168 @@ def draw_note(img: np.ndarray, text: str) -> None:
     cv2.rectangle(img, (x - 4, y - th - 6), (w - 4, h - 4), (0, 0, 0), -1)
     cv2.putText(img, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (230, 230, 230), 1,
                 cv2.LINE_AA)
+
+
+_METHOD_BADGE = {
+    "solo": ("SOLO", (70, 220, 120)),
+    "soft_solo": ("SOLO", (70, 220, 120)),
+    "fire_rate_direct": ("60Hz RATE", (0, 225, 255)),
+    "soft_fire_rate_direct": ("60Hz RATE", (0, 225, 255)),
+    "fire_rate_solo_cal": ("SOLO-CAL", (255, 200, 60)),
+    "soft_fire_rate_solo_cal": ("SOLO-CAL", (255, 200, 60)),
+    "match13_xp": ("M13 xP", (235, 130, 255)),
+    "soft_match13_xp": ("M13 xP", (235, 130, 255)),
+    "airborne_match13_xp": ("AIR+M13", (235, 130, 255)),
+    "residual_match13_xp": ("M13 xP", (200, 120, 220)),
+    "balls_only": ("60Hz BALLS", (0, 200, 240)),
+    "duration_fallback": ("DUR", (180, 180, 180)),
+}
+
+
+def draw_ball_tracking_overlay(img: np.ndarray, bt_frame: Optional[dict]) -> None:
+    """Draw 60 Hz tracked airborne ball trajectories, projected HUB top hopper
+    entrances, and live Blue/Red point-attribution scoreboard cards onto the
+    main broadcast camera frame."""
+    if not bt_frame or img is None or img.size == 0:
+        return
+    h, w = img.shape[:2]
+    sx = float(bt_frame.get("scale_x", 1.0))
+    sy = float(bt_frame.get("scale_y", 1.0))
+    eff_hz = float(bt_frame.get("effective_hz") or 60.0)
+    hz_lbl = f"{int(round(eff_hz))}Hz"
+
+    # 1) Projected 3-D HUB top hopper entrance ellipses (flash bright on recent entry)
+    hoppers = bt_frame.get("hopper_regions") or {}
+    recent_hit = bt_frame.get("hopper_flash") or {}
+    for al in ("blue", "red"):
+        reg = hoppers.get(al)
+        if not reg or len(reg) < 4:
+            continue
+        hu = int(round(float(reg[0]) * sx))
+        hv = int(round(float(reg[1]) * sy))
+        rx = max(14, int(round(float(reg[2]) * sx)))
+        ry = max(10, int(round(float(reg[3]) * sy)))
+        flashing = bool(recent_hit.get(al))
+        col = (60, 255, 220) if flashing else ((255, 165, 50) if al == "blue" else (70, 95, 255))
+        thick = 3 if flashing else 1
+        cv2.ellipse(img, (hu, hv), (rx, ry), 0, 0, 360, col, thick, cv2.LINE_AA)
+        cv2.putText(img, "HOPPER", (hu - 24, max(14, hv - ry - 4)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.38, col, 1, cv2.LINE_AA)
+
+    # 2) Live 60 Hz tracked airborne ball trails
+    active_balls = bt_frame.get("active_balls") or ()
+    for b in active_balls:
+        pts_raw = b.get("pts") or ()
+        if len(pts_raw) < 2:
+            continue
+        pts = np.array(
+            [[int(round(p[0] * sx)), int(round(p[1] * sy))] for p in pts_raw],
+            dtype=np.int32,
+        )
+        kind = b.get("kind", "shooting")
+        hub_bound = bool(b.get("hub_bound"))
+        ambig = bool(b.get("ambiguous"))
+        if kind == "passing" and not hub_bound:
+            col = (255, 235, 70)     # cyan-blue for passes
+        elif hub_bound and not ambig:
+            col = (0, 235, 255)      # bright gold for clean hub-bound shots
+        elif hub_bound and ambig:
+            col = (0, 145, 255)      # orange for ambiguous multi-shooter shots
+        else:
+            col = (180, 220, 180)
+        prog = float(b.get("progress", 1.0))
+        n_draw = max(2, min(len(pts), int(round(prog * len(pts)))))
+        seg = pts[:n_draw]
+        cv2.polylines(img, [seg], False, col, 2, cv2.LINE_AA)
+        tip = (int(seg[-1][0]), int(seg[-1][1]))
+        cv2.circle(img, tip, 5, col, -1, cv2.LINE_AA)
+        cv2.circle(img, tip, 6, (20, 20, 20), 1, cv2.LINE_AA)
+        if b.get("show_tag"):
+            tag = "AMB" if ambig else str(b.get("robot") or "")
+            if tag:
+                p0 = (int(pts[0][0]), int(pts[0][1]))
+                cv2.putText(img, tag, (p0[0] + 4, max(14, p0[1] - 4)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.38, col, 1, cv2.LINE_AA)
+
+    # 3) Semi-transparent Blue & Red live Point Attribution & 60 Hz Ball Cards
+    cards = bt_frame.get("cards") or {}
+    card_w = min(325, max(240, int(w * 0.255)))
+    card_h = 114
+    top_y = min(max(12, int(h * 0.125)), h - card_h - 40)
+
+    for al, x0 in (("blue", 10), ("red", w - card_w - 10)):
+        c = cards.get(al)
+        if not c:
+            continue
+        x1 = min(w - 2, x0 + card_w)
+        y1 = min(h - 2, top_y + card_h)
+        if x1 <= x0 + 20 or y1 <= top_y + 20:
+            continue
+        roi = img[top_y:y1, x0:x1]
+        panel = np.full_like(roi, (22, 18, 14))
+        cv2.addWeighted(panel, 0.76, roi, 0.24, 0, roi)
+        accent = (255, 150, 45) if al == "blue" else (65, 85, 255)
+        cv2.rectangle(img, (x0, top_y), (x1, y1), (70, 70, 75), 1)
+        cv2.rectangle(img, (x0, top_y), (x1, top_y + 3), accent, -1)
+
+        # Header row: alliance + live attributed total / OCR score + high-Hz ball count + active method badge
+        tot_pts = float(c.get("total_points", 0.0))
+        balls_60 = int(c.get("hub_balls_60hz", 0))
+        hdr = f"{al.upper()}  {tot_pts:5.1f} pts | {hz_lbl}:{balls_60}"
+        cv2.putText(img, hdr, (x0 + 7, top_y + 20), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.46, (245, 245, 245), 1, cv2.LINE_AA)
+
+        m_key = c.get("recent_method") or ""
+        if m_key in _METHOD_BADGE:
+            mlbl, mcol = _METHOD_BADGE[m_key]
+            if mlbl.startswith("60Hz "):
+                mlbl = f"{hz_lbl} {mlbl[5:]}"
+            (mw, mh), _ = cv2.getTextSize(mlbl, cv2.FONT_HERSHEY_SIMPLEX, 0.36, 1)
+            bx0 = x1 - mw - 12
+            cv2.rectangle(img, (bx0, top_y + 7), (x1 - 5, top_y + 22), mcol, -1)
+            cv2.putText(img, mlbl, (bx0 + 3, top_y + 18), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.36, (15, 15, 18), 1, cv2.LINE_AA)
+
+        cv2.line(img, (x0 + 6, top_y + 27), (x1 - 6, top_y + 27), (65, 65, 72), 1)
+
+        # Up to 3 robot rows
+        rows = (c.get("robots") or ())[:3]
+        for idx, rr in enumerate(rows):
+            ry = top_y + 47 + idx * 23
+            act = rr.get("action") or "idle"
+            if act == "shooting":
+                cv2.rectangle(img, (x0 + 4, ry - 14), (x1 - 4, ry + 5), (35, 58, 70), -1)
+            elif act == "passing":
+                cv2.rectangle(img, (x0 + 4, ry - 14), (x1 - 4, ry + 5), (60, 50, 28), -1)
+            rk = str(rr.get("robot") or "")
+            pts_r = float(rr.get("points", 0.0))
+            sh_r = int(rr.get("shots_60hz", 0))
+            rate_r = rr.get("rate_bps")
+            rate_s = f"{rate_r:4.1f}/s" if rate_r is not None else "  --  "
+            line_txt = f"{rk:>5s}  {pts_r:5.1f}p  {sh_r:3d}b  {rate_s}"
+            cv2.putText(img, line_txt, (x0 + 7, ry), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.43, (240, 240, 245), 1, cv2.LINE_AA)
+            if act == "shooting":
+                cv2.putText(img, "SHOOT", (x1 - 48, ry), cv2.FONT_HERSHEY_SIMPLEX,
+                            0.38, (0, 235, 255), 1, cv2.LINE_AA)
+            elif act == "passing":
+                cv2.putText(img, "PASS", (x1 - 40, ry), cv2.FONT_HERSHEY_SIMPLEX,
+                            0.38, (255, 235, 70), 1, cv2.LINE_AA)
+
+    # 4) Bottom-center status strip when high-Hz ball tracking is active or balls are in the air
+    air_b = int(bt_frame.get("air_blue", 0))
+    air_r = int(bt_frame.get("air_red", 0))
+    n_act = len(active_balls)
+    if n_act > 0 or air_b > 0 or air_r > 0:
+        pill = f"{hz_lbl} TRACK ACTIVE  |  AIR B:{air_b}  R:{air_r}  |  GOLD=CLEAN  ORANGE=AMBIG  CYAN=PASS"
+        (tw, th), _ = cv2.getTextSize(pill, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)
+        px0 = max(6, (w - tw) // 2 - 8)
+        px1 = min(w - 6, px0 + tw + 16)
+        py0 = h - th - 14
+        py1 = h - 4
+        roi = img[py0:py1, px0:px1]
+        bg = np.full_like(roi, (18, 22, 26))
+        cv2.addWeighted(bg, 0.78, roi, 0.22, 0, roi)
+        cv2.rectangle(img, (px0, py0), (px1, py1), (0, 225, 255), 1)
+        cv2.putText(img, pill, (px0 + 8, py1 - 5), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.42, (235, 248, 255), 1, cv2.LINE_AA)

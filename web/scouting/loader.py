@@ -32,6 +32,7 @@ from web.scouting.provenance import identity_segments, match_cameras
 
 REPO = Path(__file__).resolve().parents[2]
 REPLAY_DIR = REPO / "web" / "replays"
+FUEL_ATTR_DIR = REPO / "data" / "fuel_attribution"
 _KEY_RE = re.compile(r"^(?P<event>[^_]+)_(?P<level>qm|ef|qf|sf|f)(?:(?P<set>\d+)m)?(?P<num>\d+)$")
 
 
@@ -402,6 +403,9 @@ def load_event(event_key: str, db_path=None) -> tuple:
                 md.replay_dir = str(mp.parent) if mp else None
                 md.identity_segments = identity_segments(conn, md.replay_id)
                 md.floor_fuel = _load_floor_fuel_sidecar(mp.parent) if mp else None
+                md.fuel_attribution = _load_fuel_attribution(
+                    event_key, match_key, mp.parent if mp else None, md.floor_fuel,
+                )
                 matches.append(md)
         return matches, skipped
     finally:
@@ -413,6 +417,67 @@ def _floor_fuel_path(replay_dir: Path) -> Optional[Path]:
         cand = replay_dir / name
         if cand.is_file():
             return cand
+    return None
+
+
+def _fuel_attr_path(event_key: str, match_key: str) -> Optional[Path]:
+    cand = FUEL_ATTR_DIR / str(event_key) / "matches" / f"{match_key}.json"
+    return cand if cand.is_file() else None
+
+
+def _strip_heavy_ball_events(doc: dict) -> dict:
+    """Keep shooting/passing summary, volleys, and point_attribution without bulky per-ball arrays."""
+    out = {
+        k: doc[k]
+        for k in ("point_attribution", "volleys", "tba_hub_scores", "alliances", "field_dims_m")
+        if k in doc
+    }
+    bt = doc.get("ball_tracking")
+    if isinstance(bt, dict):
+        out["ball_tracking"] = {
+            k: v for k, v in bt.items() if k not in ("events", "air_samples")
+        }
+    return out
+
+
+def _load_fuel_attribution(
+    event_key: str,
+    match_key: str,
+    replay_dir: Optional[Path],
+    floor_fuel: Optional[dict],
+) -> Optional[dict]:
+    """Load shooting/passing & point attribution for one match.
+
+    Prefers the newest source between ``floor_fuel.json.gz`` (when it carries
+    ``point_attribution`` or ``volleys``) and
+    ``data/fuel_attribution/{event_key}/matches/{match_key}.json``.
+    """
+    ff_has = isinstance(floor_fuel, dict) and bool(
+        floor_fuel.get("point_attribution") or floor_fuel.get("volleys")
+    )
+    ff_p = _floor_fuel_path(replay_dir) if replay_dir is not None else None
+    fa_p = _fuel_attr_path(event_key, match_key)
+
+    use_fa = False
+    if fa_p is not None:
+        if not ff_has:
+            use_fa = True
+        elif ff_p is not None:
+            try:
+                use_fa = fa_p.stat().st_mtime >= ff_p.stat().st_mtime
+            except OSError:
+                use_fa = True
+
+    if use_fa and fa_p is not None:
+        try:
+            doc = json.loads(fa_p.read_text())
+            if isinstance(doc, dict) and (doc.get("point_attribution") or doc.get("volleys")):
+                return _strip_heavy_ball_events(doc)
+        except (OSError, ValueError):
+            pass
+
+    if ff_has and floor_fuel is not None:
+        return _strip_heavy_ball_events(floor_fuel)
     return None
 
 
@@ -429,16 +494,18 @@ def _load_floor_fuel_sidecar(replay_dir: Path) -> Optional[dict]:
 
 
 def source_fingerprint(event_key: str, db_path=None) -> tuple:
-    """Cheap cache key: the set of complete replays (+ their meta & floor_fuel mtimes)."""
+    """Cheap cache key: the set of complete replays (+ their meta, floor_fuel & fuel_attribution mtimes)."""
     conn = sqlite3.connect(str(db_path or default_db_path()))
     try:
         out = []
         for match_key, rows in sorted(candidate_replays(conn, event_key).items()):
+            fa = _fuel_attr_path(event_key, match_key)
+            fa_m = fa.stat().st_mtime if fa else 0.0
             for r in rows:
                 p = _meta_path(r)
                 ff = _floor_fuel_path(p.parent) if p else None
                 out.append((r["id"], p.stat().st_mtime if p else 0.0,
-                            ff.stat().st_mtime if ff else 0.0))
+                            ff.stat().st_mtime if ff else 0.0, fa_m))
         return tuple(out)
     finally:
         conn.close()

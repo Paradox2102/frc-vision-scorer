@@ -1,4 +1,4 @@
-"""2026 ranking metrics (movement, cycles, defense, bump_stuck) + the shared motion cleaning."""
+"""2026 ranking metrics (movement, cycles, defense) + the shared motion cleaning."""
 import math
 
 import numpy as np
@@ -6,7 +6,6 @@ import pytest
 
 from web.scouting import field_rules, motion, registry
 from web.scouting.geometry import field_dims
-from web.scouting.metrics.bump_stuck import BumpStuck
 from web.scouting.metrics.cycles import Cycles
 from web.scouting.metrics.defense import Defense
 from web.scouting.metrics.movement import Movement
@@ -177,67 +176,6 @@ def test_defense_threshold_and_fraction():
         "teams"]["3128"]["opp_side_frac"] == 0.0
 
 
-# ----------------------------------------------------------------- bump stuck
-def _bump_centre():
-    x0, y0, x1, y1 = RULES.bumps[0]
-    return (x0 + x1) / 2, (y0 + y1) / 2
-
-
-def test_stopped_on_bump_time_ranks_and_lists_episodes():
-    cx, cy = _bump_centre()
-    away = [(1.5 + 0.01 * (i % 2), 0.6) for i in range(100)]
-    six = _jitter(30, cx, cy, sigma=0.08, seed=6)                 # 6 s stopped on it
-    two = _jitter(10, cx, cy, sigma=0.08, seed=7)                 # 2 s
-    out = _run(BumpStuck(), [_match(1, {3128: _samples(away + six + away),
-                                        254: _samples(away + two + away)})], min_tracked_s=10)
-    t, u = out["teams"]["3128"], out["teams"]["254"]
-    assert t["stuck_s_total"] == pytest.approx(6.0, abs=1.0)
-    assert 0 < u["stuck_s_total"] < t["stuck_s_total"]
-    assert t["stuck_s_per_match"] == t["stuck_s_total"]             # one counted match
-    assert t["episodes"] == 1 and t["matches_stuck"] == 1
-    ep = t["episode_list"][0]
-    assert ep["match_key"] == "2026tst_qm1" and ep["period"] == "teleop"
-    assert ep["t_start"] == pytest.approx(20.0 + 100 * DT, abs=1.0)
-    assert ep["bump"] == "own right" and ep["bump_field_side"] == "blue"
-    assert out["ranking"][:2] == ["3128", "254"]
-    assert out["score_key"] == "stuck_s_per_match"
-
-
-def test_wobbling_on_and_off_the_bump_still_adds_up():
-    # a beached robot whose position keeps slipping off the bump outline:
-    # never one long stretch, but the stopped seconds on it still add up
-    cx, cy = _bump_centre()
-    x0, _, x1, _ = RULES.bumps[0]
-    pts = []
-    for k in range(8):                                            # 8 x (1.5 s on, 1 s just off)
-        pts += _jitter(8, cx, cy, sigma=0.05, seed=k)
-        pts += _jitter(5, x0 - 0.3, cy, sigma=0.05, seed=50 + k)
-    away = [(1.5 + 0.01 * (i % 2), 0.6) for i in range(100)]
-    out = _run(BumpStuck(), [_match(1, {3128: _samples(away + pts)})], min_tracked_s=10)
-    assert out["teams"]["3128"]["stuck_s_total"] >= 5.0
-
-
-def test_driving_over_a_bump_and_shooting_at_the_barrier_do_not_count():
-    _, cy = _bump_centre()
-    x0, _, x1, _ = RULES.bumps[0]
-    over = [(2.0 + 1.5 * i * DT, cy) for i in range(30)]         # 1.5 m/s across it
-    # shooting against the barrier: bumper on the face, centre ~0.45 m back
-    face = _jitter(100, x0 - 0.45, cy, sigma=0.1, seed=8)         # 20 s parked there
-    out = _run(BumpStuck(), [_match(1, {3128: _samples(over + face)})], min_tracked_s=5)
-    t = out["teams"]["3128"]
-    assert t["episodes"] == 0 and t["stuck_s_total"] < 0.5
-
-
-def test_held_positions_on_a_bump_do_not_count():
-    cx, cy = _bump_centre()
-    frozen = [(cx, cy)] * 40                                      # 8 s identical = stalled
-    out = _run(BumpStuck(), [_match(1, {3128: _samples([(1.5, 0.6 + 0.01 * (i % 2))
-                                                        for i in range(200)] + frozen)})],
-               min_tracked_s=10)
-    assert out["teams"]["3128"]["episodes"] == 0
-
-
-# ----------------------------------------------------------------- ranking / registry
 def test_ranking_order_low_data_and_unseen_teams():
     m1 = _match(1, {11: _samples(_circle(600, v=2.5)), 22: _samples(_circle(600, v=1.0)),
                     33: _samples(_jitter(600, 2.0, 2.0))})
@@ -259,18 +197,18 @@ def test_ranking_order_low_data_and_unseen_teams():
 
 def test_registered_for_2026_only_with_bounds():
     keys = {m.key for m in registry.available_metrics(2026)}
-    assert {"movement", "cycles", "defense", "bump_stuck"} <= keys
-    assert not {"movement", "cycles", "defense", "bump_stuck"} & {
+    assert {"movement", "cycles", "defense"} <= keys
+    assert not {"movement", "cycles", "defense"} & {
         m.key for m in registry.available_metrics(2025)}
     with pytest.raises(ValueError):
         registry.merged_params(registry.get_metric("movement"), {"move_speed_mps": 50})
-    for key in ("movement", "cycles", "defense", "bump_stuck"):
+    for key in ("movement", "cycles", "defense"):
         m = registry.get_metric(key)
         assert set(m.param_bounds) <= set(m.default_params)
 
 
 def test_empty_event():
-    for metric in (Movement(), Cycles(), Defense(), BumpStuck()):
+    for metric in (Movement(), Cycles(), Defense()):
         out = _run(metric, [])
         assert out["teams"] == {} and out["ranking"] == [] and out["legend"]
 
@@ -291,14 +229,6 @@ def test_settled_held_run_counts_as_stationary():
     assert tr.held_kept_s == pytest.approx(15 * DT)
     assert tr.valid[101:116].all()
     assert (tr.speed[103:114] < 0.5).all()
-
-
-def test_settled_held_run_on_a_bump_counts():
-    cx, cy = _bump_centre()
-    approach = [(1.5, 0.6 + 0.01 * (i % 2)) for i in range(200)]
-    beached = [(cx, cy)] * 40 + _jitter(10, cx, cy, sigma=0.03, seed=5)   # froze, then still there
-    out = _run(BumpStuck(), [_match(1, {3128: _samples(approach + beached)})], min_tracked_s=10)
-    assert out["teams"]["3128"]["episodes"] == 1
 
 
 def test_track_cache_is_bounded():

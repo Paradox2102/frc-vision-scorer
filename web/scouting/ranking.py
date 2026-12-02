@@ -1,5 +1,5 @@
 """Shared plumbing for the 2026 team-ranking metrics (movement, cycles,
-defense, bump_stuck): lineup iteration with cleaned tracks, the per-match row
+defense): lineup iteration with cleaned tracks, the per-match row
 header, the shared params and the rank assembly.
 
 Coverage rules every ranking follows: a match COUNTS toward a team's averages

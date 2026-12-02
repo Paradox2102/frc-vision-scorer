@@ -1,5 +1,5 @@
 {
-  "_note": "ABRIDGED example built from data/exports/2026cur_scouting_export.json (schema_version 3): one match (2026cur_qm8) and one team (3128) per envelope. Lists (matches, cells, points, clusters, episode_list, ranking, sources) are cut down, so counts such as n_matches do not match the list lengths here. Keys starting with '_' are not part of the format. Each robots[].path keeps only its first 8 points (n_points, seen_s and camera_s are the real totals), each robot only its first 3 identity rows, unidentified only 2 pieces of 5 points (n_points etc. real), and cameras only the versions qm8 used. The envelopes' values come from an earlier analysis of qm8 than the match row.",
+  "_note": "ABRIDGED example built from data/exports/2026cur_scouting_export.json (schema_version 3): one match (2026cur_qm8) and one team (3128) per envelope. Lists (matches, cells, points, clusters, ranking, sources) are cut down, so counts such as n_matches do not match the list lengths here. Keys starting with '_' are not part of the format. Each robots[].path keeps only its first 8 points (n_points, seen_s and camera_s are the real totals), each robot only its first 3 identity rows, unidentified only 2 pieces of 5 points (n_points etc. real), and cameras only the versions qm8 used. The envelopes' values come from an earlier analysis of qm8 than the match row.",
   "schema": "frc-vision-scorer.scouting-export",
   "schema_version": 3,
   "event_key": "2026cur",
@@ -1533,121 +1533,6 @@
             }
           ],
           "rank": 71
-        }
-      }
-    },
-    {
-      "schema": "frc-vision-scorer.scouting",
-      "schema_version": 1,
-      "metric": "bump_stuck",
-      "metric_version": 2,
-      "metric_title": "Stuck on a bump",
-      "event_key": "2026cur",
-      "year": 2026,
-      "generated_at": "2026-11-20T23:04:04+00:00",
-      "frame": {
-        "units": "m",
-        "field_m": [16.541, 8.069],
-        "perspective": "alliance",
-        "symmetry": "rotational",
-        "note": "x=0 is the team's own alliance wall, +x toward the opponent wall; y follows WPILib after the symmetry transform; *_norm values are 0..1 of the full field"
-      },
-      "params": {
-        "held_s": 0.5,
-        "gap_s": 0.6,
-        "smooth_s": 1.0,
-        "speed_window_s": 1.0,
-        "max_speed_mps": 6.0,
-        "held_settle_m": 0.3,
-        "min_tracked_s": 30.0,
-        "min_matches": 2,
-        "bump_inset_m": 0.0,
-        "stop_speed_mps": 0.5,
-        "min_episode_s": 2.0,
-        "max_dropout_s": 2.0
-      },
-      "sources": [
-        {
-          "match_key": "2026cur_qm8",
-          "comp_level": "qm",
-          "set_number": 1,
-          "match_number": 8,
-          "replay_id": "aac8608f-91b4-4271-bff1-ecd85cd8c62f",
-          "replay_created_at": "2026-11-21T02:41:24",
-          "legacy_labels": false
-        }
-      ],
-      "skipped": [
-        {
-          "match_key": "2026cur_qm32",
-          "replay_id": "3201d4dc-dbd7-4267-91a9-74540266ac20",
-          "reason": "no match clock (summary.periods)"
-        },
-        {
-          "match_key": "2026cur_qm72",
-          "replay_id": "507d5bc0-7b50-461c-bda3-56525ac05f3d",
-          "reason": "no match clock (summary.periods)"
-        }
-      ],
-      "ranking": [
-        "3128"
-      ],
-      "score_key": "stuck_s_per_match",
-      "bumps": [
-        [4.0615, 1.5772, 5.1895, 3.4312],
-        [4.0615, 4.638, 5.1895, 6.492],
-        [11.3515, 1.5772, 12.4795, 3.4312],
-        [11.3515, 4.638, 12.4795, 6.492]
-      ],
-      "legend": "Rank score = seconds per counted match the robot is STOPPED (smoothed speed < 0.5 m/s) with its centre on any bump, added up over the whole match (a beached rob [...]",
-      "teams": {
-        "3128": {
-          "team_number": 3128,
-          "n_matches": 13,
-          "n_counted": 13,
-          "low_data": false,
-          "stuck_s_total": 19.3,
-          "episodes": 1,
-          "matches_with_episode": 1,
-          "longest_s": 13.8,
-          "matches_stuck": 4,
-          "stuck_s_per_match": 1.5,
-          "tracked_s_per_match": 113.9,
-          "coverage": 0.712,
-          "episode_list": [
-            {
-              "match_key": "2026cur_qm39",
-              "comp_level": "qm",
-              "set_number": 1,
-              "match_number": 39,
-              "alliance": "blue",
-              "station": 3,
-              "period": "auto",
-              "t_start": 7.2,
-              "remaining_at_start": 12.8,
-              "duration_s": 14.9,
-              "stopped_s": 13.8,
-              "bump": "own right",
-              "bump_field_side": "blue",
-              "counted": true
-            }
-          ],
-          "matches": [
-            {
-              "match_key": "2026cur_qm8",
-              "comp_level": "qm",
-              "set_number": 1,
-              "match_number": 8,
-              "alliance": "blue",
-              "station": 1,
-              "tracked_s": 108.2,
-              "coverage": 0.676,
-              "counted": true,
-              "n_episodes": 0,
-              "stuck_s": 0.0
-            }
-          ],
-          "rank": 9
         }
       }
     }

@@ -60,7 +60,7 @@ coverage and data-quality fields. Show them to users, or use them to filter.
   "cameras":   { /* calibration of every camera version the matches used */ },
   "matches":   [ /* one per analysed match: lineup + video timeline + robot paths + unidentified tracks */ ],
   "skipped":   [ /* matches whose replay could not be used */ ],
-  "envelopes": [ /* one per metric: shift_heatmap, auto_paths, movement, cycles, defense, bump_stuck */ ]
+  "envelopes": [ /* one per metric: shift_heatmap, auto_paths, movement, cycles, defense */ ]
 }
 ```
 
@@ -157,12 +157,9 @@ Because of this transform, a team's red-alliance and blue-alliance matches
 overlay directly: one heatmap or path picture per team, with its own wall
 always on the left.
 
-Two fields use **absolute WPILib field coordinates** (blue wall at x = 0)
-instead:
-
-* `auto_paths` → `matches[].points_field`, which shows where the robot really
-  drove.
-* `bump_stuck` → `bumps`, the four bump rectangles.
+One field uses **absolute WPILib field coordinates** (blue wall at x = 0)
+instead: `auto_paths` → `matches[].points_field`, which shows where the robot
+really drove.
 
 The `*_norm` values (`auto_paths.points_norm`) are alliance-perspective
 positions divided by `[L, W]`, so they run from 0 to 1 across the full field.
@@ -286,8 +283,7 @@ marks.
 * **Converting a game-clock time from a metric into video time.** Some metric
   fields are game-clock times since auto start, with the pause removed: auto
   runs 0–20 and teleop 20–160 in 2026. Examples are
-  `cycles.matches[].cycle_return_times`, `bump_stuck.episode_list[].t_start`
-  and `auto_paths.points[][0]`. Interpolate inside the matching phase:
+  `cycles.matches[].cycle_return_times` and `auto_paths.points[][0]`. Interpolate inside the matching phase:
 
   ```
   auto   (t <= 20): video = match_start.t  + t        × auto.duration_s   / 20
@@ -650,7 +646,7 @@ each of them in full shape.
 * **Coverage** is tracked seconds divided by the seconds that could have been
   tracked, from 0 to 1. Cameras lose robots, so low coverage means "not seen",
   not "did nothing". Filter on it or show it.
-* **The ranking metrics** (`movement`, `cycles`, `defense`, `bump_stuck`) share
+* **The ranking metrics** (`movement`, `cycles`, `defense`) share
   extra rules:
   * A match row has `counted: true` only when it has at least
     `params.min_tracked_s` (30 s) of valid tracking. Only counted matches feed
@@ -850,37 +846,6 @@ could also be feeding or have been pushed there.
   "by_station": {"blue1": {"n_counted": 2, "opp_side_s_per_match": 1.1, "opp_side_frac": 0.013}, ...}, ...}
 ```
 
-### `bump_stuck` (2026, metric_version 2): "Stuck on a bump"
-
-This metric measures how long a robot is stopped on a bump (beached): seconds
-with the robot's smoothed centre on any of the four bumps and a smoothed speed
-below 0.5 m/s, added up over the match. Driving over a bump at speed does not
-count. A robot can also park on a bump on purpose, so check the video.
-
-* **Rank score:** `stuck_s_per_match`. A larger value means the robot is
-  beached more often.
-* **Per team:** `stuck_s_total`, `episodes`, `matches_with_episode`,
-  `longest_s`, `matches_stuck` (matches with 1 s or more), `tracked_s_per_match`
-  and `episode_list[]`.
-* **Each `episode_list[]` entry** is a stretch of at least 2 s stopped on one
-  bump, for finding it in the video. It has the header plus these fields:
-  * `period` (`auto`/`teleop`) and `t_start` (game-clock seconds).
-  * `remaining_at_start`: what the on-screen clock showed.
-  * `duration_s` and `stopped_s`.
-  * `bump`: `own`/`opponent` + `left`/`right`, as seen from the team's own
-    driver station.
-  * `bump_field_side`: `red`/`blue`, the absolute half of the field.
-  * `counted`.
-* **Rows:** `tracked_s`, `coverage`, `counted`, `n_episodes` and `stuck_s`.
-* **Extras:** `bumps`, four `[x0, y0, x1, y1]` rectangles in **absolute**
-  field metres.
-
-```jsonc
-{"match_key": "2026cur_qm39", ..., "alliance": "blue", "station": 3, "period": "auto", "t_start": 7.2,
- "remaining_at_start": 12.8, "duration_s": 14.9, "stopped_s": 13.8, "bump": "own right",
- "bump_field_side": "blue", "counted": true}
-```
-
 ## Versioning
 
 There are four version numbers. Each one covers a different part of the file
@@ -893,7 +858,7 @@ was bumped to mark the new provenance data (see [v3 changes](#v3-changes)).
 |---|---|---|---|
 | `schema_version` | top level | 3 | The whole-file layout: header, `camera_legend`, `cameras`, `matches[]`, `skipped[]`, `envelopes[]`. Version 2 added the header and `matches[]`; version 3 added camera and identity provenance. |
 | `schema_version` | each envelope | 1 | The envelope's common keys (`frame`, `sources`, `teams` keyed by team, …). |
-| `metric_version` | each envelope | shift_heatmap 2, auto_paths 2, movement 1, cycles 1, defense 1, bump_stuck 2 | That metric's own payload (team entries and extras). |
+| `metric_version` | each envelope | shift_heatmap 2, auto_paths 2, movement 1, cycles 1, defense 1 | That metric's own payload (team entries and extras). |
 | `timeline_version` | each timeline | 1 | The `timeline` block. |
 | `robots_version` | each match | 2 | The `robots` and `unidentified` blocks and the paths' columns (and the top-level `path_frame` / `camera_legend`). |
 
@@ -907,6 +872,11 @@ These changes are **not breaking** and do not bump any version:
 
 Different parameter values change the numbers, so compare `params` if you need
 like-for-like results.
+
+Envelopes are found by their `metric` key, never by position, so a metric can
+also be retired without a version bump. The `bump_stuck` ("Stuck on a bump")
+envelope was removed in December 2026: it did not give useful results.
+Importers that looked it up must treat it as absent.
 
 How an importer should handle versions:
 
@@ -1171,7 +1141,6 @@ auto_paths v2 74 teams
 movement v1 74 teams
 cycles v1 74 teams
 defense v1 74 teams
-bump_stuck v2 74 teams
 ```
 
 ### Validating
@@ -1200,8 +1169,8 @@ known.
   `n_counted` or `n_with_path` before trusting a number.
 * In `auto_paths`, `n_samples` counts observed points only. The arrays can be
   longer.
-* Two fields use absolute field coordinates: `auto_paths` `points_field` and
-  `bump_stuck` `bumps`. Everything else is in alliance perspective.
+* One field uses absolute field coordinates: `auto_paths` `points_field`.
+  Everything else is in alliance perspective.
 * Timeline durations are in video seconds, so teleop is about 141.5 s, not 140.
   `between` (the auto→teleop pause) is about 4.0 s of video.
 * An auto-only replay (2026cur qm76) still appears in the teleop metrics. It

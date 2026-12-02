@@ -1,5 +1,5 @@
 """Shared motion cleaning for the 2026 ranking metrics (movement, cycles,
-defense, bump_stuck): raw labelled samples -> per-sample smoothed position,
+defense): raw labelled samples -> per-sample smoothed position,
 smoothed speed and a validity flag.
 
 Why every ranking metric goes through this instead of reading ``Sample.ax``:

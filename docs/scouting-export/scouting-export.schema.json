@@ -47,7 +47,7 @@
     },
     "envelopes": {
       "type": "array",
-      "description": "One envelope per scouting metric that applies to this season, in a fixed order (2026: shift_heatmap, auto_paths, movement, cycles, defense, bump_stuck). Discriminate on envelope.metric, never on position. An unknown metric key must be skipped, not treated as an error.",
+      "description": "One envelope per scouting metric that applies to this season, in a fixed order (2026: shift_heatmap, auto_paths, movement, cycles, defense). Discriminate on envelope.metric, never on position. An unknown metric key must be skipped, not treated as an error.",
       "items": {
         "$ref": "#/$defs/envelope"
       }
@@ -628,7 +628,7 @@
         },
         "perspective": {
           "const": "alliance",
-          "description": "ALLIANCE PERSPECTIVE: x = 0 is the team's own alliance wall, +x toward the opponent wall, so a team's red and blue matches overlay. Blue positions equal WPILib field coordinates; red ones are transformed by the field symmetry. Exceptions documented per field: auto_paths points_field and bump_stuck bumps are absolute WPILib field coordinates."
+          "description": "ALLIANCE PERSPECTIVE: x = 0 is the team's own alliance wall, +x toward the opponent wall, so a team's red and blue matches overlay. Blue positions equal WPILib field coordinates; red ones are transformed by the field symmetry. Exceptions documented per field: auto_paths points_field is absolute WPILib field coordinates."
         },
         "symmetry": {
           "type": "string",
@@ -710,7 +710,7 @@
         },
         "metric": {
           "type": "string",
-          "description": "Metric key; the discriminator for the payload. Known: shift_heatmap, auto_paths, movement, cycles, defense, bump_stuck."
+          "description": "Metric key; the discriminator for the payload. Known: shift_heatmap, auto_paths, movement, cycles, defense."
         },
         "metric_version": {
           "type": "integer",
@@ -845,21 +845,6 @@
           "then": {
             "$ref": "#/$defs/defenseEnvelope"
           }
-        },
-        {
-          "if": {
-            "properties": {
-              "metric": {
-                "const": "bump_stuck"
-              }
-            },
-            "required": [
-              "metric"
-            ]
-          },
-          "then": {
-            "$ref": "#/$defs/bumpStuckEnvelope"
-          }
         }
       ]
     },
@@ -880,7 +865,7 @@
     },
     "rankingExtras": {
       "type": "object",
-      "description": "Extras shared by the ranking metrics (movement, cycles, defense, bump_stuck).",
+      "description": "Extras shared by the ranking metrics (movement, cycles, defense).",
       "required": [
         "ranking",
         "score_key",
@@ -2232,230 +2217,6 @@
             }
           },
           "additionalProperties": true
-        }
-      }
-    },
-    "bumpEpisode": {
-      "allOf": [
-        {
-          "$ref": "#/$defs/matchHead"
-        }
-      ],
-      "type": "object",
-      "description": "A stretch stopped on one bump (for finding it in the video; does not drive the ranking).",
-      "required": [
-        "period",
-        "t_start",
-        "remaining_at_start",
-        "duration_s",
-        "stopped_s",
-        "bump",
-        "bump_field_side",
-        "counted"
-      ],
-      "properties": {
-        "period": {
-          "type": "string",
-          "enum": [
-            "auto",
-            "teleop"
-          ],
-          "description": "Period the episode starts in."
-        },
-        "t_start": {
-          "type": "number",
-          "minimum": 0,
-          "description": "Game-clock seconds since auto start (auto 0..20, teleop 20..160 in 2026, pause removed)."
-        },
-        "remaining_at_start": {
-          "$ref": "#/$defs/nullableNumber",
-          "description": "Countdown within that period at the start, seconds (what the on-screen clock showed)."
-        },
-        "duration_s": {
-          "type": "number",
-          "minimum": 0,
-          "description": "Wall span of the episode, seconds."
-        },
-        "stopped_s": {
-          "type": "number",
-          "minimum": 0,
-          "description": "Seconds actually observed stopped on the bump within it."
-        },
-        "bump": {
-          "type": "string",
-          "enum": [
-            "own left",
-            "own right",
-            "opponent left",
-            "opponent right"
-          ],
-          "description": "Which bump, from the team's side: own / opponent half, left / right as seen from its own driver station."
-        },
-        "bump_field_side": {
-          "type": "string",
-          "enum": [
-            "red",
-            "blue"
-          ],
-          "description": "Which alliance's half of the field the bump is on (absolute)."
-        },
-        "counted": {
-          "type": "boolean",
-          "description": "Whether the episode's match counts toward the team's numbers."
-        }
-      },
-      "additionalProperties": true
-    },
-    "bumpStuckTeam": {
-      "allOf": [
-        {
-          "$ref": "#/$defs/rankingTeam"
-        }
-      ],
-      "type": "object",
-      "description": "bump_stuck team entry (time stopped on a bump, 'beached').",
-      "required": [
-        "stuck_s_total",
-        "episodes",
-        "matches_with_episode",
-        "longest_s",
-        "matches_stuck",
-        "stuck_s_per_match",
-        "tracked_s_per_match",
-        "episode_list"
-      ],
-      "properties": {
-        "team_number": {
-          "type": "integer"
-        },
-        "stuck_s_total": {
-          "type": "number",
-          "minimum": 0,
-          "description": "Seconds stopped on a bump over counted matches."
-        },
-        "episodes": {
-          "type": "integer",
-          "minimum": 0,
-          "description": "Number of counted episodes."
-        },
-        "matches_with_episode": {
-          "type": "integer",
-          "minimum": 0,
-          "description": "Counted matches with at least one episode."
-        },
-        "longest_s": {
-          "type": "number",
-          "minimum": 0,
-          "description": "Longest counted episode's stopped_s."
-        },
-        "matches_stuck": {
-          "type": "integer",
-          "minimum": 0,
-          "description": "Counted matches with >= 1 s stopped on a bump."
-        },
-        "stuck_s_per_match": {
-          "$ref": "#/$defs/nullableNumber",
-          "description": "stuck_s_total / n_counted. The rank score (larger = more often beached)."
-        },
-        "tracked_s_per_match": {
-          "$ref": "#/$defs/nullableNumber",
-          "description": "Valid tracked seconds per counted match."
-        },
-        "episode_list": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/bumpEpisode"
-          },
-          "description": "All episodes (counted and not), play order then t_start."
-        },
-        "matches": {
-          "type": "array",
-          "description": "One row per match, play order.",
-          "items": {
-            "allOf": [
-              {
-                "$ref": "#/$defs/matchHead"
-              },
-              {
-                "$ref": "#/$defs/rankingRow"
-              }
-            ],
-            "type": "object",
-            "required": [
-              "tracked_s",
-              "n_episodes",
-              "stuck_s"
-            ],
-            "properties": {
-              "tracked_s": {
-                "type": "number",
-                "minimum": 0,
-                "description": "Valid tracked seconds (whole match)."
-              },
-              "n_episodes": {
-                "type": "integer",
-                "minimum": 0,
-                "description": "Episodes in this match."
-              },
-              "stuck_s": {
-                "type": "number",
-                "minimum": 0,
-                "description": "Seconds stopped on any bump in this match."
-              }
-            },
-            "additionalProperties": true
-          }
-        }
-      },
-      "additionalProperties": true
-    },
-    "bumpStuckEnvelope": {
-      "allOf": [
-        {
-          "$ref": "#/$defs/rankingExtras"
-        }
-      ],
-      "type": "object",
-      "description": "metric = bump_stuck (2026): time stopped on a bump, ranked on stuck_s_per_match.",
-      "required": [
-        "metric_version",
-        "teams",
-        "bumps"
-      ],
-      "properties": {
-        "metric_version": {
-          "const": 2
-        },
-        "score_key": {
-          "const": "stuck_s_per_match"
-        },
-        "teams": {
-          "additionalProperties": {
-            "$ref": "#/$defs/bumpStuckTeam"
-          }
-        },
-        "bumps": {
-          "type": "array",
-          "description": "The four bump rectangles [x0, y0, x1, y1] in ABSOLUTE WPILib field metres (blue wall at x = 0), not alliance perspective.",
-          "items": {
-            "type": "array",
-            "prefixItems": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "number"
-              },
-              {
-                "type": "number"
-              },
-              {
-                "type": "number"
-              }
-            ],
-            "items": false,
-            "minItems": 4
-          }
         }
       }
     },

@@ -185,7 +185,14 @@ def _resolve_continuous_slot_teams(
                 while seg_end < n:
                     f0, x0, y0, _ = rows[seg_end - 1]
                     f1, x1, y1, _ = rows[seg_end]
-                    if (f1 - f0) > max_gap_f or math.hypot(x1 - x0, y1 - y0) > max_jump_m:
+                    df = f1 - f0
+                    if df > max_gap_f:
+                        break
+                    # Scale jump gate with elapsed dt so fast swerve robots (~5.5 m/s) stay
+                    # linked across brief 0.3–0.8 s tracker dropouts without snapping across field.
+                    dt_seg = df / max(1.0, vid_fps)
+                    dyn_jump = max(max_jump_m, min(5.5, 1.5 + 5.8 * dt_seg))
+                    if math.hypot(x1 - x0, y1 - y0) > dyn_jump:
                         break
                     seg_end += 1
                 seg = rows[seg_start:seg_end]
@@ -447,6 +454,12 @@ def run_replay(args) -> dict:
     if start_fn > 0:
         cap.set(cv2.CAP_PROP_POS_FRAMES, start_fn)
 
+    periods = summary.get("periods") or []
+    auto_p = next((p for p in periods if str(p.get("label") or "").lower() == "auto"), None)
+    tele_p = next((p for p in periods if str(p.get("label") or "").lower() == "teleop"), None)
+    auto_end_fn = int(auto_p["end_frame"]) if (auto_p and auto_p.get("end_frame") is not None) else None
+    tele_start_fn = int(tele_p["start_frame"]) if (tele_p and tele_p.get("start_frame") is not None) else None
+
     snapshots = []
     launch_timeline = []
     launch_video_timeline = []
@@ -578,6 +591,12 @@ def run_replay(args) -> dict:
         period = clk[0] if clk else None
         t_match = clk[1] if clk else None
         remaining = clk[2] if clk else None
+        if period is None and auto_end_fn is not None and fi > auto_end_fn:
+            if (tele_start_fn is not None and fi < tele_start_fn) or (
+                tele_start_fn is None and fi <= auto_end_fn + int(round(4.0 * vid_fps))
+            ):
+                period = "auto_pause"
+                remaining = 0.0
 
         active_launches = []
         if launch_det is not None:

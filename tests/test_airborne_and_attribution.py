@@ -395,3 +395,135 @@ def test_score_attribution_tiered_cascade_solo_direct_solocal_and_match13_xp():
     assert enriched[0]["balls_counted"] == 12
     assert enriched[0]["fire_rate_bps"] == 2.4
     assert enriched[0]["attributed_points"] == 12.0
+
+
+def test_auto_pause_reclaimed_and_low_ocr_blend_guard():
+    """Auto->Teleop pause increments count toward Auto, and frozen OCR blends with fallback."""
+    launch_tl = []
+    for k in range(0, 260):
+        t = k * 0.1
+        st = {
+            "254": {"alliance": "red", "action": "idle", "shoot_score": 0.05, "t_lag_s": 0.0, "has_box": True, "x": 13.5, "y": 5.5},
+            "8725": {"alliance": "red", "action": "idle", "shoot_score": 0.05, "t_lag_s": 0.0, "has_box": True, "x": 14.0, "y": 2.0},
+            "10922": {"alliance": "red", "action": "idle", "shoot_score": 0.05, "t_lag_s": 0.0, "has_box": True, "x": 12.8, "y": 4.1},
+        }
+        if 4.0 <= t <= 7.0:
+            st["10922"]["action"] = "shooting"; st["10922"]["shoot_score"] = 0.80
+        if 17.0 <= t <= 20.0:
+            st["254"]["action"] = "shooting"; st["254"]["shoot_score"] = 0.90
+        launch_tl.append((t, st))
+
+    # 1) Late-Auto volley at t=17..20s registers during 'auto_pause' at t=21..22s
+    score_tl = [
+        (0.0, {"blue": 0, "red": 0}, "auto", 20.0),
+        (7.5, {"blue": 0, "red": 20}, "auto", 12.5),
+        (21.5, {"blue": 0, "red": 60}, "auto_pause", 0.0),
+        (24.0, {"blue": 0, "red": 60}, "teleop", 140.0),
+    ]
+    res = attribute_match_points(
+        launch_tl, score_tl,
+        tba_hub_scores={"red": {"autoCount": 60, "transitionCount": 0, "shift1Count": 0, "shift2Count": 0, "shift3Count": 0, "shift4Count": 0, "endgameCount": 0}, "blue": {}},
+        alliances={"blue": [], "red": ["254", "8725", "10922"]},
+    )
+    assert res["robots"]["254"]["auto_points"] >= 38.0
+    assert res["robots"]["10922"]["auto_points"] <= 22.0
+
+    # 2) Frozen Auto OCR (only 6 pts vs TBA 120 pts) blends with fallback instead of 20x blow-up
+    score_frozen = [
+        (0.0, {"blue": 0, "red": 0}, "auto", 20.0),
+        (7.5, {"blue": 0, "red": 6}, "auto", 12.5),
+    ]
+    m13_xp = {
+        "254": {"auto_xp": 70.0, "teleop_xp": 250.0},
+        "8725": {"auto_xp": 45.0, "teleop_xp": 100.0},
+        "10922": {"auto_xp": 5.0, "teleop_xp": 20.0},
+    }
+    res_f = attribute_match_points(
+        launch_tl, score_frozen,
+        tba_hub_scores={"red": {"autoCount": 120, "transitionCount": 0, "shift1Count": 0, "shift2Count": 0, "shift3Count": 0, "shift4Count": 0, "endgameCount": 0}, "blue": {}},
+        match13_xp=m13_xp,
+        alliances={"blue": [], "red": ["254", "8725", "10922"]},
+    )
+    # Without the guard, 10922 would get 120.0 pts; with the guard, 254 gets the lion's share
+    assert res_f["robots"]["10922"]["auto_points"] < 35.0
+    assert res_f["robots"]["254"]["auto_points"] > 70.0
+
+
+def test_missing_unboxed_fast_shooter_prevents_fake_solo():
+    """When a fast shooter (254) has no box during a burst, a Hub-front bystander with 0 clean balls cannot claim fake solo."""
+    launch_tl = []
+    for k in range(0, 120):
+        t = k * 0.1
+        # Only 4786 & 9066 are boxed; 254 is completely missing/unboxed from the frame!
+        st = {
+            "4786": {"alliance": "blue", "action": "shooting" if 5.0 <= t <= 9.0 else "idle",
+                     "shoot_score": 0.70 if 5.0 <= t <= 9.0 else 0.05, "t_lag_s": 0.0,
+                     "has_box": True, "x": 3.4, "y": 4.1},
+            "9066": {"alliance": "blue", "action": "idle", "shoot_score": 0.05, "t_lag_s": 0.0,
+                     "has_box": True, "x": 12.0, "y": 3.0},
+        }
+        launch_tl.append((t, st))
+
+    score_tl = [
+        (0.0, {"blue": 0, "red": 0}, "teleop", 60.0),
+        (7.0, {"blue": 15, "red": 0}, "teleop", 53.0),
+        (8.0, {"blue": 30, "red": 0}, "teleop", 52.0),
+    ]
+    m13_xp = {
+        "254": {"auto_xp": 70.0, "teleop_xp": 260.0},
+        "4786": {"auto_xp": 5.0, "teleop_xp": 30.0},
+        "9066": {"auto_xp": 5.0, "teleop_xp": 20.0},
+    }
+    res = attribute_match_points(
+        launch_tl, score_tl,
+        ball_events=[],
+        match13_xp=m13_xp,
+        alliances={"blue": ["254", "4786", "9066"], "red": []},
+    )
+    # 254 (unboxed) must recover the majority of the 30 pts instead of 4786 stealing 30 pts as fake solo
+    assert res["robots"]["254"]["total_points"] > 22.0
+    assert res["robots"]["4786"]["total_points"] < 8.0
+
+
+def test_ultra_rapid_merged_stream_prefers_solo_cal():
+    """Dense >=8.5 b/s merged streams fall through to solo_cal instead of losing in fire_rate_direct."""
+    launch_tl = []
+    for k in range(0, 500):
+        t = k * 0.1
+        st = {
+            "254": {"alliance": "blue", "action": "idle", "shoot_score": 0.05, "t_lag_s": 0.0},
+            "3128": {"alliance": "blue", "action": "idle", "shoot_score": 0.05, "t_lag_s": 0.0},
+        }
+        if 5.0 <= t <= 10.0:
+            st["254"]["action"] = "shooting"; st["254"]["shoot_score"] = 0.9
+        if 15.0 <= t <= 20.0:
+            st["3128"]["action"] = "shooting"; st["3128"]["shoot_score"] = 0.9
+        if 30.0 <= t <= 35.0:
+            st["254"]["action"] = "shooting"; st["254"]["shoot_score"] = 0.9
+            st["3128"]["action"] = "shooting"; st["3128"]["shoot_score"] = 0.9
+        launch_tl.append((t, st))
+
+    score_tl = [
+        (0.0, {"blue": 0, "red": 0}, "teleop", 140.0),
+        (7.0, {"blue": 30, "red": 0}, "teleop", 133.0),
+        (9.0, {"blue": 60, "red": 0}, "teleop", 131.0),   # 254 solo ~12 b/s
+        (17.0, {"blue": 70, "red": 0}, "teleop", 123.0),
+        (19.0, {"blue": 80, "red": 0}, "teleop", 121.0),  # 3128 solo ~4 b/s
+        (33.0, {"blue": 100, "red": 0}, "teleop", 107.0), # overlap +20 pts (merged visual stream)
+    ]
+    # Visually merged stream: 254 only gets 3 discrete blobs while slower 3128 gets 5!
+    ball_events = [
+        CountedBallEvent(i, 31.0 + i * 0.3, 31.4 + i * 0.3, "main", "shooting", "blue", "254", False, True, 0.3, 1, 8, 0.2)
+        for i in range(1, 4)
+    ] + [
+        CountedBallEvent(10 + i, 31.0 + i * 0.25, 31.4 + i * 0.25, "main", "shooting", "blue", "3128", False, True, 0.3, 1, 8, 0.2)
+        for i in range(1, 6)
+    ]
+    res = attribute_match_points(
+        launch_tl, score_tl,
+        ball_events=ball_events,
+        alliances={"blue": ["254", "3128"], "red": []},
+    )
+    assert res["method_totals"].get("fire_rate_solo_cal", 0.0) == 20.0
+    # 254 (~12 b/s) gets ~3x more of the +20 overlap than 3128 (~4 b/s), despite fewer discrete blobs!
+    assert res["robots"]["254"]["total_points"] > 72.0

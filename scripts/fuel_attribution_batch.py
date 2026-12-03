@@ -103,9 +103,12 @@ def analyze_match(
         for t, al in ffr._load_roster_alliance(replay_id, db_path).items():
             roster_alliance.setdefault(t, al)
 
-    # Main view only: LaunchNet & 60 Hz airborne tracker both operate on main view (5x faster!)
-    views = ffr._load_replay_views(meta, main_only=True)
+    # Load main + corner views: 60 Hz airborne tracker stays main-only (fast, zero multi-cam
+    # double counts), while corner_left/corner_right assist LaunchNet during Auto to catch
+    # shooters occluded behind the opaque Hub prism.
+    views = ffr._load_replay_views(meta, main_only=False)
     v_main = views[0]
+    corner_views = [v for v in views[1:] if v.name in ("corner_left", "corner_right")]
 
     season_stem = (summary.get("hud_static") or {}).get("field_season") or "2026-rebuilt-welded"
     fm = FieldModel.load(season_stem)
@@ -118,14 +121,19 @@ def analyze_match(
         prisms=prisms, alliance_zone_x=az,
     )
     airborne = AirborneBallTracker(
-        (fm.length_m, fm.width_m), views, cfg=AirborneTrackerConfig(),
+        (fm.length_m, fm.width_m), [v_main], cfg=AirborneTrackerConfig(),
         prisms=prisms, alliance_zone_x=az,
     )
     m13_xp = match13.get_match_team_xp(ctx["event_key"], ctx["match_key"], allow_network=False)
 
     draw_by_fn = ffr._load_draw_by_frame(replay_dir / "draw.jsonl.gz")
     meta_by_fn = {int(f["frame_num"]): f for f in (meta.get("frames") or ()) if "frame_num" in f}
-    clock = MatchClock(summary.get("periods") or [])
+    periods = summary.get("periods") or []
+    clock = MatchClock(periods)
+    auto_p = next((p for p in periods if str(p.get("label") or "").lower() == "auto"), None)
+    tele_p = next((p for p in periods if str(p.get("label") or "").lower() == "teleop"), None)
+    auto_end_fn = int(auto_p["end_frame"]) if (auto_p and auto_p.get("end_frame") is not None) else None
+    tele_start_fn = int(tele_p["start_frame"]) if (tele_p and tele_p.get("start_frame") is not None) else None
 
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
@@ -150,9 +158,15 @@ def analyze_match(
     launch_video_timeline = []
     score_timeline = []
     prev_main_bgr = None
+    prev_corner_bgrs: dict[str, np.ndarray] = {}
     prev_main_fi = -999
     high_hz_ring: deque = deque(maxlen=airborne.lookback_frames)
     high_hz_was_active = False
+    auto_corner_end_fn = (auto_end_fn + int(round(2.5 * vid_fps))) if auto_end_fn is not None else -1
+    al_roster_lists = {
+        al: [str(t) for t in (ctx["alliances"].get(al) or ())]
+        for al in ("blue", "red")
+    }
 
     fi = start_fn
     while fi <= end_fn:
@@ -170,6 +184,13 @@ def analyze_match(
                 if need_prev:
                     prev_main_bgr = crop_p
                     prev_main_fi = fi
+                    if corner_views and fi <= auto_corner_end_fn:
+                        prev_corner_bgrs = {
+                            vc.name: full_p[vc.crop[1]:vc.crop[1] + vc.crop[3], vc.crop[0]:vc.crop[0] + vc.crop[2]]
+                            for vc in corner_views
+                        }
+                    else:
+                        prev_corner_bgrs = {}
                 fi += 1
                 continue
             if not cap.grab():
@@ -182,7 +203,8 @@ def analyze_match(
             break
         main_bgr = full_bgr[cy:cy + ch, cx:cx + cw]
         has_adj_prev = (prev_main_bgr is not None and prev_main_fi == fi - 1)
-        prev_vf = {"main": prev_main_bgr} if has_adj_prev else None
+        vf_launch: dict[str, np.ndarray] = {"main": main_bgr}
+        prev_vf: Optional[dict[str, np.ndarray]] = {"main": prev_main_bgr} if has_adj_prev else None
         prev_main_bgr = main_bgr
         prev_main_fi = fi
 
@@ -209,8 +231,8 @@ def analyze_match(
             slot_info[r["slot"]] = info
             team_info[info[0]] = info
 
-        rboxes = {"main": []}
-        robots_by_view = {"main": []}
+        rboxes: dict[str, list] = {"main": []}
+        robots_by_view: dict[str, list[dict]] = {"main": []}
         seen_main = set()
         for e in drec.get("main") or ():
             if e.get("box") and not e.get("ghost"):
@@ -227,13 +249,84 @@ def analyze_match(
                     "key": rk, "alliance": al, "x": rx, "y": ry, "box": None,
                 })
 
+        # During Auto (+ Auto->Teleop pause), also feed calibrated corner_left/corner_right
+        # views so shooters occluded behind the opaque Hub prism are seen & separated.
+        if corner_views and fi <= auto_corner_end_fn:
+            corners_drec = drec.get("corners") or {}
+            next_prev_corners: dict[str, np.ndarray] = {}
+            for vc in corner_views:
+                vx, vy, vw, vh = vc.crop
+                cbgr = full_bgr[vy:vy + vh, vx:vx + vw]
+                vf_launch[vc.name] = cbgr
+                next_prev_corners[vc.name] = cbgr
+                if prev_vf is not None and vc.name in prev_corner_bgrs:
+                    prev_vf[vc.name] = prev_corner_bgrs[vc.name]
+                rboxes[vc.name] = []
+                robots_by_view[vc.name] = []
+                seen_corner = set()
+                for ce in corners_drec.get(vc.name) or ():
+                    cbox = ce.get("box")
+                    if not cbox or ce.get("ghost"):
+                        continue
+                    rboxes[vc.name].append(cbox)
+                    c_slot = ce.get("slot")
+                    info = slot_info.get(c_slot) if c_slot else None
+                    if info:
+                        rk_c, al_c, rx_c, ry_c = info
+                    else:
+                        al_c = str(ce.get("alliance") or "")
+                        if al_c not in ("blue", "red"):
+                            continue
+                        # Try parsing team number from corner live_text, else pigeonhole
+                        # when exactly 1 alliance roster teammate is missing from main.
+                        rk_c = None
+                        ltxt = str(ce.get("live_text") or "").strip()
+                        if ltxt:
+                            tok = ltxt.split()[0].rstrip("?")
+                            tn_c = hud_labels.norm_team(tok)
+                            if tn_c and roster_alliance.get(tn_c) == al_c:
+                                rk_c = tn_c
+                        if rk_c is None:
+                            missing_al = [
+                                t for t in al_roster_lists[al_c]
+                                if t not in seen_main and t not in seen_corner
+                            ]
+                            if len(missing_al) == 1:
+                                rk_c = missing_al[0]
+                        if rk_c is None:
+                            continue
+                        u_foot = 0.5 * (float(cbox[0]) + float(cbox[2]))
+                        v_foot = float(cbox[3])
+                        xy_c = vc.cal.image_to_field((u_foot, v_foot))
+                        if xy_c is None:
+                            continue
+                        rx_c = max(0.0, min(fm.length_m, float(xy_c[0])))
+                        ry_c = max(0.0, min(fm.width_m, float(xy_c[1])))
+                    if rk_c in seen_corner:
+                        continue
+                    seen_corner.add(rk_c)
+                    robots_by_view[vc.name].append({
+                        "key": rk_c, "alliance": al_c, "x": rx_c, "y": ry_c, "box": cbox,
+                    })
+            prev_corner_bgrs = next_prev_corners
+        else:
+            prev_corner_bgrs = {}
+
         clk = clock.at(fi) if clock.ok else None
         period = clk[0] if clk else None
         t_match = clk[1] if clk else None
         remaining = clk[2] if clk else None
+        # Reclaim the 3-second Auto->Teleop pause into Auto (late-Auto volleys land & register
+        # on the broadcast scoreboard during this pause; previously dropped into shift='teleop').
+        if period is None and auto_end_fn is not None and fi > auto_end_fn:
+            if (tele_start_fn is not None and fi < tele_start_fn) or (
+                tele_start_fn is None and fi <= auto_end_fn + int(round(4.0 * vid_fps))
+            ):
+                period = "auto_pause"
+                remaining = 0.0
 
         lstates = launch_det.update(
-            t_s, {"main": main_bgr}, robots_by_view,
+            t_s, vf_launch, robots_by_view,
             all_robot_boxes=rboxes,
             prev_view_frames=prev_vf,
             prev_dt_s=(1.0 / vid_fps if has_adj_prev else None),

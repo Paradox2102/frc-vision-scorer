@@ -586,6 +586,17 @@ class FuelLaunchDetector:
         # Optional batched LaunchNet scoring on the rolling 5-frame main-view buffer
         net_probs: dict[str, float] = {}
         net_lags: dict[str, float] = {}
+        main_real_keys: set[str] = set()
+        corner_real_keys: set[str] = set()
+        for vn, rlist_v in robots_by_view.items():
+            for r in rlist_v or ():
+                if r.get("box") is not None:
+                    if vn == "main":
+                        main_real_keys.add(str(r["key"]))
+                    else:
+                        corner_real_keys.add(str(r["key"]))
+        real_box_keys = main_real_keys | corner_real_keys
+
         if self._net_model is not None and "main" in view_frames and "main" in self.views:
             v_main = self.views["main"]
             mw, mh = v_main.cal.image_size
@@ -623,7 +634,7 @@ class FuelLaunchDetector:
                 import torch
                 from web.field.fuel_launch_net import build_launch_clip
                 static_masks = list(getattr(v_main.cal, "masks", ()) or ()) + list(v_main.masks or ())
-                clips, scs, keys, lags = [], [], [], []
+                clips, scs, keys, lags, hub_rim_suppress = [], [], [], [], []
                 for rk, rcur in main_by_r.items():
                     frs, pfrs, rbs, obs, ts_clip, meta_clip = [], [], [], [], [], []
                     for item in self._net_buf:
@@ -642,14 +653,32 @@ class FuelLaunchDetector:
                     rmid = meta_clip[mid]
                     al = str(rmid.get("alliance") or rcur.get("alliance") or "blue")
                     rx, ry = float(rmid["x"]), float(rmid["y"])
-                    _kd, tgt3 = self._robot_target_3d(al, rx, ry)
+                    kd_mid, tgt3 = self._robot_target_3d(al, rx, ry)
                     tgt_uv = v_main.cal.field_to_image_visible(tgt3, margin_px=600.0, image_size=(mw, mh))
                     rcx = 0.5 * (rbs[mid][0] + rbs[mid][2])
                     bh = max(16.0, rbs[mid][3] - rbs[mid][1])
                     dx_tgt = (tgt_uv[0] - rcx) if tgt_uv is not None else (-100.0 if al == "blue" else 100.0)
-                    clips.append(build_launch_clip(frs, rbs, dx_tgt, other_boxes_per_frame=obs,
-                                                   static_masks=static_masks, cfg=self.cfg,
-                                                   prev_frames_bgr=pfrs))
+                    clip = build_launch_clip(frs, rbs, dx_tgt, other_boxes_per_frame=obs,
+                                             static_masks=static_masks, cfg=self.cfg,
+                                             prev_frames_bgr=pfrs)
+                    # Hub-front overhead suppression: when a robot is parked directly in front of
+                    # its own Hub (<= 2.2 m), teammates' shots from behind the Hub or far corners
+                    # arrive at the Hub rim in the upper/forward half of the canonical 96x96 crop
+                    # while the immediate chassis-exit zone (y=42..68, x=12..49) has little motion.
+                    suppress = False
+                    if kd_mid == "shooting":
+                        d_hub = math.hypot(rx - float(tgt3[0]), ry - float(tgt3[1]))
+                        if d_hub <= 2.20:
+                            mov_y = clip[:10]
+                            near_exit = float(mov_y[:, 42:68, 12:49].sum()) / 255.0
+                            far_zone = (
+                                float(mov_y[:, :42, :].sum())
+                                + float(mov_y[:, 42:68, 49:].sum())
+                            ) / 255.0
+                            if far_zone >= 150.0 and (near_exit / (near_exit + far_zone)) < 0.22:
+                                suppress = True
+                    clips.append(clip)
+                    hub_rim_suppress.append(suppress)
                     cl_max = min(max(per_robot_shoot.get(rk, 0.0), per_robot_pass.get(rk, 0.0)), 3.0) / 3.0
                     has_real = 0.0 if rmid.get("fallback") else 1.0
                     scs.append([0.0, 0.0, 0.0, 0.0, min(bh / 300.0, 1.0), has_real, cl_max, 0.0])
@@ -660,8 +689,9 @@ class FuelLaunchDetector:
                         xb = torch.from_numpy(np.stack(clips).astype(np.float32) / 255.0).to(self._net_device)
                         sb = torch.from_numpy(np.array(scs, np.float32)).to(self._net_device)
                         ps = torch.sigmoid(self._net_model(xb, sb)).cpu().numpy()
-                    for rk, p, lag in zip(keys, ps.tolist(), lags):
-                        net_probs[rk] = float(p)
+                    for rk, p, lag, sup in zip(keys, ps.tolist(), lags, hub_rim_suppress):
+                        pf = float(p) * (0.25 if sup else 1.0)
+                        net_probs[rk] = pf
                         net_lags[rk] = float(lag)
 
         # Update rolling temporal window per robot (avoid double-smoothing LaunchNet's 5-frame clip)
@@ -677,6 +707,11 @@ class FuelLaunchDetector:
             if rk in net_probs:
                 ns = net_probs[rk] if kind == "shooting" else 0.0
                 np_ = net_probs[rk] if kind == "passing" else 0.0
+                # If robot is occluded in main (fallback box) but clearly seen in a corner camera,
+                # allow classical corner-view tracklets to rescue the occluded main LaunchNet score.
+                if str(rk) in corner_real_keys and str(rk) not in main_real_keys:
+                    ns = max(ns, min(1.0, per_robot_shoot.get(rk, 0.0) * 0.55))
+                    np_ = max(np_, min(1.0, per_robot_pass.get(rk, 0.0) * 0.55))
                 hist.append((float(t_s), ns, np_))
             elif not use_net_scoring:
                 hist.append((float(t_s), per_robot_shoot.get(rk, 0.0), per_robot_pass.get(rk, 0.0)))
@@ -715,6 +750,8 @@ class FuelLaunchDetector:
                 action = "shooting"
             elif mean_p >= p_thr:
                 action = "passing"
+            hub_t = self.hub_targets.get(alliance, (4.625, self.W * 0.5, 1.85))
+            d_hub = math.hypot(rx - float(hub_t[0]), ry - float(hub_t[1]))
             states[rk] = {
                 "robot": rk,
                 "alliance": alliance,
@@ -725,6 +762,8 @@ class FuelLaunchDetector:
                 "action": action,
                 "target": [round(tgt3[0], 2), round(tgt3[1], 2)],
                 "t_lag_s": round(eff_lag, 3),
+                "has_box": bool(str(rk) in real_box_keys),
+                "dist_hub_m": round(d_hub, 2),
             }
         self._last_states = states
         return states

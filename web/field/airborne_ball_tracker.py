@@ -564,7 +564,8 @@ class AirborneBallTracker:
         vv0 = (v1 - v0) / dt0 - 0.5 * tr.g_px * dt0
 
         w, h = vspec.cal.image_size
-        cands: list[tuple[float, str, str, str]] = []  # (cost, robot_key, alliance, kind)
+        hoppers = self._hopper_regions.get(vspec.name) or {}
+        cands: list[tuple[float, str, str, str, float, float]] = []  # (cost, robot_key, alliance, kind, rx, ry)
         for r in robots:
             box = r.get("box")
             if box is None:
@@ -578,6 +579,14 @@ class AirborneBallTracker:
             rx, ry = float(r["x"]), float(r["y"])
             ax = rx if al == "blue" else (self.L - rx)
             kind = "shooting" if ax <= (self.alliance_zone_x + 0.85) else "passing"
+
+            # Reject high-overhead / Hub-rim arrivals from falsely snapping to a robot
+            # parked directly in front of the Hub (e.g. balls shot from behind the Hub prism
+            # or an unboxed corner that only become visible high up near the hopper entrance).
+            if kind == "shooting" and al in hoppers and v0 < (rtop - 0.90 * bh):
+                hu, hv, hrx, hry = hoppers[al]
+                if math.hypot((u0 - hu) / hrx, (v0 - hv) / hry) <= 1.35:
+                    continue
 
             # Horizontal target alignment check
             if kind == "shooting":

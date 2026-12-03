@@ -109,8 +109,8 @@ class SecretSpec:
 # Everything the server can read from .env (grep os.environ / getenv over web/
 # and src/, Nov 12 2026). Non-default reader paths are optional.
 SECRET_SPECS = (
-    SecretSpec("JEV_TYPESAFE_API_TOKEN", True,
-               "team_reader=jev (default) + window-label fallback reads"),
+    SecretSpec("JEV_TYPESAFE_API_TOKEN", False,
+               "cloud Jev fallback only (optional when local Gemma 4 FRC Judge is active)"),
     SecretSpec("HF_TOKEN", True,
                "facebook/sam3 checkpoint is gated on Hugging Face"),
     SecretSpec("TBA_API_KEY", True,
@@ -272,6 +272,8 @@ WEIGHTS = (
                "window_labels_reader=student_only (S1 digit reader)"),
     WeightSpec("data/teacher/models/s4_embedder.pt",
                "robot_embedder=s4 (S4 same-robot embedder)"),
+    WeightSpec("data/teacher/models/frc_judge_e4b_v3.tar",
+               "web/frc_judge/server.py (Gemma 4 E4B FRC Judge v3 LoRA adapter)"),
     WeightSpec("checkpoints/sam2.1_hiera_small.pt",
                "tracking_backend=sam2 fallback only (if facebook/sam3 access fails)",
                required=False),

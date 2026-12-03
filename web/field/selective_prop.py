@@ -119,36 +119,50 @@ def _center(box):
 class _Track:
     """Internal per-object state (never leaked across the public interface)."""
 
-    __slots__ = ("oid", "box", "color", "_centers", "missed", "last_seen", "emb")
+    __slots__ = ("oid", "box", "color", "_centers", "_frames", "missed", "last_seen", "emb")
 
     def __init__(self, oid: int, box, color, frame_idx: int, emb=None):
         self.oid = oid
         self.box = tuple(int(v) for v in box)
         self.color = color            # sticky: first *known* color wins
         self._centers = [_center(box)]
+        self._frames = [int(frame_idx)]
         self.missed = 0
         self.last_seen = frame_idx
         self.emb = None if emb is None else np.asarray(emb, dtype=np.float32)
 
     def velocity(self, n_deltas: int = 3):
-        """Average of the last <= ``n_deltas`` center deltas; (0, 0) for new
-        tracks."""
-        c = self._centers[-(max(1, int(n_deltas)) + 1):]
+        """Average of the last <= ``n_deltas`` time-normalized center deltas
+        (pixels per frame); (0, 0) for new tracks."""
+        k = max(1, int(n_deltas)) + 1
+        c = self._centers[-k:]
+        f = self._frames[-k:]
         if len(c) < 2:
             return (0.0, 0.0)
-        dxs = [c[i][0] - c[i - 1][0] for i in range(1, len(c))]
-        dys = [c[i][1] - c[i - 1][1] for i in range(1, len(c))]
+        dxs = []
+        dys = []
+        for i in range(1, len(c)):
+            dt = max(1, f[i] - f[i - 1])
+            dxs.append((c[i][0] - c[i - 1][0]) / dt)
+            dys.append((c[i][1] - c[i - 1][1]) / dt)
         return (sum(dxs) / len(dxs), sum(dys) / len(dys))
 
     def predicted_box(self, n_deltas: int = 3):
-        """Last box translated by the constant-velocity estimate."""
+        """Last box translated by the constant-velocity estimate.
+
+        When a track has missed 1+ frames, add a damped half-step lookahead
+        (1.5x total) so fast movers crossing a 1-2 frame blur/occluder gap
+        stay inside the association gate without overshooting sharp turns.
+        """
         vx, vy = self.velocity(n_deltas)
+        step = 1.0 if self.missed <= 0 else 1.5
         x1, y1, x2, y2 = self.box
-        return (x1 + vx, y1 + vy, x2 + vx, y2 + vy)
+        return (x1 + vx * step, y1 + vy * step, x2 + vx * step, y2 + vy * step)
 
     def observe(self, box, color, frame_idx: int):
         self.box = tuple(int(v) for v in box)
         self._centers.append(_center(box))
+        self._frames.append(int(frame_idx))
         if self.color is None and color is not None:
             self.color = color        # first known color sticks
         self.missed = 0
@@ -201,8 +215,12 @@ class TbdTracker:
 
     # -- core step ---------------------------------------------------------
     def _pair_cost(self, track: _Track, det_box, det_color, det_emb=None) -> float:
+        # Widen expanded-IoU only on missed tracks so fast robots re-emerging
+        # after 1-3 blurred/occluded frames re-link instead of spawning fresh
+        # oids, while clean consecutive frames (missed == 0) keep exact margins.
+        eff_expand = self.cfg.iou_expand + 0.12 * min(max(0, track.missed), 3)
         eiou = expanded_iou(track.predicted_box(self.cfg.velocity_deltas),
-                            det_box, self.cfg.iou_expand)
+                            det_box, eff_expand)
         if eiou <= 0.0:
             return FORBIDDEN
         cost = 1.0 - eiou

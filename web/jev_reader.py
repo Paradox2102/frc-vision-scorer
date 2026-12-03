@@ -471,6 +471,14 @@ class JevSession(ClefSession):
         kw.pop("same_robot_min", None)
         self.tentative_min_p = (DEFAULT_TENTATIVE_MIN_P if tentative_min_p is None
                                 else max(0.0, float(tentative_min_p)))
+        # Local single-GPU Gemma Judge serializes requests under a GPU lock;
+        # cap default concurrency at 2 (unless caller or CLEF_CONCURRENCY
+        # overrides) so batches never queue past the HTTP read timeout.
+        if (kw.get("concurrency") is None
+                and not os.environ.get("CLEF_CONCURRENCY")
+                and os.environ.get("JEV_URL", "").strip().startswith(
+                    ("http://127.0.0.1", "http://localhost"))):
+            kw["concurrency"] = 2
         super().__init__(model_key, token=token, **kw)
 
     # ---- transport hooks ----
@@ -478,15 +486,22 @@ class JevSession(ClefSession):
         if model_key not in JEV_MODELS:
             raise ValueError(f"unknown jev model {model_key!r}; valid: {sorted(JEV_MODELS)}")
         self.model_key = model_key
-        self.spec = JEV_MODELS[model_key]
+        self._custom_url = os.environ.get("JEV_URL", "").strip()
+        is_local = self._custom_url.startswith(("http://127.0.0.1", "http://localhost"))
+        spec = dict(JEV_MODELS[model_key])
+        if is_local:
+            spec["usd_per_m_input"] = 0.0
+        self.spec = spec
         self._account = ""
         self._token = token if token is not None else os.environ.get(JEV_ENV_KEYS[0], "")
 
     def _missing_credentials(self) -> list:
+        if getattr(self, "_custom_url", "").startswith(("http://127.0.0.1", "http://localhost")):
+            return []
         return [] if self._token else list(JEV_ENV_KEYS)
 
     def _url(self) -> str:
-        return JEV_URL
+        return getattr(self, "_custom_url", "") or JEV_URL
 
     def _headers(self) -> dict:
         return {"Content-Type": "application/json",

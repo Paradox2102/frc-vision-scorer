@@ -130,6 +130,7 @@ from web.field.detect_schema import (
     dedupe_against,
     dedupe_seed_robots,
     diff_box_energy,
+    is_fuel_ball_robot_fp,
     merge_robot_detections,
     motion_blob_boxes,
     motion_diff,
@@ -365,15 +366,23 @@ def ground_uv(box, mask: Optional[np.ndarray], use_footprint: bool):
 
 # Configuration
 PROJECT_ROOT = Path(__file__).parent.parent
-# Prefer unified high-res det_v4 Option C hybrid:
-#   - main view:   YOLO26l_synth (5-class unified @ 960px)
-#   - corner view: RT-DETR-l     (5-class unified @ 1024px)
-# Fallback to the legacy 2-model cascade (hub_zone_yolo26s_2026cur_v2 +
+# Prefer unified high-res det_v5 Option C hybrid (fallback to det_v4 -> legacy):
+#   - main view:   det_v5_yolo26l_1280 (5-class unified @ 960px)
+#   - corner view: det_v5_rtdetrl_1024 (5-class unified @ 1024px)
+# Fallback to det_v4, then the legacy 2-model cascade (hub_zone_yolo26s_2026cur_v2 +
 # frc_bumpers_equipment_hardneg @ 640px). Override per-process via
 # FRC_HUB_MODEL / FRC_BUMPER_MODEL / FRC_CORNER_MODEL (set FRC_CORNER_MODEL=off
 # to disable the dedicated corner model).
+_DET_V5_MAIN_MODEL = PROJECT_ROOT / "runs/train/det_v5_yolo26l_1280/weights/best.pt"
+_DET_V5_CORNER_MODEL = PROJECT_ROOT / "runs/train/det_v5_rtdetrl_1024/weights/best.pt"
 _DET_V4_MAIN_MODEL = PROJECT_ROOT / "runs/train/det_v4_yolo26l_synth/weights/best.pt"
 _DET_V4_CORNER_MODEL = PROJECT_ROOT / "runs/train/det_v4_rtdetrl_1024/weights/best.pt"
+_PREFERRED_MAIN_MODEL = (
+    _DET_V5_MAIN_MODEL if _DET_V5_MAIN_MODEL.exists() else _DET_V4_MAIN_MODEL
+)
+_PREFERRED_CORNER_MODEL = (
+    _DET_V5_CORNER_MODEL if _DET_V5_CORNER_MODEL.exists() else _DET_V4_CORNER_MODEL
+)
 _HUB_MODEL_HARDNEG = PROJECT_ROOT / "runs/train/hub_zone_yolo26s_2026cur_v2/weights/best.pt"
 _HUB_MODEL_BASE = PROJECT_ROOT / "runs/train/hub_zone_yolo26s/weights/best.pt"
 BUMPER_MODEL_HARDNEG_PATH = (
@@ -414,7 +423,7 @@ def _infer_det_imgsz(
     s = str(model_path).lower()
     if "rtdetr" in s:
         return 1024
-    if "det_v4" in s:
+    if "det_v5" in s or "det_v4" in s:
         return 960
     return None
 
@@ -429,16 +438,16 @@ def _predict_det(model, frame, *, conf: float, imgsz: Optional[int] = None):
 _UNIFIED_DEFAULT = (
     not os.environ.get("FRC_HUB_MODEL")
     and not os.environ.get("FRC_BUMPER_MODEL")
-    and _DET_V4_MAIN_MODEL.exists()
+    and _PREFERRED_MAIN_MODEL.exists()
 )
 MODEL_PATH = (
     Path(os.environ["FRC_HUB_MODEL"]).expanduser() if os.environ.get("FRC_HUB_MODEL")
-    else _DET_V4_MAIN_MODEL if _DET_V4_MAIN_MODEL.exists()
+    else _PREFERRED_MAIN_MODEL if _PREFERRED_MAIN_MODEL.exists()
     else _HUB_MODEL_HARDNEG if _HUB_MODEL_HARDNEG.exists()
     else _HUB_MODEL_BASE
 )
 BUMPER_MODEL_PATH = (
-    _DET_V4_MAIN_MODEL if _UNIFIED_DEFAULT
+    _PREFERRED_MAIN_MODEL if _UNIFIED_DEFAULT
     else _resolve_bumper_model_path(os.environ.get("FRC_BUMPER_MODEL"))
 )
 _CORNER_MODEL_OVERRIDE = os.environ.get("FRC_CORNER_MODEL")
@@ -450,8 +459,8 @@ CORNER_MODEL_PATH: Optional[Path] = (
     )
     else Path(_CORNER_MODEL_OVERRIDE).expanduser()
     if _CORNER_MODEL_OVERRIDE
-    else _DET_V4_CORNER_MODEL
-    if (_UNIFIED_DEFAULT and _DET_V4_CORNER_MODEL.exists())
+    else _PREFERRED_CORNER_MODEL
+    if (_UNIFIED_DEFAULT and _PREFERRED_CORNER_MODEL.exists())
     else None
 )
 ROBOT_BOX_FROM_BUMPER_FACTOR = float(
@@ -2607,21 +2616,34 @@ class InferenceJob:
             ]
             whole_boxes = []
             unified_wholes = []
+            low_conf_wholes = []
             if ROBOT_FILL_ENABLED:
                 max_frac = (
                     ROBOT_FILL_MAX_BOX_FRAC_CLOSE
                     if self.config.det_frac_backstop == "uncalibrated"
                     else ROBOT_FILL_MAX_BOX_FRAC
                 )
+                whole_floor = (
+                    min(ROBOT_FILL_CONF, self.config.det_conf_floor)
+                    if gated_hint else ROBOT_FILL_CONF
+                )
+                bump_boxes_for_veto = [b for b, _col, _cf in unified_bumpers]
                 for box, wconf in u_whole_raw:
-                    if wconf < ROBOT_FILL_CONF:
+                    if wconf < whole_floor:
                         continue
-                    if not box_exceeds_frac(box, frame.shape, max_frac):
+                    if box_exceeds_frac(box, frame.shape, max_frac):
+                        continue
+                    if is_fuel_ball_robot_fp(frame, box, ball_boxes, bump_boxes_for_veto):
+                        continue
+                    if wconf >= ROBOT_FILL_CONF:
                         whole_boxes.append(box)
                         unified_wholes.append((box, wconf))
                         if conf_out is not None:
                             conf_out[box] = max(wconf, conf_out.get(box, wconf))
+                    else:
+                        low_conf_wholes.append((box, wconf))
         else:
+            low_conf_wholes = []
             if conf_out is None:
                 whole_boxes, ball_boxes = self._detect_whole_robots(frame, with_balls=True)
             else:
@@ -2743,10 +2765,14 @@ class InferenceJob:
         # Cross-class double-reads of one blurred bumper (per-class NMS)
         # must not seed duplicate objects.
         strong_bumpers = dedupe_seed_robots(strong_bumpers, ROBOT_FILL_IOS)
-        # YOLO tier: strong bumpers + whole-robot fills.
-        merged = merge_robot_detections(
-            strong_bumpers, whole_boxes, ROBOT_FILL_IOS,
-            union_extent=self.config.seed_union_extent)
+        # YOLO tier: strong bumpers + whole-robot fills (deduped so NMS-free
+        # RT-DETR corner models cannot emit overlapping whole-robot boxes).
+        merged = dedupe_seed_robots(
+            merge_robot_detections(
+                strong_bumpers, whole_boxes, ROBOT_FILL_IOS,
+                union_extent=self.config.seed_union_extent),
+            ROBOT_FILL_IOS,
+        )
         tiered = [(box, color, True) for box, color in merged]
         # Motion tier (STRICTLY subordinate): low-conf movers, then diff
         # blobs — each deduped against everything the YOLO tier produced,
@@ -2760,6 +2786,27 @@ class InferenceJob:
             dedupe_against(motion_bumpers, yolo_boxes,
                            MOTION_TIER_DEDUP_IOS, inflate=MOTION_TIER_INFLATE),
             ROBOT_FILL_IOS)
+        if low_conf_wholes and (motion_probe is not None or zone_probe is not None):
+            admitted_wholes = []
+            for wbox, wconf in sorted(low_conf_wholes, key=lambda x: x[1], reverse=True):
+                try:
+                    ok_m = motion_probe is not None and bool(motion_probe(wbox))
+                except Exception:
+                    ok_m = False
+                try:
+                    ok_z = zone_probe is not None and bool(zone_probe(wbox))
+                except Exception:
+                    ok_z = False
+                if ok_m or ok_z:
+                    if conf_out is not None:
+                        conf_out[wbox] = max(wconf, conf_out.get(wbox, wconf))
+                    admitted_wholes.append((wbox, "unknown"))
+            if admitted_wholes:
+                covered_w = yolo_boxes + [box for box, _c in motion_tier]
+                motion_tier += dedupe_seed_robots(
+                    dedupe_against(admitted_wholes, covered_w,
+                                   MOTION_TIER_DEDUP_IOS, inflate=MOTION_TIER_INFLATE),
+                    ROBOT_FILL_IOS)
         if motion_boxes:
             covered = yolo_boxes + [box for box, _c in motion_tier]
             motion_tier += dedupe_against(
@@ -2838,6 +2885,7 @@ class InferenceJob:
         warning for observability.
         """
         err_state = {"warned": False}
+        prev_state = {"idx": None, "gray": None}
 
         def detect_frame_fn(local_idx, frame_path):
             try:
@@ -2847,13 +2895,20 @@ class InferenceJob:
                 img = cv2.imread(frame_path)
                 if img is None:
                     return []
-                # Firm boxes only: default cascade (no motion pair, no zone
-                # probe, no corrob band) on the export-scale frame.
                 # Payload: per-box detector confidence (never read by TBD).
                 det_confs: dict = {}
                 seed_kwargs = {"conf_out": det_confs}
                 if not _is_main_cam(view):
                     seed_kwargs["view_name"] = view.name
+                if getattr(self.config, "motion_gated_conf", False):
+                    cur_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+                    if (prev_state["idx"] is not None
+                            and local_idx == prev_state["idx"] + 1
+                            and prev_state["gray"] is not None
+                            and prev_state["gray"].shape == cur_gray.shape):
+                        seed_kwargs["motion_grays"] = (prev_state["gray"], cur_gray)
+                    prev_state["idx"] = local_idx
+                    prev_state["gray"] = cur_gray
                 merged = self._robot_seed_candidates(img, **seed_kwargs)
                 export_h, export_w = img.shape[:2]
                 # Reconstruct the full-res (non-top-cropped) view frame shape the
@@ -7751,14 +7806,16 @@ class InferenceJob:
         """The job's IdentityRegistry, wired to the identity_continuity knobs."""
         cfg = getattr(self, "config", None)
         thr = self._emb_thr()
+        cont = bool(getattr(cfg, "identity_continuity", False))
         return IdentityRegistry(
             app_floor=thr.identity_floor,
             update_margin=thr.update_margin,
-            continuity=bool(getattr(cfg, "identity_continuity", False)),
+            continuity=cont,
             continuity_max_m=float(getattr(cfg, "identity_continuity_max_m", 1.0)),
             warmup_frames=self._identity_warmup_frames(),
             alliance_by_territory=bool(getattr(cfg, "alliance_by_territory", True)),
             per_cam_appearance=bool(getattr(cfg, "identity_per_cam_appearance", False)),
+            far_dist_m=5.5 if cont else 3.5,
         )
 
     def _build_fused_registry(self) -> FusedTrackRegistry:
@@ -8604,11 +8661,13 @@ class InferenceJob:
                 reseed_identity=self.config.reseed_identity,
                 corner_dup_suppress=self.config.corner_dup_suppress,
                 phys_reach_mps=self.config.phys_reach_mps,
+                max_speed_m_s=max(5.5, float(self.config.phys_reach_mps)),
                 phys_reach_slack_m=self.config.phys_reach_slack_m,
                 phys_corner_slack_m=self.config.phys_corner_slack_m,
                 reseed_hold_s=self.config.reseed_hold_s,
                 corner_dup_radius_m=self.config.corner_dup_radius_m,
                 alliance_by_territory=self.config.alliance_by_territory,
+                colorless_pigeonhole_seed=bool(getattr(self.config, "colorless_pigeonhole_seed", False)),
                 dup_seed_guard_m=self.config.dup_seed_guard_m,
                 dup_reap_m=self.config.dup_reap_m,
                 colourless_stationary_gate=self.config.colourless_stationary_gate,
@@ -9712,6 +9771,18 @@ class InferenceJob:
             cal = getattr(self, "calib", None)
             if view is None or cal is None or not getattr(self, "video_path", None):
                 raise wl.StageAbort("no main calibration or source video")
+            from web import judge_lifecycle
+            if judge_lifecycle.is_local_jev_url():
+                try:
+                    import gc
+                    import torch
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.synchronize()
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                await judge_lifecycle.ensure_started(should_stop=lambda: getattr(self, "_stopped", False))
             params = wl.Params(
                 fps=float(getattr(self, "video_fps", 0) or 0),
                 red=red,
@@ -9723,6 +9794,7 @@ class InferenceJob:
                 fill_runs=bool(getattr(cfg, "window_labels_fill", False)),
                 fill_stop_slack_frames=self._scale_frames(wl.FILL_STOP_SLACK_FRAMES),
                 eliminate=bool(getattr(cfg, "window_labels_eliminate", False)),
+                rows_alliance_only=bool(getattr(cfg, "window_labels_alliance_rows", False)),
                 reader=str(getattr(cfg, "window_labels_reader", "jev") or "jev"),
                 deadline=time.monotonic() + wl.STAGE_TIMEOUT_S,
                 seed=zlib.crc32(str(getattr(self, "job_id", "")).encode()),
@@ -10646,6 +10718,23 @@ class InferenceJob:
                             )
                         else:
                             await asyncio.sleep(5)  # let CUDA reclaim the pool
+
+                    if getattr(self.config, "judge_phase_exclusive", True) and device == "cuda":
+                        from web import judge_lifecycle
+                        if judge_lifecycle.is_local_jev_url():
+                            await self._send_ws({
+                                "type": "status", "status": "processing",
+                                "message": "Pausing local FRC Judge to free VRAM for tracking…",
+                                "progress": 8.0,
+                            })
+                            if not await judge_lifecycle.ensure_stopped():
+                                await self._warn_degraded(
+                                    "frc_judge",
+                                    "Could not stop the local FRC Judge before tracking; "
+                                    "propagation may run out of GPU memory.",
+                                )
+                            else:
+                                await asyncio.sleep(2)  # let CUDA reclaim VRAM
 
                     offload_vid = True
                     offload_st = True
@@ -11816,6 +11905,34 @@ class InferenceJob:
                         "reads fall back to the slower in-process model.",
                     )
 
+            from web import judge_lifecycle
+            if (judge_lifecycle.is_local_jev_url()
+                    and (self.team_reader == "jev" or getattr(self.config, "window_labels", False))):
+                self._raise_if_stopped()
+                try:
+                    import gc
+                    import torch
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.synchronize()
+                        torch.cuda.empty_cache()
+                except Exception as e:
+                    print(f"  [frc_judge] cache release failed: {e}")
+                await self._send_ws({
+                    "type": "status", "status": "processing",
+                    "message": "Starting local Gemma 4 FRC Judge for bumper & lineup reads…",
+                    "progress": 55.0,
+                })
+                j_started = await judge_lifecycle.ensure_started(
+                    should_stop=lambda: self._stopped)
+                self._raise_if_stopped()
+                if not j_started:
+                    await self._warn_degraded(
+                        "frc_judge",
+                        "Local Gemma 4 FRC Judge did not come up after tracking; "
+                        "bumper & lineup reads may fail.",
+                    )
+
             # bumper_color_read (default off: no-op, nothing decoded): build the
             # static-colour background once, before the early seed update.
             await self._setup_bumper_colour_read()
@@ -12933,6 +13050,13 @@ class InferenceJob:
                     await vllm_lifecycle.ensure_stopped()
                 except Exception as e:
                     print(f"  [vllm] post-job stop failed: {e}")
+            if getattr(self.config, "judge_phase_exclusive", True):
+                try:
+                    from web import judge_lifecycle
+                    if judge_lifecycle.is_local_jev_url():
+                        await judge_lifecycle.ensure_stopped()
+                except Exception as e:
+                    print(f"  [frc_judge] post-job stop failed: {e}")
             try:
                 await self._stop_ws_senders(drain=False)
             except Exception:
@@ -13571,7 +13695,8 @@ async def status():
     )
     return {
         "model": (
-            "det_v4 Hybrid (YOLO26l_synth@960 main + RT-DETR-l@1024 corners)"
+            f"{MODEL_PATH.parent.parent.name}@{_infer_det_imgsz(MODEL_PATH, 'FRC_MAIN_DET_IMGSZ') or 640} main + "
+            f"{CORNER_MODEL_PATH.parent.parent.name}@{_infer_det_imgsz(CORNER_MODEL_PATH, 'FRC_CORNER_DET_IMGSZ') or 640} corners"
             if CORNER_MODEL_PATH is not None
             else f"{MODEL_PATH.parent.parent.name} + {BUMPER_MODEL_PATH.parent.parent.name}"
         ),
@@ -14575,13 +14700,17 @@ def _auto_calib_mark_manual(event: str, camera: str, version_id: str) -> None:
 
 
 def _auto_calib_judge():
-    """Jev tag-kind judge for the undecoded-tag locator, or None when the Jev token
-    is not configured (the locator then keeps ROI decodes only and says so)."""
-    if not os.environ.get("JEV_TYPESAFE_API_TOKEN"):
+    """Jev / local Gemma FRC Judge tag-kind judge for the undecoded-tag locator,
+    or None when neither JEV_URL (local judge) nor JEV_TYPESAFE_API_TOKEN is set."""
+    from web import judge_lifecycle
+    if not os.environ.get("JEV_TYPESAFE_API_TOKEN") and not judge_lifecycle.is_local_jev_url():
         return None
     try:
         from web.field import tag_locator
-        return tag_locator.make_jev_judge(jev_reader.JevSession())
+        sess = jev_reader.JevSession()
+        if not sess.available:
+            return None
+        return tag_locator.make_jev_judge(sess)
     except Exception as e:
         print(f"[auto-calib] Jev judge unavailable: {e}")
         return None

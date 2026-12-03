@@ -62,23 +62,22 @@ ELIM_PER_TEAM = 3                 # per team per match
 # correctly-labelled robot time.
 FILL_BRIDGE_GAP_S = 2.0           # join two runs of a slot across at most this gap ...
 FILL_BRIDGE_BASE_M = 1.0          # ... when the slot reappears within BASE + SPEED * gap
-FILL_BRIDGE_SPEED_M_S = 3.0       #     metres of where it vanished
+FILL_BRIDGE_SPEED_M_S = 6.0       #     metres of where it vanished (supports ~5.5-6 m/s swerve)
 FILL_POINT_MIN_P = DIGIT_MIN_P    # a single sample read is a waypoint at this p or above
 FILL_STOP_RADIUS_M = 3.0          # an edge fill stops where another chain starts / ends
 FILL_STOP_SLACK_FRAMES = 2        # this close (frame indices) and closer than RADIUS
 #   (analysis-frame indices at the 5 fps reference track rate: 0.4 s; callers
 #   pass it rescaled to the job's track fps -- fill_stop_slack_frames)
 
-# Chain roster elimination (eliminate_chains; window_labels_eliminate knob,
-# experimental, default OFF). An unlabelled frame of a track chain takes the
-# third team of its slot's alliance when the other two are read (digits /
-# lineup) on that alliance's other slots in the same frame. Offline qm8 (hand
-# GT) without a colour gate: ~+2-3 pts correct labels but ~1/3 wrong, every
-# wrong one a slot following a robot of the other alliance -> gated on the
-# chain's S1 bumper colours.
+# Chain roster elimination (eliminate_chains; window_labels_eliminate knob).
+# An unlabelled frame of a track chain takes the third team of its slot's
+# alliance when the other two are read (digits / lineup) on that alliance's
+# other slots in the same frame, colour-gated on S1 bumper colours AND guarded
+# against duplicate slots sitting near a named partner robot.
 ELIM_MIN_COLOUR_SAMPLES = 1       # coloured S1 samples the chain needs
 ELIM_COLOUR_AGREE = 1.0           # fraction of them that must be the slot's alliance colour
 ELIM_SCOPE = "all"                # "unread": chains with no digit / lineup entry; "all": any
+ELIM_DUP_PARTNER_DIST_M = 1.8     # reject elimination if slot is within this dist of a named partner
 
 
 @dataclass
@@ -666,11 +665,35 @@ def eliminate_chains(frames: list, windows: list, lab: dict, fps: float, red: li
             continue
         for w, i in todo:
             here = at.get(i) or {}
-            named = {e[0] for s, e in here.items()
-                     if s != slot and slot_alliance(s) == a
-                     and e[1] in (RANK_DIGITS, RANK_LINEUP)} & roster_a
+            named_slots = [s for s, e in here.items()
+                           if s != slot and slot_alliance(s) == a
+                           and e[1] in (RANK_DIGITS, RANK_LINEUP)
+                           and e[0] in roster_a]
+            named = {here[s][0] for s in named_slots}
             if len(named) != 2:
                 continue
+            # Duplicate-slot guard: reject if this slot sits within
+            # ELIM_DUP_PARTNER_DIST_M of either already-named partner slot
+            # (duplicate track sitting on a teammate's robot).
+            if ELIM_DUP_PARTNER_DIST_M > 0:
+                pos_by_slot = {
+                    r.get("slot"): r.get("field_pos")
+                    for r in (frames[i].get("robots") or [])
+                    if r.get("field_pos")
+                }
+                my_pos = pos_by_slot.get(slot)
+                if my_pos is not None:
+                    too_close = False
+                    for ps in named_slots:
+                        pp = pos_by_slot.get(ps)
+                        if pp is not None and math.hypot(
+                            float(my_pos[0]) - float(pp[0]),
+                            float(my_pos[1]) - float(pp[1]),
+                        ) < ELIM_DUP_PARTNER_DIST_M:
+                            too_close = True
+                            break
+                    if too_close:
+                        continue
             team = next(iter(roster_a - named))
             if any(s != slot and e[0] == team for s, e in here.items()):
                 continue

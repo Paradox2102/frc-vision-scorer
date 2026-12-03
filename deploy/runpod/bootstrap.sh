@@ -1,7 +1,7 @@
 #!/bin/bash
 # Pod-side bootstrap for the FRC vision scorer (runs ON the RunPod pod).
 #
-#   bash /workspace/frc/deploy/runpod/bootstrap.sh [--no-start] [--no-prefetch] [--no-vllm]
+#   bash /workspace/frc/deploy/runpod/bootstrap.sh [--no-start] [--no-prefetch] [--no-vllm] [--no-judge]
 #
 # Idempotent and safe to re-run (runpod_cli.py `up` runs it after every push,
 # and after a pod stop/start the container disk is fresh again):
@@ -13,6 +13,8 @@
 #      into /workspace/cache
 #   4b. vLLM reader venv + reader weights (setup_vllm.sh; SOFT: only tune arm Q
 #      needs it; --no-vllm skips)
+#   4c. Gemma 4 E4B FRC Judge venv + ungated base weights + v3 LoRA adapter
+#      (setup_gemma_judge.sh; --no-judge skips and falls back to cloud Jev)
 #   5. import smoke test (CUDA usable on this GPU arch, `import web.app`)
 #   6. profile.env from the GPU's VRAM tier (kept if it already exists)
 #   7. (re)start the server and wait for HTTP 200 on localhost:8004
@@ -25,11 +27,13 @@ source "$HERE/pod_env.sh"
 START=1
 PREFETCH=1
 VLLM=1
+JUDGE=1
 for arg in "$@"; do
   case "$arg" in
     --no-start) START=0 ;;
     --no-prefetch) PREFETCH=0 ;;
     --no-vllm) VLLM=0 ;;
+    --no-judge) JUDGE=0 ;;
     *) echo "unknown arg: $arg" >&2; exit 2 ;;
   esac
 done
@@ -179,6 +183,18 @@ if [ "$VLLM" = 1 ]; then
   fi
 fi
 
+# ---------------------------------------------------------------- 4c. Gemma 4 FRC Judge
+if [ "$JUDGE" = 1 ]; then
+  step "Gemma 4 E4B FRC Judge venv + weights"
+  if bash "$HERE/setup_gemma_judge.sh" > "$FRC_LOGS/judge-setup.log" 2>&1; then
+    tail -n 5 "$FRC_LOGS/judge-setup.log"; echo "  ok   Gemma 4 FRC Judge"
+  else
+    tail -n 25 "$FRC_LOGS/judge-setup.log"
+    echo "  FAIL Gemma 4 FRC Judge setup failed (log $FRC_LOGS/judge-setup.log)" >&2
+    exit 1
+  fi
+fi
+
 # ---------------------------------------------------------------- 5. smoke test
 step "import smoke test"
 "$PY" - <<'PYEOF'
@@ -203,7 +219,9 @@ PYEOF
 
 # ---------------------------------------------------------------- 6. profile
 step "knob profile"
-python3 "$HERE/profiles.py" --write-profile "$FRC_APP/profile.env"
+PROF_ARGS=(--write-profile "$FRC_APP/profile.env")
+[ "$JUDGE" = 0 ] && PROF_ARGS+=(--no-judge)
+python3 "$HERE/profiles.py" "${PROF_ARGS[@]}"
 grep -v '^#' "$FRC_APP/profile.env"
 
 # ---------------------------------------------------------------- 7. server

@@ -120,7 +120,7 @@ class TestSettingsEndpoints:
         r = client.post("/api/settings/reset")
         assert r.status_code == 200
         assert JobConfig().reprompt_seconds == 2.0
-        assert JobConfig().corner_track_stride == 3
+        assert JobConfig().corner_track_stride == 2
 
     def test_post_legacy_sam2_name_sets_sam3_knob(self, client):
         # Pre-rename knob names still work; the reply names the new knob.

@@ -759,3 +759,16 @@ def test_lineup_payload_colour_sentence_is_optional_and_off_by_default():
     assert jev_reader.LINEUP_COLOUR_NOTE in ctx
     assert ctx.index(jev_reader.LINEUP_COLOUR_NOTE) < ctx.index("Yellow balls")
     assert on["questions"] == plain["questions"] and on["assets"] == plain["assets"]
+
+
+def test_jev_local_url_override_skips_token_and_zeroes_cost(monkeypatch):
+    monkeypatch.delenv("JEV_TYPESAFE_API_TOKEN", raising=False)
+    monkeypatch.setenv("JEV_URL", "http://127.0.0.1:8105/v1/systemone")
+    fake = _install(monkeypatch, FakeJev(_ok(_answers({"6800": 0.95, "unreadable": 0.05}))))
+    s = JevSession()
+    assert s.available
+    assert s._url() == "http://127.0.0.1:8105/v1/systemone"
+    assert s.spec["usd_per_m_input"] == 0.0
+    out = s.read_bumpers([_jpeg_b64()], RED, BLUE, ["blue"])
+    assert out[0]["team_number"] == "6800"
+    assert fake.calls[0]["url"] == "http://127.0.0.1:8105/v1/systemone"

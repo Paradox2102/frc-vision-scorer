@@ -212,14 +212,13 @@ KNOBS = [
     Knob("motion_energy_thresh", "SAM3_MOTION_ENERGY_THRESH", float, 0.04,
          min=0.0, max=1.0, section="Seeding & re-seeding",
          env_aliases=("SAM2_MOTION_ENERGY_THRESH",)),
-    # Motion-gated low-confidence admission: run the bumper detector down to
-    # det_conf_floor at seed/re-prompt frames and admit the sub-threshold band
-    # only when the box shows pixel motion (qm11 6800: dark blurred bumper
-    # read 0.26-0.34 vs the 0.4 seed conf — blur lowers confidence, and the
-    # blur IS the motion evidence). DEFAULT OFF pending A/B.
-    Knob("motion_gated_conf", "MOTION_GATED_CONF_ENABLED", bool, False,
+    # Motion-gated low-confidence admission: run the detector down to
+    # det_conf_floor and admit the sub-threshold band (bumpers + whole-robots)
+    # only when the box shows pixel motion (blur/near-rail occlusion lowers
+    # confidence, and the blur IS the motion evidence).
+    Knob("motion_gated_conf", "MOTION_GATED_CONF_ENABLED", bool, True,
          section="Seeding & re-seeding"),
-    Knob("det_conf_floor", "DET_CONF_FLOOR", float, 0.2, min=0.01, max=1.0,
+    Knob("det_conf_floor", "DET_CONF_FLOOR", float, 0.12, min=0.01, max=1.0,
          section="Seeding & re-seeding"),
     # Detector-independent seed candidates from frame-diff blobs, fed into
     # the colorless gap-fill path (color backfilled later). Rescues a robot
@@ -471,7 +470,7 @@ KNOBS = [
     # budget). Default 2. Wall-clock-denominated tracker knobs
     # (reprompt_seconds, evict_dark_frames) are rescaled per view
     # automatically.
-    Knob("corner_track_stride", "CORNER_TRACK_STRIDE", int, 3, min=1, max=8,
+    Knob("corner_track_stride", "CORNER_TRACK_STRIDE", int, 2, min=1, max=8,
          section="Tracking backend"),
     # Dense head for corner decimation: corners run full-rate for the first
     # N seconds of tracked footage (the lock-formation window), then pay the
@@ -780,6 +779,14 @@ KNOBS = [
     # anyway), start it for the analysis loop's reads, stop it after the job.
     Knob("vllm_phase_exclusive", "VLLM_PHASE_EXCLUSIVE", bool, True,
          section="VLM reader"),
+    # Phase-exclusive local Gemma 4 FRC Judge (web/judge_lifecycle.py): only
+    # acts when JEV_URL targets localhost (127.0.0.1 / localhost). On 24 GB
+    # cards (local 3090, RunPod/Vast t24) stops the bf16 judge (~14.8 GiB)
+    # before SAM3 tracking, starts it on demand for bumper reads / window_labels,
+    # and stops it post-job (0 idle VRAM). On >=40 GB swarm cards profiles.py
+    # sets JUDGE_PHASE_EXCLUSIVE=0 so the bf16 judge stays hot alongside SAM3.
+    Knob("judge_phase_exclusive", "JUDGE_PHASE_EXCLUSIVE", bool, True,
+         section="VLM reader"),
     # Which model serves bumper reads. Default "qwen3-vl-4b" is byte-for-byte
     # today's behavior: vLLM serving Qwen3-VL-4B fp16 at gpu-util 0.45
     # (web/start_vllm.sh). The other keys are alternative vision models served by
@@ -952,7 +959,7 @@ KNOBS = [
     # un-combed crops are untouched. Clef-flash bench: 30 -> 35 / 48, 0 wrong.
     # Live qm8 full-match A/B (Nov 10, 2 runs/arm): NEUTRAL (misID 72/54 s vs
     # 76/61 s baseline; only ~10% of reader crops comb). DEFAULT OFF.
-    Knob("bumper_deinterlace", "BUMPER_DEINTERLACE", bool, False, section="VLM reader"),
+    Knob("bumper_deinterlace", "BUMPER_DEINTERLACE", bool, True, section="VLM reader"),
     # Window labels: finalize-stage relabel of the replay from Jev reads on
     # short track windows (digit pass, then a lineup pass on unread windows;
     # one team per frame; unread windows stay unlabelled). Spec:
@@ -968,6 +975,12 @@ KNOBS = [
     # / 21 s misID offline). A value above 1 disables the lineup pass.
     Knob("window_labels_lineup_min_p", "WINDOW_LABELS_LINEUP_MIN_P", float, 0.8,
          min=0.0, max=1.01, section="Identity & votes"),
+    # Separate red/blue lineup cards (rows_alliance_only). With Gemma 4 E4B v3
+    # at p>=0.95 this matches Cloud Jev's wrong% (0.62% vs 0.60%) while keeping
+    # +0.94 pts higher right% across the 4 hand-GT matches. Off by default
+    # (6-row mixed cards at p>=0.90 give +1.84 pts right% and 2.25s cross misID).
+    Knob("window_labels_alliance_rows", "WINDOW_LABELS_ALLIANCE_ROWS", bool, False,
+         section="Identity & votes"),
     # Deinterlace window-label tiles: a native-resolution tile crop that combs
     # is ECC-merged from its two fields (web/bumper_register.deinterlace_crop)
     # before the resize, so the Jev digit reads see whole robots. Progressive
@@ -1014,7 +1027,7 @@ KNOBS = [
     # is validated on more matches (s1_colours are now stored in every
     # replay's window_labels_digit_calls for offline re-evaluation). Needs
     # window_labels. WINDOW_LABELS_ELIMINATE=1 to enable.
-    Knob("window_labels_eliminate", "WINDOW_LABELS_ELIMINATE", bool, False,
+    Knob("window_labels_eliminate", "WINDOW_LABELS_ELIMINATE", bool, True,
          section="Identity & votes"),
     # Window-label digit reader (teacher-distillation spec section 14): "jev"
     # sends every digit request to Jev (unchanged); "student" reads every
@@ -1160,9 +1173,9 @@ KNOBS = [
     # how many veto births were continuity-eligible. max_m is capped at 1.5:
     # with the 0.1 soft penalty the association cost 0.6 + 0.1*d crosses the
     # 0.75 threshold at d = 1.5 m anyway.
-    Knob("identity_continuity", "IDENTITY_CONTINUITY", bool, False,
+    Knob("identity_continuity", "IDENTITY_CONTINUITY", bool, True,
          section="Identity & votes"),
-    Knob("identity_continuity_max_m", "IDENTITY_CONTINUITY_MAX_M", float, 1.0,
+    Knob("identity_continuity_max_m", "IDENTITY_CONTINUITY_MAX_M", float, 1.4,
          min=0.1, max=1.5, section="Identity & votes"),
     # (observations at 5 fps; rescaled to the track fps under
     # frame_knobs_fps_relative, like the other frame counts)
@@ -1351,7 +1364,7 @@ KNOBS = [
     # gate); it is dropped before tracking, so it can't seed a duplicate slot.
     Knob("corner_dup_suppress", "CORNER_DUP_SUPPRESS", bool, True,
          section="Fusion & field position"),
-    Knob("phys_reach_mps", "PHYS_REACH_MPS", float, 5.0, min=1.0, max=12.0,
+    Knob("phys_reach_mps", "PHYS_REACH_MPS", float, 6.5, min=1.0, max=12.0,
          section="Fusion & field position"),
     Knob("phys_reach_slack_m", "PHYS_REACH_SLACK_M", float, 1.0, min=0.0, max=5.0,
          section="Fusion & field position"),
@@ -1375,6 +1388,11 @@ KNOBS = [
     # pending A/B (ab_qm8 territory-free).
     # DEFAULT FLIPPED to False Nov 7 2026 (identity combo; see identity_segment_resolve).
     Knob("alliance_by_territory", "ALLIANCE_BY_TERRITORY", bool, False,
+         section="Fusion & field position"),
+    # Re-seed a free slot from an unmatched colourless detection when alliance
+    # ownership is unambiguous (only one alliance has a free slot, or a
+    # recently-expired slot uniquely explains it within physical reach).
+    Knob("colorless_pigeonhole_seed", "COLORLESS_PIGEONHOLE_SEED", bool, True,
          section="Fusion & field position"),
     # Duplicate-slot guards (FieldTracker). Hand GT on qm8: most slot "swaps"
     # are duplicates — two slots on one robot (a second main-view SAM object

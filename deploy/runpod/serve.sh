@@ -32,6 +32,8 @@ do_stop() {
   # strays (e.g. started by hand)
   pkill -f "$FRC_APP/.venv/bin/python web/app.py" 2>/dev/null || true
   rm -f "$PIDF"
+  # Also stop any resident local Gemma 4 FRC Judge.
+  [ -x "$FRC_APP/web/stop_judge.sh" ] && bash "$FRC_APP/web/stop_judge.sh" || true
 }
 
 do_start() {
@@ -41,6 +43,22 @@ do_start() {
   # shellcheck disable=SC1091
   [ -f "$FRC_APP/profile.env" ] && . "$FRC_APP/profile.env"
   set +a
+  # On >=40 GB swarm GPUs (JUDGE_PHASE_EXCLUSIVE=0), pre-start the resident
+  # bf16 Gemma 4 FRC Judge now so the first match pays zero cold-start latency.
+  if [ "${JUDGE_PHASE_EXCLUSIVE:-1}" = "0" ] \
+     && [[ "${JEV_URL:-}" == http://127.0.0.1* || "${JEV_URL:-}" == http://localhost* ]] \
+     && [ -x "$FRC_APP/web/start_judge.sh" ]; then
+    echo "pre-starting resident Gemma 4 FRC Judge ..."
+    bash "$FRC_APP/web/start_judge.sh"
+    jport="${FRC_JUDGE_PORT:-8105}"
+    for j in $(seq 1 180); do
+      if curl -sf "http://127.0.0.1:$jport/healthz" >/dev/null 2>&1; then
+        echo "FRC Judge up on :$jport after ${j}s"
+        break
+      fi
+      sleep 1
+    done
+  fi
   # Secrets are NOT exported here: web/app.py load_dotenv()s $FRC_APP/.env.
   echo "=== start $(date -Is) rung=${FRC_PROFILE_RUNG:-?} tier=${FRC_GPU_TIER:-?}" >> "$LOG"
   setsid nohup "$FRC_APP/.venv/bin/python" web/app.py >> "$LOG" 2>&1 < /dev/null &

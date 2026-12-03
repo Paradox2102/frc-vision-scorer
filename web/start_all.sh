@@ -1,28 +1,23 @@
 #!/bin/bash
-# Start the app with the vLLM reader configured but NOT running.
+# Start the app with the local fine-tuned Gemma 4 E4B FRC Judge configured
+# (phase-exclusive by default on 24 GB cards; stops before SAM 3 tracking,
+# starts on demand for bumper reads / window_labels, stops after the job).
 #
-#   web/start_all.sh   — starts the app (vLLM comes up on demand)
-#   web/stop_all.sh    — stops the app and any running vLLM
+#   web/start_all.sh   — starts the app (FRC Judge comes up on demand)
+#   web/stop_all.sh    — stops the app, FRC Judge, and any running vLLM
 #
-# The vLLM server is fully job-managed (vllm_phase_exclusive knob, default
-# on): a job stops any running instance before its tracking precompute
-# (vLLM's ~11GB pool + SAM3's ~11GB peak OOMs the 24GB card), starts it for
-# the analysis phase's bumper reads (~90s model load), and stops it again
-# when the job finishes. Idle time between matches therefore costs zero
-# VRAM. Co-residency chunk trimming (350/250/150) is gone — every size
-# OOM'd the main view; SAM3's peak is model + per-object state, not frame
-# residency.
-#
-# TEAM_READER only sets the DEFAULT reader; the UI radio per-job override
-# wins either way. Default jev (Nov 6 2026 live-event config: hosted Jev
-# image reader, needs JEV_TYPESAFE_API_TOKEN in .env, no vLLM/GPU). Export
-# TEAM_READER=vllm before running this to get the local Qwen reader back;
-# the app never preloads in-process Qwen when the reader is vllm.
+# TEAM_READER=jev routes bumper reads + window_labels lineup matching through
+# JEV_URL (default: local Gemma 4 E4B FRC Judge at http://127.0.0.1:8105/v1/systemone,
+# $0 API cost). Export JEV_URL="" before running this to use hosted TypeSafe Jev
+# instead (requires JEV_TYPESAFE_API_TOKEN in .env), or TEAM_READER=vllm for Qwen.
 
 cd "$(dirname "$0")/.."
 PROJECT_ROOT="$(pwd)"
 
 export TEAM_READER="${TEAM_READER:-jev}"
+export JEV_URL="${JEV_URL:-http://127.0.0.1:8105/v1/systemone}"
+export WINDOW_LABELS_LINEUP_MIN_P="${WINDOW_LABELS_LINEUP_MIN_P:-0.90}"
+export JUDGE_PHASE_EXCLUSIVE="${JUDGE_PHASE_EXCLUSIVE:-1}"
 
 # Dark re-anchor / dark eviction run on their job_config defaults again
 # (June 11 2026 OOM containment lifted Nov 14 2026: the cause was the

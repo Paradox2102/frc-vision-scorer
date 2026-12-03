@@ -467,6 +467,8 @@ def test_infer_det_imgsz_and_unified_option_c_routing(monkeypatch):
 
     monkeypatch.delenv("FRC_MAIN_DET_IMGSZ", raising=False)
     monkeypatch.delenv("FRC_CORNER_DET_IMGSZ", raising=False)
+    assert app_mod._infer_det_imgsz(Path("runs/train/det_v5_yolo26l_1280/weights/best.pt")) == 960
+    assert app_mod._infer_det_imgsz(Path("runs/train/det_v5_rtdetrl_1024/weights/best.pt")) == 1024
     assert app_mod._infer_det_imgsz(Path("runs/train/det_v4_yolo26l_synth/weights/best.pt")) == 960
     assert app_mod._infer_det_imgsz(Path("runs/train/det_v4_rtdetrl_1024/weights/best.pt")) == 1024
     assert app_mod._infer_det_imgsz(Path("runs/train/hub_zone_yolo26s_2026cur_v2/weights/best.pt")) is None

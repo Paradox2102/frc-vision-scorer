@@ -245,10 +245,10 @@ def test_eliminate_option_reaches_the_stage_and_defaults_to_the_knob(store, monk
     from tests.field.test_window_labels_student import FakeStudent
     assert rr.Options().eliminate is next(
         k for k in KNOBS if k.name == "window_labels_eliminate").default
-    assert rr.Options().eliminate is False
+    assert rr.Options().eliminate is True
     frames = _lineup_frames()
-    off = _go(_meta(frames), _lineup_session(frames, who_p={"B": 0.9}), rr.Options(reader="jev"),
-              store)
+    off = _go(_meta(frames), _lineup_session(frames, who_p={"B": 0.9}),
+              rr.Options(reader="jev", eliminate=False), store)
     assert "elim_frames" not in off["stats"]
     on = _go(_meta(frames), _lineup_session(frames, who_p={"B": 0.9}),
              rr.Options(reader="jev", eliminate=True), store)
@@ -271,7 +271,8 @@ def test_eliminate_option_reaches_the_stage_and_defaults_to_the_knob(store, monk
         return args
 
     monkeypatch.setattr(rr.argparse.ArgumentParser, "parse_args", spy)
-    for argv, want in ((["--replay", "x"], False), (["--replay", "x", "--eliminate"], True)):
+    for argv, want in ((["--replay", "x"], True), (["--replay", "x", "--no-eliminate"], False),
+                       (["--replay", "x", "--eliminate"], True)):
         with pytest.raises(SystemExit):
             rr.main(argv)
         assert seen["eliminate"] is want

@@ -173,7 +173,8 @@ class FieldTracker:
                  colourless_stationary_gate=False, colourless_stationary_s=10.0,
                  colourless_stationary_span_m=1.0, blind_zone_hold=False,
                  blind_zone=None, blind_zone_max_coast=0,
-                 gate_widen_per_miss=GATE_WIDEN_PER_MISS, kf_q=KF_PROCESS_Q):
+                 gate_widen_per_miss=GATE_WIDEN_PER_MISS, kf_q=KF_PROCESS_Q,
+                 colorless_pigeonhole_seed=False):
         self.gate = gate_m
         # Per-missed-update gate widening (see GATE_WIDEN_PER_MISS) and the
         # slots' KF process noise; both per-update rates the pipeline
@@ -312,6 +313,7 @@ class FieldTracker:
         self.blind_zone_hold = bool(blind_zone_hold)
         self.blind_zone = blind_zone
         self.blind_zone_max_coast = int(blind_zone_max_coast or 0)
+        self.colorless_pigeonhole_seed = bool(colorless_pigeonhole_seed)
         self._elapsed_s = 0.0
         self.last_gated_det_indices: list[int] = []
         self.gated_det_total = 0
@@ -386,6 +388,8 @@ class FieldTracker:
             **({"gate_widen_per_miss": self.gate_widen_per_miss}
                if self.gate_widen_per_miss != GATE_WIDEN_PER_MISS else {}),
             **({"kf_q": self.kf_q} if self.kf_q != KF_PROCESS_Q else {}),
+            **({"colorless_pigeonhole_seed": True}
+               if self.colorless_pigeonhole_seed else {}),
         }
 
     def _gate_mult(self, missed) -> float:
@@ -666,10 +670,92 @@ class FieldTracker:
             self._assign(list(self.tracks), unknown, "unknown", dt,
                          seed=False, count_miss=False, eligible=eligible,
                          context=known)
+        if self.colorless_pigeonhole_seed and unknown:
+            self._seed_unknown_pigeonhole(unknown, known, dt)
         claimed = set(self.last_det_to_slot.values())
         for t in self.tracks:
             if t.slot_id in pre_active and t.active and t.slot_id not in claimed:
                 t.missed += 1
+
+    def _seed_unknown_pigeonhole(self, unknown, known, dt):
+        """Re-seed a free slot from an unmatched colourless detection when
+        alliance ownership is unambiguous (e.g. a fast robot whose slot expired
+        while driving along the near rail with its bumper hidden):
+          1. Pigeonhole: only ONE alliance currently has any free slot(s).
+          2. Expired-slot reach: both alliances have free slot(s), but a
+             recently-expired slot (<= 4 s) reaches the detection within
+             physical reach and is >= 1.5 m closer than any free expired slot
+             of the opposite alliance.
+        Guarded against static zones, corner duplicates, and duplicate seeding.
+        """
+        leftover = [(i, d) for i, d in unknown if i not in self.last_det_to_slot]
+        if not leftover:
+            return
+        dup_idx = self._corner_dups(leftover, known)
+        cands = [
+            (i, d) for i, d in leftover
+            if i not in dup_idx and not point_in_zones(d.pos, self.zones)
+        ]
+        cands = self._dup_seed_filter(cands)
+        if not cands:
+            return
+        tid_counts: dict = {}
+        for _i, d in list(unknown) + list(known):
+            if d.track_id is not None:
+                tid_counts[d.track_id] = tid_counts.get(d.track_id, 0) + 1
+        ambiguous_tids = {t for t, n in tid_counts.items() if n > 1}
+
+        free_by_ally = {
+            a: [t for t in self._slots(a) if not t.active] for a in ALLIANCES
+        }
+        open_allies = [a for a in ALLIANCES if free_by_ally[a]]
+        if len(open_allies) == 1:
+            free_slots = free_by_ally[open_allies[0]]
+            for slot, (orig_idx, d) in self._seed_pairs(free_slots, cands, dt):
+                self._seed_slot(slot, d, orig_idx, ambiguous_tids)
+            return
+        if len(open_allies) != 2 or not dt or dt <= 0:
+            return
+        # Both alliances have free slots: allow seeding only when a recently-
+        # expired slot uniquely explains the detection within physical reach.
+        for orig_idx, d in cands:
+            best_slot = None
+            best_dist = float("inf")
+            other_min = float("inf")
+            for a in ALLIANCES:
+                for t in free_by_ally[a]:
+                    if t.active or t.last_meas_pos is None or t.expired_k is None:
+                        continue
+                    since = (self._frame_idx - t.expired_k) * dt
+                    if since > 4.0:
+                        continue
+                    dist = float(np.hypot(
+                        d.pos[0] - t.last_meas_pos[0],
+                        d.pos[1] - t.last_meas_pos[1],
+                    ))
+                    excess = self._reach_excess(t, d.pos, d.box is None, dt)
+                    if excess == 0.0 and dist < best_dist:
+                        if best_slot is not None and best_slot.alliance != a:
+                            other_min = min(other_min, best_dist)
+                        best_dist = dist
+                        best_slot = t
+                    elif best_slot is not None and a != best_slot.alliance:
+                        other_min = min(other_min, dist)
+            if best_slot is None:
+                continue
+            # Re-verify distance to all free/expired slots of opposite alliance
+            opp = "red" if best_slot.alliance == "blue" else "blue"
+            opp_dists = [
+                float(np.hypot(d.pos[0] - t.last_meas_pos[0],
+                               d.pos[1] - t.last_meas_pos[1]))
+                for t in free_by_ally[opp]
+                if t.last_meas_pos is not None
+            ]
+            if opp_dists and min(opp_dists) < best_dist + 1.5:
+                continue
+            if not self._dup_seed_filter([(orig_idx, d)]):
+                continue
+            self._seed_slot(best_slot, d, orig_idx, ambiguous_tids)
 
     def _joint_assignment(self, cost):
         """Min-cost assignment for the territory-free joint pass (up to 6

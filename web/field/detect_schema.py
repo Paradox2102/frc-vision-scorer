@@ -560,3 +560,61 @@ def select_gap_fills(bumper_halves, unknown_halves, max_per_half=3,
             counts[h] += 1
             keep.append(idx)
     return keep
+
+
+def is_fuel_ball_robot_fp(
+    frame,
+    box,
+    fuel_boxes,
+    bumper_boxes=(),
+    *,
+    fuel_iou_thresh: float = 0.45,
+    yellow_frac_thresh: float = 0.25,
+) -> bool:
+    """Return True when a whole-robot box is actually a foreground yellow fuel ball.
+
+    Corner views bring 2026 REBUILT yellow fuel balls close to the lens (30-60 px),
+    where RT-DETR / YOLO whole-robot heads can misclassify an isolated yellow ball
+    as class ``robot`` with no bumper. Never vetoes a box corroborated by a red/blue
+    bumper; otherwise vetoes when overlapping a ``fuel_ball`` detection or when a
+    small square-ish crop is predominantly bright yellow in HSV space.
+    """
+    x0, y0, x1, y1 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+    bw, bh = x1 - x0, y1 - y0
+    if bw <= 0.0 or bh <= 0.0:
+        return False
+    # Never veto if any red/blue bumper overlaps this robot box.
+    for b in bumper_boxes or ():
+        ix0, iy0 = max(x0, float(b[0])), max(y0, float(b[1]))
+        ix1, iy1 = min(x1, float(b[2])), min(y1, float(b[3]))
+        if ix1 > ix0 and iy1 > iy0:
+            b_area = max(1.0, (float(b[2]) - float(b[0])) * (float(b[3]) - float(b[1])))
+            if ((ix1 - ix0) * (iy1 - iy0)) / b_area >= 0.35:
+                return False
+    area = bw * bh
+    for f in fuel_boxes or ():
+        fx0, fy0, fx1, fy1 = float(f[0]), float(f[1]), float(f[2]), float(f[3])
+        ix0, iy0 = max(x0, fx0), max(y0, fy0)
+        ix1, iy1 = min(x1, fx1), min(y1, fy1)
+        if ix1 > ix0 and iy1 > iy0:
+            inter = (ix1 - ix0) * (iy1 - iy0)
+            union = area + max(0.0, (fx1 - fx0) * (fy1 - fy0)) - inter
+            if union > 0.0 and (inter / union) >= fuel_iou_thresh:
+                return True
+    if frame is None or getattr(frame, "ndim", 0) != 3 or frame.shape[2] != 3:
+        return False
+    H, W = frame.shape[:2]
+    if bw < 0.20 * W and bh < 0.32 * H and 0.55 <= (bw / max(1.0, bh)) <= 1.8:
+        px0, py0 = max(0, int(x0)), max(0, int(y0))
+        px1, py1 = min(W, int(x1)), min(H, int(y1))
+        patch = frame[py0:py1, px0:px1]
+        if patch.size > 0:
+            import cv2
+            hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+            yfrac = float(
+                ((hsv[:, :, 0] >= 15) & (hsv[:, :, 0] <= 38)
+                 & (hsv[:, :, 1] > 90) & (hsv[:, :, 2] > 90)).mean()
+            )
+            if yfrac > yellow_frac_thresh:
+                return True
+    return False

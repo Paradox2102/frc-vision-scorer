@@ -259,9 +259,11 @@ class IdentityRegistry:
         alliance_by_territory: bool = True,
         update_margin: float = 0.05,
         per_cam_appearance: bool = False,
+        far_dist_m: float = FAR_DIST_M,
     ) -> None:
         self.identities: dict[int, RobotIdentity] = {}
         self.per_cam_appearance = bool(per_cam_appearance)
+        self.far_dist_m = float(far_dist_m)
         # Relink-margin gate on appearance EMA updates (cosine units of the
         # job's embedder: web.embedder.EmbedThresholds.update_margin).
         self.update_margin = float(update_margin)
@@ -412,7 +414,7 @@ class IdentityRegistry:
                     # 3. Spatial distance
                     far = 0.0
                     if dist is not None:
-                        if dist > FAR_DIST_M:
+                        if dist > self.far_dist_m:
                             far = FAR_PENALTY
                             cost += FAR_PENALTY
                         else:

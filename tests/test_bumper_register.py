@@ -238,7 +238,7 @@ def _crop_job(on):
     from web.app import InferenceJob
     from web.job_config import JobConfig
     job = InferenceJob.__new__(InferenceJob)
-    job.config = JobConfig({"bumper_deinterlace": True} if on else {})
+    job.config = JobConfig({"bumper_deinterlace": bool(on)})
     job._current_frame = 0
     job._stage = lambda name: __import__("contextlib").nullcontext()
     return job
@@ -254,7 +254,7 @@ def _frame_with_woven_band():
 def test_bumper_deinterlace_knob_off_is_byte_identical():
     from web.app import InferenceJob
     from web.job_config import JobConfig
-    assert JobConfig({}).bumper_deinterlace is False
+    assert JobConfig({}).bumper_deinterlace is True
     frame = _frame_with_woven_band()
     box = (100, 60, 184, 96)
     off = _crop_job(False)._bumper_crop_b64(frame, box, enforce_floor=False, box_is_bumper=True)

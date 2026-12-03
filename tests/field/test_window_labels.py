@@ -831,7 +831,7 @@ def test_runs_are_bridged_across_a_short_gap_with_a_plausible_reappearance():
 
 
 @pytest.mark.parametrize("gap,xy2", [(15, (4.0, 2.0)),     # 3.2 s: too long
-                                     (5, (9.0, 2.0))])     # 6 m in 1.2 s: too far
+                                     (5, (14.0, 2.0))])    # 11 m in 1.2 s: too far (>6 m/s)
 def test_runs_are_not_bridged_across_a_long_gap_or_a_far_reappearance(gap, xy2):
     tracks, n = _gap_tracks(gap, xy2)
     _f, _by, lab, st = _fill_setup(tracks, n, {("B1", 1): ("3128", wl.RANK_DIGITS)})

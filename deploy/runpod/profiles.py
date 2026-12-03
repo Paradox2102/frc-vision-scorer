@@ -71,8 +71,14 @@ REPO_DEFAULTS = {
 }
 
 BASE_ENV = {
-    # web/start_all.sh parity
+    # web/start_all.sh parity: local Gemma 4 E4B FRC Judge over Jev wire ($0 API cost)
     "TEAM_READER": "jev",
+    "JEV_URL": "http://127.0.0.1:8105/v1/systemone",
+    "WINDOW_LABELS_LINEUP_MIN_P": "0.90",
+    # 24 GB default (local 3090 / t24): stop bf16 judge during SAM3 tracking;
+    # profile_env() flips this to "0" on >=40 GB tiers (t48/t80/t141) so the
+    # bf16 judge stays hot and resident alongside SAM3.
+    "JUDGE_PHASE_EXCLUSIVE": "1",
     # no vLLM on the pod (see module docstring)
     "VLLM_PHASE_EXCLUSIVE": "0",
     # Finished jobs kept in the server's in-memory `jobs` dict (web/app.py).
@@ -255,8 +261,16 @@ def _env_str(v) -> str:
     return str(v)
 
 
-def profile_env(tier: Tier, rung: Rung | None = None, extra: dict | None = None) -> dict:
+def profile_env(tier: Tier, rung: Rung | None = None, extra: dict | None = None,
+                *, use_local_judge: bool = True) -> dict:
     env = dict(BASE_ENV)
+    if not use_local_judge:
+        for k in ("JEV_URL", "WINDOW_LABELS_LINEUP_MIN_P", "JUDGE_PHASE_EXCLUSIVE"):
+            env.pop(k, None)
+    else:
+        # >=40 GB cards (A40/L40S/A6000/A100/H100/H200) hold SAM3 + bf16 Gemma 4
+        # E4B (~14.8 GiB) simultaneously -> keep the judge hot across jobs.
+        env["JUDGE_PHASE_EXCLUSIVE"] = "0" if tier.min_gib >= 40 else "1"
     env["FRC_GPU_TIER"] = tier.name
     env["FRC_PROFILE_RUNG"] = rung.name if rung else "R0"
     if rung is not None:
@@ -320,6 +334,8 @@ def main(argv=None) -> int:
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--vram-mib", type=float, help="override detection (testing)")
     ap.add_argument("--rung", default=None, help="write this rung instead of R0 (env-only start)")
+    ap.add_argument("--no-judge", action="store_true",
+                    help="omit local Gemma 4 FRC Judge env vars (use hosted Cloud Jev)")
     ap.add_argument("--show", action="store_true", help="print tier + ladder")
     a = ap.parse_args(argv)
     if a.vram_mib is not None:
@@ -336,7 +352,7 @@ def main(argv=None) -> int:
             print(f"{p} exists; keeping it (use --force to regenerate)")
             return 0
         rung = rung_by_name(tier, a.rung) if a.rung else None
-        env = profile_env(tier, rung)
+        env = profile_env(tier, rung, use_local_judge=not a.no_judge)
         p.write_text(render_profile_env(env, f"GPU {name}, {mib:.0f} MiB"))
         print(f"wrote {p} (tier {tier.name}, rung {env['FRC_PROFILE_RUNG']})")
     return 0

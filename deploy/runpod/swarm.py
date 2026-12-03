@@ -311,7 +311,12 @@ def cmd_up(args) -> int:
         bodies.append(b)
     prices = gpu_prices(gpus, cloud)
     cost_line, _, _ = cost_estimate(to_create, prices)
-    boot_args = "" if args.with_vllm else "--no-vllm"
+    boot_parts = []
+    if not args.with_vllm:
+        boot_parts.append("--no-vllm")
+    if getattr(args, "no_judge", False):
+        boot_parts.append("--no-judge")
+    boot_args = " ".join(boot_parts)
     pending = [m for m in live if m.get("status") != "ready"]
     cli.warn_dirty(args.ref)
     if args.dry_run:
@@ -2548,6 +2553,8 @@ def add_parser(sub) -> None:
     q.add_argument("--dry-run", action="store_true", help="print bodies, bundle manifest, cost; create nothing")
     q.add_argument("--ref", default="main")
     q.add_argument("--with-vllm", action="store_true", help="also build the ~9 GB vLLM reader venv (default skipped)")
+    q.add_argument("--no-judge", action="store_true",
+                   help="skip the local Gemma 4 E4B FRC Judge venv/weights and use Cloud Jev instead")
     q.add_argument("--no-sam2-fallback", action="store_true")
     q.add_argument("--min-vcpu", type=int, default=8)
     q.add_argument("--min-ram", type=int, default=32)

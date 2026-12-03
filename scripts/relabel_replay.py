@@ -217,7 +217,7 @@ class Options:
     deinterlace: bool = False                       # window_labels_deinterlace
     reader: str = "student_only"                    # window_labels_reader (live default)
     fill: bool = True                               # window_labels_fill (live default)
-    eliminate: bool = False                         # window_labels_eliminate (live default)
+    eliminate: bool = True                         # window_labels_eliminate (live default)
 
 
 def relabel_one(row: dict, meta: dict, video, cal, red: list, blue: list, opts: Options,
@@ -363,10 +363,12 @@ def main(argv=None) -> None:
                          "knob; on by default, like live)")
     ap.add_argument("--no-fill", dest="fill", action="store_false",
                     help="leave unread windows unlabelled (window_labels_fill off)")
-    ap.add_argument("--eliminate", action="store_true", default=False,
-                    help="experimental colour-gated roster elimination after the fill (the "
-                         "window_labels_eliminate knob; off by default, like live; needs a "
+    ap.add_argument("--eliminate", dest="eliminate", action="store_true", default=True,
+                    help="colour-gated roster elimination after the fill (the "
+                         "window_labels_eliminate knob; on by default, like live; needs a "
                          "student reader for bumper colours)")
+    ap.add_argument("--no-eliminate", dest="eliminate", action="store_false",
+                    help="skip roster elimination after the fill (window_labels_eliminate off)")
     args = ap.parse_args(argv)
     if args.store_write and not args.event_lineup:
         ap.error("--store-write needs --event-lineup")

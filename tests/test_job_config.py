@@ -519,12 +519,12 @@ def test_global_identity_resolve_default_on_env_off(monkeypatch):
     assert JobConfig({"global_identity_resolve": "true"}).global_identity_resolve is True
 
 
-def test_identity_continuity_knobs_default_off(monkeypatch):
+def test_identity_continuity_knobs_default_on(monkeypatch):
     for knob in KNOBS:
         monkeypatch.delenv(knob.env, raising=False)
     cfg = JobConfig()
-    assert cfg.identity_continuity is False
-    assert cfg.identity_continuity_max_m == 1.0
+    assert cfg.identity_continuity is True
+    assert cfg.identity_continuity_max_m == 1.4
     assert cfg.identity_warmup_frames == 5
 
 
@@ -639,7 +639,8 @@ def test_tracker_reacquire_knobs_defaults(monkeypatch):
     assert cfg.coast_gate_phys is True
     assert cfg.reseed_identity is False
     assert cfg.corner_dup_suppress is True
-    assert cfg.phys_reach_mps == 5.0
+    assert cfg.phys_reach_mps == 6.5
+    assert cfg.colorless_pigeonhole_seed is True
     assert cfg.phys_reach_slack_m == 1.0
     assert cfg.phys_corner_slack_m == 2.0
     assert cfg.reseed_hold_s == 1.5
@@ -729,17 +730,17 @@ def test_window_labels_fill_knob_default_on(monkeypatch):
     assert JobConfig().window_labels_fill is False
 
 
-def test_window_labels_eliminate_knob_default_off(monkeypatch):
+def test_window_labels_eliminate_knob_default_on(monkeypatch):
     for knob in KNOBS:
         monkeypatch.delenv(knob.env, raising=False)
     cfg = JobConfig()
-    assert cfg.window_labels_eliminate is False
+    assert cfg.window_labels_eliminate is True
     assert "window_labels_eliminate" not in cfg.non_defaults()
-    assert JobConfig({"window_labels_eliminate": "true"}).window_labels_eliminate is True
+    assert JobConfig({"window_labels_eliminate": "false"}).window_labels_eliminate is False
     assert next(k for k in KNOBS if k.name == "window_labels_eliminate").section == \
         "Identity & votes"
-    monkeypatch.setenv("WINDOW_LABELS_ELIMINATE", "1")
-    assert JobConfig().window_labels_eliminate is True
+    monkeypatch.setenv("WINDOW_LABELS_ELIMINATE", "0")
+    assert JobConfig().window_labels_eliminate is False
 
 
 def test_window_labels_reader_knob_default_student_only(monkeypatch):

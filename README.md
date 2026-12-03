@@ -1,4 +1,4 @@
-![2102 Vision Scouting](docs/blog/img/splash.png)
+![Parallax — Team 2102 vision scouting](docs/brand/splash.png)
 
 # Parallax
 

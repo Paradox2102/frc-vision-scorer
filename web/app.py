@@ -1,5 +1,5 @@
 """
-FRC Vision Scorer - YOLO26s Hub-Zone Model
+Parallax (FRC vision scouting) - YOLO26s Hub-Zone Model
 Clean rebuild focused on per-robot scoring attribution
 """
 
@@ -1481,7 +1481,7 @@ HUB_DISTANCE_MED_CONF = 300   # px
 from dotenv import load_dotenv
 load_dotenv(os.path.join(os.path.dirname(__file__), '..', '.env'))
 
-app = FastAPI(title="FRC Vision Scorer")
+app = FastAPI(title="Parallax")
 
 # Global state for inference jobs
 jobs: Dict[str, "InferenceJob"] = {}
@@ -8527,7 +8527,7 @@ class InferenceJob:
             self._log_file = open(self._log_path, "w", encoding="utf-8")
             _active_job_logs.append(self._log_file)
             self._log_file.write(
-                "=== FRC Vision Scorer — match analysis log ===\n"
+                "=== Parallax — match analysis log ===\n"
                 f"job_id:       {self.job_id}\n"
                 f"video:        {self.video_path}\n"
                 f"match_teams:  blue={self.match_blue_teams} red={self.match_red_teams}\n"
@@ -13587,6 +13587,12 @@ async def calibrate_page():
 @app.get("/scouting")
 async def scouting_page():
     return FileResponse(STATIC_DIR / "scouting.html")
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon():
+    # Browsers ask for /favicon.ico on their own; pages link the SVG (brand/favicon.svg).
+    return FileResponse(STATIC_DIR / "brand" / "favicon.ico", media_type="image/x-icon")
 
 
 app.include_router(scouting_router)

@@ -1,4 +1,4 @@
-/* FRC Vision Scorer */
+/* Parallax */
 
 :root {
     /* shadcn-style token names resolving to the app's original blue-grey
@@ -88,10 +88,14 @@ header h1 {
     font-size: 1.2rem;
     font-weight: 700;
     letter-spacing: -0.025em;
-    background: linear-gradient(135deg, var(--blue-alliance), var(--red-alliance));
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
-    background-clip: text;
+    line-height: 1;
+}
+
+/* Parallax wordmark (web/static/brand/, made by scripts/make_brand.py) */
+header h1 .brand-wordmark {
+    display: block;
+    height: 22px;
+    width: auto;
 }
 
 nav {

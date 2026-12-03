@@ -1,6 +1,6 @@
 ![2102 Vision Scouting](docs/blog/img/splash.png)
 
-# FRC Vision Scorer
+# Parallax
 
 Automated vision scouting for FRC from the event livestream. Point it at an
 event on The Blue Alliance and it tracks every robot on the field in meters,

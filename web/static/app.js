@@ -1,4 +1,4 @@
-// FRC Vision Scorer - Frontend Logic
+// Parallax - Frontend Logic
 
 class VisionScorer {
     constructor() {

@@ -453,6 +453,14 @@ def _load_floor_fuel_lookup(
         if al in roster_by_al:
             roster_by_al[al].append(str(rk))
 
+    # Per-robot fuel trail colours (stable per match): roster + every attributed robot
+    from web.hud_draw import robot_trail_colors
+    trail_keys: dict[str, set] = {"blue": set(roster_by_al["blue"]), "red": set(roster_by_al["red"])}
+    for ev in bt_events:
+        if ev.get("alliance") in trail_keys and ev.get("robot") not in (None, "None"):
+            trail_keys[ev["alliance"]].add(str(ev["robot"]))
+    robot_colors = robot_trail_colors(trail_keys)
+
     # Precompute cumulative point-attribution totals at each pa_event index (O(1) lookup per frame!)
     cum_pts_at: list[dict[str, float]] = [{}]
     running_pts: dict[str, float] = {}
@@ -504,6 +512,8 @@ def _load_floor_fuel_lookup(
                 "hub_bound": bool(ev.get("hub_bound")),
                 "ambiguous": bool(ev.get("ambiguous")),
                 "robot": ev.get("robot"),
+                # credited by the hidden-shooter hub rule (robot behind its hub)
+                "hub_rule": str(ev.get("robot")) in (ev.get("hidden") or ()),
                 "progress": prog,
                 "show_tag": (t_now - tl) <= 0.30,
             })
@@ -565,6 +575,7 @@ def _load_floor_fuel_lookup(
             "hopper_regions": hopper_regions,
             "hopper_flash": hopper_flash,
             "active_balls": active_balls,
+            "robot_colors": robot_colors,
             "cards": cards,
             "air_blue": air_b,
             "air_red": air_r,

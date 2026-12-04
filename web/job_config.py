@@ -1548,6 +1548,34 @@ KNOBS = [
     # calibrated 2026 jobs only; FLOOR_FUEL_TRACK=0 to disable.
     Knob("floor_fuel_track", "FLOOR_FUEL_TRACK", bool, True,
          section="Streaming & output"),
+    # 60 Hz airborne-ball tracking on the corner cameras too (web/field/
+    # airborne_ball_tracker.py fuse_corner_evidence). Corner balls are not
+    # counted; their per-robot origin costs re-attribute the overlapping main
+    # balls, so a robot on the main camera's line of sight to the real shooter
+    # no longer takes its shots. DEFAULT ON (Dec 3, 14 Team 254 matches);
+    # ~+12% floor-fuel step time. AIRBORNE_CORNER_VIEWS=0 = main view only.
+    Knob("airborne_corner_views", "AIRBORNE_CORNER_VIEWS", bool, True,
+         section="Streaming & output"),
+    # "A robot can't shoot downward": a ball picked up mid-air is traced back
+    # through the rising balls of its stream seen just before it; a robot whose
+    # box top is above that stream's lowest point can't be its shooter
+    # (AirborneTrackerConfig.stream_floor). AIRBORNE_STREAM_FLOOR=1 to enable.
+    Knob("airborne_stream_floor", "AIRBORNE_STREAM_FLOOR", bool, False,
+         section="Streaming & output"),
+    # Hidden-shooter hub rule: a robot the camera sees only through its own
+    # alliance's hub (2-D hub shadow) shoots balls that first appear over the
+    # hub's top edge; credit those to it (no hopper rejection / alignment check,
+    # backward trace may meet its column up to the hub top edge, +0.25 cost)
+    # (AirborneTrackerConfig.hidden_shooter). AIRBORNE_HIDDEN_SHOOTER=1 to enable.
+    Knob("airborne_hidden_shooter", "AIRBORNE_HIDDEN_SHOOTER", bool, False,
+         section="Streaming & output"),
+    # Shots/passes are keyed live by the robot's display label then (its slot,
+    # "B3", when the live tracker had no team). At finalize, re-key every ball,
+    # launch state and volley to the FINAL label of the replay row at that
+    # spot (web/field/final_label_remap.py), so slot-keyed shots count for
+    # their team and finalize relabels carry over. FUEL_FINAL_LABELS=0 = live keys.
+    Knob("fuel_final_labels", "FUEL_FINAL_LABELS", bool, True,
+         section="Streaming & output"),
     # --- uploads (web/gdrive_upload.py) ---
     # When the job completes, upload the match's scouting export file and
     # refresh the event export in a Google Drive folder via rclone

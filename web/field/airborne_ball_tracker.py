@@ -24,9 +24,11 @@ ROI covering active launch corridors + the 3-D projected HUB top hopper entrance
 """
 from __future__ import annotations
 
+import bisect
+from collections import deque
 import math
 from dataclasses import asdict, dataclass, field
-from typing import Mapping, Optional, Sequence
+from typing import Callable, Mapping, Optional, Sequence
 
 import cv2
 import numpy as np
@@ -40,6 +42,7 @@ from web.field.fuel_launch import (
     is_interlaced_frame,
     project_robot_fallback_box,
 )
+from web.field.occlusion import occluded_by_hub
 
 
 @dataclass
@@ -102,6 +105,55 @@ class AirborneTrackerConfig:
     min_launch_rise_px_s: float = 85.0
     dedup_window_s: float = 0.055     # dedup cross-view duplicates (same-view requires spatial overlap)
 
+    # Corner-camera evidence (main_only_high_hz=False, knob airborne_corner_views):
+    # corner views are tracked at the same rate, but their balls are NOT counted
+    # (counting stays on the main view, so totals are unchanged). Each corner
+    # ball's per-robot origin costs are fused into the overlapping main balls:
+    # the shooter must explain the ball in BOTH views, which separates robots
+    # that overlap along the main camera's line of sight (2026cur qm102 auto:
+    # 254 near-rail credited to 9023 by the wall).
+    corner_fusion_window_s: float = 0.15   # |t_launch(main) - t_launch(corner)|
+    corner_miss_cost: float = 1.2         # robot in the corner's view but no corner ball supports it
+    corner_unseen_cost: float = 0.0       # robot outside the corner's view: no evidence either way
+    corner_cand_max_cost: float = 3.0     # candidates kept per ball (origin cost <= this)
+    fusion_zone_penalty: float = 1.0      # hub ball credited to a robot past the shooting zone
+
+    # Stream floor ("a robot can't shoot downward", knob airborne_stream_floor):
+    # a volley is a column of rising balls, and the tracker often picks a ball up
+    # only mid-air (dense stream, clutter by the hopper). Traced back alone, that
+    # fragment lands on the first box it passes, often a robot farther back that
+    # sits higher in the image (2026cur qm102 auto: 254's column passes 9023).
+    # So follow the ball's backward path down through the rising balls seen just
+    # before it; the lowest of them is the stream floor. A robot whose launch
+    # point (box top) is above the floor can't be the shooter, and the trace also
+    # runs from the floor, so the robot at the bottom of the column is reachable.
+    stream_floor: bool = False
+    stream_floor_window_s: float = 0.60     # rising balls seen this long before the ball
+    stream_floor_corridor_px: float = 14.0  # half-width of the backward corridor ...
+    stream_floor_corridor_frac: float = 0.12  # ... widening per px of backward reach
+    stream_floor_gap_px: float = 45.0       # max gap between chained stream points
+    stream_floor_margin_frac: float = 0.5   # box top may sit this * box height above the floor
+    stream_floor_min_rise_px_s: float = 120.0  # only rising balls (image-up speed) count
+    # Search corridors around EVERY robot of an alliance once any of its robots
+    # is launching, not only the robots the launch detector flags. A shooter it
+    # misses (no box in the view, so a projected box off its real spot) keeps
+    # its corridor; otherwise the lower part of its volley is never searched
+    # (2026cur qm102 auto: only 9023 flagged, region ended above 254's hopper).
+    roi_alliance_wide: bool = False
+    # Hidden-shooter hub rule (knob airborne_hidden_shooter): a robot whose ground
+    # point this view sees through its own alliance's HUB (2-D hub shadow,
+    # occlusion.occluded_by_hub) shoots balls that first appear over the hub's
+    # top edge (2026cur: 254 parks behind its own hub, 12% of its zone time).
+    # For such a robot the hopper rejection and the target alignment check are
+    # skipped (both exist to keep exactly these balls off the robot in front),
+    # and the backward trace may meet its column anywhere from its hidden box top
+    # up to the hub's projected top edge. hidden_shooter_penalty is added to its
+    # cost so a visible robot with an equally good trace keeps the ball.
+    hidden_shooter: bool = False
+    hidden_shooter_penalty: float = 0.25
+    hidden_shooter_top_margin_frac: float = 0.5   # band reaches this * box height above the hub top
+    hidden_shooter_emerge_px: float = 40.0        # ball's first point at most this far below the hub top
+
     def to_dict(self) -> dict:
         return asdict(self)
 
@@ -136,6 +188,32 @@ class CountedBallEvent:
     points_uv: list[list[int]] = field(default_factory=list)
     robot_pos: Optional[list[float]] = None
     robot_pos_alliance: Optional[list[float]] = None
+    # Raw (unsmoothed) blob detections [t_ms since t_launch, u, v], every hit:
+    # exact 60 Hz timing for offline 3-D re-attribution (scripts/reattribute_shots.py).
+    obs: list[list[int]] = field(default_factory=list)
+    # Per-robot origin costs from the backward trace: [[robot, cost, x, y], ...]
+    cands: list[list] = field(default_factory=list)
+    robot_main: Optional[str] = None      # main-view pick before corner fusion
+    fusion: Optional[str] = None          # "confirmed" | "reassigned" | None
+    robot_live: Optional[str] = None      # live key, when finalize relabelled ``robot``
+    hidden: list[str] = field(default_factory=list)   # candidates scored by the hidden-shooter hub rule
+
+    @classmethod
+    def from_dict(cls, d: Mapping) -> "CountedBallEvent":
+        """Inverse of to_dict (offline re-fusion of a saved floor_fuel doc)."""
+        return cls(
+            event_id=int(d["id"]), t_launch=float(d["t_launch"]), t_end=float(d["t_end"]),
+            view=d.get("view", "main"), kind=d.get("kind", "shooting"),
+            alliance=d.get("alliance"), robot=d.get("robot"),
+            ambiguous=bool(d.get("ambiguous")), hub_bound=bool(d.get("hub_bound")),
+            min_hopper_norm_dist=float(d.get("hopper_dist", 99.0)),
+            multiplicity=int(d.get("mult") or 1), hits=int(d.get("hits") or 0),
+            points_uv=list(d.get("pts") or ()), robot_pos=d.get("robot_pos"),
+            robot_pos_alliance=d.get("robot_pos_alliance"), obs=list(d.get("obs") or ()),
+            cands=list(d.get("cands") or ()), robot_main=d.get("robot_main"),
+            fusion=d.get("fusion"), robot_live=d.get("robot_live"),
+            hidden=list(d.get("hidden") or ()),
+        )
 
     def to_dict(self) -> dict:
         d = {
@@ -158,6 +236,17 @@ class CountedBallEvent:
             d["robot_pos_alliance"] = self.robot_pos_alliance
         if self.points_uv:
             d["pts"] = self.points_uv
+        if self.obs:
+            d["obs"] = self.obs
+        if self.cands:
+            d["cands"] = self.cands
+        if self.fusion is not None:
+            d["fusion"] = self.fusion
+            d["robot_main"] = self.robot_main
+        if self.robot_live is not None:
+            d["robot_live"] = self.robot_live
+        if self.hidden:
+            d["hidden"] = list(self.hidden)
         return d
 
 
@@ -176,12 +265,15 @@ class _BallTrack:
     t_first: float = 0.0
     t_last: float = 0.0
     points: list[tuple[float, float, float]] = field(default_factory=list)
+    obs: list[tuple[float, float, float]] = field(default_factory=list)   # raw (t, u, v) blob hits
     origin_robot: Optional[str] = None
     origin_alliance: Optional[str] = None
     origin_kind: str = "airborne"
     origin_cost: float = 9.99
     origin_ambiguous: bool = False
     origin_xy: Optional[tuple[float, float]] = None
+    origin_cands: list = field(default_factory=list)   # [(robot, cost, x, y)] sorted
+    origin_hidden: list = field(default_factory=list)  # hidden-shooter candidates (hub rule)
     hub_bound: bool = False
     hub_alliance: Optional[str] = None
     min_hopper_dist: float = 99.0
@@ -216,6 +308,27 @@ class AirborneBallTracker:
             self._hopper_regions[vname] = self._compute_hopper_regions(vspec)
             self._view_px_per_m[vname] = self._estimate_px_per_m(vspec)
 
+        # Hidden-shooter hub rule: each alliance's hub prism, each view's camera
+        # ground point and each hub's projected silhouette (image hull).
+        self._hub_prism_by_al: dict[str, object] = {}
+        for pr in prisms or ():
+            c = np.asarray(pr.footprint, float).mean(axis=0)
+            self._hub_prism_by_al["blue" if c[0] < self.L * 0.5 else "red"] = pr
+        self._cam_xy: dict[str, tuple[float, float]] = {}
+        self._hub_sil: dict[str, dict[str, np.ndarray]] = {}
+        if self.cfg.hidden_shooter and self._hub_prism_by_al:
+            for vname, vspec in self.views.items():
+                try:
+                    cc = vspec.cal.camera_center
+                except Exception:
+                    cc = None
+                if cc is None:
+                    continue
+                self._cam_xy[vname] = (float(cc[0]), float(cc[1]))
+                self._hub_sil[vname] = self._compute_hub_silhouettes(vspec)
+        self._hidden_cache: dict[tuple, bool] = {}
+        self.hidden_stats: dict[str, int] = {"cands": 0, "won": 0}
+
         self._tracks: dict[str, dict[int, _BallTrack]] = {vname: {} for vname in self.views}
         self._next_track_id: int = 1
         self._next_event_id: int = 1
@@ -235,9 +348,20 @@ class AirborneBallTracker:
 
         # Recorded outputs
         self.events: list[CountedBallEvent] = []
+        self.corner_events: list[CountedBallEvent] = []   # evidence only (not counted)
+        self._fusion_stats: Optional[dict] = None     # fuse once (summary may run twice)
+        # Per view: recent (t, u, v) of rising balls, for the stream floor.
+        self._rising: dict[str, deque] = {}
+        self._relabelled: Optional[dict] = None       # final-label swap stats, once
         self.air_samples: list[tuple[float, dict[str, int]]] = []
         self.high_hz_steps: int = 0
         self._recent_emitted: list[tuple[float, Optional[str], Optional[str], str]] = []
+
+    @property
+    def corner_fusion_on(self) -> bool:
+        """Corner views tracked as attribution evidence for the main view."""
+        return (not self.cfg.main_only_high_hz) and "main" in self.views \
+            and any(n != "main" for n in self.views)
 
     def reset(self) -> None:
         for d in self._tracks.values():
@@ -254,6 +378,11 @@ class AirborneBallTracker:
         self._prev_field.clear()
         self._view_interlaced.clear()
         self.events.clear()
+        self.corner_events.clear()
+        self._fusion_stats = None
+        self._relabelled = None
+        self._rising.clear()
+        self.hidden_stats = {"cands": 0, "won": 0}
         self.air_samples.clear()
         self.high_hz_steps = 0
         self._recent_emitted.clear()
@@ -319,6 +448,56 @@ class AirborneBallTracker:
             ry = max(self.cfg.hopper_min_radius_px, 0.5 * (max(vs) - min(vs)) * self.cfg.hopper_tol_mult)
             out[alliance] = (cu, cv_, rx, ry)
         return out
+
+    def _compute_hub_silhouettes(self, vspec: ViewSpec) -> dict[str, np.ndarray]:
+        """Each hub's image silhouette: convex hull ``(N, 2)`` of its footprint
+        projected at the carpet and at the rim height ``hub_rim_z_m``."""
+        w, h = vspec.cal.image_size
+        out: dict[str, np.ndarray] = {}
+        for al, pr in self._hub_prism_by_al.items():
+            pts = []
+            for fx, fy in np.asarray(pr.footprint, float):
+                for z in (0.0, self.cfg.hub_rim_z_m):
+                    uv = vspec.cal.field_to_image_visible((float(fx), float(fy), z),
+                                                          margin_px=400.0, image_size=(w, h))
+                    if uv is not None:
+                        pts.append((float(uv[0]), float(uv[1])))
+            if len(pts) >= 3:
+                hull = cv2.convexHull(np.asarray(pts, np.float32)).reshape(-1, 2)
+                out[al] = hull.astype(float)
+        return out
+
+    def _hub_top_v(self, vname: str, al: str, u: float) -> Optional[float]:
+        """Image row of hub ``al``'s silhouette top edge at column ``u`` (None
+        when ``u`` is outside the silhouette)."""
+        hull = (self._hub_sil.get(vname) or {}).get(al)
+        if hull is None:
+            return None
+        best = None
+        n = len(hull)
+        for i in range(n):
+            (ua, va), (ub, vb) = hull[i], hull[(i + 1) % n]
+            if min(ua, ub) <= u <= max(ua, ub):
+                v = min(va, vb) if ub == ua else va + (vb - va) * (u - ua) / (ub - ua)
+                if best is None or v < best:
+                    best = float(v)
+        return best
+
+    def _hub_hidden(self, vname: str, al: str, x: float, y: float) -> bool:
+        """Is the robot at field ``(x, y)`` behind its own alliance's hub from
+        view ``vname``'s camera (2-D hub shadow)?"""
+        cam = self._cam_xy.get(vname)
+        pr = self._hub_prism_by_al.get(al)
+        if cam is None or pr is None:
+            return False
+        k = (vname, al, round(float(x), 1), round(float(y), 1))
+        hit = self._hidden_cache.get(k)
+        if hit is None:
+            hit = bool(occluded_by_hub(cam, pr, (float(x), float(y))))
+            if len(self._hidden_cache) > 20000:
+                self._hidden_cache.clear()
+            self._hidden_cache[k] = hit
+        return hit
 
     def _estimate_px_per_m(self, vspec: ViewSpec) -> float:
         cal = vspec.cal
@@ -402,17 +581,22 @@ class AirborneBallTracker:
         xs0, ys0, xs1, ys1 = [], [], [], []
         active_alliances = set(self._active_alliances)
 
+        def _launching(r: dict) -> bool:
+            st = self._last_launch_states.get(r["key"]) or {}
+            return (st.get("action", "idle") in ("shooting", "passing")
+                    or float(st.get("shoot_score") or 0.0) >= self.cfg.trigger_shoot_thresh * 0.75
+                    or float(st.get("pass_score") or 0.0) >= self.cfg.trigger_pass_thresh * 0.75)
+
+        launching = {r["key"] for r in robots if _launching(r)}
+        wide = set()
+        if self.cfg.roi_alliance_wide:
+            wide = ({str(r.get("alliance") or "") for r in robots if r["key"] in launching}
+                    | set(active_alliances)) & {"blue", "red"}
+
         for r in robots:
             rk = r["key"]
             st = self._last_launch_states.get(rk) or {}
-            s_sc = float(st.get("shoot_score") or 0.0)
-            p_sc = float(st.get("pass_score") or 0.0)
-            act = st.get("action", "idle")
-            if not (
-                act in ("shooting", "passing")
-                or s_sc >= self.cfg.trigger_shoot_thresh * 0.75
-                or p_sc >= self.cfg.trigger_pass_thresh * 0.75
-            ):
+            if rk not in launching and str(r.get("alliance") or "") not in wide:
                 continue
             box = r.get("box")
             if box is None:
@@ -548,6 +732,38 @@ class AirborneBallTracker:
             out.append((u_full, v_full, area * y_scale))
         return out
 
+    def _stream_floor(self, vname: str, t0: float, u0: float, v0: float,
+                      vu0: float, vv0: float) -> tuple[float, float]:
+        """Lowest point (largest v) of the rising stream a ball at (u0, v0) came
+        up through: rising balls seen in the last ``stream_floor_window_s``
+        inside a corridor along its backward path, chained from (u0, v0) with
+        gaps <= ``stream_floor_gap_px``. (u0, v0) itself when there are none."""
+        cfg = self.cfg
+        n = math.hypot(vu0, vv0)
+        if n < 1e-6:
+            return u0, v0
+        bu, bv = -vu0 / n, -vv0 / n          # backward = down the image for a rising ball
+        pts = []
+        for tp, pu, pv in self._rising.get(vname, ()):
+            if tp < t0 - cfg.stream_floor_window_s or tp > t0 + 0.05:
+                continue
+            ru, rv = pu - u0, pv - v0
+            along = ru * bu + rv * bv
+            if along <= 0.0:
+                continue
+            if abs(ru * bv - rv * bu) > cfg.stream_floor_corridor_px + cfg.stream_floor_corridor_frac * along:
+                continue
+            pts.append((along, pu, pv))
+        pts.sort()
+        reach, fu, fv = 0.0, u0, v0
+        for along, pu, pv in pts:
+            if along - reach > cfg.stream_floor_gap_px:
+                break
+            reach = along
+            if pv > fv:
+                fu, fv = pu, pv
+        return fu, fv
+
     def _attribute_track_origin(
         self,
         tr: _BallTrack,
@@ -562,10 +778,19 @@ class AirborneBallTracker:
         dt0 = max(1e-3, t1 - t0)
         vu0 = (u1 - u0) / dt0
         vv0 = (v1 - v0) / dt0 - 0.5 * tr.g_px * dt0
+        # Trace origins: the ball's first point, plus the stream floor below it.
+        origins = [(u0, v0)]
+        floor_v = None
+        if self.cfg.stream_floor and vv0 < -self.cfg.stream_floor_min_rise_px_s:
+            fu, fv = self._stream_floor(vspec.name, t0, u0, v0, vu0, vv0)
+            floor_v = fv
+            if fv > v0 + 4.0:
+                origins.append((fu, fv))
 
         w, h = vspec.cal.image_size
         hoppers = self._hopper_regions.get(vspec.name) or {}
         cands: list[tuple[float, str, str, str, float, float]] = []  # (cost, robot_key, alliance, kind, rx, ry)
+        hidden_keys: set[str] = set()
         for r in robots:
             box = r.get("box")
             if box is None:
@@ -575,20 +800,39 @@ class AirborneBallTracker:
             x1, y1, x2, y2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
             bw, bh = max(16.0, x2 - x1), max(16.0, y2 - y1)
             rcx, rtop = 0.5 * (x1 + x2), y1
+            # A robot can't shoot downward: its launch point is at or below the
+            # lowest point this ball's stream was seen rising through.
+            if floor_v is not None and rtop < floor_v - self.cfg.stream_floor_margin_frac * bh:
+                continue
             al = str(r.get("alliance") or "blue")
             rx, ry = float(r["x"]), float(r["y"])
             ax = rx if al == "blue" else (self.L - rx)
             kind = "shooting" if ax <= (self.alliance_zone_x + 0.85) else "passing"
 
+            # Hidden-shooter hub rule: the hub hides this robot, so its balls first
+            # appear over the hub's top edge; its launch point is anywhere on its
+            # column from its box top up to that edge (top_lo).
+            hidden = False
+            top_lo = rtop
+            if (self.cfg.hidden_shooter and kind == "shooting"
+                    and self._hub_hidden(vspec.name, al, rx, ry)):
+                v_edge0 = self._hub_top_v(vspec.name, al, u0)
+                if v_edge0 is not None and v0 <= v_edge0 + self.cfg.hidden_shooter_emerge_px:
+                    v_edge = self._hub_top_v(vspec.name, al, rcx)
+                    v_edge = v_edge0 if v_edge is None else min(v_edge, v_edge0)
+                    hidden = True
+                    top_lo = min(rtop, v_edge - self.cfg.hidden_shooter_top_margin_frac * bh)
+
             # Reject high-overhead / Hub-rim arrivals from falsely snapping to a robot
             # parked directly in front of the Hub (e.g. balls shot from behind the Hub prism
             # or an unboxed corner that only become visible high up near the hopper entrance).
-            if kind == "shooting" and al in hoppers and v0 < (rtop - 0.90 * bh):
+            if not hidden and kind == "shooting" and al in hoppers and v0 < (rtop - 0.90 * bh):
                 hu, hv, hrx, hry = hoppers[al]
                 if math.hypot((u0 - hu) / hrx, (v0 - hv) / hry) <= 1.35:
                     continue
 
-            # Horizontal target alignment check
+            # Horizontal target alignment check (skipped for a hidden robot: its
+            # position is a coast estimate and the hub is between it and the camera)
             if kind == "shooting":
                 tgt3 = self.hub_targets.get(al, (4.62, self.W * 0.5, self.cfg.hub_rim_z_m))
             else:
@@ -596,7 +840,7 @@ class AirborneBallTracker:
                 tgt3 = (tx, ry, 1.10)
             tgt_uv = vspec.cal.field_to_image_visible(tgt3, margin_px=600.0, image_size=(w, h))
             dx_tgt = (float(tgt_uv[0]) - rcx) if tgt_uv is not None else (-100.0 if al == "blue" else 100.0)
-            if abs(dx_tgt) >= 35.0:
+            if not hidden and abs(dx_tgt) >= 35.0:
                 sgn = 1.0 if dx_tgt > 0 else -1.0
                 if vu0 * sgn < -120.0:
                     continue
@@ -604,17 +848,21 @@ class AirborneBallTracker:
             # Ballistic backward trace over tau in [0, 0.42 s] to find closest pass to robot top
             # (long enough to trace back past a background robot to a foreground launcher!)
             best_tau_d = 1e9
-            for tau in (0.0, 0.03, 0.06, 0.10, 0.14, 0.18, 0.24, 0.32, 0.42):
-                ub = u0 - vu0 * tau
-                vb = v0 - vv0 * tau + 0.5 * tr.g_px * (tau ** 2)
-                du_n = abs(ub - rcx) / bw
-                dv_n = abs(vb - rtop) / bh
-                # Ball must be near or above robot top (not way below floor)
-                if vb > y2 + 0.25 * bh:
-                    continue
-                d = math.hypot(du_n, 0.65 * dv_n)
-                if d < best_tau_d:
-                    best_tau_d = d
+            for ou, ov in origins:
+                for tau in (0.0, 0.03, 0.06, 0.10, 0.14, 0.18, 0.24, 0.32, 0.42):
+                    ub = ou - vu0 * tau
+                    vb = ov - vv0 * tau + 0.5 * tr.g_px * (tau ** 2)
+                    du_n = abs(ub - rcx) / bw
+                    if top_lo <= vb <= rtop:
+                        dv_n = 0.0
+                    else:
+                        dv_n = min(abs(vb - rtop), abs(vb - top_lo)) / bh
+                    # Ball must be near or above robot top (not way below floor)
+                    if vb > y2 + 0.25 * bh:
+                        continue
+                    d = math.hypot(du_n, 0.65 * dv_n)
+                    if d < best_tau_d:
+                        best_tau_d = d
             if best_tau_d > self.cfg.origin_max_d_norm:
                 continue
 
@@ -623,6 +871,10 @@ class AirborneBallTracker:
             sc = float(st.get("shoot_score") or 0.0) if kind == "shooting" else float(st.get("pass_score") or 0.0)
             active_bonus = -0.35 * min(1.0, sc / 0.45)
             cost = best_tau_d + active_bonus
+            if hidden:
+                cost += self.cfg.hidden_shooter_penalty
+                self.hidden_stats["cands"] += 1
+                hidden_keys.add(str(r["key"]))
             cands.append((cost, str(r["key"]), al, kind, rx, ry))
 
         if not cands:
@@ -635,12 +887,20 @@ class AirborneBallTracker:
             same_al_runner_up is not None
             and (same_al_runner_up[0] - best_cost) < self.cfg.origin_ambig_margin
         )
+        if best_rk in hidden_keys:
+            self.hidden_stats["won"] += 1
         tr.origin_robot = best_rk
         tr.origin_alliance = best_al
         tr.origin_kind = best_kind
         tr.origin_cost = float(best_cost)
         tr.origin_ambiguous = ambig
         tr.origin_xy = (float(best_rx), float(best_ry))
+        tr.origin_cands = [
+            (rk, float(c), float(x), float(y), al)
+            for c, rk, al, _k, x, y in cands
+            if c <= self.cfg.corner_cand_max_cost
+        ][:6]
+        tr.origin_hidden = sorted(hidden_keys)
 
     def _check_hopper_bound(self, tr: _BallTrack, vspec: ViewSpec) -> None:
         """Check if ``tr`` passes near (or ballistically extrapolates into) the top hopper entrance."""
@@ -723,9 +983,12 @@ class AirborneBallTracker:
             if abs(u0 - hu) < rx * 0.75 and v0 > hv + ry * 0.35:
                 return None
 
+        corner_evidence = self.corner_fusion_on and tr.view != "main"
         # Deduplicate cross-view duplicates (dedup_window_s) and same-view rapid track-fragment
         # splits (0.035s => still allows up to ~28.5 balls/s per robot for dual-barrel shooters!)
         for rt, ru, rv, rrob, ral, rview in self._recent_emitted[-32:]:
+            if self.corner_fusion_on and rview != tr.view:
+                continue    # corner balls are fused into main balls, never deduplicated
             dt_d = abs(t0 - rt)
             if rview != tr.view and dt_d <= self.cfg.dedup_window_s:
                 if tr.origin_robot is not None and rrob == tr.origin_robot:
@@ -778,8 +1041,18 @@ class AirborneBallTracker:
             points_uv=pts_uv,
             robot_pos=r_pos,
             robot_pos_alliance=r_pos_al,
+            obs=[[int(round((ot - t0) * 1000.0)), int(round(ou)), int(round(ov))]
+                 for ot, ou, ov in tr.obs],
+            cands=[[rk, round(c, 3), round(x, 2), round(y, 2), al]
+                   for rk, c, x, y, al in tr.origin_cands],
+            hidden=list(tr.origin_hidden),
         )
         self._next_event_id += 1
+        if corner_evidence:
+            # Evidence only: kept out of _recent_emitted so the main view's
+            # fragment dedup (and so its counts) is identical to main-only.
+            self.corner_events.append(ev)
+            return None
         self.events.append(ev)
         self._recent_emitted.append((float(t0), float(u0), float(v0), ev.robot, ev.alliance, ev.view))
         if len(self._recent_emitted) > 64:
@@ -865,6 +1138,12 @@ class AirborneBallTracker:
                 tr.missed = 0
                 tr.t_last = float(t_s)
                 tr.points.append((float(t_s), tr.u, tr.v))
+                tr.obs.append((float(t_s), float(bu), float(bv)))
+                if cfg.stream_floor and tr.vv < -cfg.stream_floor_min_rise_px_s:
+                    ring = self._rising.setdefault(vspec.name, deque())
+                    ring.append((float(t_s), float(bu), float(bv)))
+                    while ring and ring[0][0] < float(t_s) - 2.0:
+                        ring.popleft()
                 if tr.hits == 2 or (tr.origin_robot is None and tr.hits <= 4):
                     self._attribute_track_origin(tr, vspec, robots)
                 self._check_hopper_bound(tr, vspec)
@@ -906,6 +1185,7 @@ class AirborneBallTracker:
                 hits=1, missed=0,
                 t_first=float(t_s), t_last=float(t_s),
                 points=[(float(t_s), bu, bv)],
+                obs=[(float(t_s), float(bu), float(bv))],
             )
 
         return new_events
@@ -948,6 +1228,10 @@ class AirborneBallTracker:
             if self.cfg.main_only_high_hz and vname != "main" and "main" in self.views:
                 continue
             rlist = list(r_by_v.get(vname) or ())
+            if self.corner_fusion_on and vname != "main":
+                have = {r.get("key") for r in rlist}
+                rlist.extend(dict(r, box=None) for r in (r_by_v.get("main") or ())
+                             if r.get("key") not in have)
             if vname != "main" and not rlist:
                 continue
             w, h = vspec.cal.image_size
@@ -1054,6 +1338,118 @@ class AirborneBallTracker:
             vtracks.clear()
         return out
 
+    def _shot_kind(self, al: Optional[str], x: float, hub_bound: bool, kind: str) -> str:
+        if al not in ("blue", "red"):
+            return kind
+        ax = x if al == "blue" else (self.L - x)
+        if ax <= self.alliance_zone_x + 0.85 or (hub_bound and ax <= self.alliance_zone_x + 1.65):
+            return "shooting"
+        return "passing"
+
+    def fuse_corner_evidence(self) -> dict:
+        """Re-attribute main-view balls with the corner views' evidence.
+
+        For a main ball with per-robot origin costs ``Cm`` and, in each corner
+        view that counted balls of the same alliance within
+        ``corner_fusion_window_s``, ``Cc_v(r)`` = the lowest cost robot ``r``
+        gets from any of those corner balls (``corner_miss_cost`` when no corner
+        ball supports a robot the corner can see; ``corner_unseen_cost`` when the
+        robot is outside that corner's view), the shooter is
+        ``argmin_r Cm(r) + sum_v Cc_v(r)``. A robot the main trace rejected gets
+        ``origin_max_d_norm + 0.25`` from the main view. Two robots shooting at
+        once both get corner support, so the main trace still splits their
+        balls; a robot that only LOOKS like the source in the main view (on the
+        same line of sight) gets no corner support and loses.
+        Idempotent per event; returns counters.
+        """
+        stats = {"main_balls": 0, "with_corner_evidence": 0, "confirmed": 0,
+                 "reassigned": 0, "corner_balls": len(self.corner_events)}
+        if not self.corner_fusion_on or not self.corner_events:
+            return stats
+        cfg = self.cfg
+        corner = sorted(self.corner_events, key=lambda e: e.t_launch)
+        cts = [e.t_launch for e in corner]
+        main_miss = cfg.origin_max_d_norm + 0.25
+        seen_cache: dict[tuple, bool] = {}
+
+        def in_view(vname: str, x: float, y: float) -> bool:
+            k = (vname, round(x, 1), round(y, 1))
+            if k not in seen_cache:
+                vs = self.views.get(vname)
+                ok = False
+                if vs is not None:
+                    try:
+                        ok = bool(vs.cal.in_view([(x, y, 0.5)], margin_px=0.0)[0])
+                    except Exception:
+                        ok = False
+                seen_cache[k] = ok
+            return seen_cache[k]
+
+        for ev in self.events:
+            if ev.view != "main" or ev.fusion is not None or ev.alliance not in ("blue", "red"):
+                continue
+            stats["main_balls"] += 1
+            al = ev.alliance
+            lo = bisect.bisect_left(cts, ev.t_launch - cfg.corner_fusion_window_s)
+            hi = bisect.bisect_right(cts, ev.t_launch + cfg.corner_fusion_window_s)
+            by_view: dict[str, list[CountedBallEvent]] = {}
+            for ce in corner[lo:hi]:
+                if ce.alliance == al and ce.cands:
+                    by_view.setdefault(ce.view, []).append(ce)
+            if not by_view:
+                continue
+            stats["with_corner_evidence"] += 1
+            pos: dict[str, tuple[float, float]] = {}
+            cm: dict[str, float] = {}
+            for rk, c, x, y, *rest in ev.cands:
+                if (rest[0] if rest else al) != al:
+                    continue
+                cm[rk] = min(cm.get(rk, 9e9), float(c))
+                pos[rk] = (float(x), float(y))
+            cc: dict[str, dict[str, float]] = {}
+            for vname, ces in by_view.items():
+                best: dict[str, float] = {}
+                for ce in ces:
+                    for rk, c, x, y, *rest in ce.cands:
+                        if (rest[0] if rest else al) != al:
+                            continue
+                        best[rk] = min(best.get(rk, 9e9), float(c))
+                        pos.setdefault(rk, (float(x), float(y)))
+                cc[vname] = best
+            if not pos:
+                continue
+            total: dict[str, float] = {}
+            for rk, (x, y) in pos.items():
+                t = cm.get(rk, main_miss)
+                if ev.hub_bound and cfg.fusion_zone_penalty > 0.0:
+                    ax = x if al == "blue" else (self.L - x)
+                    if ax > self.alliance_zone_x + 1.65:
+                        t += cfg.fusion_zone_penalty
+                for vname, best in cc.items():
+                    if rk in best:
+                        t += best[rk]
+                    else:
+                        t += cfg.corner_miss_cost if in_view(vname, x, y) else cfg.corner_unseen_cost
+                total[rk] = t
+            ranked = sorted(total.items(), key=lambda kv: kv[1])
+            pick, pick_cost = ranked[0]
+            runner = ranked[1][1] if len(ranked) > 1 else None
+            ev.robot_main = ev.robot
+            ev.ambiguous = bool(runner is not None and (runner - pick_cost) < cfg.origin_ambig_margin)
+            if pick == ev.robot:
+                ev.fusion = "confirmed"
+                stats["confirmed"] += 1
+                continue
+            ev.fusion = "reassigned"
+            stats["reassigned"] += 1
+            ev.robot = pick
+            x, y = pos[pick]
+            ev.robot_pos = [round(x, 2), round(y, 2)]
+            ev.robot_pos_alliance = ([round(self.L - x, 2), round(self.W - y, 2)]
+                                     if al == "red" else [round(x, 2), round(y, 2)])
+            ev.kind = self._shot_kind(al, x, ev.hub_bound, ev.kind)
+        return stats
+
     def summarize_window(self, t_start: float, t_end: float, alliance: str) -> dict:
         """Summarize high-Hz hub-bound ball counts and airborne density in ``[t_start, t_end]``."""
         per_robot_clean: dict[str, float] = {}
@@ -1097,8 +1493,57 @@ class AirborneBallTracker:
             "peak_balls_in_air": max(air_vals) if air_vals else 0,
         }
 
-    def summary(self) -> dict:
-        """Match-wide counted ball summary."""
+    def relabel_robots(self, resolve: Callable[..., Optional[str]]) -> dict:
+        """Swap live robot keys for final labels on every ball (counted and
+        corner evidence): ``resolve(key, t, x, y, alliance)`` returns the
+        final key for a robot at field (x, y) at video time t, or ``key``.
+        ``robot`` goes through ``robot_pos``; ``robot_main`` and the origin
+        candidates through each candidate's own position. Runs after corner
+        fusion, which pairs main and corner balls by live key. Once only."""
+        if self._relabelled is not None:
+            return self._relabelled
+        stats = {"balls": 0, "relabelled": 0, "slot_to_team": 0}
+        for ev in list(self.events) + list(self.corner_events):
+            stats["balls"] += 1
+            t = float(ev.t_launch)
+            al = ev.alliance
+            cmap: dict = {}
+            new_cands = []
+            for c in ev.cands:
+                rk, cost, x, y, *rest = c
+                cal = rest[0] if rest else al
+                nk = cmap.get(rk)
+                if nk is None:
+                    nk = resolve(rk, t, float(x), float(y), cal) or rk
+                    cmap[rk] = nk
+                new_cands.append([nk, cost, x, y, *rest])
+            ev.cands = new_cands
+            if ev.robot_main is not None:
+                ev.robot_main = cmap.get(ev.robot_main, ev.robot_main)
+            if ev.robot is None:
+                continue
+            if ev.robot_pos:
+                nk = resolve(ev.robot, t, float(ev.robot_pos[0]), float(ev.robot_pos[1]), al) or ev.robot
+            else:
+                nk = cmap.get(ev.robot, ev.robot)
+            if nk != ev.robot:
+                stats["relabelled"] += int(ev.multiplicity)
+                if not str(ev.robot).isdigit():
+                    stats["slot_to_team"] += int(ev.multiplicity)
+                ev.robot_live, ev.robot = ev.robot, nk
+        self._relabelled = stats
+        return stats
+
+    def summary(self, relabel: Optional[Callable[..., Optional[str]]] = None) -> dict:
+        """Match-wide counted ball summary (after corner fusion, when on, and
+        the final-label swap when ``relabel`` is given; see relabel_robots)."""
+        if self.corner_fusion_on:
+            if self._fusion_stats is None:
+                self._fusion_stats = self.fuse_corner_evidence()
+            fusion = self._fusion_stats
+        else:
+            fusion = None
+        relabelled = self.relabel_robots(relabel) if relabel is not None else None
         shots_by_robot: dict[str, int] = {}
         clean_shots_by_robot: dict[str, int] = {}
         passes_by_robot: dict[str, int] = {}
@@ -1144,4 +1589,9 @@ class AirborneBallTracker:
             },
             "air_samples": air_compact,
             "events": [ev.to_dict() for ev in self.events],
+            **({"corner_fusion": fusion,
+                "corner_events": [ev.to_dict() for ev in self.corner_events]}
+               if fusion is not None else {}),
+            **({"final_labels": relabelled} if relabelled is not None else {}),
+            **({"hidden_shooter": dict(self.hidden_stats)} if self.cfg.hidden_shooter else {}),
         }

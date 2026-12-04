@@ -527,3 +527,239 @@ def test_ultra_rapid_merged_stream_prefers_solo_cal():
     assert res["method_totals"].get("fire_rate_solo_cal", 0.0) == 20.0
     # 254 (~12 b/s) gets ~3x more of the +20 overlap than 3128 (~4 b/s), despite fewer discrete blobs!
     assert res["robots"]["254"]["total_points"] > 72.0
+
+
+def _fusion_tracker():
+    L, W = 16.54, 8.07
+    cal = _make_side_cal(L, W)
+    return AirborneBallTracker(
+        (L, W), [ViewSpec("main", cal), ViewSpec("corner_left", cal, is_corner=True)],
+        cfg=AirborneTrackerConfig(main_only_high_hz=False), alliance_zone_x=4.03)
+
+
+def _ball(eid, view, t, robot, cands, hub=True):
+    return CountedBallEvent(
+        event_id=eid, t_launch=t, t_end=t + 0.4, view=view, kind="shooting",
+        alliance="blue", robot=robot, ambiguous=False, hub_bound=hub,
+        min_hopper_norm_dist=0.2, cands=cands)
+
+
+def test_corner_fusion_moves_line_of_sight_ball_to_the_corner_shooter():
+    """Main view: 9023 (far, on the line of sight) wins the 2-D trace; the corner
+    sees only 254 shooting -> the ball moves to 254."""
+    tr = _fusion_tracker()
+    assert tr.corner_fusion_on
+    tr.events = [_ball(1, "main", 12.40, "9023",
+                       [["9023", 0.30, 1.0, 4.0, "blue"], ["254", 0.90, 3.0, 4.0, "blue"]])]
+    tr.corner_events = [_ball(2, "corner_left", 12.45, "254", [["254", 0.20, 3.0, 4.0, "blue"]])]
+    stats = tr.fuse_corner_evidence()
+    ev = tr.events[0]
+    assert (ev.robot, ev.robot_main, ev.fusion) == ("254", "9023", "reassigned")
+    assert ev.robot_pos == [3.0, 4.0]
+    assert stats["reassigned"] == 1
+    s = tr.summary()
+    assert s["shots_by_robot"] == {"254": 1}          # corner balls are evidence, not counts
+    assert len(s["corner_events"]) == 1 and s["total_events"] == 1
+
+
+def test_corner_fusion_keeps_main_split_when_both_robots_shoot():
+    """Both robots have corner balls at once: the main trace still decides."""
+    tr = _fusion_tracker()
+    tr.events = [_ball(1, "main", 12.40, "9023",
+                       [["9023", 0.30, 1.0, 4.0, "blue"], ["254", 0.90, 3.0, 4.0, "blue"]])]
+    tr.corner_events = [
+        _ball(2, "corner_left", 12.42, "254", [["254", 0.20, 3.0, 4.0, "blue"]]),
+        _ball(3, "corner_left", 12.38, "9023", [["9023", 0.25, 1.0, 4.0, "blue"]]),
+    ]
+    tr.fuse_corner_evidence()
+    assert (tr.events[0].robot, tr.events[0].fusion) == ("9023", "confirmed")
+
+
+def test_corner_fusion_without_corner_balls_changes_nothing():
+    tr = _fusion_tracker()
+    tr.events = [_ball(1, "main", 12.40, "9023", [["9023", 0.30, 1.0, 4.0, "blue"]])]
+    tr.corner_events = [_ball(2, "corner_left", 30.0, "254", [["254", 0.20, 3.0, 4.0, "blue"]])]
+    tr.fuse_corner_evidence()
+    assert (tr.events[0].robot, tr.events[0].fusion) == ("9023", None)
+
+
+# --- final-label swap (web/field/final_label_remap.py, fuel_final_labels knob) ---
+
+def _final_frames():
+    """Two 10 Hz replay rows (fps 10): B3 is 254 at (3, 4); 9023 at (1, 4)."""
+    rows = [{"slot": "B3", "team_number": 254, "alliance": "blue", "field_pos": [3.0, 4.0]},
+            {"slot": "B1", "team_number": 9023, "alliance": "blue", "field_pos": [1.0, 4.0]},
+            {"slot": "R1", "team_number": 1678, "alliance": "red", "field_pos": [3.1, 4.0]}]
+    return [{"frame_num": 124, "robots": rows}, {"frame_num": 125, "robots": rows}]
+
+
+def test_final_labels_resolve_by_position_and_alliance():
+    from web.field.final_label_remap import FinalLabels
+    fl = FinalLabels(_final_frames(), 10.0, {"254": "blue", "9023": "blue", "1678": "red"})
+    assert fl.resolve("B3", 12.43, 3.05, 4.0, "blue") == "254"      # slot key -> team
+    assert fl.resolve("9023", 12.43, 3.0, 4.1, "blue") == "254"     # live label overruled
+    assert fl.resolve("R1", 12.43, 3.05, 4.0, "red") == "1678"      # alliance kept apart
+    assert fl.resolve("B2", 12.43, 6.0, 4.0, "blue") == "B2"        # no row near: live key
+    assert fl.resolve("B3", 20.0, 3.0, 4.0, "blue") == "B3"         # no row at that time
+    # a label off the roster is no label
+    fl2 = FinalLabels(_final_frames(), 10.0, {"9023": "blue", "1678": "red"})
+    assert fl2.resolve("B3", 12.43, 3.0, 4.0, "blue") == "B3"
+
+
+def test_relabel_robots_after_fusion_counts_slot_shots_for_the_team():
+    from web.field.final_label_remap import FinalLabels
+    fl = FinalLabels(_final_frames(), 10.0, {"254": "blue", "9023": "blue"})
+    tr = _fusion_tracker()
+    # main: the line-of-sight robot B1/9023 wins in 2-D; the corner sees B3 shoot
+    tr.events = [_ball(1, "main", 12.40, "9023",
+                       [["9023", 0.30, 1.0, 4.0, "blue"], ["B3", 0.90, 3.0, 4.0, "blue"]])]
+    tr.events[0].robot_pos = [1.0, 4.0]
+    tr.corner_events = [_ball(2, "corner_left", 12.45, "B3", [["B3", 0.20, 3.0, 4.0, "blue"]])]
+    s = tr.summary(relabel=fl.resolve)
+    ev = tr.events[0]
+    assert (ev.robot, ev.robot_live, ev.robot_main, ev.fusion) == ("254", "B3", "9023", "reassigned")
+    assert s["shots_by_robot"] == {"254": 1}
+    assert s["final_labels"] == {"balls": 2, "relabelled": 2, "slot_to_team": 2}
+    assert s["events"][0]["robot_live"] == "B3"
+    assert tr.corner_events[0].cands[0][0] == "254"
+    # a second summary neither re-fuses nor re-labels
+    assert tr.summary(relabel=fl.resolve)["shots_by_robot"] == {"254": 1}
+
+
+def test_remap_launch_timeline_rekeys_and_keeps_collisions_apart():
+    from web.field.final_label_remap import FinalLabels, remap_launch_timeline
+    fl = FinalLabels(_final_frames(), 10.0, {"254": "blue", "9023": "blue"})
+    st = lambda x: {"action": "shooting", "x": x, "y": 4.0, "alliance": "blue"}
+    tl = [(2.4, {"B3": st(3.0), "254": st(3.3), "B1": st(1.0)})]
+    out, moved = remap_launch_timeline(tl, [12.4], fl)
+    t, states = out[0]
+    assert t == 2.4
+    # B3 sits on the 254 row and takes "254"; the live "254" track 0.3 m away (a
+    # duplicate) has no free key left, so it is dropped, not written over B3's state
+    assert states["254"]["x"] == 3.0 and states["9023"]["x"] == 1.0
+    assert set(states) == {"254", "9023"} and moved == 2
+
+
+# --- stream floor: "a robot can't shoot downward" (knob airborne_stream_floor) ---
+
+def _qm102_column_case(stream_floor: bool, ring=True):
+    """2026cur qm102 auto, main view: 254's volley rises as a column from its
+    hopper (v~415) past 9023's box (v 308-342, farther back = higher in the
+    image). A ball first picked up mid-air at (267, 244) is traced back alone to
+    9023's box; 254 has only a low projected fallback box. 9023 also has the
+    launch detector's SHOOT state (the column passes it)."""
+    from collections import deque
+    from web.field.airborne_ball_tracker import _BallTrack
+    L, W = 16.54, 8.07
+    tr = AirborneBallTracker((L, W), [ViewSpec("main", _make_side_cal(L, W))],
+                             cfg=AirborneTrackerConfig(stream_floor=stream_floor), alliance_zone_x=4.03)
+    tr._hopper_regions = {}
+    tr._last_launch_states = {"9023": {"shoot_score": 0.9}}
+    robots = [{"key": "9023", "alliance": "blue", "x": 0.05, "y": 6.1, "box": [115, 308, 237, 342]},
+              {"key": "254", "alliance": "blue", "x": 2.3, "y": 1.5, "box": [185, 495, 248, 530]}]
+    t0 = 12.40
+    if ring:   # the column's earlier rising balls (stored ball tracks: v 415 -> 280)
+        tr._rising["main"] = deque([(t0 - 0.25, 240, 415), (t0 - 0.20, 242, 385), (t0 - 0.15, 244, 350),
+                                    (t0 - 0.10, 246, 315), (t0 - 0.05, 250, 280)])
+    ball = _BallTrack(track_id=1, view="main", u=269, v=220, g_px=700.0, hits=3,
+                      points=[(t0, 267, 244), (t0 + 1 / 60, 268, 232), (t0 + 2 / 60, 269, 220)])
+    tr._attribute_track_origin(ball, tr.views["main"], robots)
+    return ball.origin_robot
+
+
+def test_stream_floor_gives_the_mid_air_fragment_to_the_robot_below():
+    assert _qm102_column_case(stream_floor=False) == "9023"     # the bug, knob off
+    assert _qm102_column_case(stream_floor=True) == "254"
+
+
+def test_stream_floor_without_a_stream_below_changes_nothing():
+    # no rising balls below the fragment: 9023 is still the best (only) explanation
+    assert _qm102_column_case(stream_floor=True, ring=False) == "9023"
+
+
+def test_stream_floor_ignores_rising_balls_off_the_ball_path():
+    """Another robot's column 150 px to the side is outside the corridor."""
+    from collections import deque
+    from web.field.airborne_ball_tracker import _BallTrack
+    L, W = 16.54, 8.07
+    tr = AirborneBallTracker((L, W), [ViewSpec("main", _make_side_cal(L, W))],
+                             cfg=AirborneTrackerConfig(stream_floor=True), alliance_zone_x=4.03)
+    tr._rising["main"] = deque([(12.2, 420, 415), (12.25, 420, 350), (12.3, 421, 300)])
+    assert tr._stream_floor("main", 12.4, 267, 244, 60.0, -730.0) == (267, 244)
+    tr._rising["main"].extend([(12.3, 250, 280), (12.32, 246, 315)])
+    assert tr._stream_floor("main", 12.4, 267, 244, 60.0, -730.0) == (246, 315)
+
+
+# --- hidden-shooter hub rule (knob airborne_hidden_shooter) ---
+
+def _hub_case(hidden_shooter: bool, first=(330, 190), mate_xy=(4.3, 2.6)):
+    """Side camera; 254 parks 1.3 m behind the blue hub (its ground point is in
+    the hub's shadow, projected box top v~298 under the hub's top edge v~236).
+    A ball is first picked up over the hub (the hub hid the rest of its rise).
+    A teammate sits in front of the hub, visible."""
+    from web.field.airborne_ball_tracker import _BallTrack
+    from web.field.occlusion import Prism
+    L, W = 16.54, 8.07
+
+    def hexa(cx, cy, r=0.6):
+        return np.array([[cx + r * math.cos(a), cy + r * math.sin(a)]
+                         for a in np.linspace(0, 2 * math.pi, 7)[:-1]])
+
+    prisms = [Prism(hexa(4.62, W / 2), 1.3), Prism(hexa(L - 4.62, W / 2), 1.3)]
+    tr = AirborneBallTracker((L, W), [ViewSpec("main", _make_side_cal(L, W))],
+                             cfg=AirborneTrackerConfig(hidden_shooter=hidden_shooter),
+                             prisms=prisms, alliance_zone_x=4.03)
+    robots = [{"key": "254", "alliance": "blue", "x": 4.18, "y": 5.26, "box": None},
+              {"key": "9023", "alliance": "blue", "x": mate_xy[0], "y": mate_xy[1], "box": None}]
+    u, v = first
+    t0 = 12.40
+    ball = _BallTrack(track_id=1, view="main", u=u + 2, v=v - 16, g_px=700.0, hits=3,
+                      points=[(t0, u, v), (t0 + 1 / 60, u + 1, v - 8), (t0 + 2 / 60, u + 2, v - 16)])
+    tr._attribute_track_origin(ball, tr.views["main"], robots)
+    return tr, ball
+
+
+def test_hub_rule_geometry_hidden_robot_and_hub_top_edge():
+    tr, _ = _hub_case(True)
+    assert tr._hub_hidden("main", "blue", 4.18, 5.26)          # behind the hub
+    assert not tr._hub_hidden("main", "blue", 4.3, 2.6)        # in front of it
+    assert not tr._hub_hidden("main", "red", 4.18, 5.26)       # not behind its own hub
+    top = tr._hub_top_v("main", "blue", 330)
+    assert top is not None and 225 < top < 245
+    assert tr._hub_top_v("main", "blue", 700) is None          # not over the hub
+
+
+def test_hub_rule_credits_a_ball_rising_over_the_hub_to_the_robot_behind_it():
+    _, off = _hub_case(False)
+    assert off.origin_robot is None          # the bug: hopper rejection, no one credited
+    tr, on = _hub_case(True)
+    assert on.origin_robot == "254" and on.origin_alliance == "blue"
+    assert on.origin_hidden == ["254"]
+    assert on.origin_cost >= tr.cfg.hidden_shooter_penalty
+    assert tr.hidden_stats == {"cands": 1, "won": 1}
+
+
+def test_hub_rule_leaves_a_ball_seen_low_over_a_visible_robot_alone():
+    """First point well below the hub's top edge: the hub can't have hidden its
+    rise, so the rule does not apply and the result is the knob-off result."""
+    first = (95, 360)
+    _, off = _hub_case(False, first=first, mate_xy=(2.6, 2.4))
+    tr, on = _hub_case(True, first=first, mate_xy=(2.6, 2.4))
+    assert on.origin_robot == off.origin_robot
+    assert on.origin_hidden == [] and tr.hidden_stats["cands"] == 0
+
+
+def test_hub_rule_event_and_summary_export():
+    tr, ball = _hub_case(True)
+    ball.hub_bound = True
+    t0 = ball.points[0][0]
+    ball.points += [(t0 + k / 60, 330 + k, 190 - 8 * k) for k in range(3, 7)]   # rise 48 px
+    ball.hits = 7
+    ev = tr._finalize_track(ball, tr.views["main"])
+    assert ev is not None and ev.robot == "254"
+    d = ev.to_dict()
+    assert d["hidden"] == ["254"]
+    assert CountedBallEvent.from_dict(d).hidden == ["254"]
+    assert tr.summary()["hidden_shooter"] == {"cands": 1, "won": 1}
+    assert "hidden" not in CountedBallEvent(1, 0.0, 0.1, "main", "shooting", "blue", "x",
+                                            False, True, 0.5).to_dict()

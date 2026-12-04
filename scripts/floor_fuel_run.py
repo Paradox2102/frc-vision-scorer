@@ -393,7 +393,11 @@ def run_replay(args) -> dict:
         if not args.no_launches else None
     )
     airborne = (
-        AirborneBallTracker((fm.length_m, fm.width_m), views, cfg=AirborneTrackerConfig(),
+        AirborneBallTracker((fm.length_m, fm.width_m), views,
+                            cfg=AirborneTrackerConfig(main_only_high_hz=not args.corners,
+                                                      stream_floor=args.stream_floor,
+                                                      roi_alliance_wide=args.roi_wide,
+                                                      hidden_shooter=args.hidden_shooter),
                             prisms=prisms, alliance_zone_x=az)
         if (launch_det is not None and not getattr(args, "no_high_hz", False)) else None
     )
@@ -775,6 +779,18 @@ def main():
     ap.add_argument("--ema-tau-s", type=float, default=0.60)
     ap.add_argument("--main-only", action="store_true")
     ap.add_argument("--persons", action="store_true", help="Run yolo26n.pt person masking")
+    ap.add_argument("--corners", action=argparse.BooleanOptionalAction, default=True,
+                    help="Also track airborne balls on the corner views and fuse them into the "
+                         "main view's shooter attribution (knob airborne_corner_views, default "
+                         "on; --no-corners = main view only)")
+    ap.add_argument("--roi-wide", action=argparse.BooleanOptionalAction, default=False,
+                    help="60 Hz search region covers every robot of a launching alliance")
+    ap.add_argument("--stream-floor", action=argparse.BooleanOptionalAction, default=False,
+                    help="Shooter can't be above the lowest rising ball of the stream "
+                         "(knob airborne_stream_floor)")
+    ap.add_argument("--hidden-shooter", action=argparse.BooleanOptionalAction, default=False,
+                    help="Credit balls rising over a hub to the robot behind it "
+                         "(knob airborne_hidden_shooter)")
     ap.add_argument("--no-launches", action="store_true", help="Disable shooting/passing detector")
     ap.add_argument("--no-high-hz", action="store_true", help="Disable adaptive 60 Hz airborne ball tracker")
     ap.add_argument("--no-yolo-pieces", action="store_true", help="Use BEV peaks instead of models/fuel_yolo26s.pt")

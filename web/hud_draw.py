@@ -604,6 +604,53 @@ _METHOD_BADGE = {
 }
 
 
+# Per-robot fuel trail colours (BGR): cool hues for blue alliance, warm for red,
+# in station/team order. No yellow: the balls themselves are yellow.
+TRAIL_PALETTE = {
+    "blue": ((255, 170, 30), (60, 225, 60), (255, 90, 175)),     # azure, green, violet
+    "red": ((50, 50, 255), (0, 150, 255), (185, 115, 255)),      # red, orange, pink
+}
+TRAIL_EXTRA = ((230, 230, 230), (160, 200, 255), (200, 255, 200))
+TRAIL_UNATTRIBUTED = (150, 150, 150)
+
+
+def robot_trail_colors(robots_by_alliance: dict) -> dict:
+    """``{"blue": [...], "red": [...]}`` robot keys -> ``{robot: (b, g, r)}``.
+    Team numbers sort numerically (stable per match); slot keys after them."""
+    out: dict[str, tuple] = {}
+    extra = 0
+    for al in ("blue", "red"):
+        keys = sorted({str(k) for k in robots_by_alliance.get(al) or () if k not in (None, "None")},
+                      key=lambda k: (not k.isdigit(), int(k) if k.isdigit() else 0, k))
+        pal = TRAIL_PALETTE[al]
+        for i, k in enumerate(keys):
+            if i < len(pal):
+                out[k] = pal[i]
+            else:
+                out[k] = TRAIL_EXTRA[extra % len(TRAIL_EXTRA)]
+                extra += 1
+    return out
+
+
+def _dashed_polyline(img: np.ndarray, pts: np.ndarray, col, thickness: int = 2,
+                     dash: float = 9.0, gap: float = 6.0) -> None:
+    on, left = True, dash
+    for a, b in zip(pts[:-1], pts[1:]):
+        a = a.astype(float); b = b.astype(float)
+        seg = float(np.hypot(*(b - a)))
+        pos = 0.0
+        while pos < seg - 1e-6:
+            step = min(left, seg - pos)
+            p0 = a + (b - a) * (pos / seg); p1 = a + (b - a) * ((pos + step) / seg)
+            if on:
+                cv2.line(img, (int(p0[0]), int(p0[1])), (int(p1[0]), int(p1[1])), col,
+                         thickness, cv2.LINE_AA)
+            pos += step; left -= step
+            if left <= 1e-6:
+                on = not on
+                left = dash if on else gap
+
+
 def draw_ball_tracking_overlay(img: np.ndarray, bt_frame: Optional[dict]) -> None:
     """Draw 60 Hz tracked airborne ball trajectories, projected HUB top hopper
     entrances, and live Blue/Red point-attribution scoreboard cards onto the
@@ -634,8 +681,11 @@ def draw_ball_tracking_overlay(img: np.ndarray, bt_frame: Optional[dict]) -> Non
         cv2.putText(img, "HOPPER", (hu - 24, max(14, hv - ry - 4)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.38, col, 1, cv2.LINE_AA)
 
-    # 2) Live 60 Hz tracked airborne ball trails
+    # 2) Live 60 Hz tracked airborne ball trails. With ``robot_colors`` (per-robot
+    # mode) the colour is the robot: solid = shot, dashed = pass, "?" tag =
+    # ambiguous shooter, grey = unattributed. Without it, colour = kind.
     active_balls = bt_frame.get("active_balls") or ()
+    robot_colors = bt_frame.get("robot_colors") or None
     for b in active_balls:
         pts_raw = b.get("pts") or ()
         if len(pts_raw) < 2:
@@ -647,7 +697,12 @@ def draw_ball_tracking_overlay(img: np.ndarray, bt_frame: Optional[dict]) -> Non
         kind = b.get("kind", "shooting")
         hub_bound = bool(b.get("hub_bound"))
         ambig = bool(b.get("ambiguous"))
-        if kind == "passing" and not hub_bound:
+        rk = b.get("robot")
+        is_pass = kind == "passing" and not hub_bound
+        if robot_colors is not None:
+            col = (robot_colors.get(str(rk), TRAIL_EXTRA[0])
+                   if rk not in (None, "None") else TRAIL_UNATTRIBUTED)
+        elif is_pass:
             col = (255, 235, 70)     # cyan-blue for passes
         elif hub_bound and not ambig:
             col = (0, 235, 255)      # bright gold for clean hub-bound shots
@@ -658,12 +713,22 @@ def draw_ball_tracking_overlay(img: np.ndarray, bt_frame: Optional[dict]) -> Non
         prog = float(b.get("progress", 1.0))
         n_draw = max(2, min(len(pts), int(round(prog * len(pts)))))
         seg = pts[:n_draw]
-        cv2.polylines(img, [seg], False, col, 2, cv2.LINE_AA)
+        if robot_colors is not None and is_pass:
+            _dashed_polyline(img, seg, (20, 20, 20), 4)
+            _dashed_polyline(img, seg, col, 2)
+        elif robot_colors is not None:
+            cv2.polylines(img, [seg], False, (20, 20, 20), 4, cv2.LINE_AA)
+            cv2.polylines(img, [seg], False, col, 2, cv2.LINE_AA)
+        else:
+            cv2.polylines(img, [seg], False, col, 2, cv2.LINE_AA)
         tip = (int(seg[-1][0]), int(seg[-1][1]))
         cv2.circle(img, tip, 5, col, -1, cv2.LINE_AA)
         cv2.circle(img, tip, 6, (20, 20, 20), 1, cv2.LINE_AA)
         if b.get("show_tag"):
-            tag = "AMB" if ambig else str(b.get("robot") or "")
+            if robot_colors is not None:
+                tag = (str(rk) + ("?" if ambig else "")) if rk not in (None, "None") else "?"
+            else:
+                tag = "AMB" if ambig else str(b.get("robot") or "")
             if tag:
                 p0 = (int(pts[0][0]), int(pts[0][1]))
                 cv2.putText(img, tag, (p0[0] + 4, max(14, p0[1] - 4)),
@@ -725,7 +790,14 @@ def draw_ball_tracking_overlay(img: np.ndarray, bt_frame: Optional[dict]) -> Non
             rate_r = rr.get("rate_bps")
             rate_s = f"{rate_r:4.1f}/s" if rate_r is not None else "  --  "
             line_txt = f"{rk:>5s}  {pts_r:5.1f}p  {sh_r:3d}b  {rate_s}"
-            cv2.putText(img, line_txt, (x0 + 7, ry), cv2.FONT_HERSHEY_SIMPLEX,
+            tx = x0 + 7
+            if robot_colors is not None:   # colour key: the robot's trail colour
+                sw = robot_colors.get(rk)
+                if sw is not None:
+                    cv2.rectangle(img, (x0 + 6, ry - 10), (x0 + 16, ry), sw, -1)
+                    cv2.rectangle(img, (x0 + 6, ry - 10), (x0 + 16, ry), (20, 20, 20), 1)
+                tx = x0 + 15
+            cv2.putText(img, line_txt, (tx, ry), cv2.FONT_HERSHEY_SIMPLEX,
                         0.43, (240, 240, 245), 1, cv2.LINE_AA)
             if act == "shooting":
                 cv2.putText(img, "SHOOT", (x1 - 48, ry), cv2.FONT_HERSHEY_SIMPLEX,
@@ -739,7 +811,9 @@ def draw_ball_tracking_overlay(img: np.ndarray, bt_frame: Optional[dict]) -> Non
     air_r = int(bt_frame.get("air_red", 0))
     n_act = len(active_balls)
     if n_act > 0 or air_b > 0 or air_r > 0:
-        pill = f"{hz_lbl} TRACK ACTIVE  |  AIR B:{air_b}  R:{air_r}  |  GOLD=CLEAN  ORANGE=AMBIG  CYAN=PASS"
+        legend = ("COLOUR=ROBOT  DASHED=PASS  ?=AMBIG" if robot_colors is not None
+                  else "GOLD=CLEAN  ORANGE=AMBIG  CYAN=PASS")
+        pill = f"{hz_lbl} TRACK ACTIVE  |  AIR B:{air_b}  R:{air_r}  |  {legend}"
         (tw, th), _ = cv2.getTextSize(pill, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)
         px0 = max(6, (w - tw) // 2 - 8)
         px1 = min(w - 6, px0 + tw + 16)

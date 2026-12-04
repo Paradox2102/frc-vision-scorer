@@ -6627,7 +6627,12 @@ class InferenceJob:
                 alliance_zone_x=az,
             )
             self._airborne_ball_tracker = AirborneBallTracker(
-                dims, specs, cfg=AirborneTrackerConfig(), prisms=self.hub_prisms,
+                dims, specs,
+                cfg=AirborneTrackerConfig(
+                    main_only_high_hz=not bool(getattr(self.config, "airborne_corner_views", True)),
+                    stream_floor=bool(getattr(self.config, "airborne_stream_floor", False)),
+                    hidden_shooter=bool(getattr(self.config, "airborne_hidden_shooter", False))),
+                prisms=self.hub_prisms,
                 alliance_zone_x=az,
                 video_fps=(float(self.video_fps) if getattr(self, "video_fps", 0) else None),
             )
@@ -6925,7 +6930,23 @@ class InferenceJob:
                 self._floor_fuel_err_logged = True
                 print(f"  [floor-fuel] step error (further errors suppressed): {e}")
 
-    def _save_floor_fuel(self, out_dir: Path, summary: dict) -> None:
+    def _final_fuel_labels(self, replay_frames):
+        """FinalLabels over the finalized replay rows (fuel_final_labels knob),
+        or None: off, no rows, or a failure (live keys are kept)."""
+        if not replay_frames or not bool(getattr(self.config, "fuel_final_labels", True)):
+            return None
+        try:
+            from web.field.final_label_remap import FinalLabels
+            from web import hud_labels
+            roster = hud_labels.roster_alliance_map(
+                getattr(self, "match_blue_teams", None) or (),
+                getattr(self, "match_red_teams", None) or ())
+            return FinalLabels(replay_frames, float(self.video_fps or 30.0), roster)
+        except Exception as e:
+            print(f"  [floor-fuel] final labels skipped: {e}")
+            return None
+
+    def _save_floor_fuel(self, out_dir: Path, summary: dict, replay_frames=None) -> None:
         tr = getattr(self, "_floor_fuel_tracker", None)
         frames = getattr(self, "_floor_fuel_frames", None)
         if tr is None or not frames:
@@ -6940,13 +6961,14 @@ class InferenceJob:
                 meta={"replay_id": self.job_id, "event_key": self.event_key,
                       "match_key": self.match_key},
             )
+            final_labels = self._final_fuel_labels(replay_frames)
             ab = getattr(self, "_airborne_ball_tracker", None)
             ball_summary = None
             ball_events = ()
             air_samples = ()
             if ab is not None:
                 ab.flush()
-                ball_summary = ab.summary()
+                ball_summary = ab.summary(relabel=final_labels.resolve if final_labels else None)
                 ball_events = ab.events
                 air_samples = ab.air_samples
                 doc["ball_tracking"] = ball_summary
@@ -6955,6 +6977,13 @@ class InferenceJob:
             attribution = None
             v_tl = getattr(self, "_fuel_launch_video_timeline", ())
             s_tl = getattr(self, "_fuel_score_timeline", ())
+            m_tl = getattr(self, "_fuel_launch_timeline", ())
+            if final_labels is not None and v_tl and len(m_tl) == len(v_tl):
+                from web.field.final_label_remap import remap_launch_timeline
+                vts = [float(t) for t, _ in v_tl]
+                v_tl, n_moved = remap_launch_timeline(v_tl, vts, final_labels)
+                m_tl, _ = remap_launch_timeline(m_tl, vts, final_labels)
+                doc["launch_final_labels"] = {"states_relabelled": n_moved}
             if v_tl and s_tl:
                 attribution = attribute_match_points(
                     v_tl, s_tl,
@@ -6968,12 +6997,12 @@ class InferenceJob:
                 )
                 doc["point_attribution"] = attribution
 
-            volleys = extract_volleys(getattr(self, "_fuel_launch_timeline", ()))
+            volleys = extract_volleys(m_tl)
             if ball_events or attribution:
                 # Match-time volleys enriched with ball counts & attributed points
                 t_off = 0.0
-                if v_tl and getattr(self, "_fuel_launch_timeline", None):
-                    t_off = float(v_tl[0][0]) - float(self._fuel_launch_timeline[0][0])
+                if v_tl and m_tl:
+                    t_off = float(v_tl[0][0]) - float(m_tl[0][0])
                 shifted_events = [
                     {**ev.to_dict(), "t_launch": ev.t_launch - t_off, "t_end": ev.t_end - t_off}
                     for ev in ball_events
@@ -13198,7 +13227,8 @@ class InferenceJob:
                                   "frames -> /tmp/frc-tracker-trace.json")
                         except Exception as e:
                             print(f"[tracker-trace] write failed: {e}")
-                    self._save_floor_fuel(REPLAYS_DIR / self.job_id, summary)
+                    self._save_floor_fuel(REPLAYS_DIR / self.job_id, summary,
+                                          replay_frames=rec.frames)
                     artifacts = rec.finalize(
                         status=status,
                         summary=summary,

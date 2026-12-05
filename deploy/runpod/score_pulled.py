@@ -71,7 +71,8 @@ def build_db(db: Path, row: dict, meta: Path, video: Path, main_db: Path) -> Non
     con.close()
 
 
-def run_audit(row: dict, audit_dir: Path, main: Path, *, n: int, ground_center_offset: float) -> dict:
+def run_audit(row: dict, audit_dir: Path, main: Path, *, n: int,
+              ground_center_offset: float | None = None) -> dict:
     """Jev label audit of this replay (scripts/audit_replay.py sample -> jev ->
     score), inside the throwaway DB set up by main(). Never raises."""
     import argparse as _ap
@@ -110,8 +111,9 @@ def main() -> int:
                     help="ALSO run the Jev label audit (scripts/audit_replay.py sample + jev + score; "
                          "CALLS THE JEV API, ~$0.25) into this dir")
     ap.add_argument("--audit-n", type=int, default=150)
-    ap.add_argument("--ground-center-offset", type=float, default=0.0,
-                    help="the job's ground_center_offset_m (audit crops)")
+    ap.add_argument("--ground-center-offset", type=float, default=None,
+                    help="near-edge -> centre offset already in the positions (audit crops; "
+                         "default: from the replay: ground_center_offset_m + output push)")
     a = ap.parse_args()
 
     row = json.loads(Path(a.replay_json).read_text())
@@ -158,8 +160,12 @@ def main() -> int:
 
         from web.field.ground_truth import GT_DIR
         gt_dir = GT_DIR if GT_DIR.exists() else main / "data" / "eval" / "ground_truth"
+        # positions already pushed by output_center_push_m: shift only the rest
+        from web.field.output_push import applied_m
+        shift = max(0.0, a.score_shift - applied_m(
+            json.loads(Path(a.meta).read_text()).get("summary")))
         res = score_ground_truth.score_replay(row["id"], period=a.period, gt_dir=gt_dir,
-                                              score_shift_m=a.score_shift)
+                                              score_shift_m=shift)
         if "error" in res:
             out["gt"] = {"error": res["error"]}
         else:
@@ -172,7 +178,7 @@ def main() -> int:
                 "unlabeled": h["unlabeled"], "slot_switches": h["slot_switches"],
                 "misid_s": i["misid_s"], "lost_s": i["lost_s"],
                 "warnings": res.get("warnings", []),
-                "score_shift_m": a.score_shift, "period": a.period,
+                "score_shift_m": shift, "period": a.period,
             }
         if a.audit_dir:
             out["audit"] = run_audit(row, Path(a.audit_dir), main, n=a.audit_n,

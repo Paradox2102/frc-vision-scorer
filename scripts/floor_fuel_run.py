@@ -356,7 +356,9 @@ def _load_draw_by_frame(draw_path: Path) -> dict[int, dict]:
 def run_replay(args) -> dict:
     t0 = time.perf_counter()
     replay_dir = Path(args.replay_dir) if args.replay_dir else (REPO / "web" / "replays" / args.replay)
-    meta = json.loads((replay_dir / "meta.json").read_text())
+    from web.field.output_push import unpush_meta
+    # raw positions, as the live floor-fuel / launch path sees them
+    meta = unpush_meta(json.loads((replay_dir / "meta.json").read_text()))
     summary = meta.get("summary") or {}
     video_path = _resolve_video(args.replay, Path(args.db), args.video)
     ctx = _load_replay_context(args.replay, Path(args.db))

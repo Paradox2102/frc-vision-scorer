@@ -6946,6 +6946,35 @@ class InferenceJob:
             print(f"  [floor-fuel] final labels skipped: {e}")
             return None
 
+    def _apply_output_center_push(self, rec, summary: dict) -> None:
+        """output_center_push_m: push the finalized replay positions (rec.frames
+        in place, summary autonomous_paths as a copy) from the near bumper edge
+        to the robot centre, away from the main camera active at each frame
+        (camera_segments-aware; frames in a main gap stay raw). Records what
+        was applied in summary[output_push.SUMMARY_KEY]."""
+        target = float(getattr(self.config, "output_center_push_m", 0.0) or 0.0)
+        if target <= 0.0:
+            return
+        from web.field import output_push
+
+        def _cam_xy(fn):
+            cal = self._main_calib_at(fn)
+            cc = getattr(cal, "camera_center", None) if cal is not None else None
+            return None if cc is None else (float(cc[0]), float(cc[1]))
+
+        record, paths = output_push.apply_output_push(
+            rec.frames, summary.get("autonomous_paths"), _cam_xy, target,
+            float(getattr(self.config, "ground_center_offset_m", 0.0) or 0.0))
+        if record is None:
+            print(f"[output-push] nothing applied (target {target:.2f} m: "
+                  "no posed main calibration, or ground_center_offset_m >= target)")
+            return
+        summary["autonomous_paths"] = paths
+        summary[output_push.SUMMARY_KEY] = record
+        print(f"[output-push] pushed {record['n_positions']} positions "
+              f"{record['m']:.3f} m away from the main camera "
+              f"({len(record['segments'])} calibration segment(s))")
+
     def _save_floor_fuel(self, out_dir: Path, summary: dict, replay_frames=None) -> None:
         tr = getattr(self, "_floor_fuel_tracker", None)
         frames = getattr(self, "_floor_fuel_frames", None)
@@ -13229,6 +13258,13 @@ class InferenceJob:
                             print(f"[tracker-trace] write failed: {e}")
                     self._save_floor_fuel(REPLAYS_DIR / self.job_id, summary,
                                           replay_frames=rec.frames)
+                    # output_center_push_m: LAST position edit before meta.json,
+                    # after identity, window labels and fuel attribution (those
+                    # join replay rows with raw live positions).
+                    try:
+                        self._apply_output_center_push(rec, summary)
+                    except Exception as e:
+                        print(f"[output-push] skipped: {e}")
                     artifacts = rec.finalize(
                         status=status,
                         summary=summary,

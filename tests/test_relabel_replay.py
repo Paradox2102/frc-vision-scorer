@@ -20,8 +20,12 @@ def test_provenance_reads_the_recorded_fields():
     s = {"config": {"window_labels": True, "ground_center_offset_m": 0.2}, "stopped": False,
          "calibration_version": "v7", "duration_sec": 168.8}
     assert rr.provenance(s) == {"window_labels_on": True, "full_match": True,
-                                "ground_center_offset_m": 0.2, "stopped": False,
-                                "calibration_version": "v7", "fallbacks": []}
+                                "ground_center_offset_m": 0.2, "centre_offset_applied_m": 0.2,
+                                "stopped": False, "calibration_version": "v7", "fallbacks": []}
+    # output_center_push_m on top of the in-tracker offset
+    s["output_center_push"] = {"m": 0.15}
+    assert rr.provenance(s)["centre_offset_applied_m"] == pytest.approx(0.35)
+    assert rr.provenance(s)["ground_center_offset_m"] == 0.2
 
 
 def test_provenance_fallbacks_for_old_replays():

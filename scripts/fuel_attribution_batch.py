@@ -87,7 +87,9 @@ def analyze_match(
     """Run fast main-view LaunchNet + adaptive 60 Hz ball tracking + point attribution."""
     t0 = time.perf_counter()
     replay_dir = REPO / "web" / "replays" / replay_id
-    meta = json.loads((replay_dir / "meta.json").read_text())
+    from web.field.output_push import unpush_meta
+    # raw positions: the live fuel path joins launches with raw tracker rows
+    meta = unpush_meta(json.loads((replay_dir / "meta.json").read_text()))
     summary = meta.get("summary") or {}
     video_path = ffr._resolve_video(replay_id, db_path, None)
     ctx = ffr._load_replay_context(replay_id, db_path)

@@ -222,13 +222,15 @@ def _corner_views(event_key, match_key) -> list:
 
 
 def _ground_center_offset(summary: dict) -> float:
-    """The job's ground_center_offset_m (summary.config holds non-defaults
-    only), else the knob default."""
+    """Near-edge -> centre offset already in the replay's positions: the job's
+    ground_center_offset_m (summary.config holds non-defaults only, else the
+    knob default) plus any output_center_push_m the finalize applied."""
+    from web.field.output_push import centre_offset_applied
     v = (summary.get("config") or {}).get("ground_center_offset_m")
     if v is None:
         from web.job_config import KNOBS
         v = next(k.default for k in KNOBS if k.name == "ground_center_offset_m")
-    return float(v)
+    return centre_offset_applied(summary, float(v))
 
 
 def backfill_box(cal, field_pos, gco: float) -> Optional[list]:

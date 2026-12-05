@@ -299,7 +299,9 @@ def main(argv=None) -> int:
     rid, mp, ek, mk = con.execute("SELECT id, meta_path, event_key, match_key FROM replays "
                                   "WHERE id LIKE ?", (a.replay + "%",)).fetchone()
     out_dir = Path(mp).parent
-    meta = json.loads(Path(mp).read_text())
+    from web.field.output_push import unpush_meta
+    # raw positions: FinalLabels' 0.6 m join assumes live == final rows
+    meta = unpush_meta(json.loads(Path(mp).read_text()))
     st = meta["summary"]["hud_static"]
     w: list = []
     cal = hud_render._main_calibration(ek, st.get("camera"), st.get("calibration_version"), mk, w)

@@ -233,7 +233,7 @@ def extract_match_examples(
         return []
 
     # Collect frame_nums needed for ALL verified windows of usable teams
-    gco = rr.provenance(meta.get("summary"))["ground_center_offset_m"]
+    gco = rr.provenance(meta.get("summary"))["centre_offset_applied_m"]  # in-tracker + output push
     view_wh = (view[2], view[3])
     want: dict[int, list] = defaultdict(list)
     wanted_wids = {wid for t in usable_teams for wid, _, _, _ in verified[t]}

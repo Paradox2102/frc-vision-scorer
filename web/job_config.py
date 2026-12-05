@@ -642,6 +642,18 @@ KNOBS = [
     # DEFAULT 0.0 = OFF (byte-identical) pending A/B (ab_qm8 ground-offset).
     Knob("ground_center_offset_m", "GROUND_CENTER_OFFSET_M", float, 0.0,
          min=0.0, max=2.0, section="Track hygiene"),
+    # Output-only centre push (web/field/output_push.py): after tracking,
+    # identity and fuel attribution, push every FINAL robot position (replay
+    # frames + autonomous_paths) away from the main camera so it marks the
+    # robot centre, not its near bumper edge. Value = the total near-edge ->
+    # centre offset; minus ground_center_offset_m when that's also on.
+    # Exact-truth sim (10 matches): bias -0.36 m, median err 0.387 -> 0.099 m
+    # at 0.35; real hand GT 0.357 -> 0.279. Tracks/labels untouched.
+    # DEFAULT 0.35 (Nick, Dec 5 2026); 0 = OFF (byte-identical to before).
+    # GT err/coverage of replays made before this default aren't comparable
+    # with newer ones unless scored with score_shift_m=0.35.
+    Knob("output_center_push_m", "OUTPUT_CENTER_PUSH_M", float, 0.35,
+         min=0.0, max=1.0, section="Track hygiene"),
     # Size-prior hijack cull: a tracked mask whose pixel width, at its
     # projected field position, stays far wider (or narrower) than a robot
     # could appear for size_prior_boundaries consecutive boundaries has latched

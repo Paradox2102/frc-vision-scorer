@@ -71,6 +71,7 @@ from web.field import window_labels as wl  # noqa: E402
 from web.field.composite_layout import load_layout  # noqa: E402
 from web.field.ground_truth import GT_DIR, list_gt, video_fingerprint  # noqa: E402
 from web.field.gt_scoring import replay_from_meta, score_match  # noqa: E402
+from web.field.output_push import applied_m  # noqa: E402
 from web.field.match_order import select_epoch  # noqa: E402
 
 SCORE_SHIFT_M = 0.475
@@ -121,7 +122,11 @@ def provenance(summary) -> dict:
     version = s.get("calibration_version") or None
     if version is None:
         fallbacks.append("calibration_version")
+    from web.field.output_push import centre_offset_applied
+    # centre_offset_applied_m: what field_pos already carries (in-tracker gco +
+    # finalize output_center_push_m); crop targets push only the remainder.
     return {"window_labels_on": wl_on, "full_match": full, "ground_center_offset_m": gco,
+            "centre_offset_applied_m": centre_offset_applied(s, gco),
             "stopped": stopped, "calibration_version": version, "fallbacks": fallbacks}
 
 
@@ -233,7 +238,7 @@ def relabel_one(row: dict, meta: dict, video, cal, red: list, blue: list, opts: 
     match_key = row["match_key"]
     event_key = match_key.split("_")[0]
     prov = provenance(meta.get("summary"))
-    gco = (prov["ground_center_offset_m"] if opts.ground_center_offset is None
+    gco = (prov["centre_offset_applied_m"] if opts.ground_center_offset is None
            else float(opts.ground_center_offset))
     cache, origin = digit_cache_for(meta, opts.digit_cache)
     borrowed, fetch_error = {}, None
@@ -300,7 +305,10 @@ def score_numbers(meta: dict, row: dict, video) -> Optional[dict]:
             if isinstance(d, dict) and d.get("team") and "keyframes" in d]
     if not docs:
         return None
-    shifted = _shift_meta(meta, match_key.split("_")[0], match_key, SCORE_SHIFT_M)
+    # positions already pushed by output_center_push_m: shift only the rest,
+    # so every replay is scored on the same 0.475 m basis
+    shift = max(0.0, SCORE_SHIFT_M - applied_m(meta.get("summary")))
+    shifted = _shift_meta(meta, match_key.split("_")[0], match_key, shift)
     rt = replay_from_meta(shifted, src_fps=_probe_fps(video), fingerprint=video_fingerprint(video))
     out = {}
     for period in ("full", "auto"):

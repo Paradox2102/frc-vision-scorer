@@ -584,6 +584,10 @@ def cmd_sample(args) -> None:
         raise SystemExit(f"source video missing for replay {row['id']}")
     frames = meta["frames"]
     periods = (meta.get("summary") or {}).get("periods") or []
+    # near-edge -> centre offset already in field_pos (in-tracker + output push)
+    from web.field.output_push import centre_offset_applied
+    gco = (float(args.ground_center_offset) if args.ground_center_offset is not None
+           else centre_offset_applied(meta.get("summary")))
     units = slot_units(frames, periods)
     samples, strata = plan_sample(units, args.n, args.seed, args.unlabelled_frac,
                                   args.auto_min_share)
@@ -601,7 +605,7 @@ def cmd_sample(args) -> None:
 
     want: dict = defaultdict(list)
     for s in samples:
-        xy = centre_xy(cal_main, s["xy"], args.ground_center_offset)
+        xy = centre_xy(cal_main, s["xy"], gco)
         s["centre_xy"] = [round(xy[0], 3), round(xy[1], 3)] if xy else None
         s["targets"] = {}
         for name, crop, cal in views:
@@ -659,7 +663,7 @@ def cmd_sample(args) -> None:
              "fps": inp["fps"], "frame_period_s": period_s, "n_requested": args.n,
              "seed": args.seed, "unlabelled_frac": args.unlabelled_frac,
              "auto_min_share": args.auto_min_share,
-             "ground_center_offset_m": args.ground_center_offset, "roster": roster,
+             "ground_center_offset_m": gco, "roster": roster,
              "strata": strata,
              "labelled_slot_s": round(sum(u["team"] is not None for u in units) * period_s, 1),
              "unlabelled_slot_s": round(sum(u["team"] is None for u in units) * period_s, 1),
@@ -816,7 +820,10 @@ def gt_lookup(audit: dict, recs: list):
         return None
     row = replay_row(audit["replay"])
     meta = json.loads((REPLAYS_DIR / row["id"] / "meta.json").read_text())
-    shifted = _shift_meta(meta, mk.split("_")[0], mk, SCORE_SHIFT_M)
+    from web.field.output_push import applied_m
+    # positions already pushed by output_center_push_m: shift only the rest
+    shifted = _shift_meta(meta, mk.split("_")[0], mk,
+                          max(0.0, SCORE_SHIFT_M - applied_m(meta.get("summary"))))
     video = _resolve(row.get("source_video_path"))
     rt = replay_from_meta(shifted, src_fps=_probe_fps(video) if video else None,
                           fingerprint=video_fingerprint(video) if video else None)
@@ -977,8 +984,9 @@ def main() -> None:
     s.add_argument("--seed", type=int, default=0)
     s.add_argument("--unlabelled-frac", type=float, default=UNLABELLED_FRAC)
     s.add_argument("--auto-min-share", type=float, default=AUTO_MIN_SHARE)
-    s.add_argument("--ground-center-offset", type=float, default=0.0,
-                   help="the job's ground_center_offset_m (0 unless the job set it)")
+    s.add_argument("--ground-center-offset", type=float, default=None,
+                   help="near-edge -> centre offset already in the replay's positions "
+                        "(default: from the replay: ground_center_offset_m + output push)")
     s.add_argument("--out", default=None, help="audit dir (default data/eval/audit/<mk>_<id8>)")
     s.add_argument("--meta", default=None,
                    help="take the labels from this meta.json (e.g. an event_relabel output); "

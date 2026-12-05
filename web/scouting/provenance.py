@@ -299,6 +299,7 @@ def _undistort_shift(K, D, mode: str, pts) -> Optional[float]:
     does not distort back to within 0.5 px: past a wide lens's fold the
     iterative solve lands on a wrong root)."""
     import cv2
+    from web.field.cv_compat import undistort_points_iter
     K = np.asarray(K, float)
     D = np.asarray(D, float).reshape(-1)
     src = np.asarray(pts, float).reshape(-1, 1, 2)
@@ -310,7 +311,7 @@ def _undistort_shift(K, D, mode: str, pts) -> Optional[float]:
             norm = cv2.undistortPoints(und, K, None)       # pixel -> normalised, no lens
             back = cv2.fisheye.distortPoints(norm, K, D[:4].reshape(4, 1))
         else:
-            und = cv2.undistortPointsIter(src, K, D.reshape(-1, 1), np.eye(3), K, crit)
+            und = undistort_points_iter(src, K, D.reshape(-1, 1), np.eye(3), K, crit)
             norm = cv2.undistortPoints(und, K, None).reshape(-1, 2)
             obj = np.hstack([norm, np.ones((len(norm), 1))]).reshape(-1, 1, 3)
             back, _ = cv2.projectPoints(obj, np.zeros(3), np.zeros(3), K, D.reshape(-1, 1))

@@ -46,14 +46,14 @@ matplotlib==3.10.8
 scikit-image==0.26.0
 
 # --- vision / OCR / geometry ---
-opencv-python-headless==4.10.0.84
+opencv-python-headless==5.1.0.95
 pillow==12.0.0
 scipy==1.17.1
 pupil-apriltags==1.0.4.post11
 pytesseract==0.3.13
 easyocr==1.7.2
 shapely==2.1.2
-av==16.1.0
+av==19.0.2
 
 # --- web server ---
 fastapi==0.135.1

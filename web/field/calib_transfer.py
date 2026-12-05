@@ -26,6 +26,8 @@ from typing import Optional
 import cv2
 import numpy as np
 
+from web.field.cv_compat import undistort_points_iter
+
 
 @dataclass
 class TransferConfig:
@@ -74,8 +76,8 @@ def _undistort(cal, pts) -> np.ndarray:
     crit = (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 100, 1e-10)
     if cal.mode == "pinhole":
         # the default 5 iterations leave ~0.2 px at the edges of a k1 -0.25 lens
-        n = cv2.undistortPointsIter(p, K, np.asarray(cal.D, float).reshape(-1, 1),
-                                    None, None, crit)
+        n = undistort_points_iter(p, K, np.asarray(cal.D, float).reshape(-1, 1),
+                                  None, None, crit)
     else:
         n = cv2.fisheye.undistortPoints(p, K, np.asarray(cal.D, float), criteria=crit)
     return n.reshape(-1, 2)

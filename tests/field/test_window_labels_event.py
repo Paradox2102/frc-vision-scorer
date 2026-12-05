@@ -19,7 +19,10 @@ from web.field import window_labels as wl
 from tests.field.test_window_labels import (
     BySlot, FPS, FakeSession, _expected_letters, _frames, _lineup_frames, _lineup_session, _run, _still)
 
-GOLDEN = Path(__file__).parent / "data" / "window_labels_golden.json"
+# The card and the crops inside the "who" payloads are JPEG bytes, which OpenCV 5's
+# encoder writes differently; labels, segments and stats match across versions.
+GOLDEN = Path(__file__).parent / "data" / ("window_labels_golden.json" if int(cv2.__version__.split(".")[0]) < 5
+                                           else "window_labels_golden_cv5.json")
 
 
 def _snap(frames, session, **kw):

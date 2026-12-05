@@ -21,7 +21,10 @@ from web.field.field_model import FieldModel
 from web.field.radar import Radar
 from web.field.tracker import FieldDetection, TrackOut
 
-GOLDEN = Path(__file__).parent / "data" / "hud_live_golden.png"
+# OpenCV 5 renders putText glyphs differently (narrower, lighter strokes), so each
+# major version has its own capture; geometry and colours are otherwise identical.
+GOLDEN = Path(__file__).parent / "data" / ("hud_live_golden.png" if int(cv2.__version__.split(".")[0]) < 5
+                                           else "hud_live_golden_cv5.png")
 FRAME_NUM = 1234
 DEFAULT_FLAGS = {"HUD_DRAW_ROBOT_MASK": True, "HUD_DRAW_BUMPER_BAND": True,
                  "HUD_DRAW_ROBOT_LABEL": True, "HUD_DRAW_ROBOT_BOX": False,

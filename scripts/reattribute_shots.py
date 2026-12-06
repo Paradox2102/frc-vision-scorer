@@ -32,13 +32,13 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-import cv2
 import numpy as np
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from web import hud_labels, hud_render  # noqa: E402
+from web.field import pass_gate as _pg  # noqa: E402
 
 G = 9.81
 SIGMA_PX = 3.0          # image noise per point
@@ -50,72 +50,19 @@ MATCH_M = 1.0           # launch point -> robot match radius
 AMBIG_M = 0.45          # runner-up within this much farther = ambiguous
 
 
-class Cam:
-    def __init__(self, cal):
-        self.cal = cal
-        self.R, _ = cv2.Rodrigues(np.asarray(cal.rvec, float))
-        self.t = np.asarray(cal.tvec, float).reshape(3)
-        self.f = float(np.asarray(cal.K)[0, 0])
-
-    def normalize(self, uv: np.ndarray) -> np.ndarray:
-        pts = np.asarray(uv, np.float64).reshape(-1, 1, 2)
-        K = np.asarray(self.cal.K, float)
-        if self.cal.mode == "pinhole":
-            D = np.asarray(self.cal.D, float).reshape(-1, 1)
-            return cv2.undistortPoints(pts, K, D).reshape(-1, 2)
-        return cv2.fisheye.undistortPoints(pts, K, np.asarray(self.cal.D, float)).reshape(-1, 2)
-
-    def depth(self, P: np.ndarray) -> np.ndarray:
-        return (P @ self.R.T + self.t)[:, 2]
+# The linear monocular ballistic fit lives in web/field/pass_gate.py.
+Cam = _pg.BallisticCam
 
 
 def traj(p0, v, dt):
-    dt = np.asarray(dt, float).reshape(-1, 1)
-    P = p0.reshape(1, 3) + v.reshape(1, 3) * dt
-    P[:, 2] -= 0.5 * G * dt[:, 0] ** 2
-    return P
+    return _pg.ballistic_traj(p0, v, dt, G)
 
 
 def fit(cam: Cam, ts: np.ndarray, uv: np.ndarray, hub=None, t_hub=None):
     """Weighted linear LSQ for (p0, v) at ts[0]; two passes (depth reweighting).
     Returns (p0, v, reproj_rms_px, hub_miss_m) or None."""
-    n = cam.normalize(uv)
-    dt = ts - ts[0]
-    depth = np.full(len(ts), 10.0)
-    sol = None
-    for _ in range(3):
-        A, b = [], []
-        for i in range(len(ts)):
-            w = cam.f / SIGMA_PX / max(1.0, depth[i])
-            for ax, c in ((0, n[i, 0]), (1, n[i, 1])):
-                a = cam.R[ax] - c * cam.R[2]
-                k = cam.t[ax] - c * cam.t[2]
-                A.append(w * np.concatenate([a, a * dt[i]]))
-                b.append(w * (-k + 0.5 * G * dt[i] ** 2 * a[2]))
-        if hub is not None and t_hub is not None:
-            th = t_hub - ts[0]
-            for ax in range(3):
-                row = np.zeros(6)
-                row[ax], row[3 + ax] = 1.0, th
-                A.append(row / SIGMA_HUB)
-                b.append((hub[ax] + (0.5 * G * th * th if ax == 2 else 0.0)) / SIGMA_HUB)
-        A, b = np.asarray(A), np.asarray(b)
-        x, *_ = np.linalg.lstsq(A, b, rcond=None)
-        p0, v = x[:3], x[3:]
-        P = traj(p0, v, dt)
-        dz = cam.depth(P)
-        if np.any(dz <= 0.5):
-            return None
-        depth = dz
-        sol = (p0, v)
-    p0, v = sol
-    P = traj(p0, v, dt)
-    uv_hat, ok = cam.cal.project_checked(P, margin_px=None)
-    rms = float(np.sqrt(np.mean(np.sum((uv_hat - uv) ** 2, axis=1))))
-    hub_miss = None
-    if hub is not None and t_hub is not None:
-        hub_miss = float(np.linalg.norm(traj(p0, v, [t_hub - ts[0]])[0] - np.asarray(hub)))
-    return p0, v, rms, hub_miss
+    return _pg.ballistic_fit(cam, ts, uv, anchor=hub, t_anchor=t_hub,
+                             sigma_px=SIGMA_PX, sigma_anchor=SIGMA_HUB, g=G)
 
 
 TIMING = "u"   # "u": by horizontal image progress, "even": by index

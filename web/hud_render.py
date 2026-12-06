@@ -499,6 +499,8 @@ def _load_floor_fuel_lookup(
         hopper_flash = {"blue": False, "red": False}
         for k in range(lo, hi):
             ev = bt_events[k]
+            if ev.get("kind") == "airborne" and not ev.get("hub_bound"):
+                continue    # failed the pass gate: neither a shot nor a pass, not drawn
             tl = float(ev.get("t_launch", 0.0))
             te = float(ev.get("t_end", tl + 0.25))
             if t_now > te + 0.32:

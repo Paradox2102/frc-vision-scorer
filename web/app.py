@@ -6631,6 +6631,7 @@ class InferenceJob:
                 cfg=AirborneTrackerConfig(
                     main_only_high_hz=not bool(getattr(self.config, "airborne_corner_views", True)),
                     stream_floor=bool(getattr(self.config, "airborne_stream_floor", False)),
+                    pass_gate=bool(getattr(self.config, "airborne_pass_gate", True)),
                     hidden_shooter=bool(getattr(self.config, "airborne_hidden_shooter", False))),
                 prisms=self.hub_prisms,
                 alliance_zone_x=az,

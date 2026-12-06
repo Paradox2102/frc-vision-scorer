@@ -260,6 +260,8 @@ def halo_team_balls(img, ball_hud: dict | None, team: str) -> str | None:
     for b in ball_hud.get("active_balls") or ():
         if str(b.get("robot")) != team or len(b.get("pts") or ()) < 2:
             continue
+        if b.get("kind") == "airborne" and not b.get("hub_bound"):
+            continue    # failed the pass gate: neither a shot nor a pass
         pts = np.array([[p[0] * sx, p[1] * sy] for p in b["pts"]], np.int32)
         n = max(2, min(len(pts), int(round(float(b.get("progress", 1.0)) * len(pts)))))
         seg = pts[:n]

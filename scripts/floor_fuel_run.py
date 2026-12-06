@@ -398,6 +398,7 @@ def run_replay(args) -> dict:
         AirborneBallTracker((fm.length_m, fm.width_m), views,
                             cfg=AirborneTrackerConfig(main_only_high_hz=not args.corners,
                                                       stream_floor=args.stream_floor,
+                                                      pass_gate=getattr(args, "pass_gate", True),
                                                       roi_alliance_wide=args.roi_wide,
                                                       hidden_shooter=args.hidden_shooter),
                             prisms=prisms, alliance_zone_x=az)
@@ -790,6 +791,10 @@ def main():
     ap.add_argument("--stream-floor", action=argparse.BooleanOptionalAction, default=False,
                     help="Shooter can't be above the lowest rising ball of the stream "
                          "(knob airborne_stream_floor)")
+    ap.add_argument("--pass-gate", action=argparse.BooleanOptionalAction, default=True,
+                    help="A passing ball must fly: free-flight arc from its robot into its own "
+                         "alliance zone, else it counts as neither pass nor shot "
+                         "(knob airborne_pass_gate, default on)")
     ap.add_argument("--hidden-shooter", action=argparse.BooleanOptionalAction, default=False,
                     help="Credit balls rising over a hub to the robot behind it "
                          "(knob airborne_hidden_shooter)")

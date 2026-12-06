@@ -43,6 +43,7 @@ from web.field.fuel_launch import (
     project_robot_fallback_box,
 )
 from web.field.occlusion import occluded_by_hub
+from web.field.pass_gate import BallisticCam, PassGateConfig, evaluate_pass, event_obs
 
 
 @dataclass
@@ -153,6 +154,19 @@ class AirborneTrackerConfig:
     hidden_shooter_penalty: float = 0.25
     hidden_shooter_top_margin_frac: float = 0.5   # band reaches this * box height above the hub top
     hidden_shooter_emerge_px: float = 40.0        # ball's first point at most this far below the hub top
+    # Pass gate (knob airborne_pass_gate, web/field/pass_gate.py): a ball is a
+    # "passing" candidate when its robot stands outside its own alliance zone,
+    # which alone also counted carpet-rolling, hopper-jostling and ball-hopping
+    # tracks (2026cur f1m1: 897 "passes", nearly all floor balls). With the gate
+    # on, a passing ball must also fly: a robust image parabola with
+    # gravity-like curvature, a 3-D arc launched from its robot (speed, upward
+    # speed) that lands in or near its own alliance zone. A ball that fails
+    # becomes kind "airborne" (counted as neither a pass nor a shot) and keeps
+    # the failed stage in ``CountedBallEvent.pass_gate``. Shots are never
+    # gated; a hub-bound passing candidate is judged like any other (see
+    # ``_apply_pass_gate``). Needs a pose calibration (not homography).
+    pass_gate: bool = True
+    pass_gate_cfg: PassGateConfig = field(default_factory=PassGateConfig)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -197,6 +211,9 @@ class CountedBallEvent:
     fusion: Optional[str] = None          # "confirmed" | "reassigned" | None
     robot_live: Optional[str] = None      # live key, when finalize relabelled ``robot``
     hidden: list[str] = field(default_factory=list)   # candidates scored by the hidden-shooter hub rule
+    # Pass gate verdict for a passing candidate: "pass" (kept as "passing") or
+    # the failed stage (kind became "airborne"); None = not gated.
+    pass_gate: Optional[str] = None
 
     @classmethod
     def from_dict(cls, d: Mapping) -> "CountedBallEvent":
@@ -213,6 +230,7 @@ class CountedBallEvent:
             cands=list(d.get("cands") or ()), robot_main=d.get("robot_main"),
             fusion=d.get("fusion"), robot_live=d.get("robot_live"),
             hidden=list(d.get("hidden") or ()),
+            pass_gate=d.get("pass_gate"),
         )
 
     def to_dict(self) -> dict:
@@ -247,6 +265,8 @@ class CountedBallEvent:
             d["robot_live"] = self.robot_live
         if self.hidden:
             d["hidden"] = list(self.hidden)
+        if self.pass_gate is not None:
+            d["pass_gate"] = self.pass_gate
         return d
 
 
@@ -328,6 +348,7 @@ class AirborneBallTracker:
                 self._hub_sil[vname] = self._compute_hub_silhouettes(vspec)
         self._hidden_cache: dict[tuple, bool] = {}
         self.hidden_stats: dict[str, int] = {"cands": 0, "won": 0}
+        self._gate_cams: dict[str, Optional[BallisticCam]] = {}
 
         self._tracks: dict[str, dict[int, _BallTrack]] = {vname: {} for vname in self.views}
         self._next_track_id: int = 1
@@ -1053,11 +1074,57 @@ class AirborneBallTracker:
             # fragment dedup (and so its counts) is identical to main-only.
             self.corner_events.append(ev)
             return None
+        self._apply_pass_gate(ev, vspec)
         self.events.append(ev)
         self._recent_emitted.append((float(t0), float(u0), float(v0), ev.robot, ev.alliance, ev.view))
         if len(self._recent_emitted) > 64:
             self._recent_emitted = self._recent_emitted[-64:]
         return ev
+
+    def _gate_cam(self, vspec: ViewSpec) -> Optional[BallisticCam]:
+        """The view's calibration prepared for the 3-D pass fit; None without a
+        pose calibration (homography mode)."""
+        if vspec.name not in self._gate_cams:
+            cam = None
+            cal = vspec.cal
+            if getattr(cal, "mode", "") != "homography" and getattr(cal, "rvec", None) is not None:
+                try:
+                    cam = BallisticCam(cal)
+                except Exception:
+                    cam = None
+            self._gate_cams[vspec.name] = cam
+        return self._gate_cams[vspec.name]
+
+    def _apply_pass_gate(self, ev: CountedBallEvent, vspec: Optional[ViewSpec]) -> None:
+        """Pass gate (cfg.pass_gate) on a "passing" ball: failed balls become kind
+        "airborne"; the verdict goes to ``ev.pass_gate``.
+
+        ``hub_bound`` is an image test (the track crosses a HUB's ellipse). For a
+        robot far outside its zone, which is the only way a hub-bound ball gets
+        kind "passing" (see ``_shot_kind``), a lob into the alliance zone flies
+        past the HUB in the image and trips that test too. So the gate judges
+        these balls like any other: one it verifies landed in the zone, not in
+        the HUB, and loses ``hub_bound``; one it rejects keeps the flag and
+        counts as neither a pass nor a shot."""
+        if not self.cfg.pass_gate or ev.kind != "passing":
+            return
+        if vspec is None:
+            if ev.hub_bound:
+                ev.kind, ev.pass_gate = "airborne", "hub_bound"
+            return
+        cam = self._gate_cam(vspec)
+        if cam is None:
+            if ev.hub_bound:
+                ev.kind, ev.pass_gate = "airborne", "hub_bound"
+            return
+        ts, uv = event_obs(ev)
+        verdict = evaluate_pass(ts, uv, ev.robot_pos, ev.alliance, vspec.cal, self.L,
+                                self.alliance_zone_x, self.cfg.pass_gate_cfg, cam=cam)
+        ev.pass_gate = verdict.reason
+        if verdict.ok:
+            ev.hub_bound = False
+        else:
+            ev.kind = "airborne"
 
     def _step_view_slice(
         self,
@@ -1448,6 +1515,10 @@ class AirborneBallTracker:
             ev.robot_pos_alliance = ([round(self.L - x, 2), round(self.W - y, 2)]
                                      if al == "red" else [round(x, 2), round(y, 2)])
             ev.kind = self._shot_kind(al, x, ev.hub_bound, ev.kind)
+            if ev.pass_gate is not None or ev.kind == "passing":
+                # new shooter, new launch point: gate the ball again
+                ev.pass_gate = None
+                self._apply_pass_gate(ev, self.views.get(ev.view))
         return stats
 
     def summarize_window(self, t_start: float, t_end: float, alliance: str) -> dict:
@@ -1594,4 +1665,14 @@ class AirborneBallTracker:
                if fusion is not None else {}),
             **({"final_labels": relabelled} if relabelled is not None else {}),
             **({"hidden_shooter": dict(self.hidden_stats)} if self.cfg.hidden_shooter else {}),
+            **({"pass_gate": self._pass_gate_summary()} if self.cfg.pass_gate else {}),
         }
+
+    def _pass_gate_summary(self) -> dict:
+        """Counted balls the pass gate looked at: kept passes and reasons."""
+        reasons: dict[str, int] = {}
+        for ev in self.events:
+            if ev.pass_gate is not None:
+                reasons[ev.pass_gate] = reasons.get(ev.pass_gate, 0) + 1
+        return {"checked": sum(reasons.values()), "passed": reasons.get("pass", 0),
+                "reasons": dict(sorted(reasons.items(), key=lambda kv: -kv[1]))}

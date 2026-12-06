@@ -1574,6 +1574,17 @@ KNOBS = [
     # (AirborneTrackerConfig.stream_floor). AIRBORNE_STREAM_FLOOR=1 to enable.
     Knob("airborne_stream_floor", "AIRBORNE_STREAM_FLOOR", bool, False,
          section="Streaming & output"),
+    # Pass gate: a 60 Hz "passing" ball (robot outside its own alliance zone)
+    # must also fly: robust image parabola with gravity-like curvature, a 3-D
+    # arc launched from that robot at >= 3 m/s (>= 2 m/s upward) that lands in
+    # or near its own alliance zone (web/field/pass_gate.py,
+    # AirborneTrackerConfig.pass_gate). Balls that fail (carpet-rolling,
+    # carried, track hopping between floor balls) become kind "airborne" and
+    # count as neither a pass nor a shot. DEFAULT ON (2026cur f1m1: 968 counted
+    # passes -> 25; verified flights only, so real passes are under-counted). Offline re-gate of saved docs: scripts/regate_passes.py.
+    # AIRBORNE_PASS_GATE=0 = old zone-only pass rule.
+    Knob("airborne_pass_gate", "AIRBORNE_PASS_GATE", bool, True,
+         section="Streaming & output"),
     # Hidden-shooter hub rule: a robot the camera sees only through its own
     # alliance's hub (2-D hub shadow) shoots balls that first appear over the
     # hub's top edge; credit those to it (no hopper rejection / alignment check,

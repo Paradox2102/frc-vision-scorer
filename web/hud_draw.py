@@ -696,6 +696,8 @@ def draw_ball_tracking_overlay(img: np.ndarray, bt_frame: Optional[dict]) -> Non
         )
         kind = b.get("kind", "shooting")
         hub_bound = bool(b.get("hub_bound"))
+        if kind == "airborne" and not hub_bound:
+            continue    # failed the pass gate (floor / carried ball): neither shot nor pass
         ambig = bool(b.get("ambiguous"))
         rk = b.get("robot")
         is_pass = kind == "passing" and not hub_bound

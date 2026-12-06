@@ -6,7 +6,8 @@ Consumes ``MatchData.fuel_attribution`` (loaded from either
 Outputs:
   * ``teams`` & ``order``: per-team rankings (standard ``ranking.assign_ranks``
     contract) by attributed points/match, with auto/teleop split, consistency
-    stats, fire rate (balls/s), shooting & passing duration/volleys/ball counts,
+    stats, peak fire rate (balls/s in a 1 s window, ``web.scouting.fire_rate``) and the
+    average scored rate, shooting & passing duration/volleys/ball counts,
     shooting range from the HUB, alliance score share, attribution confidence
     breakdown, spatial shooting/passing heatmaps (alliance perspective), phase
     scoring breakdown, distance-from-HUB histogram, and match-by-match history.
@@ -24,6 +25,7 @@ from typing import Optional
 import numpy as np
 
 from web.scouting import field_rules, ranking
+from web.scouting import fire_rate as peak_rate
 from web.scouting.geometry import field_dims
 from web.scouting.registry import Metric, register
 
@@ -84,18 +86,21 @@ def _cells_to_list(cell_map: dict[tuple[int, int], float]) -> list[list]:
 class ShootingPassingMetric(Metric):
     key = "shooting_passing"
     title = "Shooting & passing"
-    version = 1
+    version = 2
     years = (2026,)
     description = (
         "Attributed scoring, high-Hz fire rates, shooting & passing spatial "
         "heatmaps, HUB shooting range distributions, and game-phase breakdowns."
     )
-    default_params = {"min_matches": 2, "cell_m": 0.5}
-    param_bounds = {"min_matches": (1, 20), "cell_m": (0.1, 2.0)}
+    default_params = {"min_matches": 2, "cell_m": 0.5, "peak_min_hits": peak_rate.PEAK_MIN_HITS}
+    param_bounds = {"min_matches": (1, 20), "cell_m": (0.1, 2.0), "peak_min_hits": (1, peak_rate.PEAK_KEEP)}
 
     def compute(self, matches: list, params: dict) -> dict:
         min_matches = int(params.get("min_matches", self.default_params["min_matches"]))
         cell = float(params.get("cell_m") or self.default_params["cell_m"])
+        peak_hits = int(params.get("peak_min_hits") or self.default_params["peak_min_hits"])
+        peak_win_s = peak_rate.PEAK_WINDOW_S
+        team_peak_windows: dict[int, list[int]] = defaultdict(list)     # every match's best 1 s windows
         year = matches[0].year if matches else 2026
         L, W = field_dims(year)
         nx, ny = max(1, math.ceil(L / cell)), max(1, math.ceil(W / cell))
@@ -147,6 +152,8 @@ class ShootingPassingMetric(Metric):
             bt = fa.get("ball_tracking") or {}
             bt_shots = bt.get("shots_by_robot") or {}
             bt_passes = bt.get("passes_by_robot") or {}
+            peak_by_robot = bt.get("peak_windows_by_robot") or {}
+            peak_win_s = float(bt.get("peak_window_s") or peak_win_s)
             tba_hub = fa.get("tba_hub_scores") or {}
 
             if not pa_robots and not volleys:
@@ -249,6 +256,8 @@ class ShootingPassingMetric(Metric):
                     passes_hz = rec.get("passes_counted_60hz", bt_passes.get(str(tid), 0))
                     fire_rate = rec.get("estimated_fire_rate_bps")
                     solo_rate = rec.get("solo_fire_rate_bps")
+                    peak_wins = [int(c) for c in (peak_by_robot.get(str(tid)) or ())]
+                    team_peak_windows[tid].extend(peak_wins)
 
                     # Shooting spatial points & distances (alliance perspective)
                     m_sh_pts: list[tuple[float, float]] = []
@@ -396,6 +405,7 @@ class ShootingPassingMetric(Metric):
                         "passes_counted": int(passes_hz or 0),
                         "fire_rate_bps": ranking.r(fire_rate, 2),
                         "solo_fire_rate_bps": ranking.r(solo_rate, 2),
+                        "peak_fire_rate_bps": ranking.r(peak_wins[0] / peak_win_s, 1) if peak_wins else None,
                         "shoot_dist_mean_m": ranking.r(sh_dist_mean, 2),
                         "shoot_pos": sh_pos_mean,
                         "pass_pos": pa_pos_mean,
@@ -451,6 +461,8 @@ class ShootingPassingMetric(Metric):
             }
 
             role = _role_profile(tot_pm, sh_s_pm, pa_s_pm)
+            pk_wins = sorted(team_peak_windows.get(tid, ()), reverse=True)
+            pk = peak_rate.sustained_peak(pk_wins, peak_hits)
 
             teams[str(tid)] = {
                 "team_number": int(tid),
@@ -470,6 +482,10 @@ class ShootingPassingMetric(Metric):
                 "alliance_score_share": ranking.r(float(np.mean(share_vals)), 3) if share_vals else None,
                 "fire_rate_bps": ranking.r(float(np.median(rate_vals)), 2) if rate_vals else None,
                 "solo_fire_rate_bps": ranking.r(float(np.median(solo_vals)), 2) if solo_vals else None,
+                # most balls launched in a 1 s window, reached >= peak_min_hits times in the event
+                "peak_fire_rate_bps": ranking.r(pk / peak_win_s, 1) if pk is not None else None,
+                "peak_fire_rate_best_bps": ranking.r(pk_wins[0] / peak_win_s, 1) if pk_wins else None,
+                "peak_fire_rate_windows": pk_wins[:10],
                 "shooting_s_per_match": ranking.r(sh_s_pm, 1),
                 "passing_s_per_match": ranking.r(pa_s_pm, 1),
                 "shot_volleys_per_match": ranking.r(tot_sh_v / float(n), 1),
@@ -522,6 +538,7 @@ class ShootingPassingMetric(Metric):
             float(np.mean([t["total_points_per_match"] for t in all_t_recs])) if all_t_recs else None, 1
         )
         ev_rate_vals = [t["fire_rate_bps"] for t in all_t_recs if t["fire_rate_bps"] is not None]
+        ev_peak_vals = [t["peak_fire_rate_bps"] for t in all_t_recs if t["peak_fire_rate_bps"] is not None]
         ev_shift_avg = {
             sk: ranking.r(ev_shift_sums.get(sk, 0.0) / float(max(1, ev_team_match_count)), 2)
             for sk in SHIFT_KEYS
@@ -537,6 +554,7 @@ class ShootingPassingMetric(Metric):
                 "auto_pts": t["auto_points_per_match"],
                 "teleop_pts": t["teleop_points_per_match"],
                 "fire_rate": t["fire_rate_bps"],
+                "peak_rate": t["peak_fire_rate_bps"],
                 "shooting_s": t["shooting_s_per_match"],
                 "passing_s": t["passing_s_per_match"],
                 "shoot_dist": t["shoot_dist_mean_m"],
@@ -563,6 +581,9 @@ class ShootingPassingMetric(Metric):
             "event_summary": {
                 "mean_total_points": ev_pts_mean,
                 "median_fire_rate_bps": ranking.r(float(np.median(ev_rate_vals)), 2) if ev_rate_vals else None,
+                "median_peak_fire_rate_bps": ranking.r(float(np.median(ev_peak_vals)), 1) if ev_peak_vals else None,
+                "peak_window_s": peak_win_s,
+                "peak_min_hits": peak_hits,
                 "median_shoot_dist_m": ranking.r(float(np.median(ev_all_dists)), 2) if ev_all_dists else None,
                 "shift_points_avg": ev_shift_avg,
                 "dist_hist": list(ev_dist_hist),

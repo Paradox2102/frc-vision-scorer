@@ -293,7 +293,7 @@
               <option value="event">Event-wide hotspots</option>
             </select>
             <select class="sc-select" id="spTrendOverlay" aria-label="Match trend line overlay">
-              <option value="rate">Line: Fire rate (b/s)</option>
+              <option value="rate">Line: Peak fire rate (b/s)</option>
               <option value="pass">Line: Passing (s/match)</option>
               <option value="share">Line: Alliance share (%)</option>
             </select>
@@ -1250,8 +1250,8 @@ const RANK_TABS = [
      get: t => t.auto_points_per_match, show: t => num(t.auto_points_per_match, 1)},
     {id: 'tp', label: 'Teleop', title: 'Attributed teleop HUB points per match',
      get: t => t.teleop_points_per_match, show: t => num(t.teleop_points_per_match, 1)},
-    {id: 'fr', label: 'Fire rate', title: 'Median estimated shooting fire rate (balls/sec)',
-     get: t => t.fire_rate_bps, show: t => t.fire_rate_bps != null ? `${num(t.fire_rate_bps, 2)}/s` : '—'},
+    {id: 'fr', label: 'Peak fire', title: 'Peak fire rate: most balls launched in a 1 s window, reached at least 5 times in the event (balls/sec)',
+     get: t => t.peak_fire_rate_bps, show: t => t.peak_fire_rate_bps != null ? `${num(t.peak_fire_rate_bps, 0)}/s` : '—'},
     {id: 'ss', label: 'Shoot s/m', title: 'Visual shooting duration per match',
      get: t => t.shooting_s_per_match, show: t => fmtS(t.shooting_s_per_match)},
     {id: 'sb', label: 'Shots/m', title: 'High-Hz counted hub-bound balls per match',
@@ -1443,7 +1443,7 @@ function clampTip(tip, wrap, cx, cy) {
 
 // ---- Event Landscape Scatter Plot
 const SP_PRESETS = {
-  pts_rate:    {xKey: 'fire_rate',  yKey: 'total_pts',  xLbl: 'Fire rate (balls/s)',       yLbl: 'Total pts / match',    xFmt: v => `${v.toFixed(1)}/s`, yFmt: v => `${v.toFixed(0)}p`},
+  pts_rate:    {xKey: 'peak_rate',  yKey: 'total_pts',  xLbl: 'Peak fire rate (balls/s)',  yLbl: 'Total pts / match',    xFmt: v => `${v.toFixed(1)}/s`, yFmt: v => `${v.toFixed(0)}p`},
   shoot_pass:  {xKey: 'shooting_s', yKey: 'passing_s',  xLbl: 'Shooting time (s / match)', yLbl: 'Passing time (s / match)', xFmt: v => `${v.toFixed(0)}s`,  yFmt: v => `${v.toFixed(0)}s`},
   auto_teleop: {xKey: 'auto_pts',   yKey: 'teleop_pts', xLbl: 'Auto pts / match',          yLbl: 'Teleop pts / match',   xFmt: v => `${v.toFixed(0)}p`,  yFmt: v => `${v.toFixed(0)}p`},
   range_eff:   {xKey: 'shoot_dist', yKey: 'pts_per_s',  xLbl: 'Mean shoot range (m from HUB)', yLbl: 'Scoring rate (pts / shoot s)', xFmt: v => `${v.toFixed(1)}m`, yFmt: v => `${v.toFixed(1)}`},
@@ -1572,7 +1572,7 @@ $('spScatterCanvas').addEventListener('mousemove', e => {
   const d = hit.d;
   tip.innerHTML = `<b>#${d.rank ?? '—'} Team ${d.team}</b> · <span class="sc-role ${esc(d.role)}">${esc(d.role)}</span><br>` +
     `<b>${num(d.total_pts, 1)} pts/m</b> (Auto ${num(d.auto_pts, 1)} · Teleop ${num(d.teleop_pts, 1)}) · ${d.n_matches} matches<br>` +
-    `Fire rate ${d.fire_rate != null ? num(d.fire_rate, 2) + ' b/s' : '—'} · Shoot ${fmtS(d.shooting_s)} · Pass ${fmtS(d.passing_s)} · Range ${d.shoot_dist != null ? num(d.shoot_dist, 2) + ' m' : '—'}`;
+    `Peak ${d.peak_rate != null ? num(d.peak_rate, 0) + ' b/s' : '—'} (avg scored ${d.fire_rate != null ? num(d.fire_rate, 1) + '/s' : '—'}) · Shoot ${fmtS(d.shooting_s)} · Pass ${fmtS(d.passing_s)} · Range ${d.shoot_dist != null ? num(d.shoot_dist, 2) + ' m' : '—'}`;
   clampTip(tip, $('spScatterWrap'), cx, cy);
 });
 $('spScatterCanvas').addEventListener('mouseleave', () => { $('spScatterTip').style.display = 'none'; });
@@ -1637,9 +1637,9 @@ function renderShootingPassing() {
         <div class="sc-kpi-sub">Auto <b>${num(tm.auto_points_per_match, 1)}</b> · Teleop <b>${num(tm.teleop_points_per_match, 1)}</b> · ±${num(tm.points_std, 1)}</div>
       </div>
       <div class="sc-kpi">
-        <div class="sc-kpi-lbl"><span>Fire rate</span><span>${tm.alliance_score_share != null ? pct(tm.alliance_score_share) + ' share' : ''}</span></div>
-        <div class="sc-kpi-val">${tm.fire_rate_bps != null ? num(tm.fire_rate_bps, 2) + ' b/s' : '—'}</div>
-        <div class="sc-kpi-sub">${tm.solo_fire_rate_bps != null ? `Solo ${num(tm.solo_fire_rate_bps, 2)}/s · ` : ''}${tm.points_per_shooting_s != null ? `${num(tm.points_per_shooting_s, 1)} pts/shoot s` : `Event med ${num(evSum.median_fire_rate_bps, 2)}/s`}</div>
+        <div class="sc-kpi-lbl"><span title="Most balls launched in a 1 s window, reached at least ${evSum.peak_min_hits ?? 5} times in the event">Peak fire rate</span><span>${tm.alliance_score_share != null ? pct(tm.alliance_score_share) + ' share' : ''}</span></div>
+        <div class="sc-kpi-val">${tm.peak_fire_rate_bps != null ? num(tm.peak_fire_rate_bps, 0) + ' b/s' : '—'}</div>
+        <div class="sc-kpi-sub">${tm.peak_fire_rate_best_bps != null ? `Best 1 s ${num(tm.peak_fire_rate_best_bps, 0)} · ` : ''}${tm.fire_rate_bps != null ? `avg scored ${num(tm.fire_rate_bps, 1)}/s` : `Event med ${num(evSum.median_peak_fire_rate_bps, 0)}/s`}</div>
       </div>
       <div class="sc-kpi">
         <div class="sc-kpi-lbl"><span>Shooting volume</span><span>${num(tm.shot_volleys_per_match, 1)} vol/m</span></div>
@@ -1698,7 +1698,7 @@ function renderShootingPassing() {
           <div class="sc-chart-legend">
             <span class="sc-dot-leg"><i style="background:#3987e5"></i>Auto</span>
             <span class="sc-dot-leg"><i style="background:#f59e0b"></i>Teleop</span>
-            <span class="sc-dot-leg"><i class="line" style="background:#f472b6"></i><span id="spTrendLegLbl">Fire rate</span></span>
+            <span class="sc-dot-leg"><i class="line" style="background:#f472b6"></i><span id="spTrendLegLbl">Peak fire rate</span></span>
           </div>
         </div>
         <div class="sc-chart-wrap" id="spTrendWrap">
@@ -1752,14 +1752,14 @@ function renderShootingPassing() {
 function spPerMatchTable(tm) {
   const ms = tm.matches || [];
   if (!ms.length) return '';
-  const head = `<tr><th>Match</th><th>Auto</th><th>Teleop</th><th>Total</th><th>Share</th><th>Fire rate</th><th>Shoot (vol)</th><th>Shots</th><th>Pass (vol)</th><th>Passes</th><th>Range</th><th>TBA</th></tr>`;
+  const head = `<tr><th>Match</th><th>Auto</th><th>Teleop</th><th>Total</th><th>Share</th><th title="Most balls launched in a 1 s window of this match">Peak rate</th><th>Shoot (vol)</th><th>Shots</th><th>Pass (vol)</th><th>Passes</th><th>Range</th><th>TBA</th></tr>`;
   const rows = ms.map(m => `<tr>
     <td>${esc(matchLabel(m))} ${allianceChip(m)}</td>
     <td>${num(m.auto_points, 1)}</td>
     <td>${num(m.teleop_points, 1)}</td>
     <td><b>${num(m.total_points, 1)}</b></td>
     <td>${pct(m.alliance_share)}</td>
-    <td>${m.fire_rate_bps != null ? num(m.fire_rate_bps, 2) + '/s' : '—'}</td>
+    <td>${m.peak_fire_rate_bps != null ? num(m.peak_fire_rate_bps, 0) + '/s' : '—'}</td>
     <td>${fmtS(m.shooting_s)} (${m.n_shot_volleys ?? 0})</td>
     <td>${m.shots_counted ?? 0}</td>
     <td>${fmtS(m.passing_s)} (${m.n_pass_volleys ?? 0})</td>
@@ -1895,7 +1895,7 @@ function drawSpTrend(tm, env) {
   const ms = tm.matches || [];
   const overlay = $('spTrendOverlay').value;
   const legEl = $('spTrendLegLbl');
-  if (legEl) legEl.textContent = overlay === 'pass' ? 'Passing s' : overlay === 'share' ? 'Alliance %' : 'Fire rate';
+  if (legEl) legEl.textContent = overlay === 'pass' ? 'Passing s' : overlay === 'share' ? 'Alliance %' : 'Peak fire rate';
 
   const cssW = Math.max(240, wrap.clientWidth), cssH = 205;
   const ctx = sizeCanvas(cv, cssW, cssH);
@@ -1907,7 +1907,7 @@ function drawSpTrend(tm, env) {
   const maxPts = Math.max(20, ...ms.map(m => m.total_points || 0), env.event_summary?.mean_total_points || 0) * 1.12;
   const lineVal = m => overlay === 'pass' ? (m.passing_s ?? null)
     : overlay === 'share' ? (m.alliance_share != null ? m.alliance_share * 100 : null)
-    : (m.fire_rate_bps ?? null);
+    : (m.peak_fire_rate_bps ?? null);
   const lVals = ms.map(lineVal).filter(v => v != null);
   const maxLine = Math.max(overlay === 'share' ? 60 : 5, ...lVals) * 1.18;
   const toY = v => pad.t + ph - (v / maxPts) * ph;
@@ -1988,7 +1988,7 @@ function drawSpTrend(tm, env) {
     const m = hit.m;
     tip.innerHTML = `<b>${esc(matchLabel(m))}</b> · ${m.alliance === 'red' ? 'Red' : 'Blue'}${m.station ? ' ' + m.station : ''}<br>` +
       `<b>${num(m.total_points, 1)} pts</b> (Auto ${num(m.auto_points, 1)} · Teleop ${num(m.teleop_points, 1)}) · ${pct(m.alliance_share)} of alliance<br>` +
-      `Fire rate ${m.fire_rate_bps != null ? num(m.fire_rate_bps, 2) + ' b/s' : '—'} · Shoot ${fmtS(m.shooting_s)} (${m.shots_counted}b) · Pass ${fmtS(m.passing_s)} (${m.passes_counted}b)`;
+      `Peak ${m.peak_fire_rate_bps != null ? num(m.peak_fire_rate_bps, 0) + ' b/s' : '—'} (avg scored ${m.fire_rate_bps != null ? num(m.fire_rate_bps, 1) + '/s' : '—'}) · Shoot ${fmtS(m.shooting_s)} (${m.shots_counted}b) · Pass ${fmtS(m.passing_s)} (${m.passes_counted}b)`;
     clampTip(tip, wrap, cx, cy);
   };
   cv.onmouseleave = () => { tip.style.display = 'none'; };

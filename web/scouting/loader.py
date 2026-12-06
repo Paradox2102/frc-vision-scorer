@@ -438,6 +438,10 @@ def _strip_heavy_ball_events(doc: dict) -> dict:
         out["ball_tracking"] = {
             k: v for k, v in bt.items() if k not in ("events", "air_samples")
         }
+        if bt.get("events") and "peak_windows_by_robot" not in bt:
+            from web.scouting import fire_rate     # the per-ball list goes, its best 1 s windows stay
+            out["ball_tracking"]["peak_windows_by_robot"] = fire_rate.peak_windows_by_robot(bt["events"])
+            out["ball_tracking"]["peak_window_s"] = fire_rate.PEAK_WINDOW_S
     return out
 
 

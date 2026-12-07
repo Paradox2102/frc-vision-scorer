@@ -11,6 +11,8 @@ from web.field.fuel_launch import (
     FuelLaunchDetector,
     extract_field_tracklets,
     extract_volleys,
+    is_duplicate_frame,
+    pick_motion_prev,
 )
 
 
@@ -293,3 +295,24 @@ def test_progressive_60p_detection_and_clip_builder():
     assert int(clip_prog[:5].sum()) > 5000
     assert int(clip_prog[5:10].sum()) > 5000
     assert int(clip_prog[:10].sum()) > 5 * int(clip_no_prev[:10].sum())
+
+
+def test_duplicate_frame_ignores_animated_overlay_and_picks_fi_minus_2():
+    """30p-in-60p broadcast: fi-1 repeats fi's camera image while the scoreboard
+    overlay animates; the launch detector must diff fi against fi-2 instead."""
+    rng = np.random.default_rng(0)
+    base = rng.integers(40, 200, (720, 1280, 3), dtype=np.uint8)
+    prev2 = base.copy()                         # the previous distinct camera frame
+    cur = base.copy()
+    cv2.circle(cur, (400, 300), 12, (0, 220, 230), -1)       # balls moved since fi-2
+    cv2.circle(cur, (700, 260), 12, (0, 220, 230), -1)
+    cur[200:420, 900:1100] = rng.integers(0, 255, (220, 200, 3), dtype=np.uint8)  # a robot moved
+    prev1 = cur.copy()                          # H.264 copy of cur ...
+    prev1[20:84, 600:648] = 255 - prev1[20:84, 600:648]       # ... except a ticking clock digit
+    prev1 = cv2.add(prev1, 2)                   # + re-encode noise
+    assert is_duplicate_frame(prev1, cur)       # max < 90 calls this a real step
+    assert not is_duplicate_frame(prev2, cur)
+    assert pick_motion_prev(cur, prev1, prev2) is prev2
+    assert pick_motion_prev(cur, prev2, None) is prev2       # a real fi-1 is kept
+    assert pick_motion_prev(cur, prev1, None) is prev1       # nothing better: keep fi-1
+    assert pick_motion_prev(cur, None, None) is None

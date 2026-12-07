@@ -38,7 +38,7 @@ from scripts import floor_fuel_run as ffr
 from web import hud_labels, match13
 from web.field.airborne_ball_tracker import AirborneBallTracker, AirborneTrackerConfig
 from web.field.field_model import FieldModel
-from web.field.fuel_launch import FuelLaunchConfig, FuelLaunchDetector, extract_volleys
+from web.field.fuel_launch import FuelLaunchConfig, FuelLaunchDetector, extract_volleys, pick_motion_prev
 from web.field.occlusion import hub_prisms
 from web.field.score_attribution import attribute_match_points, enrich_volleys_with_balls
 from web.scouting import field_rules, loader
@@ -159,9 +159,10 @@ def analyze_match(
     launch_timeline = []
     launch_video_timeline = []
     score_timeline = []
-    prev_main_bgr = None
-    prev_corner_bgrs: dict[str, np.ndarray] = {}
-    prev_main_fi = -999
+    # Full source frames fi-1 / fi-2 for the launch detector's frame difference
+    # (fi-2 replaces a fi-1 that repeats fi's camera image: see pick_motion_prev).
+    prev_full = prev2_full = None
+    prev_full_fi = prev2_full_fi = -999
     high_hz_ring: deque = deque(maxlen=airborne.lookback_frames)
     high_hz_was_active = False
     auto_corner_end_fn = (auto_end_fn + int(round(2.5 * vid_fps))) if auto_end_fn is not None else -1
@@ -175,24 +176,16 @@ def analyze_match(
         if fi not in needed_set:
             t_raw = float(fi) / vid_fps
             need_high = airborne.is_high_hz_active(t_raw)
-            need_prev = (fi + 1) in needed_set
+            need_prev = (fi + 1) in needed_set or (fi + 2) in needed_set
             if need_high or need_prev:
                 ok_p, full_p = cap.read()
                 if not ok_p:
                     break
-                crop_p = full_p[cy:cy + ch, cx:cx + cw]
                 if need_high:
-                    airborne.step_raw_frame(t_raw, {"main": crop_p})
+                    airborne.step_raw_frame(t_raw, {"main": full_p[cy:cy + ch, cx:cx + cw]})
                 if need_prev:
-                    prev_main_bgr = crop_p
-                    prev_main_fi = fi
-                    if corner_views and fi <= auto_corner_end_fn:
-                        prev_corner_bgrs = {
-                            vc.name: full_p[vc.crop[1]:vc.crop[1] + vc.crop[3], vc.crop[0]:vc.crop[0] + vc.crop[2]]
-                            for vc in corner_views
-                        }
-                    else:
-                        prev_corner_bgrs = {}
+                    prev2_full, prev2_full_fi = prev_full, prev_full_fi
+                    prev_full, prev_full_fi = full_p, fi
                 fi += 1
                 continue
             if not cap.grab():
@@ -204,11 +197,20 @@ def analyze_match(
         if not ok:
             break
         main_bgr = full_bgr[cy:cy + ch, cx:cx + cw]
-        has_adj_prev = (prev_main_bgr is not None and prev_main_fi == fi - 1)
+        p1 = prev_full if prev_full_fi == fi - 1 else None
+        p2 = prev2_full if prev2_full_fi == fi - 2 else None
+        has_adj_prev = p1 is not None
+
+        def _motion_prev(cur, x, y, w, h):
+            return pick_motion_prev(cur, p1[y:y + h, x:x + w],
+                                    p2[y:y + h, x:x + w] if p2 is not None else None)
+
         vf_launch: dict[str, np.ndarray] = {"main": main_bgr}
-        prev_vf: Optional[dict[str, np.ndarray]] = {"main": prev_main_bgr} if has_adj_prev else None
-        prev_main_bgr = main_bgr
-        prev_main_fi = fi
+        prev_vf: Optional[dict[str, np.ndarray]] = (
+            {"main": _motion_prev(main_bgr, cx, cy, cw, ch)} if has_adj_prev else None
+        )
+        prev2_full, prev2_full_fi = prev_full, prev_full_fi
+        prev_full, prev_full_fi = full_bgr, fi
 
         t_s = float(fi) / vid_fps
         mrec = meta_by_fn.get(fi) or {}
@@ -255,14 +257,12 @@ def analyze_match(
         # views so shooters occluded behind the opaque Hub prism are seen & separated.
         if corner_views and fi <= auto_corner_end_fn:
             corners_drec = drec.get("corners") or {}
-            next_prev_corners: dict[str, np.ndarray] = {}
             for vc in corner_views:
                 vx, vy, vw, vh = vc.crop
                 cbgr = full_bgr[vy:vy + vh, vx:vx + vw]
                 vf_launch[vc.name] = cbgr
-                next_prev_corners[vc.name] = cbgr
-                if prev_vf is not None and vc.name in prev_corner_bgrs:
-                    prev_vf[vc.name] = prev_corner_bgrs[vc.name]
+                if prev_vf is not None:
+                    prev_vf[vc.name] = _motion_prev(cbgr, vx, vy, vw, vh)
                 rboxes[vc.name] = []
                 robots_by_view[vc.name] = []
                 seen_corner = set()
@@ -310,9 +310,6 @@ def analyze_match(
                     robots_by_view[vc.name].append({
                         "key": rk_c, "alliance": al_c, "x": rx_c, "y": ry_c, "box": cbox,
                     })
-            prev_corner_bgrs = next_prev_corners
-        else:
-            prev_corner_bgrs = {}
 
         clk = clock.at(fi) if clock.ok else None
         period = clk[0] if clk else None

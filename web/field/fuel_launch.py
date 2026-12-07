@@ -149,6 +149,38 @@ def _absdiff_max(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return cv2.max(cv2.max(c0, c1), c2)
 
 
+def is_duplicate_frame(a: Optional[np.ndarray], b: Optional[np.ndarray],
+                       diff_px: int = 12, max_changed_frac: float = 0.01) -> bool:
+    """True if ``b`` repeats ``a``'s camera image (an H.264 copy in a 30p-in-60p
+    broadcast): fewer than ``max_changed_frac`` of the (8x strided) pixels change
+    by more than ``diff_px``. Pass one camera view's crop; overlay graphics inside
+    it (scoreboard, sponsor panels, captions) can animate at 60p while the camera
+    repeats, so a max- or mean-based test misses copies. Main view, 2026cabl qm1
+    + qm4: copies < 0.5% changed, real steps >= 2%."""
+    if a is None or b is None or a.shape != b.shape:
+        return False
+    d = _absdiff_max(a[::8, ::8], b[::8, ::8])
+    return float(np.count_nonzero(d > diff_px)) < max_changed_frac * d.size
+
+
+def pick_motion_prev(cur: np.ndarray, prev1: Optional[np.ndarray],
+                     prev2: Optional[np.ndarray]) -> Optional[np.ndarray]:
+    """The frame to difference ``cur`` against for launch detection: frame fi-1,
+    or fi-2 when fi-1 is a copy of ``cur``.
+
+    In a 30p-in-60p broadcast every other frame repeats the one before it; when
+    the sampled frame is the second of a pair, diffing it against fi-1 shows no
+    motion at all and no launch can fire (2026cabl: 75-98% of samples; progressive,
+    so LaunchNet uses this pair, not in-frame fields as on interlaced 2026cur). fi-2 is
+    then the previous distinct frame, the same 1/30 s content step an undoubled
+    pair gives, so callers keep the dt they already pass."""
+    if prev1 is not None and not is_duplicate_frame(prev1, cur):
+        return prev1
+    if prev2 is not None and not is_duplicate_frame(prev2, cur):
+        return prev2
+    return prev1
+
+
 def is_interlaced_frame(bgr: np.ndarray, min_comb_frac: float = 0.00015) -> bool:
     """Return True if ``bgr`` has genuine inter-field motion combing (30i woven
     into 60p), False if progressive (even & odd scanlines captured simultaneously)."""

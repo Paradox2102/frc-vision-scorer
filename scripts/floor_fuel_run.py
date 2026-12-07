@@ -40,7 +40,7 @@ from web.field.floor_fuel import (
     save_floor_fuel,
     score_yellow_fuel,
 )
-from web.field.fuel_launch import FuelLaunchConfig, FuelLaunchDetector, extract_volleys
+from web.field.fuel_launch import FuelLaunchConfig, FuelLaunchDetector, extract_volleys, pick_motion_prev
 from web.field.score_attribution import attribute_match_points, enrich_volleys_with_balls
 from web.field.match_order import select_epoch
 from web.field.occlusion import hub_prisms
@@ -475,6 +475,8 @@ def run_replay(args) -> dict:
     last_p_t = -1e9
     prev_full_bgr = None
     prev_full_fi = -999
+    prev2_full_bgr = None      # fi-2: the launch detector's fallback when fi-1 is an H.264 copy of fi
+    prev2_full_fi = -999
     high_hz_ring: deque = deque(maxlen=(airborne.lookback_frames if airborne is not None else 15))
     high_hz_was_active = False
     fi = start_fn
@@ -482,7 +484,7 @@ def run_replay(args) -> dict:
         if fi not in needed_set:
             t_raw = float(fi) / vid_fps
             need_high = airborne is not None and airborne.is_high_hz_active(t_raw)
-            need_prev = (fi + 1) in needed_set
+            need_prev = (fi + 1) in needed_set or (fi + 2) in needed_set
             if need_high or need_prev:
                 ok_p, full_p = cap.read()
                 if not ok_p:
@@ -503,6 +505,7 @@ def run_replay(args) -> dict:
                         }
                     airborne.step_raw_frame(t_raw, vf_raw)
                 if need_prev:
+                    prev2_full_bgr, prev2_full_fi = prev_full_bgr, prev_full_fi
                     prev_full_bgr = full_p
                     prev_full_fi = fi
                 fi += 1
@@ -517,12 +520,21 @@ def run_replay(args) -> dict:
 
         view_frames = {}
         prev_view_frames = {}
-        has_adj_prev = (prev_full_bgr is not None and prev_full_fi == fi - 1)
+        p1 = prev_full_bgr if prev_full_fi == fi - 1 else None
+        p2 = prev2_full_bgr if prev2_full_fi == fi - 2 else None
         for v in views:
             cx, cy, cw, ch = v.crop
             view_frames[v.name] = full_bgr[cy:cy + ch, cx:cx + cw]
-            if has_adj_prev:
-                prev_view_frames[v.name] = prev_full_bgr[cy:cy + ch, cx:cx + cw]
+            # Per view: broadcast graphics animate at 60p while the cameras repeat frames
+            mp = pick_motion_prev(
+                view_frames[v.name],
+                p1[cy:cy + ch, cx:cx + cw] if p1 is not None else None,
+                p2[cy:cy + ch, cx:cx + cw] if p2 is not None else None,
+            )
+            if mp is not None:
+                prev_view_frames[v.name] = mp
+        has_adj_prev = bool(prev_view_frames)
+        prev2_full_bgr, prev2_full_fi = prev_full_bgr, prev_full_fi
         prev_full_bgr = full_bgr
         prev_full_fi = fi
 

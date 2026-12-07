@@ -6760,8 +6760,12 @@ class InferenceJob:
 
     def _step_floor_fuel(self, frame_num: int, frame: np.ndarray,
                          tracked_robot_boxes, per_camera, track_outs,
-                         prev_frame: Optional[np.ndarray] = None) -> None:
-        """Feed one decoded broadcast frame into the hybrid floor-fuel tracker."""
+                         prev_frame: Optional[np.ndarray] = None,
+                         prev2_frame: Optional[np.ndarray] = None) -> None:
+        """Feed one decoded broadcast frame into the hybrid floor-fuel tracker.
+
+        ``prev_frame`` / ``prev2_frame`` are source frames fi-1 / fi-2 for the
+        launch detector's frame difference (fi-2 replaces a fi-1 that is a copy)."""
         tr = getattr(self, "_floor_fuel_tracker", None)
         if tr is None or frame is None:
             return
@@ -6873,10 +6877,22 @@ class InferenceJob:
                                 "x": float(t_obj.pos[0]), "y": float(t_obj.pos[1]),
                                 "box": det.box[:4],
                             })
-                prev_vf = (
-                    {v.name: v.extract(prev_frame) for v in self.views if v.name in tr.view_maps}
-                    if prev_frame is not None else None
-                )
+                # Per view, fi-1 or (when fi-1 repeats fi's camera image, as in
+                # progressive 30p-in-60p broadcasts) fi-2; see pick_motion_prev.
+                prev_vf = None
+                if prev_frame is not None:
+                    from web.field.fuel_launch import pick_motion_prev
+                    prev_vf = {}
+                    for v in self.views:
+                        if v.name not in view_frames:
+                            continue
+                        mp = pick_motion_prev(
+                            view_frames[v.name], v.extract(prev_frame),
+                            v.extract(prev2_frame) if prev2_frame is not None else None,
+                        )
+                        if mp is not None:
+                            prev_vf[v.name] = mp
+                    prev_vf = prev_vf or None
                 launch_states = ldet.update(
                     t_s, view_frames, robots_by_view,
                     person_boxes=self._floor_fuel_persons,
@@ -12186,6 +12202,8 @@ class InferenceJob:
             _MISS = _PREFETCH_MISS
             _prev_raw_frame = None
             _prev_raw_fn = -2
+            _prev2_raw_frame = None     # fi-2: launch-detector fallback when fi-1 is a copy of fi
+            _prev2_raw_fn = -3
             while True:
                 with self._stage("loop.decode"):
                     ret, frame = cap.read()
@@ -12195,7 +12213,8 @@ class InferenceJob:
                     break
                 
                 if frame_num not in analysis_frame_set:
-                    if (frame_num + 1) in analysis_frame_set:
+                    if (frame_num + 1) in analysis_frame_set or (frame_num + 2) in analysis_frame_set:
+                        _prev2_raw_frame, _prev2_raw_fn = _prev_raw_frame, _prev_raw_fn
                         _prev_raw_frame = frame
                         _prev_raw_fn = frame_num
                     ab = getattr(self, "_airborne_ball_tracker", None)
@@ -12858,13 +12877,15 @@ class InferenceJob:
                     self._step_floor_fuel(
                         frame_num, frame, tracked_robot_boxes, per_camera, track_outs,
                         prev_frame=(_prev_raw_frame if _prev_raw_fn == frame_num - 1 else None),
+                        prev2_frame=(_prev2_raw_frame if _prev2_raw_fn == frame_num - 2 else None),
                     )
-                if (frame_num + 1) in analysis_frame_set:
+                if (frame_num + 1) in analysis_frame_set or (frame_num + 2) in analysis_frame_set:
+                    _prev2_raw_frame, _prev2_raw_fn = _prev_raw_frame, _prev_raw_fn
                     _prev_raw_frame = frame.copy()
                     _prev_raw_fn = frame_num
                 else:
-                    _prev_raw_frame = None
-                    _prev_raw_fn = -2
+                    _prev_raw_frame = _prev2_raw_frame = None
+                    _prev_raw_fn, _prev2_raw_fn = -2, -3
 
                 with self._stage("loop.hud"):
                     # hud_post_render: what is drawn is also recorded (draw list).

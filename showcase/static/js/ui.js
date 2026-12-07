@@ -116,4 +116,18 @@ export function matchHref(ev, mk) { return `/events/${encodeURIComponent(ev)}/ma
 export function teamHref(ev, t) { return `/events/${encodeURIComponent(ev)}/teams/${t}`; }
 export function eventHref(ev) { return `/events/${encodeURIComponent(ev)}`; }
 
+// JSON downloads: the server sends these as attachments (showcase/app.py /download/...).
+export function matchDownloadHref(ev, mk) { return `/download/events/${encodeURIComponent(ev)}/matches/${encodeURIComponent(mk)}.json`; }
+export function eventDownloadHref(ev) { return `/download/events/${encodeURIComponent(ev)}.json`; }
+export const DATA_FORMAT_URL = 'https://github.com/Paradox2102/frc-vision-scorer/blob/main/showcase/DATA.md';
+
+/** Download button + "Data format" link, with an optional muted note under them. */
+export function downloadRow(href, label, note = null) {
+  return h('div.download-row',
+    h('a.btn.btn-quiet', { href, download: true }, label),
+    h('a.download-format', { href: DATA_FORMAT_URL, target: '_blank', rel: 'noopener' },
+      'Data format', h('span.sr-only', ' (opens in a new tab)')),
+    note ? h('p.download-note', note) : null);
+}
+
 export const prefersReducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;

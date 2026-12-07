@@ -125,6 +125,13 @@ strong, b { font-weight: 600; }
 .btn:hover { background: #fff; }
 .btn-quiet { background: transparent; color: var(--ink); border-color: var(--line-strong); }
 .btn-quiet:hover { background: var(--surface-2); }
+
+/* JSON download: button + "Data format" link, wrapping on a phone */
+.download-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-top: 16px; }
+.download-row .btn { max-width: 100%; text-align: center; }
+.download-format { font-size: var(--step--1); color: var(--muted); }
+.download-format:hover { color: var(--ink); }
+.download-note { flex-basis: 100%; margin: 0; font-size: var(--step--1); color: var(--muted); }
 button { font: inherit; }
 
 .tag {

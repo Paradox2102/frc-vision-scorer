@@ -1,4 +1,4 @@
-import { h, num, pct, isNum, fmtUnit, fmtDateRange, matchHref, teamHref } from '../ui.js';
+import { h, num, pct, isNum, fmtUnit, fmtDateRange, matchHref, teamHref, eventDownloadHref, downloadRow } from '../ui.js';
 import { getEvent, mediaUrl } from '../data.js';
 import { loadField, FieldView, drawCells, drawHub, allianceExtent, season, DEFAULT_FIELD_M } from '../field.js';
 
@@ -38,7 +38,9 @@ export async function render({ ev }) {
     h('p.crumbs', h('a', { href: '/events' }, 'Events')),
     h('h1.page-title', event.name || event.event_key, event.year ? h('span.title-year.tnum', ` ${event.year}`) : null),
     where ? h('p.page-meta', where) : null,
-    statBits.length ? h('ul.stat-list', statBits.map((b) => h('li', b))) : null);
+    statBits.length ? h('ul.stat-list', statBits.map((b) => h('li', b))) : null,
+    downloadRow(eventDownloadHref(ev), 'Download event data (JSON)',
+      'One file with every match and team at this event.'));
 
   // ---- leader boards
   const boards = leaders.length ? h('section.section', { 'aria-labelledby': 'leaders-title' },

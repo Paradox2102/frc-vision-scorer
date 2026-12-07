@@ -15,7 +15,9 @@ scripts/publish_showcase.py  --(JSON + mp4)-->  storage  <--(read)--  showcase/a
 * `DATA.md`: the data contract (storage keys, URLs, every JSON shape, video/field sync).
 * `app.py`: FastAPI server. `GET /data/<path>` (JSON + field image, cached, ETag,
   gzip), `GET /media/<path>` (local: file with Range; S3: 302 to a presigned URL),
-  `GET /static/...`, everything else = `static/index.html` (single-page app).
+  `GET /static/...`, `GET /download/events/<event>.json` (whole event as one JSON
+  attachment) and `GET /download/events/<event>/matches/<match_key>.json`,
+  everything else = `static/index.html` (single-page app).
 * `storage.py` / `config.py`: local-folder and S3 backends.
 * `static/`: the frontend.
 

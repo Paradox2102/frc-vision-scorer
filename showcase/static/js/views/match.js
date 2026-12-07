@@ -1,4 +1,4 @@
-import { h, pct, isNum, youtubePoster, matchHref, eventHref } from '../ui.js';
+import { h, pct, isNum, youtubePoster, matchHref, eventHref, matchDownloadHref, downloadRow } from '../ui.js';
 import { getEvent, getMatch } from '../data.js';
 import { loadField } from '../field.js';
 import { createMatchPlayer, lineupPanel } from '../player.js';
@@ -49,7 +49,8 @@ export async function render({ ev, mk }) {
         h('ul.notes',
           h('li', 'Blue alliance wall on the left, red on the right, seen from above.'),
           h('li', 'A short fading trail shows the last few seconds. A robot disappears where we lost track of it, rather than being guessed.'),
-          ...notes.map((n) => h('li', n))))),
+          ...notes.map((n) => h('li', n))),
+        downloadRow(matchDownloadHref(ev, mk), 'Download match data (JSON)'))),
     broadcast,
     pager);
 

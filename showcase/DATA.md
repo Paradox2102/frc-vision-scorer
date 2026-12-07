@@ -22,6 +22,10 @@ The server maps them to URLs:
 ```
 GET /data/<path>    ->  site/<path>     (JSON and the field image; cached, ETag)
 GET /media/<path>   ->  media/<path>    (local: file with Range; S3: 302 to a presigned URL)
+GET /download/events/<event>/matches/<match_key>.json
+                    ->  site/events/<event>/matches/<match_key>.json, as an attachment
+GET /download/events/<event>.json
+                    ->  the whole event in one file (see "Downloads")
 ```
 
 So the frontend fetches `/data/index.json`, `/data/events/2026cur/event.json`,
@@ -235,6 +239,34 @@ it picks the object. A request carrying `v` is answered with
 `public, max-age=300`. A republish that changes the bytes changes the URL, so a
 cached copy is never stale. `/data/` references (explainer `data`) are not
 versioned; they use the short cache and ETag.
+
+## Downloads
+
+The site offers the same published files as downloads; nothing in them is new.
+
+`/download/events/<event>/matches/<match_key>.json` is the match file exactly as
+`/data/` serves it, sent as `parallax_<match_key>.json`.
+
+`/download/events/<event>.json` (sent as `parallax_<event>.json`) is assembled by
+the server on request from the published files of that event:
+
+```jsonc
+{
+  "schema": "parallax.showcase.event_export", "version": 1,
+  "event_key": "2026cur",
+  "contract": "https://github.com/Paradox2102/frc-vision-scorer/blob/main/showcase/DATA.md",
+  "event":   { /* site/events/<event>/event.json */ },
+  "teams":   [ /* site/events/<event>/teams/<team>.json, in event.teams[] order */ ],
+  "matches": [ /* site/events/<event>/matches/<match_key>.json, in event.matches[] order */ ]
+}
+```
+
+The team and match lists come from `event.json` itself; a listed file that is
+missing is left out rather than failing the export. The wrapper carries no export
+time, so the file (and its ETag) only changes when the event is republished; it is
+cached for the same 60 s as `/data/`. Media references inside (`video.url`,
+`thumb`, ...) are the same relative, versioned `/media/` references described
+under "Media"; prefix them with the site origin + `/media/` to fetch them.
 
 ## What is never published
 

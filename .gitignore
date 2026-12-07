@@ -230,3 +230,7 @@ data/teacher/models/*
 data/eval/floor_fuel/
 data/eval/fuel_launch/
 data/eval/fuel_yolo/
+
+# Showcase site: published bundles (local dev storage) + web transcodes of replays
+data/showcase/
+data/showcase_cache/

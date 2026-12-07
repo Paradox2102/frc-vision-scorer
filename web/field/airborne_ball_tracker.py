@@ -39,6 +39,7 @@ from web.field.fuel_launch import (
     FuelLaunchConfig,
     _absdiff_max,
     _hub_targets_2026,
+    interlace_vote,
     is_interlaced_frame,
     project_robot_fallback_box,
 )
@@ -366,6 +367,7 @@ class AirborneBallTracker:
         self._prev_raw: dict[str, tuple[float, np.ndarray]] = {}
         self._prev_field: dict[str, tuple[float, np.ndarray]] = {}
         self._view_interlaced: dict[str, bool] = {}
+        self._view_inter_votes: dict[str, list[bool]] = {}
 
         # Recorded outputs
         self.events: list[CountedBallEvent] = []
@@ -398,6 +400,7 @@ class AirborneBallTracker:
         self._prev_raw.clear()
         self._prev_field.clear()
         self._view_interlaced.clear()
+        self._view_inter_votes.clear()
         self.events.clear()
         self.corner_events.clear()
         self._fusion_stats = None
@@ -1311,12 +1314,6 @@ class AirborneBallTracker:
             rx0, ry0, rx1, ry1 = roi
             crop = bgr[ry0:ry1, rx0:rx1]
 
-            # Detect interlaced vs progressive once per view; only split fields when
-            # effective_hz >= 45 so 24/30 fps videos strictly max out at native frame rate.
-            if vname not in self._view_interlaced:
-                self._view_interlaced[vname] = is_interlaced_frame(bgr)
-            is_inter = bool(self._view_interlaced[vname]) and eff_hz >= 45.0
-
             prev_raw = self._prev_raw.get(vname)
             if prev_raw is not None:
                 pt, pimg = prev_raw
@@ -1331,6 +1328,27 @@ class AirborneBallTracker:
                     if float(sub_d.mean()) < self.cfg.duplicate_frame_diff_max and int(sub_d.max()) < 90:
                         continue
             self._prev_raw[vname] = (float(t_s), bgr)
+
+            # Interlaced vs progressive, decided once per view from 3 frames that moved
+            # since the previous (non-duplicate) one: static scan-line-pitch texture
+            # fakes combing on a single still frame (see is_interlaced_frame). Until 3
+            # votes are in, the votes so far (or this frame alone) decide. Only split
+            # fields when effective_hz >= 45 so 24/30 fps videos max out at native rate.
+            if vname in self._view_interlaced:
+                inter_now = self._view_interlaced[vname]
+            else:
+                pimg_v = prev_raw[1] if prev_raw is not None else None
+                votes = self._view_inter_votes.setdefault(vname, [])
+                vote = interlace_vote(bgr, pimg_v) if pimg_v is not None else None
+                if vote is not None:
+                    votes.append(vote)
+                if votes:
+                    inter_now = sum(votes) * 2 > len(votes)
+                    if len(votes) >= 3:
+                        self._view_interlaced[vname] = inter_now
+                else:
+                    inter_now = is_interlaced_frame(bgr, prev_bgr=pimg_v)
+            is_inter = bool(inter_now) and eff_hz >= 45.0
 
             static_masks = list(getattr(vspec.cal, "masks", ()) or ()) + list(vspec.masks or ())
             excl = list(p_boxes.get(vname) or ())

@@ -316,3 +316,38 @@ def test_duplicate_frame_ignores_animated_overlay_and_picks_fi_minus_2():
     assert pick_motion_prev(cur, prev2, None) is prev2       # a real fi-1 is kept
     assert pick_motion_prev(cur, prev1, None) is prev1       # nothing better: keep fi-1
     assert pick_motion_prev(cur, None, None) is None
+
+
+def _striped_scene(dx: int = 0) -> np.ndarray:
+    """Progressive frame: a patch of 1-px horizontal stripes (bleacher slats / striped
+    tape at scan-line pitch, static) and a yellow ball that moves by ``dx``."""
+    f = np.full((360, 640, 3), 60, np.uint8)
+    f[200:212:2, 40:100] = 230                       # static texture at line pitch
+    cv2.circle(f, (300 + dx, 120), 10, (20, 220, 240), -1)
+    return f
+
+
+def test_static_line_pitch_texture_is_not_interlacing():
+    from web.field.fuel_launch import interlace_vote, is_interlaced_frame
+    prev, cur = _striped_scene(0), _striped_scene(14)
+    assert is_interlaced_frame(cur) is True             # the old single-frame test is fooled
+    assert is_interlaced_frame(cur, prev_bgr=prev) is False
+    assert interlace_vote(cur, prev) is False
+    assert interlace_vote(cur, cur.copy()) is None      # nothing moved: no opinion
+
+
+def test_woven_fields_still_read_interlaced_with_a_previous_frame():
+    from web.field.fuel_launch import interlace_vote, is_interlaced_frame
+    f_a, f_b, f_c = (np.full((360, 640, 3), 50, np.uint8) for _ in range(3))
+    for f, (x, y) in zip((f_a, f_b, f_c), ((280, 230), (300, 210), (320, 190))):
+        cv2.rectangle(f, (x, y), (x + 40, y + 40), (20, 220, 240), -1)
+    prev, cur = _weave_fields(f_a, f_b), _weave_fields(f_b, f_c)
+    assert is_interlaced_frame(cur, prev_bgr=prev) is True
+    assert interlace_vote(cur, prev) is True
+
+
+def test_field_tracklets_use_the_frame_pair_on_striped_progressive_video():
+    cfg = FuelLaunchConfig()
+    prev, cur = _striped_scene(0), _striped_scene(14)
+    _, dt = extract_field_tracklets(cur, cfg, prev_bgr=prev, dt_prev_s=1.0 / 30.0)
+    assert abs(dt - 1.0 / 30.0) < 1e-9                  # progressive pair, not in-frame fields (1/60)

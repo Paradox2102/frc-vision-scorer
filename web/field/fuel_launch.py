@@ -181,20 +181,66 @@ def pick_motion_prev(cur: np.ndarray, prev1: Optional[np.ndarray],
     return prev1
 
 
-def is_interlaced_frame(bgr: np.ndarray, min_comb_frac: float = 0.00015) -> bool:
-    """Return True if ``bgr`` has genuine inter-field motion combing (30i woven
-    into 60p), False if progressive (even & odd scanlines captured simultaneously)."""
+# A comb pixel only counts as interlacing if it also changed by this much since the
+# previous frame (see is_interlaced_frame).
+INTERLACE_MOTION_MIN = 12
+
+
+def _moving_half_rows(bgr: np.ndarray, prev_bgr: np.ndarray, nh: int,
+                      motion_min: int = INTERLACE_MOTION_MIN) -> tuple[np.ndarray, np.ndarray]:
+    """(moving, motion): ``moving`` is a half-height uint8 0/1 mask, 1 where either
+    scan line of the row pair changed by >= ``motion_min`` since ``prev_bgr``;
+    ``motion`` is the full-height per-pixel change (``prev_bgr`` resized to ``bgr``)."""
+    if prev_bgr.shape != bgr.shape:
+        prev_bgr = cv2.resize(prev_bgr, (bgr.shape[1], bgr.shape[0]), interpolation=cv2.INTER_AREA)
+    motion = _absdiff_max(prev_bgr, bgr)
+    moving = (cv2.max(motion[0::2][:nh], motion[1::2][:nh]) >= motion_min).astype(np.uint8)
+    return moving, motion
+
+
+def _comb_mask(bgr: np.ndarray, nh: int, diff_min: int = 24) -> np.ndarray:
     even = bgr[0::2]
     odd = bgr[1::2]
-    nh = min(len(even) - 1, len(odd))
-    if nh < 4:
-        return False
     e_mid = cv2.addWeighted(even[:nh], 0.5, even[1:nh + 1], 0.5, 0.0)
     d_inter = _absdiff_max(e_mid, odd[:nh])
     d_edge = _absdiff_max(even[:nh], even[1:nh + 1])
-    comb = ((d_inter >= 24) & (d_inter.astype(np.int16) > d_edge.astype(np.int16) + 14)).astype(np.uint8)
+    return ((d_inter >= diff_min) & (d_inter.astype(np.int16) > d_edge.astype(np.int16) + 14)).astype(np.uint8)
+
+
+def is_interlaced_frame(bgr: np.ndarray, min_comb_frac: float = 0.00015,
+                        prev_bgr: Optional[np.ndarray] = None) -> bool:
+    """Return True if ``bgr`` has genuine inter-field motion combing (30i woven
+    into 60p), False if progressive (even & odd scanlines captured simultaneously).
+
+    Pass ``prev_bgr`` (an earlier, different frame of the same view) whenever there
+    is one: only comb pixels that also changed since it count. Real field combing
+    appears only on things that move; static fine horizontal texture at scan-line
+    pitch (bleacher slats, striped tape, LED panels, chair rails) combs the same in
+    every frame. On 2026cabl qm48+ about 120 such pixels made 98-100% of progressive
+    frames read as interlaced, so LaunchNet diffed two fields captured at the same
+    instant, saw no motion and missed most shots."""
+    nh = min(len(bgr[0::2]) - 1, len(bgr[1::2]))
+    if nh < 4:
+        return False
+    comb = _comb_mask(bgr, nh)
+    if prev_bgr is not None:
+        comb &= _moving_half_rows(bgr, prev_bgr, nh)[0]
     er = cv2.erode(comb, np.ones((2, 3), np.uint8))
     return float(er.mean()) >= min_comb_frac
+
+
+def interlace_vote(bgr: np.ndarray, prev_bgr: np.ndarray, min_comb_frac: float = 0.00015,
+                   min_moving_frac: float = 0.002) -> Optional[bool]:
+    """``is_interlaced_frame`` with ``prev_bgr``, or None when too little of the frame
+    moved since ``prev_bgr`` to judge (a still scene shows no combing either way)."""
+    nh = min(len(bgr[0::2]) - 1, len(bgr[1::2]))
+    if nh < 4:
+        return None
+    moving = _moving_half_rows(bgr, prev_bgr, nh)[0]
+    if float(moving.mean()) < min_moving_frac:
+        return None
+    comb = _comb_mask(bgr, nh) & moving
+    return float(cv2.erode(comb, np.ones((2, 3), np.uint8)).mean()) >= min_comb_frac
 
 
 def extract_field_tracklets(
@@ -220,7 +266,7 @@ def extract_field_tracklets(
     odd = bgr[1::2]
     nh = min(len(even) - 1, len(odd))
     use_interlaced = False
-    f0_half = f1_half = diff_inter = None
+    f0_half = f1_half = diff_inter = motion = None
     if nh >= 4:
         f0_half = cv2.addWeighted(even[:nh], 0.5, even[1:nh + 1], 0.5, 0.0)
         f1_half = odd[:nh]
@@ -230,6 +276,9 @@ def extract_field_tracklets(
         else:
             d_edge = _absdiff_max(even[:nh], even[1:nh + 1])
             comb = ((diff_inter >= cfg.motion_diff_min) & (diff_inter.astype(np.int16) > d_edge.astype(np.int16) + 14)).astype(np.uint8)
+            # only combing on pixels that moved since prev_bgr (see is_interlaced_frame)
+            moving, motion = _moving_half_rows(bgr, prev_bgr, nh)
+            comb &= moving
             use_interlaced = float(cv2.erode(comb, np.ones((2, 3), np.uint8)).mean()) >= 0.00015
 
     if use_interlaced and diff_inter is not None:
@@ -242,7 +291,7 @@ def extract_field_tracklets(
         a, b = prev_bgr, bgr
         if a.shape != b.shape:
             a = cv2.resize(a, (w, h), interpolation=cv2.INTER_AREA)
-        diff = _absdiff_max(a, b)
+        diff = motion if motion is not None else _absdiff_max(a, b)
         dt_s = max(1.0 / 60.0, min(0.15, float(dt_prev_s)))
         y_scale, y_offset = 1.0, 0.0
         mh = h
@@ -654,7 +703,7 @@ class FuelLaunchDetector:
             main_prev = prev_view_frames.get("main")
             if main_prev is not None and (main_prev.shape[1] != mw or main_prev.shape[0] != mh):
                 main_prev = cv2.resize(main_prev, (mw, mh), interpolation=cv2.INTER_AREA)
-            main_is_inter = is_interlaced_frame(mbgr) if main_prev is not None else True
+            main_is_inter = is_interlaced_frame(mbgr, prev_bgr=main_prev) if main_prev is not None else True
             if (float(t_s) - self._net_last_t) >= 0.16 or not self._net_buf:
                 self._net_buf.append({
                     "t": float(t_s),

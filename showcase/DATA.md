@@ -48,6 +48,7 @@ metres (`x` 0..16.541 from the blue wall toward red, `y` 0..8.069) unless a bloc
              // "teams" = distinct team numbers over all published events
              "shots_counted": 81234},         // null when no event has shooting data
   "reel_youtube_key": "ZpAQoMeAiNk",          // or null; set with --reel-youtube
+  "home_match": {"event_key": "2026cur", "match_key": "2026cur_f1m1"},  // or null; set with --home-match, kept across publishes
   "events": [
     {"event_key": "2026cur", "name": "Curie Division", "year": 2026,
      "city": "Houston, TX", "start_date": "2026-04-29", "end_date": "2026-05-02",  // null if unknown
@@ -59,7 +60,8 @@ metres (`x` 0..16.541 from the blue wall toward red, `y` 0..8.069) unless a bloc
 ```
 
 `events` is newest `start_date` first (then `published_at`). Publishing one event
-rewrites only that event's entry and the totals.
+rewrites only that event's entry and the totals. The home page plays `home_match`,
+and falls back to the first event's `featured_match` when it is null or its event is gone.
 
 ## site/events/<event>/event.json
 

@@ -12,13 +12,29 @@ const STAGES = [
   ['output', 'Use', 'Paths become auto routines, heatmaps, speed, cycles, defense, and shooting and passing maps.'],
 ];
 
+const isKey = (v) => typeof v === 'string' && v !== '';
+
+// The site-level pin, when its event is still published; else null.
+function pinnedMatch(index, events) {
+  const pin = index.home_match;
+  if (!pin || typeof pin !== 'object' || !isKey(pin.event_key) || !isKey(pin.match_key)) return null;
+  return events.some((e) => e.event_key === pin.event_key) ? { ev: pin.event_key, match: pin.match_key } : null;
+}
+
+// The first event with a featured match (newest event first).
+function autoMatch(events) {
+  const e = events.find((x) => x.featured_match);
+  return e ? { ev: e.event_key, match: e.featured_match } : null;
+}
+
 export async function render() {
   const index = await getIndex();
   const totals = index.totals || {};
   const events = Array.isArray(index.events) ? index.events : [];
   let player = null;
 
-  const featuredEv = events.find((e) => e.featured_match);
+  const auto = autoMatch(events);
+  const pick = pinnedMatch(index, events) || auto;
   const featureSlot = h('div.feature-slot');
 
   const hero = h('section.hero', { 'aria-labelledby': 'hero-title' },
@@ -28,7 +44,7 @@ export async function render() {
         'Parallax works out where each camera is, follows every robot across the main and corner camera views, ' +
         'reads bumper numbers to say which team is which, and turns the paths into scouting data. ' +
         'No scouters, no equipment at the event: just the stream.')),
-    featuredEv ? h('div.wrap', featureSlot) : null);
+    pick ? h('div.wrap', featureSlot) : null);
 
   const facts = [];
   if (isNum(totals.matches)) facts.push([num(totals.matches), totals.matches === 1 ? 'match' : 'matches']);
@@ -65,11 +81,21 @@ export async function render() {
 
   const node = h('div.home', hero, reel, totalsSec, stages, eventsSec);
 
+  const loadPick = (p) => Promise.all([getEvent(p.ev), getMatch(p.ev, p.match)]);
+
   async function mountFeature() {
-    if (!featuredEv) return;
+    if (!pick) return;
     featureSlot.replaceChildren(loading('Loading the featured match'));
     try {
-      const [ev, match] = await Promise.all([getEvent(featuredEv.event_key), getMatch(featuredEv.event_key, featuredEv.featured_match)]);
+      let loaded;
+      try {
+        loaded = await loadPick(pick);
+      } catch (err) {
+        // a stale pin must not blank the home page
+        if (!auto || (auto.ev === pick.ev && auto.match === pick.match)) throw err;
+        loaded = await loadPick(auto);
+      }
+      const [ev, match] = loaded;
       const field = await loadField(ev.field);
       if (!featureSlot.isConnected) return;
       player = createMatchPlayer({ ev: ev.event_key, match, field, year: ev.year, compact: true });

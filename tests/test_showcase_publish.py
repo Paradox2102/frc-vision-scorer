@@ -2,6 +2,7 @@
 sync runs, clock inverse, shots, partner guard, index merge, skip-unchanged writer."""
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -287,6 +288,61 @@ def test_merge_index_replaces_only_named_events():
     gone = P.merge_index(old, [], docs, removed=("a",))
     assert [e["event_key"] for e in gone["events"]] == ["b"]
     assert gone["totals"]["shots_counted"] is None
+
+
+def _mdoc(key, matches):
+    return {"event_key": key, "teams": [], "stats": {},
+            "matches": [{"match_key": k, "video": v} for k, v in matches]}
+
+
+def _home_fixture():
+    old = {"home_match": {"event_key": "a", "match_key": "a_qm1"}, "events": [
+        {"event_key": "a", "start_date": "2026-03-01", "n_matches": 2, "n_videos": 1},
+        {"event_key": "b", "start_date": "2026-04-01", "n_matches": 2, "n_videos": 1}]}
+    docs = {"a": _mdoc("a", [("a_qm1", "v"), ("a_qm2", None)]),
+            "b": _mdoc("b", [("b_qm1", {"url": "x"}), ("b_qm2", None)])}
+    return old, docs
+
+
+def test_merge_index_home_match_kept_set_cleared():
+    old, docs = _home_fixture()
+    assert P.merge_index(old, [], docs)["home_match"] == {"event_key": "a", "match_key": "a_qm1"}
+    assert P.merge_index({"events": old["events"]}, [], docs)["home_match"] is None
+    assert P.merge_index(None, [], {})["home_match"] is None
+    pinned = P.merge_index(old, [], docs, home_match="b_qm1")["home_match"]
+    assert pinned == {"event_key": "b", "match_key": "b_qm1"}
+    assert P.merge_index(old, [], docs, home_match="")["home_match"] is None
+    assert P.merge_index(old, [], docs, home_match=None)["home_match"] is None
+
+
+def test_merge_index_home_match_rejects_unknown_and_videoless():
+    old, docs = _home_fixture()
+    with pytest.raises(ValueError, match="not found"):
+        P.merge_index(old, [], docs, home_match="zz_qm1")
+    with pytest.raises(ValueError, match="no published video"):
+        P.merge_index(old, [], docs, home_match="b_qm2")
+
+
+def test_merge_index_home_match_dropped_with_its_event():
+    old, docs = _home_fixture()
+    assert P.merge_index(old, [], docs, removed=("a",))["home_match"] is None
+    assert P.merge_index(old, [], docs, removed=("b",))["home_match"]["event_key"] == "a"
+
+
+def test_main_home_match_alone(tmp_path, monkeypatch, capsys):
+    st = LocalStorage(tmp_path)
+    old, docs = _home_fixture()
+    st.put_bytes("site/index.json", json.dumps(old).encode(), "application/json")
+    for ek, d in docs.items():
+        st.put_bytes(f"site/events/{ek}/event.json", json.dumps(d).encode(), "application/json")
+    monkeypatch.setattr(P, "from_settings", lambda settings, dest: st)
+    monkeypatch.setattr(P, "load_env", lambda: None)
+    assert P.main(["--home-match", "b_qm1"]) == 0
+    assert json.loads(st.get_bytes("site/index.json"))["home_match"]["event_key"] == "b"
+    assert P.main(["--home-match", "b_qm2"]) == 2
+    assert json.loads(st.get_bytes("site/index.json"))["home_match"]["match_key"] == "b_qm1"
+    assert P.main(["--home-match", ""]) == 0
+    assert json.loads(st.get_bytes("site/index.json"))["home_match"] is None
 
 
 def test_featured_match_prefers_finals_with_video():

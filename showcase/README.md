@@ -40,6 +40,7 @@ Local data lives in `data/showcase/` (git-ignored); transcodes are cached in
 .venv/bin/python scripts/publish_showcase.py 2026cur --videos all         # every replay (~25-30 MB each at 720p)
 .venv/bin/python scripts/publish_showcase.py 2026cur --dry-run            # build, write nothing
 .venv/bin/python scripts/publish_showcase.py --reel-youtube ZpAQoMeAiNk   # the reel shown on the home page
+.venv/bin/python scripts/publish_showcase.py --home-match 2026cur_f1m1   # pin the match the home page plays ('' clears)
 .venv/bin/python scripts/publish_showcase.py --list
 .venv/bin/python scripts/publish_showcase.py --unpublish 2026cur --yes
 ```

@@ -4,6 +4,7 @@
   .venv/bin/python scripts/publish_showcase.py 2026cur                       # JSON only
   .venv/bin/python scripts/publish_showcase.py 2026cur --videos qm8,f1m1     # + 2 replays
   .venv/bin/python scripts/publish_showcase.py 2026cur --dest local --dry-run
+  .venv/bin/python scripts/publish_showcase.py --home-match 2026cur_f1m1     # pin the home page match
   .venv/bin/python scripts/publish_showcase.py --list
   .venv/bin/python scripts/publish_showcase.py --unpublish 2026cur --yes
 
@@ -803,11 +804,13 @@ def video_block(event_key: str, match_key: str, replay_id: str, draw_frames: lis
 
 # ================================================================= index
 def merge_index(existing: Optional[dict], entries: list, event_docs: dict,
-                reel_youtube_key=..., removed: tuple = ()) -> dict:
+                reel_youtube_key=..., removed: tuple = (), home_match=...) -> dict:
     """index.json with ``entries`` replacing same-key entries of ``existing``
     and ``removed`` events dropped. ``event_docs`` = {event_key: event.json}
     for EVERY event left in the index (totals are recomputed from them).
-    ``reel_youtube_key`` ... (Ellipsis) keeps the existing value."""
+    ``reel_youtube_key`` and ``home_match`` ... (Ellipsis) keep the existing value;
+    ``home_match`` None/"" clears it, a match key pins it (ValueError unless some
+    event doc has that match with a video). A pin whose event is gone becomes None."""
     existing = existing or {}
     new_keys = {e["event_key"] for e in entries}
     kept = [e for e in existing.get("events") or []
@@ -825,12 +828,34 @@ def merge_index(existing: Optional[dict], entries: list, event_docs: dict,
             any_shots = True
             shots += int(st["shots_counted"])
     reel = existing.get("reel_youtube_key") if reel_youtube_key is ... else (reel_youtube_key or None)
+    if home_match is ...:
+        home = existing.get("home_match")
+    elif not home_match:
+        home = None
+    else:
+        home = _find_home_match(home_match, event_docs)
+    if home and home.get("event_key") not in {e["event_key"] for e in events}:
+        home = None
     return {"schema": "parallax.showcase.index", "version": VERSION, "generated_at": now_iso(),
             "totals": {"events": len(events), "matches": sum(int(e.get("n_matches") or 0) for e in events),
                        "teams": len(teams), "videos": sum(int(e.get("n_videos") or 0) for e in events),
                        "robot_hours_tracked": r(hours, 1),
                        "shots_counted": shots if any_shots else None},
-            "reel_youtube_key": reel, "events": events}
+            "reel_youtube_key": reel, "home_match": home, "events": events}
+
+
+def _find_home_match(match_key: str, event_docs: dict) -> dict:
+    """The {event_key, match_key} pin for a match that has a published video."""
+    found = False
+    for ek, doc in event_docs.items():
+        for m in (doc or {}).get("matches") or []:
+            if m.get("match_key") == match_key:
+                found = True
+                if m.get("video"):
+                    return {"event_key": ek, "match_key": match_key}
+    if found:
+        raise ValueError(f"match {match_key} has no published video; publish it with --videos first")
+    raise ValueError(f"match {match_key} was not found in any published event")
 
 
 def featured_match(event_doc: dict) -> Optional[str]:
@@ -1350,6 +1375,7 @@ def list_published(storage) -> int:
         return 0
     t = idx.get("totals") or {}
     print(f"generated {idx.get('generated_at')}  reel={idx.get('reel_youtube_key')}  "
+          f"home={(idx.get('home_match') or {}).get('match_key')}  "
           f"totals: {json.dumps(t)}")
     for e in idx.get("events") or []:
         ek = e["event_key"]
@@ -1471,6 +1497,9 @@ def main(argv=None) -> int:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--reel-youtube", default=None, metavar="KEY",
                     help="YouTube key of the reel shown on the home page ('' clears)")
+    ap.add_argument("--home-match", default=None, metavar="MATCH",
+                    help="pin the match the home page plays, kept across publishes; '' clears it "
+                         "and the home page goes back to the newest event's featured match")
     ap.add_argument("--list", action="store_true", help="show what is published")
     ap.add_argument("--unpublish", metavar="EVENT", help="delete an event's keys (needs --yes)")
     ap.add_argument("--yes", action="store_true")
@@ -1483,8 +1512,9 @@ def main(argv=None) -> int:
             print(f"refusing {ek}: a partner-simulator event (2026manta*/2026sonar*); "
                   "pass --allow-partner-sim if you really mean to publish it", file=sys.stderr)
             return 2
-    if not (args.events or args.list or args.unpublish or args.reel_youtube is not None):
-        ap.error("name at least one event (or --list / --unpublish / --reel-youtube)")
+    if not (args.events or args.list or args.unpublish or args.reel_youtube is not None
+            or args.home_match is not None):
+        ap.error("name at least one event (or --list / --unpublish / --reel-youtube / --home-match)")
 
     load_env()
     settings = sc_config.load()
@@ -1522,7 +1552,13 @@ def main(argv=None) -> int:
         if e["event_key"] not in docs:
             docs[e["event_key"]] = read_json(storage, f"site/events/{e['event_key']}/event.json")
     reel = ... if args.reel_youtube is None else args.reel_youtube.strip()
-    writer.put_json("site/index.json", merge_index(existing, entries, docs, reel), "index json")
+    home = ... if args.home_match is None else args.home_match.strip()
+    try:
+        index = merge_index(existing, entries, docs, reel, home_match=home)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    writer.put_json("site/index.json", index, "index json")
     print_summary(writer, results, time.time() - t0, args.dry_run)
     failed = [f for res in results.values() for f in res["render_failures"]]
     if failed:

@@ -525,6 +525,41 @@ def main_thumb(img: np.ndarray) -> str:
     return base64.b64encode(np.ascontiguousarray(small, np.uint8).tobytes()).decode("ascii")
 
 
+def _rgb_to_ycbcr(kr: float, kg: float, kb: float) -> np.ndarray:
+    return np.array([[kr, kg, kb],
+                     [-kr / (2 * (1 - kb)), -kg / (2 * (1 - kb)), 0.5],
+                     [0.5, -kg / (2 * (1 - kr)), -kb / (2 * (1 - kr))]])
+
+
+_K709 = (0.2126, 0.7152, 0.0722)
+_K601 = (0.299, 0.587, 0.114)
+# RGB as decoded with the BT.709 matrix -> RGB the BT.601 matrix gives for the
+# same YCbCr, re-ordered for BGR pixels (cv2.transform).
+_M_RGB709_TO_RGB601 = np.linalg.inv(_rgb_to_ycbcr(*_K601)) @ _rgb_to_ycbcr(*_K709)
+_BGR_SWAP = np.array([[0, 0, 1], [0, 1, 0], [1, 0, 0]], np.float64)
+BGR709_TO_BGR601 = (_BGR_SWAP @ _M_RGB709_TO_RGB601 @ _BGR_SWAP).astype(np.float32)
+
+
+def main_thumb_bt601(img: np.ndarray) -> str:
+    """main_thumb() of the frame as the pre-5.1 OpenCV decoded it: the legacy
+    decode-alignment fingerprint.
+
+    Until the OpenCV 5.1 upgrade (2026-12-05, commit c8af9521) our H.264
+    sources (tagged BT.709) were converted YUV->BGR with the BT.601 matrix;
+    5.1 uses BT.709. Same frames, but saturated colours shift, so the grey
+    thumbnails recorded by replays made before the upgrade differ from today's
+    main_thumb() by 10+ levels. This maps today's BGR back to the BT.601
+    decode of the same YCbCr, per pixel (the clip to 0-255 is non-linear, so
+    resizing first does not reproduce it), then takes main_thumb(). Measured
+    on two full pre-upgrade matches: max difference 1 from the recorded
+    thumbnails on every frame. Expects a colour (BGR uint8) image; a grey one
+    has no colour to undo and gives main_thumb(img)."""
+    if img.ndim != 3:
+        return main_thumb(img)
+    # uint8 in -> uint8 out: cv2.transform rounds and saturates per pixel.
+    return main_thumb(cv2.transform(np.ascontiguousarray(img), BGR709_TO_BGR601))
+
+
 def thumb_array(thumb: str) -> np.ndarray:
     """main_thumb() back to an (18, 32) uint8 array; ValueError when malformed."""
     raw = base64.b64decode(thumb, validate=True)

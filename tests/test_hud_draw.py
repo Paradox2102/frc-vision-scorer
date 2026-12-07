@@ -45,6 +45,33 @@ def test_main_thumb_is_a_32x18_grey_thumbnail_and_tracks_the_image():
     assert hud_draw.thumb_diff(ta, None) == 255
 
 
+def _ycc(kr, kg, kb):
+    return np.array([[kr, kg, kb],
+                     [-kr / (2 * (1 - kb)), -kg / (2 * (1 - kb)), 0.5],
+                     [0.5, -kg / (2 * (1 - kr)), -kb / (2 * (1 - kr))]])
+
+
+def test_main_thumb_bt601_matches_the_old_bt601_decode_of_the_same_ycbcr():
+    """One YCbCr picture decoded twice: with the BT.709 matrix (OpenCV 5.1)
+    and with the BT.601 matrix (OpenCV before 2026-12-05). main_thumb_bt601 of
+    the 709 decode reproduces main_thumb of the 601 decode; plain main_thumb
+    of the 709 decode does not."""
+    from web.hud_render import THUMB_MAX_DIFF
+    rng = np.random.default_rng(3)
+    # saturated colour blocks plus a gradient, as a 709-decoded RGB picture
+    rgb709 = np.repeat(np.repeat(rng.integers(0, 256, (9, 16, 3)), 20, 0), 20, 1).astype(float)
+    rgb709[:, :, 1] = np.clip(rgb709[:, :, 1] + np.linspace(-40, 40, 320), 0, 255)
+    ycc = rgb709.reshape(-1, 3) @ _ycc(0.2126, 0.7152, 0.0722).T         # the stored YCbCr
+    rgb601 = np.clip(ycc @ np.linalg.inv(_ycc(0.299, 0.587, 0.114)).T, 0, 255).reshape(rgb709.shape)
+    bgr709 = np.round(rgb709[..., ::-1]).astype(np.uint8)
+    bgr601 = np.round(rgb601[..., ::-1]).astype(np.uint8)
+    old = hud_draw.main_thumb(bgr601)
+    assert hud_draw.thumb_diff(hud_draw.main_thumb_bt601(bgr709), old) <= 1
+    assert hud_draw.thumb_diff(hud_draw.main_thumb(bgr709), old) > THUMB_MAX_DIFF
+    grey = np.full((40, 64), 100, np.uint8)               # nothing to undo on grey input
+    assert hud_draw.main_thumb_bt601(grey) == hud_draw.main_thumb(grey)
+
+
 def _near_static_video(path, n=40, step=1):
     """A static textured background with one small blob moving ``step`` px
     per frame: the hard case for an alignment check (fixed camera)."""

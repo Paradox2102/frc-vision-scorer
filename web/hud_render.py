@@ -9,7 +9,8 @@ or, for a replay without one, an approximate draw list built from
 ``meta.frames`` (back-fill), and the slot corrections in the DB. The source is
 decoded exactly as the analysis loop does (one seek to the first processing
 frame, then sequential reads), every recorded frame's main view is checked
-against its recorded thumbnail (hud_draw.main_thumb), one frame is emitted
+against its recorded thumbnail (hud_draw.main_thumb, or main_thumb_bt601 for
+replays recorded before the OpenCV 5.1 upgrade), one frame is emitted
 per ``meta.frames`` entry, and the result replaces ``hud.mp4`` atomically (a
 live-encoded original is kept once as ``hud.live.mp4``). Stats go to ``render.json`` next to the video.
 
@@ -50,8 +51,27 @@ DEFAULT_FIELD_SEASON = DEFAULT_LAYOUT
 # content) it stays <= 2 on ~50% of frames. Detection still works because that
 # far exceeds the 2% abort budget (MISALIGNED_FRAC); on a synthetic near-static
 # video every offset frame differs by 10+ (tests/test_hud_draw.py).
+# Replays recorded before the OpenCV 5.1 upgrade (2026-12-05) hold thumbnails of
+# the old BT.601-matrix decode, so a frame also passes when
+# hud_draw.main_thumb_bt601 is within THUMB_MAX_DIFF. Whichever fingerprint
+# last matched is tried first (one per frame in the common case); a frame
+# failing both is a mismatch. Same tolerance and budget for both kinds.
 THUMB_MAX_DIFF = 2
 MISALIGNED_FRAC = 0.02              # more mismatches than this share aborts
+COLOUR_CURRENT = "current"          # render.json decode_colour values
+COLOUR_BT601 = "bt601-legacy"
+BT601_WARNING = ("source frames match the recorded thumbnails only as the pre-5.1 OpenCV "
+                 "decoded them (BT.601 colours); frame alignment is confirmed")
+_THUMB_FNS = {COLOUR_CURRENT: hud_draw.main_thumb, COLOUR_BT601: hud_draw.main_thumb_bt601}
+
+
+def _match_thumb(main_view: np.ndarray, recorded: str, order: list) -> Optional[str]:
+    """The first fingerprint kind in ``order`` whose thumbnail of ``main_view``
+    is within THUMB_MAX_DIFF of ``recorded``; None when neither is."""
+    for kind in order:
+        if hud_draw.thumb_diff(_THUMB_FNS[kind](main_view), recorded) <= THUMB_MAX_DIFF:
+            return kind
+    return None
 APPROX_NOTE = "approx boxes"
 # camera_segments: note on a panel / the main view while that camera is between
 # steady segments (= web.app.CAMERA_MOVING_NOTE).
@@ -734,6 +754,8 @@ def render_replay(replay_id: str, db_path=None) -> dict:
     hashed = sum(1 for ln in lines.values() if ln.get("main_thumb"))
     allowed = int(MISALIGNED_FRAC * hashed)
     checked = mismatches = missing = 0
+    fp_order = [COLOUR_CURRENT, COLOUR_BT601]
+    colour_hits = {COLOUR_CURRENT: 0, COLOUR_BT601: 0}
     fps = float(summary.get("fps") or row.get("fps") or 8.0)
     rec = ReplayRecorder(video_name=RENDER_VIDEO)
     tmp_video = out_dir / RENDER_VIDEO
@@ -762,12 +784,16 @@ def render_replay(replay_id: str, db_path=None) -> dict:
                 missing += 1
             elif line.get("main_thumb"):
                 checked += 1
-                if hud_draw.thumb_diff(hud_draw.main_thumb(img[:overhead_height, :]),
-                                       line["main_thumb"]) > THUMB_MAX_DIFF:
+                kind = _match_thumb(img[:overhead_height, :], line["main_thumb"], fp_order)
+                if kind is None:
                     mismatches += 1
                     if mismatches > allowed:
                         raise RenderError(f"decode misaligned: {mismatches} of {hashed} "
                                           f"frames fail the main-view thumbnail check")
+                else:
+                    colour_hits[kind] += 1
+                    if kind != fp_order[0]:     # sticky: try this fingerprint first
+                        fp_order.reverse()
             rows_by_slot = {r.get("slot"): r for r in mf.get("robots") or []}
             composed = draw_frame(img, line, rows_by_slot, corr_by_label, ctx,
                                   frame_num=target)
@@ -809,6 +835,10 @@ def render_replay(replay_id: str, db_path=None) -> dict:
         cv2.imwrite(str(tmp_thumb), thumb, [cv2.IMWRITE_JPEG_QUALITY, 80])
         os.replace(tmp_thumb, out_dir / "thumb.jpg")
 
+    decode_colour = (COLOUR_BT601 if colour_hits[COLOUR_BT601] > colour_hits[COLOUR_CURRENT]
+                     else COLOUR_CURRENT)
+    if decode_colour == COLOUR_BT601:
+        warnings.append(BT601_WARNING)
     relabelled = hud_labels.relabel_counts(frames, corrections, hud_draw.slot_label)
     stats = {
         "replay_id": replay_id,
@@ -817,6 +847,7 @@ def render_replay(replay_id: str, db_path=None) -> dict:
         "frames": len(frames),
         "source": "approx" if approx else "draw_list",
         "decode_checked": checked, "decode_mismatches": mismatches,
+        "decode_colour": decode_colour,
         "draw_lines_missing": missing if not approx else 0,
         "phantom_boxes": ctx.phantoms,
         "corrections": {lab: {"old": corr_by_label[lab][0], "new": corr_by_label[lab][1],

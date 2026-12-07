@@ -47,8 +47,24 @@ def write_source(path: Path, n: int = 40, fps: float = 30.0, near_static: bool =
     vw.release()
 
 
-def decoded_thumbs(src: Path, first: int, frame_nums) -> dict:
+_YCC709 = np.array([[0.2126, 0.7152, 0.0722], [-0.2126 / 1.8556, -0.7152 / 1.8556, 0.5],
+                    [0.5, -0.7152 / 1.5748, -0.0722 / 1.5748]])
+_YCC601 = np.array([[0.299, 0.587, 0.114], [-0.299 / 1.772, -0.587 / 1.772, 0.5],
+                    [0.5, -0.587 / 1.402, -0.114 / 1.402]])
+
+
+def legacy_main_thumb(img: np.ndarray) -> str:
+    """The thumbnail a replay recorded before the OpenCV 5.1 upgrade holds: the
+    same YCbCr decoded with the BT.601 matrix (float, independent of hud_draw)."""
+    rgb = img[..., ::-1].reshape(-1, 3).astype(float)
+    rgb601 = np.clip(rgb @ (np.linalg.inv(_YCC601) @ _YCC709).T, 0, 255)
+    bgr = np.round(rgb601[:, ::-1]).astype(np.uint8).reshape(img.shape)
+    return hud_draw.main_thumb(bgr)
+
+
+def decoded_thumbs(src: Path, first: int, frame_nums, thumb_fn=None) -> dict:
     """main-view thumbnail per frame, decoded as the live loop does."""
+    thumb_fn = thumb_fn or hud_draw.main_thumb
     cap = cv2.VideoCapture(str(src))
     cap.set(cv2.CAP_PROP_POS_FRAMES, first)
     out, fn, want = {}, first, set(frame_nums)
@@ -56,16 +72,17 @@ def decoded_thumbs(src: Path, first: int, frame_nums) -> dict:
         ok, img = cap.read()
         assert ok
         if fn in want:
-            out[fn] = hud_draw.main_thumb(img[:OVERHEAD, :])
+            out[fn] = thumb_fn(img[:OVERHEAD, :])
         fn += 1
     cap.release()
     return out
 
 
 def make_replay(tmp_path, rid="r1", n_meta=12, first=5, skip=2, draw=True, live_video=False,
-                robots=None, n_src=40, near_static=False, thumb_offset=0):
+                robots=None, n_src=40, near_static=False, thumb_offset=0, legacy_thumbs=False):
     """A replay dir + DB row: meta.json (+ hud_static and draw.jsonl.gz when
-    ``draw``), a synthetic source video. Returns (rid, dir, db_path)."""
+    ``draw``), a synthetic source video. Returns (rid, dir, db_path).
+    ``legacy_thumbs``: record pre-OpenCV-5.1 (BT.601 decode) thumbnails."""
     db = database.DB_PATH
     d = tmp_path / rid
     d.mkdir()
@@ -88,7 +105,8 @@ def make_replay(tmp_path, rid="r1", n_meta=12, first=5, skip=2, draw=True, live_
             "reference_paths": [], "event_key": None, "camera": "main",
             "calibration_version": None, "field_season": "2026-rebuilt-welded"}
         thumbs = decoded_thumbs(src, first + thumb_offset,
-                                [fn + thumb_offset for fn in frame_nums])
+                                [fn + thumb_offset for fn in frame_nums],
+                                legacy_main_thumb if legacy_thumbs else None)
         with gzip.open(d / "draw.jsonl.gz", "wt") as fh:
             for i, fn in enumerate(frame_nums):
                 fh.write(json.dumps({
@@ -225,6 +243,42 @@ def test_a_near_static_video_aligned_has_no_mismatches(db, tmp_path):
     rid, d, _ = make_replay(tmp_path, n_meta=30, first=3, skip=1, n_src=40, near_static=True)
     stats = hud_render.render_replay(rid)
     assert stats["decode_checked"] == 30 and stats["decode_mismatches"] == 0
+
+
+def test_current_thumbnails_report_current_decode_colour(db, tmp_path):
+    rid, d, _ = make_replay(tmp_path)
+    stats = hud_render.render_replay(rid)
+    assert stats["decode_colour"] == "current" and stats["decode_mismatches"] == 0
+    assert hud_render.BT601_WARNING not in stats["warnings"]
+
+
+def test_legacy_bt601_thumbnails_are_accepted_and_reported(db, tmp_path, monkeypatch):
+    rid, d, _ = make_replay(tmp_path, n_meta=30, first=3, skip=1, n_src=40, legacy_thumbs=True)
+    calls = {"main_thumb": 0, "main_thumb_bt601": 0}
+    for name in calls:
+        real = getattr(hud_draw, name)
+        monkeypatch.setitem(hud_render._THUMB_FNS,
+                            "current" if name == "main_thumb" else "bt601-legacy",
+                            lambda img, _r=real, _n=name: (calls.__setitem__(_n, calls[_n] + 1),
+                                                           _r(img))[1])
+    stats = hud_render.render_replay(rid)
+    assert stats["decode_checked"] == 30 and stats["decode_mismatches"] == 0
+    assert stats["decode_colour"] == "bt601-legacy"
+    assert hud_render.BT601_WARNING in stats["warnings"]
+    assert json.loads((d / "render.json").read_text())["decode_colour"] == "bt601-legacy"
+    # every frame needed the legacy fingerprint; after the first frame it is
+    # tried first, so the current one is computed only until the switch
+    assert calls["main_thumb_bt601"] == 30
+    assert 1 <= calls["main_thumb"] <= 2
+
+
+@pytest.mark.parametrize("offset", [1, 2])
+def test_legacy_thumbnails_off_by_one_or_two_frames_still_abort(db, tmp_path, offset):
+    rid, d, _ = make_replay(tmp_path, n_meta=30, first=3, skip=1, n_src=40,
+                            thumb_offset=offset, legacy_thumbs=True)
+    with pytest.raises(hud_render.RenderError, match="decode misaligned"):
+        hud_render.render_replay(rid)
+    assert not (d / "hud.mp4").exists() and not (d / "hud.render.mp4").exists()
 
 
 def test_a_failing_encoder_never_replaces_hud_mp4(db, tmp_path, monkeypatch):

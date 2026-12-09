@@ -385,6 +385,7 @@ def load_event(event_key: str, db_path=None) -> tuple:
     """(matches: list[MatchData], skipped: list[{match_key, reason}])."""
     year = event_season_year(event_key)
     conn = sqlite3.connect(str(db_path or default_db_path()))
+    cal_versions: dict = {}           # main-camera calibration versions, read once per event
     try:
         matches, skipped = [], []
         for match_key, rows in sorted(candidate_replays(conn, event_key).items()):
@@ -403,9 +404,14 @@ def load_event(event_key: str, db_path=None) -> tuple:
                 md.replay_dir = str(mp.parent) if mp else None
                 md.identity_segments = identity_segments(conn, md.replay_id)
                 md.floor_fuel = _load_floor_fuel_sidecar(mp.parent) if mp else None
+                from web.scouting import shooter_stream
+                ball_px_at = shooter_stream.ball_px_from_calibration(
+                    _main_calibration(event_key, meta, cal_versions))
                 md.fuel_attribution = _load_fuel_attribution(
                     event_key, match_key, mp.parent if mp else None, md.floor_fuel,
+                    ball_px_at=ball_px_at,
                 )
+                md.robot_height = _load_robot_height(event_key, match_key, year)
                 matches.append(md)
         attach_floor_fuel(event_key, matches)
         return matches, skipped
@@ -426,8 +432,16 @@ def _fuel_attr_path(event_key: str, match_key: str) -> Optional[Path]:
     return cand if cand.is_file() else None
 
 
-def _strip_heavy_ball_events(doc: dict) -> dict:
-    """Keep shooting/passing summary, volleys, and point_attribution without bulky per-ball arrays."""
+def _strip_heavy_ball_events(doc: dict, ball_px_at=None, obs_events=None) -> dict:
+    """Keep shooting/passing summary, volleys, and point_attribution without bulky per-ball arrays.
+
+    What the metrics need from the per-ball ``events`` is derived first: the
+    best 1 s and 0.25 s launch windows per robot (``peak_windows_by_robot``,
+    ``burst_windows_by_robot``) and, given ``ball_px_at`` (shooter_stream), the
+    launch-stream widths (``stream_width_by_robot``) and side-by-side counts
+    (``side_by_side_by_robot``). Both need the raw ball tracks (``obs``); when
+    this doc's events carry none, ``obs_events`` (the same match's other
+    source) is used for them only."""
     out = {
         k: doc[k]
         for k in ("point_attribution", "volleys", "tba_hub_scores", "alliances", "field_dims_m")
@@ -442,7 +456,29 @@ def _strip_heavy_ball_events(doc: dict) -> dict:
             from web.scouting import fire_rate     # the per-ball list goes, its best 1 s windows stay
             out["ball_tracking"]["peak_windows_by_robot"] = fire_rate.peak_windows_by_robot(bt["events"])
             out["ball_tracking"]["peak_window_s"] = fire_rate.PEAK_WINDOW_S
+        if bt.get("events") and "burst_windows_by_robot" not in bt:
+            from web.scouting import fire_rate
+            out["ball_tracking"]["burst_windows_by_robot"] = fire_rate.peak_windows_by_robot(
+                bt["events"], window_s=fire_rate.BURST_WINDOW_S)
+            out["ball_tracking"]["burst_window_s"] = fire_rate.BURST_WINDOW_S
+        if ball_px_at is not None and "stream_width_by_robot" not in bt:
+            from web.scouting import shooter_stream
+            src = bt.get("events") if shooter_stream.has_obs(bt.get("events")) else obs_events
+            if shooter_stream.has_obs(src):
+                out["ball_tracking"]["stream_width_by_robot"] = \
+                    shooter_stream.stream_widths_by_robot(src, ball_px_at)
+        if ball_px_at is not None and "side_by_side_by_robot" not in bt:
+            from web.scouting import shooter_stream
+            src = bt.get("events") if shooter_stream.has_obs(bt.get("events")) else obs_events
+            if shooter_stream.has_obs(src):
+                out["ball_tracking"]["side_by_side_by_robot"] = \
+                    shooter_stream.side_by_side_by_robot(src, ball_px_at)
     return out
+
+
+def _events_of(doc) -> list:
+    bt = doc.get("ball_tracking") if isinstance(doc, dict) else None
+    return (bt.get("events") or []) if isinstance(bt, dict) else []
 
 
 def _load_fuel_attribution(
@@ -450,13 +486,21 @@ def _load_fuel_attribution(
     match_key: str,
     replay_dir: Optional[Path],
     floor_fuel: Optional[dict],
+    ball_px_at=None,
 ) -> Optional[dict]:
     """Load shooting/passing & point attribution for one match.
 
     Prefers the newest source between ``floor_fuel.json.gz`` (when it carries
     ``point_attribution`` or ``volleys``) and
     ``data/fuel_attribution/{event_key}/matches/{match_key}.json``.
+
+    Some attribution docs' ball events lack the raw tracks (``obs``) that the
+    other source for the match has: then the other source's events feed the
+    stream widths (only looked up when ``ball_px_at`` is given). The compact
+    floor-fuel form keeps ``ball_tracking.events`` whole, so the sidecar side
+    costs no extra read.
     """
+    from web.scouting import shooter_stream
     ff_has = isinstance(floor_fuel, dict) and bool(
         floor_fuel.get("point_attribution") or floor_fuel.get("volleys")
     )
@@ -477,13 +521,53 @@ def _load_fuel_attribution(
         try:
             doc = json.loads(fa_p.read_text())
             if isinstance(doc, dict) and (doc.get("point_attribution") or doc.get("volleys")):
-                return _strip_heavy_ball_events(doc)
+                obs_events = None
+                if ball_px_at is not None and not shooter_stream.has_obs(_events_of(doc)):
+                    obs_events = _events_of(floor_fuel)
+                return _strip_heavy_ball_events(doc, ball_px_at, obs_events)
         except (OSError, ValueError):
             pass
 
     if ff_has and floor_fuel is not None:
-        return _strip_heavy_ball_events(floor_fuel)
+        obs_events = None
+        if (ball_px_at is not None and fa_p is not None
+                and not shooter_stream.has_obs(_events_of(floor_fuel))):
+            try:
+                obs_events = _events_of(json.loads(fa_p.read_text()))
+            except (OSError, ValueError):
+                obs_events = None
+        return _strip_heavy_ball_events(floor_fuel, ball_px_at, obs_events)
     return None
+
+
+def _main_calibration(event_key: str, meta: dict, cache: dict):
+    """The main-camera CameraCalibration the replay was made with
+    (summary.calibration_version), or None. ``cache`` holds the event's
+    version list across matches."""
+    vid = (meta.get("summary") or {}).get("calibration_version")
+    if not vid:
+        return None
+    if "versions" not in cache:
+        try:
+            from web.field import store
+            cache["versions"] = {v.get("version_id"): v.get("calibration")
+                                 for v in store.load_versions(event_key, "main",
+                                                              include_rejected=True)}
+        except Exception:
+            cache["versions"] = {}
+    return cache["versions"].get(vid)
+
+
+def _load_robot_height(event_key: str, match_key: str, year: int) -> Optional[dict]:
+    """{team: [height_m, ...]} from the robot-height sidecar, or None."""
+    from web.scouting import field_rules, robot_height
+    rules = field_rules.auto_rules(year)
+    if rules is None:
+        return None
+    doc = robot_height.load_sidecar(event_key, match_key)
+    if doc is None:
+        return None
+    return robot_height.team_heights(doc, rules, rules.field_m)
 
 
 def _load_floor_fuel_sidecar(replay_dir: Path) -> Optional[dict]:
@@ -498,19 +582,22 @@ def _load_floor_fuel_sidecar(replay_dir: Path) -> Optional[dict]:
 
 
 def source_fingerprint(event_key: str, db_path=None) -> tuple:
-    """Cheap cache key: the set of complete replays (+ their meta, floor_fuel & fuel_attribution
-    mtimes) and the floor-fuel back-fill docs."""
+    """Cheap cache key: the set of complete replays (+ their meta, floor_fuel, fuel_attribution
+    & robot-height sidecar mtimes) and the floor-fuel back-fill docs."""
+    from web.scouting import robot_height
     conn = sqlite3.connect(str(db_path or default_db_path()))
     try:
         out = []
         for match_key, rows in sorted(candidate_replays(conn, event_key).items()):
             fa = _fuel_attr_path(event_key, match_key)
             fa_m = fa.stat().st_mtime if fa else 0.0
+            rh = robot_height.sidecar_path(event_key, match_key)
+            rh_m = rh.stat().st_mtime if rh.is_file() else 0.0
             for r in rows:
                 p = _meta_path(r)
                 ff = _floor_fuel_path(p.parent) if p else None
                 out.append((r["id"], p.stat().st_mtime if p else 0.0,
-                            ff.stat().st_mtime if ff else 0.0, fa_m))
+                            ff.stat().st_mtime if ff else 0.0, fa_m, rh_m))
         from web.scouting import floor_fuel_store
         return tuple(out) + floor_fuel_store.backfill_fingerprint(event_key)
     finally:

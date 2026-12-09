@@ -1305,6 +1305,35 @@ const RANK_TABS = [
     {id: 'st', label: 'By station', title: 'Share there per alliance + station', get: () => null, nosort: true,
      show: t => Object.entries(t.by_station || {}).map(([k, v]) => `${k} ${pct(v.opp_side_frac)} (${v.n_counted})`).join(', ') || '—'},
   ]},
+  {key: 'archetype', label: 'Archetypes', noCoverage: true, defaultSort: {id: 'hc', dir: 1}, cols: [
+    {id: 'hc', label: 'Height', title: 'Height class: Trench = fits under the 22.25 in trench, Bump = too tall. Decided from trench use and from the robot\'s measured height.',
+     get: t => ({trench: 0, bump: 1})[t.height?.class] ?? null, html: true,
+     show: t => { const c = t.height?.class;
+       return `<span class="sc-role ${c === 'trench' ? 'feeder' : c === 'bump' ? 'scorer' : 'support'}">${c === 'trench' ? 'Trench' : c === 'bump' ? 'Bump' : '—'}</span>`; }},
+    {id: 'hs', label: 'Height basis', title: 'Which method decided the height class: both = trench use and measured height agree; trench use = decided by crossings alone; image = too few crossings, decided by measured height; "image differs" = the measured height points the other way',
+     get: t => t.height?.source || '',
+     show: t => t.height?.agree === false ? 'trench use (image differs)'
+       : ({both: 'both', trench: 'trench use', image: 'image'})[t.height?.source] || '—'},
+    {id: 'hm', label: 'Measured', title: 'Robot height estimated from its image box and the camera calibration (lower quartile over the event), shifted so the event\'s trench robots average just under the trench clearance. Good for telling the two classes apart; the inches are approximate. A tall robot gets a range: the camera reading, up to that reading scaled so a robot of estimated height comes out right.',
+     get: t => t.height?.image?.height_in, show: t => { const im = t.height?.image, rg = im?.height_range_in;
+       return rg ? (Math.round(rg[0]) === Math.round(rg[1]) ? `${num(rg[1], 0)} in` : `${num(rg[0], 0)}–${num(rg[1], 0)} in`) : im?.height_in != null ? `${num(im.height_in, 1)} in` : '—'; }},
+    {id: 'ts', label: 'Trench %', title: 'Share of alliance-zone/neutral-zone crossings made under the trench',
+     get: t => t.height?.trench?.trench_share, show: t => pct(t.height?.trench?.trench_share)},
+    {id: 'tc', label: 'Crossings', title: 'Trench crossings / all barrier crossings seen',
+     get: t => t.height?.trench?.crossings, show: t => t.height?.trench?.crossings != null ? `${t.height.trench.trench_crossings ?? 0}/${t.height.trench.crossings}` : '—'},
+    {id: 'st', label: 'Shooter', title: 'Shooter type: drum = several balls leave side by side, turret = single file. Decided from the tracked balls alone and shown only when they are clear; Verify = not clear enough, a person should check this robot.',
+     get: t => ({drum: 0, turret: 1})[t.shooter?.type] ?? (t.shooter ? 2 : null), html: true,
+     show: t => { const c = t.shooter?.type;
+       if (c === 'drum' || c === 'turret') return `<span class="sc-role ${c === 'drum' ? 'scorer' : 'feeder'}">${c === 'drum' ? 'Drum' : 'Turret'}</span>`;
+       return t.shooter ? '<span class="sc-role support">Verify</span>' : '—'; }},
+    {id: 'sb', label: 'Confidence', title: 'How far to trust the shooter type: confident = the tracked balls are clear (checked against pit scouting at two events, right about 19 times in 20, on about half the teams); verify = not clear enough, needs a person',
+     get: t => ({confident: 0, verify: 1})[t.shooter?.confidence] ?? null,
+     show: t => t.shooter?.confidence || '—'},
+    {id: 'ss', label: 'Side by side', title: 'How often this robot\'s in-flight balls sit beside each other rather than one behind another, compared with the typical team at this event (1.0× = typical; higher = more drum-like)',
+     get: t => t.shooter?.side_by_side_rel, show: t => t.shooter?.side_by_side_rel != null ? num(t.shooter.side_by_side_rel, 2) + '×' : '—'},
+    {id: 'pf', label: 'Peak fire', title: 'Peak fire rate: most balls launched in a 1 s window, reached at least 5 times in the event (balls/sec). A confident drum call needs this to be at least the event\'s typical value.',
+     get: t => t.shooter?.peak_fire_rate_bps, show: t => t.shooter?.peak_fire_rate_bps != null ? `${num(t.shooter.peak_fire_rate_bps, 0)}/s` : '—'},
+  ]},
 ];
 try { S.rankTab = localStorage.getItem('scouting.rankTab') || 'shooting_passing'; } catch (_) { S.rankTab = 'shooting_passing'; }
 S.rank = {}; S.rankSort = {};
@@ -1329,7 +1358,7 @@ async function loadRankings(eventKey, tok) {
 }
 
 function rankSortState(key) {
-  return S.rankSort[key] || {id: 'rank', dir: 1};
+  return S.rankSort[key] || RANK_TABS.find(t => t.key === key)?.defaultSort || {id: 'rank', dir: 1};
 }
 
 function renderRankings() {
@@ -1372,7 +1401,9 @@ function renderRankings() {
   }).join('')}</tr>`;
   const html = rows.map(t => {
     const cls = ['sc-rrow', t.team_number === S.team ? 'active' : '', t.low_data ? 'low' : ''].join(' ');
-    const tip = t.low_data ? ` title="Only ${t.n_counted} counted match${t.n_counted === 1 ? '' : 'es'} (< ${minM}): treat with care"` : '';
+    const tip = !t.low_data ? ''
+      : tab.key === 'archetype' ? ' title="Neither height method has enough data for this team yet"'
+      : ` title="Only ${t.n_counted} counted match${t.n_counted === 1 ? '' : 'es'} (< ${minM}): treat with care"`;
     let tr = `<tr class="${cls}" data-team="${t.team_number}"${tip}>${cols.map(c =>
       `<td class="${c.cls || ''}${c.score ? ' score' : ''}">${c.html ? c.show(t) : esc(c.show(t))}</td>`).join('')}</tr>`;
     return tr;
@@ -1381,8 +1412,11 @@ function renderRankings() {
     ? `<table class="sc-table sc-rank"><thead>${head}</thead><tbody>${html}</tbody></table>`
     : '<div class="sc-empty" style="padding:1rem">No data for this metric at this event yet.</div>';
   const ranked = rows.filter(t => t.rank != null).length, low = rows.filter(t => t.low_data).length;
+  const hcs = env.event_summary?.height_class || {};
   $('rankSub').textContent = tab.key === 'shooting_passing'
     ? `${rows.length} teams · ${env.n_matches_with_data ?? 0} matches attributed · event avg ${num(env.event_summary?.mean_total_points, 1)} pts/m`
+    : tab.key === 'archetype'
+    ? `${rows.length} teams · height: ${hcs.trench ?? 0} trench, ${hcs.bump ?? 0} bump, ${hcs.unknown ?? 0} unknown · shooter: ${env.event_summary?.shooter_confidence?.confident ?? 0} called from tracking, ${env.event_summary?.shooter_confidence?.verify ?? 0} to verify`
     : `${rows.length} teams · ${ranked} ranked · ${low} with < ${minM} counted matches (greyed)`;
   const extra = tab.key === 'movement' && env.event_stats?.held_frac != null
     ? ` At this event ${pct(env.event_stats.held_frac)} of labelled robot time was held (frozen) positions that ended somewhere else and is excluded as unknown; frozen stretches where the robot was still in the same place afterwards (${fmtS(env.event_stats.held_kept_s)}) count as stationary.` : '';

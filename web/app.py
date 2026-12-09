@@ -6992,6 +6992,25 @@ class InferenceJob:
               f"{record['m']:.3f} m away from the main camera "
               f"({len(record['segments'])} calibration segment(s))")
 
+    def _save_robot_height_sidecar(self, out_dir: Path, status: str, frames) -> None:
+        """robot_height_sidecar knob: write data/robot_height/{event}/{match}.json
+        from this replay's draw log (the tracker's tight whole-robot boxes) for
+        the archetype metric's image height. Runs after meta.json + draw.jsonl.gz
+        are closed. Skipped (one log line) without a complete status, event /
+        match keys, calibration version or tight boxes; never raises."""
+        try:
+            if not bool(getattr(self.config, "robot_height_sidecar", True)):
+                return
+            if status != "complete" or not self.event_key or not self.match_key:
+                return
+            from web.scouting import robot_height
+            p, msg = robot_height.write_from_draw(
+                self.event_key, self.match_key, out_dir, frames,
+                getattr(self, "_calib_version_id", None), replay_id=self.job_id)
+            print(f"[robot-height] {'saved ' + str(p) + ': ' if p else 'skipped: '}{msg}")
+        except Exception as e:
+            print(f"[robot-height] sidecar failed (job unaffected): {e}")
+
     def _save_floor_fuel(self, out_dir: Path, summary: dict, replay_frames=None) -> None:
         tr = getattr(self, "_floor_fuel_tracker", None)
         frames = getattr(self, "_floor_fuel_frames", None)
@@ -13310,6 +13329,13 @@ class InferenceJob:
                         **self._replay_row_render_fields(),
                     })
                     print(f"[replay] saved replay {self.job_id}: {artifacts['frame_count']} frames, status={status}")
+                    # robot_height_sidecar: needs the closed draw log (rec.finalize);
+                    # off the event loop, swallows its own errors.
+                    try:
+                        await asyncio.to_thread(self._save_robot_height_sidecar,
+                                                REPLAYS_DIR / self.job_id, status, rec.frames)
+                    except Exception as e:
+                        print(f"[robot-height] sidecar failed (job unaffected): {e}")
                     # RoboRecon auto-push is scheduled once the identity rows +
                     # segments are saved (below): the scouting loader reads the
                     # segments and its fingerprint-keyed cache would otherwise

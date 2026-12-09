@@ -14,6 +14,11 @@ tracker's launches (``ball_tracking.events[*].t_launch``) in a sliding window:
   cannot set it.
 
 Counted: shots and gate-verified passes credited to one robot (not ambiguous).
+
+The same greedy windows at ``BURST_WINDOW_S`` (0.25 s) measure a robot's
+BURST: how many balls it puts in the air at once (a drum shooter dumps a
+handful together, a turret feeds them single file). The loader stores them as
+``ball_tracking.burst_windows_by_robot`` beside the 1 s windows.
 """
 from __future__ import annotations
 
@@ -23,6 +28,7 @@ from typing import Iterable, Optional
 import numpy as np
 
 PEAK_WINDOW_S = 1.0
+BURST_WINDOW_S = 0.25
 PEAK_MIN_HITS = 5
 PEAK_KEEP = 8            # windows kept per robot per match (>= any sensible min-hits)
 _KINDS = ("shooting", "passing")

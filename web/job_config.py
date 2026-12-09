@@ -1560,6 +1560,15 @@ KNOBS = [
     # calibrated 2026 jobs only; FLOOR_FUEL_TRACK=0 to disable.
     Knob("floor_fuel_track", "FLOOR_FUEL_TRACK", bool, True,
          section="Streaming & output"),
+    # Robot-height sidecar (data/robot_height/{event}/{match}.json) written at
+    # finalize from the replay's own draw log (tight whole-robot tracker boxes)
+    # for the archetype metric's image height (web/scouting/robot_height.py).
+    # Skipped when the draw boxes are not tight (median h/w > 1.1), without
+    # event/match keys or a calibration version; never fails the job.
+    # ROBOT_HEIGHT_SIDECAR=0 to disable (scripts/robot_height_backfill.py
+    # still back-fills by hand).
+    Knob("robot_height_sidecar", "ROBOT_HEIGHT_SIDECAR", bool, True,
+         section="Streaming & output"),
     # 60 Hz airborne-ball tracking on the corner cameras too (web/field/
     # airborne_ball_tracker.py fuse_corner_evidence). Corner balls are not
     # counted; their per-robot origin costs re-attribute the overlapping main

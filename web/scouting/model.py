@@ -96,6 +96,10 @@ class MatchData:
     # Shooting/passing & point attribution payload (from floor_fuel sidecar or
     # data/fuel_attribution/{event}/matches/{match}.json), or None.
     fuel_attribution: Optional[dict] = None
+    # Per-box robot heights (m) from the robot-height sidecar
+    # (data/robot_height/{event}/{match}.json, robot_height.team_heights with
+    # default filters): {team:int -> [height_m, ...]}, or None without a sidecar.
+    robot_height: Optional[dict] = None
 
     def source_ref(self) -> dict:
         return {"match_key": self.match_key, "comp_level": self.comp_level,

@@ -96,7 +96,14 @@ and falls back to the first event's `featured_match` when it is null or its even
      "points_per_match": 266.0, "shots_per_match": 210.5,
      "peak_fire_rate_bps": 37.0, "role_profile": "scorer",
      "intake_balls_per_match": 181.0,
-     "low_data": false}
+     "low_data": false,
+     "archetype": {                          // 2026 only; null when the team has no data
+       "height_class": "trench",             // "trench" | "bump" | null (undecided)
+       "height_in": 22.7,                    // measured from the video, approximate; null if not measured
+       "height_range_in": null,              // [low, high] when the scale for tall robots rests on an estimate
+       "crossings": 132, "trench_crossings": 57, "bump_crossings": 69,   // barrier crossings; null if none seen
+       "shooter": "drum",                    // "drum" | "turret" (any single-file shooter) | null (not clear)
+       "side_by_side_rel": 2.08}}            // balls flying side by side, x the event's typical robot
   ],
   "leaders": [                               // one board per stat that exists for the season
     {"key": "peak_fire_rate_bps", "title": "Peak fire rate", "unit": "balls/s",
@@ -108,9 +115,25 @@ and falls back to the first event's `featured_match` when it is null or its even
     "grid": {"cell_m": 0.5, "nx": 34, "ny": 17},
     "shoot_cells": [[ix, iy, value]],        // sparse; value = share of the max cell, 0..1
     "pass_cells": [[ix, iy, value]]
+  },
+  "archetypes": {                            // counts over teams[]; null when the metric did not run
+    "height_class": {"trench": 63, "bump": 10, "unknown": 1},
+    "shooter": {"drum": 22, "turret": 10, "unclear": 42},
+    "trench_clearance_in": 22.25,
+    "heights_measured": true,                // false: classes come from paths only
+    "height_estimate": {"team_number": 3128, "inches": 29.0}   // the estimate behind the ranges, or null
   }
 }
 ```
+
+Archetypes come from the tracking alone: `height_class` from which way a robot
+crosses between zones (under the trench or over the bump) and, when it rarely
+crosses, from its measured height; `shooter` from whether its balls fly side by
+side. `shooter` is null whenever the pattern is not clear, which is about half the
+teams. Scout labels and pit-scouting answers are never published.
+`publish_showcase.py <event> --archetypes-only` refreshes just these fields on an
+event that is already published (event.json and the team files; no match files,
+videos or renders).
 
 Boards, in this order when the data exists: `points_per_match` ("HUB points per
 match", pts), `peak_fire_rate_bps`, `avg_speed_mps` ("Average speed", m/s),

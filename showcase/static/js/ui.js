@@ -130,4 +130,26 @@ export function downloadRow(href, label, note = null) {
     note ? h('p.download-note', note) : null);
 }
 
+// ---- robot archetypes (event.json teams[].archetype)
+export const BUILD_NAME = { trench: 'Trench bot', bump: 'Bump bot' };
+export const SHOOTER_NAME = { drum: 'Drum', turret: 'Turret' };
+/** "21.3 in", or "27–29 in" when the height is only known as a range; null without a height. */
+export function archHeight(a) {
+  if (!a) return null;
+  const rg = a.height_range_in;
+  if (Array.isArray(rg) && isNum(rg[0]) && isNum(rg[1])) return `${num(rg[0])}–${num(rg[1])} in`;
+  return isNum(a.height_in) ? `${num(a.height_in, 1)} in` : null;
+}
+/** One number to sort heights by (the middle of a range). */
+export function archHeightValue(a) {
+  if (!a) return null;
+  const rg = a.height_range_in;
+  if (Array.isArray(rg) && isNum(rg[0]) && isNum(rg[1])) return (rg[0] + rg[1]) / 2;
+  return isNum(a.height_in) ? a.height_in : null;
+}
+export function archTag(kind, value) {
+  const name = (kind === 'build' ? BUILD_NAME : SHOOTER_NAME)[value];
+  return name ? h(`span.tag.tag-${value}`, name) : h('span.arch-none', kind === 'build' ? 'undecided' : 'not clear');
+}
+
 export const prefersReducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;

@@ -1,4 +1,4 @@
-import { h, num, pct, isNum, fmtUnit, fmtDateRange, matchHref, teamHref, eventDownloadHref, downloadRow } from '../ui.js';
+import { h, num, pct, isNum, fmtUnit, fmtDateRange, matchHref, teamHref, eventDownloadHref, downloadRow, archHeight, archHeightValue, archTag } from '../ui.js';
 import { getEvent, mediaUrl } from '../data.js';
 import { loadField, FieldView, drawCells, drawHub, allianceExtent, season, DEFAULT_FIELD_M } from '../field.js';
 
@@ -114,7 +114,9 @@ export async function render({ ev }) {
   // ---- team table
   const teamSec = teams.length ? teamTable(ev, teams) : null;
 
-  const node = h('div.wrap.page-pad.event-page', header, boards, mapsSec, matchSec, teamSec);
+  const archSec = teams.some((t) => t.archetype) ? archetypeTable(ev, teams, event.archetypes) : null;
+
+  const node = h('div.wrap.page-pad.event-page', header, boards, mapsSec, matchSec, archSec, teamSec);
   return {
     title: `${event.name || event.event_key}${event.year ? ` ${event.year}` : ''}`,
     node,
@@ -143,6 +145,74 @@ function matchRow(ev, m, hl) {
       h('span.match-al.al-red', h('span.sr-only', 'Red: '), (m.red || []).map(team)),
       h('span.match-al.al-blue', h('span.sr-only', 'Blue: '), (m.blue || []).map(team)),
       h('span.match-flag', m.video ? h('span.flag-video', 'Replay') : '')));
+}
+
+// Robot archetypes: trench or bump bot (from paths and measured height), drum or turret (from the
+// balls in flight). Columns: [key, header, sort value, cell].
+function archetypeTable(ev, teams, summary) {
+  const rows0 = teams.filter((t) => t.archetype);
+  const A = (t) => t.archetype || {};
+  const share = (a) => (isNum(a.crossings) && a.crossings > 0 ? a.trench_crossings / a.crossings : null);
+  const hasHeights = rows0.some((t) => archHeight(A(t)));
+  const cols = [
+    ['build', 'Build', (a) => ({ trench: 0, bump: 1 })[a.height_class] ?? null, (a) => archTag('build', a.height_class)],
+    hasHeights ? ['height', 'Height', archHeightValue, (a) => archHeight(a) || '–'] : null,
+    ['trench', 'Under the trench', share, (a) => (isNum(a.crossings) && a.crossings > 0 ? `${num(a.trench_crossings)} of ${num(a.crossings)}` : '–')],
+    ['bump', 'Over the bump', (a) => (isNum(a.crossings) && a.crossings > 0 ? a.bump_crossings : null), (a) => (isNum(a.crossings) && a.crossings > 0 ? num(a.bump_crossings) : '–')],
+    ['shooter', 'Shooter', (a) => ({ drum: 0, turret: 1 })[a.shooter] ?? null, (a) => archTag('shooter', a.shooter)],
+    ['sbs', 'Balls side by side', (a) => a.side_by_side_rel, (a) => (isNum(a.side_by_side_rel) ? `${num(a.side_by_side_rel, 2)}×` : '–')],
+  ].filter(Boolean);
+  let sortKey = 'team_number', dir = 1;
+  const tbody = h('tbody');
+  const ths = [];
+  const fill = () => {
+    const col = cols.find((c) => c[0] === sortKey);
+    const val = (t) => (col ? col[2](A(t)) : t.team_number);
+    const rows = [...rows0].sort((a, b) => {
+      const va = val(a), vb = val(b);
+      if (!isNum(va) && !isNum(vb)) return a.team_number - b.team_number;
+      if (!isNum(va)) return 1;
+      if (!isNum(vb)) return -1;
+      return (va - vb) * dir || a.team_number - b.team_number;
+    });
+    tbody.replaceChildren(...rows.map((t) => h('tr',
+      h('th', { scope: 'row' }, h('a', { href: teamHref(ev, t.team_number) }, String(t.team_number))),
+      cols.map((c) => h('td.tnum', c[3](A(t)))))));
+    ths.forEach(({ th, key }) => th.setAttribute('aria-sort', key === sortKey ? (dir > 0 ? 'ascending' : 'descending') : 'none'));
+  };
+  const headCell = (key, label) => {
+    const btn = h('button.sort-btn', { type: 'button' }, label, h('span.sort-ind', { 'aria-hidden': 'true' }));
+    const th = h(`th${key === 'build' || key === 'shooter' ? '.th-left' : ''}`, { scope: 'col' }, btn);
+    btn.addEventListener('click', () => {
+      if (sortKey === key) dir = -dir; else { sortKey = key; dir = ['team_number', 'build', 'shooter'].includes(key) ? 1 : -1; }
+      fill();
+    });
+    ths.push({ th, key });
+    return th;
+  };
+  const table = h('table.data-table.arch-table',
+    h('caption.sr-only', 'Robot archetypes for every team at this event. Select a column header to sort.'),
+    h('thead', h('tr', headCell('team_number', 'Team'), cols.map((c) => headCell(c[0], c[1])))),
+    tbody);
+  fill();
+  const hc = (summary && summary.height_class) || {};
+  const sh = (summary && summary.shooter) || {};
+  const called = (sh.drum || 0) + (sh.turret || 0);
+  const bits = summary ? [
+    `${num(hc.trench || 0)} trench ${hc.trench === 1 ? 'bot' : 'bots'}, ${num(hc.bump || 0)} bump ${hc.bump === 1 ? 'bot' : 'bots'}${hc.unknown ? `, ${num(hc.unknown)} undecided` : ''}`,
+    `shooter type called for ${num(called)} of ${num(rows0.length)} teams (${num(sh.drum || 0)} drum, ${num(sh.turret || 0)} turret)`,
+  ] : [];
+  const est = summary && summary.height_estimate;
+  return h('section.section', { 'aria-labelledby': 'arch-title' },
+    h('h2#arch-title', 'Robot archetypes'),
+    bits.length ? h('ul.stat-list', bits.map((b) => h('li', b))) : null,
+    h('p.section-note', 'Worked out from the tracking alone, with no pit scouting. ',
+      'A trench bot fits under the trench', isNum(summary?.trench_clearance_in) ? ` (${num(summary.trench_clearance_in, 2)} in of clearance)` : '', ' and is seen driving through it; a bump bot crosses often and never there. ',
+      hasHeights ? 'Heights are measured from the video and are approximate. ' : '',
+      est ? `A range means the scale for tall robots rests on an estimate (team ${est.team_number} at about ${num(est.inches)} in). ` : '',
+      'A drum launches balls side by side, a turret (or any single-file shooter) one behind another; “not clear” means a person should check. ',
+      h('a', { href: '/how-it-works#archetypes' }, 'How this is worked out')),
+    h('div.table-scroll', { tabindex: 0, role: 'region', 'aria-label': 'Robot archetype table, scrolls sideways' }, table));
 }
 
 function teamTable(ev, teams) {

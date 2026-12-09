@@ -1,4 +1,4 @@
-import { h, matchHref, loading, errorState } from '../ui.js';
+import { h, num, matchHref, eventHref, loading, errorState } from '../ui.js';
 import { getIndex, getEvent, getMatch } from '../data.js';
 import { loadField } from '../field.js';
 import { createMatchPlayer } from '../player.js';
@@ -28,6 +28,7 @@ const SECTIONS = [
   ['tracking', 'Tracking'],
   ['identity', 'Identity'],
   ['fuel', 'Fuel, shots and passes'],
+  ['archetypes', 'Archetypes'],
   ['output', 'What comes out'],
   ['testing', 'How we test it'],
   ['limits', 'What does not work yet'],
@@ -162,6 +163,39 @@ export async function render() {
       acc && acc.fuel ? '' : 'As a rough check, across the Curie event the tracker followed about 0.9 balls into a hub for every fuel point the field counted (an estimate, and it varies a lot from match to match). ',
       'Shot and pickup counts are useful for comparing teams at one event; treat them as estimates.'));
 
+  // ------------------------------------------------------------ archetypes
+  // Counts come from the published events (event.json "archetypes"), filled in once they load.
+  const archBuilds = h('div.ex-arch-counts');
+  const archCalled = h('span');
+  const archetypes = h('section.ex-sec#archetypes', { 'aria-labelledby': 'archetypes-h' },
+    h('h2#archetypes-h', 'Archetypes: what kind of robot is it'),
+    P('Some questions a pit scout would ask can be answered from data the pipeline has already collected. Two so far: does the robot fit under the trench, and does it shoot one ball at a time or several side by side. Neither needed a single match to be processed again.'),
+    H3('Trench bot or bump bot'),
+    P('The 2026 field gives a robot two ways between its alliance zone and the neutral zone: over a bump, or under a trench with 22.25 inches of clearance. A robot that is too tall never drives under the trench, so its paths give it away. Every time a tracked robot crosses, we record which way it went. A team that uses the trench regularly is a ', B('trench bot'), '. A team that crosses often and never there is a ', B('bump bot'), '. The tracker does sometimes put a robot where it never was, so one or two trench crossings out of a hundred do not count.'),
+    fig('arch_paths.svg', 800, 1362,
+      'Three top-down field maps with every tracked barrier crossing drawn as a line, blue under the trench and orange over the bump. Team 2443 crosses almost only under the trench, team 254 uses both routes about equally, and team 3128 crosses only over the bump.',
+      'Every barrier crossing by three Curie robots. 2443 lives in the trench, 254 uses both routes, and 3128 only ever goes over the bump; its two blue lines are tracking errors.', false),
+    P('Some robots hardly cross at all, so there is a second method: measure the robot. SAM 3 gives the robot’s outline in the image, the camera calibration turns that outline into a height above the carpet, and each event is lined up so the robots seen using the trench sit just under its clearance. When a robot’s crossings are too few to decide, its measured height decides.'),
+    fig('arch_height_box.webp', 1400, 687,
+      'Broadcast frame with two robots outlined by their masks, each inside a fitted 3D box with its height marked: a trench bot whose box top sits below a dashed line at the trench clearance, and a bump bot whose box stands well above it.',
+      'A box fitted to each robot’s mask through the camera calibration. The dashed loop is the trench clearance at that robot’s position.'),
+    P('Treat the inches as approximate: good enough to separate the two builds, not to inspect a robot. For tall robots the camera under-reads, and the correction rests on one robot whose height we only know roughly, so their heights are given as a range.'),
+    fig('arch_heights_cur.svg', 800, 705,
+      'Chart of measured robot height for all 74 Curie teams. Most sit in a tight group just under the 22.25 inch trench clearance; eight bump bots are shown as ranges between about 26 and 31 inches.',
+      'Measured heights at Curie. The trench bots bunch up just under the clearance; the bump bots stand clear of it.', false),
+    archBuilds,
+    P('Checked against pit scouting that Team 3128 collected, the trench-or-bump call agreed on every Curie robot it decided. One robot stood out as neither: 294 has a hopper that extends upward, so it can be either.'),
+    H3('Drum or turret'),
+    P('A ', B('drum'), ' launches several balls side by side. A ', B('turret'), ' sends them one behind another. We say turret, but the data cannot tell a turret from any other single-file shooter. For every tracked ball in flight we find the nearest other ball from the same robot and ask whether it sits beside it, across the flight path, or ahead of or behind it along the path.'),
+    fig('arch_streams.webp', 1400, 597,
+      'Two broadcast frames with tracked balls in flight circled. Left, team 3128: a clump of balls flying abreast. Right, team 1987: a single string of balls along one arc.',
+      'Left: a drum’s balls leave in a clump. Right: a turret’s leave in a string.'),
+    P('A robot is called a drum when its balls sit side by side at least 1.2 times as often as the typical robot at that event, and it fires at least as fast as the typical robot. It is called a turret when they sit side by side at most 0.65 times as often. Fire rate alone does not work: there are fast turrets and slow drums.'),
+    fig('arch_shooter.svg', 800, 724,
+      'Top: diagrams of a drum, where the nearest ball sits across the flight path, and a turret, where it sits along the path. Bottom: every Curie team plotted by how often its balls fly side by side and by peak fire rate, with a zone on the left for confident turrets, a zone at the upper right for confident drums, and the teams between left for a person to verify.',
+      'How the call is made, and where every Curie team lands. Teams between the two zones are left for a person to check.', false),
+    P('This is a harder call than the build, so the pipeline only makes it when the pattern is clear and leaves the rest for a person to check.', archCalled, ' That still cuts down what a pit scout has to ask.'));
+
   // ------------------------------------------------------------ output
   const output = h('section.ex-sec#output', { 'aria-labelledby': 'output-h' },
     h('h2#output-h', 'What comes out'),
@@ -222,7 +256,29 @@ export async function render() {
     P('The full source is on ', h('a', { href: 'https://github.com/Paradox2102/frc-vision-scorer' }, 'GitHub'), '. If you want to see the good, middling and bad side by side, every match page with a replay video shows the tracking overlay next to the map it produced.'));
 
   const node = h('div.wrap.page-pad.explainer',
-    h('div.ex-layout', toc, h('article.ex-body', intro, results, calibration, detection, tracking, identity, fuel, output, testing, limits)));
+    h('div.ex-layout', toc, h('article.ex-body', intro, results, calibration, detection, tracking, identity, fuel, archetypes, output, testing, limits)));
+  // Archetype counts for every published event that has them.
+  (async () => {
+    try {
+      const entries = (index && index.events) || [];
+      const docs = (await Promise.all(entries.map((e) => getEvent(e.event_key).catch(() => null)))).filter((d) => d && d.archetypes);
+      if (!docs.length) return;
+      const bots = (n) => (n === 1 ? 'bot' : 'bots');
+      archBuilds.replaceChildren(
+        h('p', 'On the events published here:'),
+        h('ul', docs.map((d) => {
+          const hc = d.archetypes.height_class || {};
+          return h('li', h('a', { href: eventHref(d.event_key) }, `${d.name || d.event_key}${d.year ? ` ${d.year}` : ''}`),
+            `: ${num(hc.trench || 0)} trench ${bots(hc.trench)}, ${num(hc.bump || 0)} bump ${bots(hc.bump)}`,
+            hc.unknown ? `, ${num(hc.unknown)} we could not decide` : '',
+            d.archetypes.heights_measured ? '' : ' (from paths only; heights were not measured at this event)', '.');
+        })));
+      let called = 0, total = 0;
+      docs.forEach((d) => { const sh = d.archetypes.shooter || {}; called += (sh.drum || 0) + (sh.turret || 0); total += (sh.drum || 0) + (sh.turret || 0) + (sh.unclear || 0); });
+      if (total > 0) archCalled.textContent = ` Across the events published here it made the call for ${num(called)} of ${num(total)} teams.`;
+    } catch (_) { /* the section reads fine without the counts */ }
+  })();
+
   async function mountPlayer() {
     try {
       let ev = manifest && manifest.match ? manifest.match.event_key : null;

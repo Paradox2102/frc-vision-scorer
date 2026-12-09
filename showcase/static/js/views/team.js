@@ -1,4 +1,4 @@
-import { h, num, pct, isNum, fmtUnit, fmtClock, stationTag, matchHref, eventHref, prefersReducedMotion } from '../ui.js';
+import { h, num, pct, isNum, fmtUnit, fmtClock, stationTag, matchHref, eventHref, prefersReducedMotion, archHeight, archTag } from '../ui.js';
 import { getEvent, getTeam } from '../data.js';
 import { loadField, FieldView, drawCells, drawHub, allianceExtent, season, COLORS, DEFAULT_FIELD_M } from '../field.js';
 
@@ -43,12 +43,32 @@ export async function render({ ev, team }) {
       isNum(ranks[k]) && isNum(nRanked) ? h('span.stat-rank', `${ordinal(ranks[k])} of ${nRanked}`) : null)));
   const profile = s.role_profile ? h('p.page-meta', `Role from its shooting and passing: ${s.role_profile}.`) : null;
 
+  // ---- archetype: trench or bump bot, drum or turret (tracking only)
+  const arch = s.archetype;
+  let archRow = null;
+  if (arch) {
+    const crossed = isNum(arch.crossings) && arch.crossings > 0;
+    const ht = archHeight(arch);
+    archRow = h('dl.arch-row',
+      h('div.arch-item', h('dt', 'Build'), h('dd', archTag('build', arch.height_class),
+        h('span.arch-why', [
+          crossed ? `${num(arch.trench_crossings)} of ${num(arch.crossings)} barrier crossings went under the trench` : 'too few barrier crossings to tell from its paths',
+          ht ? `measured about ${ht} tall` : null,
+        ].filter(Boolean).join('; ')))),
+      h('div.arch-item', h('dt', 'Shooter'), h('dd', archTag('shooter', arch.shooter),
+        h('span.arch-why', isNum(arch.side_by_side_rel)
+          ? `its balls fly side by side ${num(arch.side_by_side_rel, 2)}× as often as the typical robot here${arch.shooter ? '' : ', which is not clear either way'}`
+          : 'too few tracked balls to tell'))),
+      h('p.arch-more', h('a', { href: '/how-it-works#archetypes' }, 'How these are worked out')));
+  }
+
   const header = h('header.page-head',
     h('p.crumbs', h('a', { href: '/events' }, 'Events'), ' / ', h('a', { href: eventHref(ev) }, evName)),
     h('h1.page-title', `Team ${data.team_number ?? team}`, h('span.title-year', ` at ${evName}`)),
     isNum(s.n_matches) ? h('p.page-meta', `${num(s.n_matches)} matches at this event.`) : null,
     profile,
     s.low_data ? h('p.notice', 'We tracked this team for too little of its matches to rank it. Treat these numbers as rough.') : null,
+    archRow,
     statItems.length ? h('dl.stat-grid', statItems) : null,
     statItems.length && isNum(nRanked) ? h('p.section-note', `Ranks are out of the ${nRanked} teams with enough tracked time. Rates, not totals, because tracked time varies.`) : null);
 

@@ -231,6 +231,8 @@ def main() -> None:
     files = {
         "parallax-wordmark-dark.svg": wordmark(face, "dark", args.disparity, args.tracking, False),
         "parallax-wordmark-light.svg": wordmark(face, "light", args.disparity, args.tracking, False),
+        # one file for forum posts and READMEs: ink follows the reader's light/dark setting
+        "parallax-wordmark-auto.svg": wordmark(face, "auto", args.disparity, args.tracking, False),
         # header cut (~22 px tall): wider split, far letters snapped clean
         "parallax-wordmark-dark-small.svg": wordmark(face, "dark", 13.0, args.tracking + 2, False,
                                                      dmin=4.5, suffix="-small"),

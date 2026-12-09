@@ -591,8 +591,11 @@ def source_fingerprint(event_key: str, db_path=None) -> tuple:
         for match_key, rows in sorted(candidate_replays(conn, event_key).items()):
             fa = _fuel_attr_path(event_key, match_key)
             fa_m = fa.stat().st_mtime if fa else 0.0
-            rh = robot_height.sidecar_path(event_key, match_key)
-            rh_m = rh.stat().st_mtime if rh.is_file() else 0.0
+            try:
+                rh = robot_height.sidecar_path(event_key, match_key)
+                rh_m = rh.stat().st_mtime if rh.is_file() else 0.0
+            except ValueError:      # a key that is not a plain key has no sidecar
+                rh_m = 0.0
             for r in rows:
                 p = _meta_path(r)
                 ff = _floor_fuel_path(p.parent) if p else None

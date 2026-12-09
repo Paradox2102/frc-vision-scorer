@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -160,8 +161,17 @@ def row_observation(row) -> dict:
             "box": [float(v) for v in row[1:5]], "conf": float(row[5])}
 
 
+_SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+
+
 def sidecar_path(event_key: str, match_key: str) -> Path:
-    return DATA_DIR / str(event_key) / f"{match_key}.json"
+    """data/robot_height/{event}/{match}.json. The keys come from a job request,
+    so anything that is not a plain key (a path separator, "..", an empty
+    string) raises ValueError: the path can never leave DATA_DIR."""
+    for k in (event_key, match_key):
+        if not isinstance(k, str) or not _SAFE_KEY_RE.match(k):
+            raise ValueError(f"unsafe key for a robot-height sidecar: {k!r}")
+    return DATA_DIR / event_key / f"{match_key}.json"
 
 
 def write_sidecar(event_key: str, match_key: str, doc: dict) -> Path:
@@ -175,7 +185,10 @@ def write_sidecar(event_key: str, match_key: str, doc: dict) -> Path:
 
 def load_sidecar(event_key: str, match_key: str) -> Optional[dict]:
     """The sidecar doc, or None (missing, unreadable or another schema)."""
-    p = sidecar_path(event_key, match_key)
+    try:
+        p = sidecar_path(event_key, match_key)
+    except ValueError:
+        return None
     if not p.is_file():
         return None
     try:

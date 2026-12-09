@@ -148,3 +148,16 @@ def test_sidecar_round_trip(tmp_path, monkeypatch):
     (tmp_path / "2026tst" / "bad.json").write_text('{"schema_version": 99}')
     assert rh.load_sidecar("2026tst", "bad") is None
     assert rh.team_heights(None, rules, rules.field_m) == {}
+
+
+@pytest.mark.parametrize("event,match", [
+    ("../x", "2026tst_qm1"), ("2026tst", "../../etc/passwd"), ("2026tst", "a/b"),
+    ("2026tst", "..\\x"), ("", "2026tst_qm1"), ("2026tst", ""), ("2026tst", "."), ("2026tst", None)])
+def test_sidecar_path_refuses_keys_that_could_leave_the_data_dir(tmp_path, monkeypatch, event, match):
+    monkeypatch.setattr(rh, "DATA_DIR", tmp_path / "rh")
+    with pytest.raises(ValueError):
+        rh.sidecar_path(event, match)
+    with pytest.raises(ValueError):
+        rh.write_sidecar(event, match, {"schema_version": rh.SCHEMA_VERSION})
+    assert rh.load_sidecar(event, match) is None
+    assert not (tmp_path / "rh").exists() and list(tmp_path.iterdir()) == []

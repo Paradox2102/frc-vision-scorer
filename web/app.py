@@ -1563,6 +1563,24 @@ class _SamPhaseLock:
 
 
 _sam_phase_lock = _SamPhaseLock(SAM_PHASE_LOCK_FILE)
+
+
+def _staggering_reader_conflict() -> str:
+    """Staggered jobs overlap one job's tracking with another's analysis. A local
+    bumper reader that is stopped for tracking and started for analysis (phase-
+    exclusive vLLM / FRC Judge, the 24 GB-card default) can't serve both: return a
+    warning in that case, else ""."""
+    if not _sam_phase_lock.enabled:
+        return ""
+    cfg = JobConfig()
+    reader = os.environ.get("TEAM_READER", "")
+    if reader == "vllm" and cfg.vllm_phase_exclusive:
+        return "TEAM_READER=vllm with VLLM_PHASE_EXCLUSIVE=1"
+    if reader == "jev" and cfg.judge_phase_exclusive:
+        from web import judge_lifecycle
+        if judge_lifecycle.is_local_jev_url():
+            return "a local FRC Judge (JEV_URL on localhost) with JUDGE_PHASE_EXCLUSIVE=1"
+    return ""
 _QUEUE_POLL_SECONDS = 2.0
 # Finished jobs kept in `jobs` for inspection; older ones are pruned at the
 # next submit so completed jobs stop pinning their YOLO models and frame
@@ -13754,6 +13772,11 @@ async def startup():
     """Initialize database on startup."""
     from database import init_db
     await init_db()
+    _conflict = _staggering_reader_conflict()
+    if _conflict:
+        print(f"  [queue] WARNING: staggered jobs are on, but the bumper reader is {_conflict}: "
+              "one job's tracking stops the reader while another job's analysis needs it. "
+              "Use a hosted reader, or keep the reader loaded (needs a >=40 GB GPU).")
     # Size torch's intra-op pool to min(physical cores, CPUs this container can
     # really use) -- cgroup quota on RunPod; undoes an import-time pin to 1.
     # Once per process, early, before job worker threads init OpenMP pools.

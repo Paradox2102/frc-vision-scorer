@@ -137,7 +137,10 @@ export const SHOOTER_NAME = { drum: 'Drum', turret: 'Turret' };
 export function archHeight(a) {
   if (!a) return null;
   const rg = a.height_range_in;
-  if (Array.isArray(rg) && isNum(rg[0]) && isNum(rg[1])) return `${num(rg[0])}–${num(rg[1])} in`;
+  if (Array.isArray(rg) && isNum(rg[0]) && isNum(rg[1])) {
+    // a range that rounds to one whole inch reads as one figure
+    return Math.round(rg[0]) === Math.round(rg[1]) ? `${num(rg[1])} in` : `${num(rg[0])}–${num(rg[1])} in`;
+  }
   return isNum(a.height_in) ? `${num(a.height_in, 1)} in` : null;
 }
 /** One number to sort heights by (the middle of a range). */

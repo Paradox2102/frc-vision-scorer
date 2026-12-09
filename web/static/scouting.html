@@ -1239,6 +1239,7 @@ const COMMON_COLS = [
   {id: 'cov', label: 'Coverage', title: 'Valid (non-held) tracked seconds ÷ seconds on the field, all lineup matches',
    get: t => t.coverage, show: t => pct(t.coverage)},
 ];
+const fmtSigned = v => v == null ? '—' : `${v > 0 ? '+' : ''}${Number(v).toFixed(1)} s`;
 const RANK_TABS = [
   {key: 'shooting_passing', label: 'Shooting & Passing', noCoverage: true, cols: [
     {id: 'role', label: 'Role', title: 'Derived play style from shooting vs passing volume',
@@ -1304,6 +1305,32 @@ const RANK_TABS = [
     {id: 'ol', label: 'Long matches', title: 'Counted matches with at least long_visit_s there', get: t => t.matches_long, show: t => t.matches_long ?? '—'},
     {id: 'st', label: 'By station', title: 'Share there per alliance + station', get: () => null, nosort: true,
      show: t => Object.entries(t.by_station || {}).map(([k, v]) => `${k} ${pct(v.opp_side_frac)} (${v.n_counted})`).join(', ') || '—'},
+  ]},
+  {key: 'defense_types', label: 'Defense types', cols: [
+    {id: 'score', label: 'Defense s/match', title: 'Rank score: seconds of labelled defense per counted match (crossing + zone + neutral). A lower bound: both robots must be tracked.',
+     get: t => t.def_s_per_match, show: t => fmtS(t.def_s_per_match), score: true},
+    {id: 'dtm', label: 'Main type', title: 'Type with at least 60% of the labelled seconds, else mixed. Provisional.',
+     get: t => t.main_type ?? null, show: t => t.main_type || '—'},
+    {id: 'dtc', label: 'Crossing', title: 'Blocking robots on their way home across their barrier, s/match (includes hidden holds)',
+     get: t => t.crossing_s_per_match, show: t => fmtS(t.crossing_s_per_match)},
+    {id: 'dtz', label: 'Zone', title: 'Contact with a robot settled in its own alliance zone, s/match',
+     get: t => t.zone_s_per_match, show: t => fmtS(t.zone_s_per_match)},
+    {id: 'dtn', label: 'Neutral', title: 'Contact on the home side of a robot in its own half of the neutral zone, s/match',
+     get: t => t.neutral_s_per_match, show: t => fmtS(t.neutral_s_per_match)},
+    {id: 'dth', label: 'Holds', title: 'Part of crossing: seconds an opponent was out of sight at its barrier while this robot guarded the exit, s/match',
+     get: t => t.hold_s_per_match, show: t => fmtS(t.hold_s_per_match)},
+    {id: 'dtd', label: 'Matches ≥10 s', title: 'Counted matches with at least 10 s of labelled defense',
+     get: t => t.matches_defending, show: t => t.matches_defending ?? '—'},
+    {id: 'dtb', label: 'Blocks', title: 'Opponent crossings this robot was blocking at the start',
+     get: t => t.blocks, show: t => t.blocks ?? '—'},
+    {id: 'dtl', label: 'Delay caused', title: "Median extra seconds its blocked opponents took to get home, against each opponent's own clean crossings",
+     get: t => t.block_delay_s, show: t => fmtSigned(t.block_delay_s)},
+    {id: 'dtr', label: 'Defended s/match', title: 'Seconds of labelled defense this robot received per counted match',
+     get: t => t.defended_s_per_match, show: t => fmtS(t.defended_s_per_match)},
+    {id: 'dtx', label: 'Blocked / clean', title: 'Its own crossings home: blocked at the start / clean',
+     get: t => t.cross_blocked_n, show: t => t.cross_blocked_n != null || t.cross_clean_n != null ? `${t.cross_blocked_n ?? 0} / ${t.cross_clean_n ?? 0}` : '—'},
+    {id: 'dto', label: 'Own delay', title: 'Median seconds to get home when blocked minus when clean (needs 3 blocked and 5 clean crossings)',
+     get: t => t.cross_delay_s, show: t => fmtSigned(t.cross_delay_s)},
   ]},
   {key: 'archetype', label: 'Archetypes', noCoverage: true, defaultSort: {id: 'hc', dir: 1}, cols: [
     {id: 'hc', label: 'Height', title: 'Height class: Trench = fits under the 22.25 in trench, Bump = too tall. Decided from trench use and from the robot\'s measured height.',

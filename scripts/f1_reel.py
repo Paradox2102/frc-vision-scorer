@@ -120,12 +120,22 @@ class Wordmark:
         return np.clip(out * opacity, 0, 255).astype(np.uint8)
 
 
-BYLINE = "by Team Paradox 2102 featuring 3128"
+BYLINE_TOP = "by Team Paradox 2102"
+BYLINE_SUB = "featuring 3128"
+BYLINE = f"{BYLINE_TOP} {BYLINE_SUB}"
 BYLINE_Y = 138                                                    # below the frame centre (the cap height is 190)
+BYLINE_SIZE = 42                                                  # the second line; the first is 20 % larger
 
 
-def byline_rgba() -> Image.Image:
-    return sr.text_rgba(BYLINE, sr.F_SEMI, 42, fill=(215, 220, 230), shadow=4)
+def byline_rgba(size: int = BYLINE_SIZE, fill=(215, 220, 230)) -> Image.Image:
+    """The two-line byline, centred: the team line 20 % larger, the featuring line under it."""
+    top = sr.text_rgba(BYLINE_TOP, sr.F_SEMI, int(round(size * 1.2)), fill=fill, shadow=4)
+    sub = sr.text_rgba(BYLINE_SUB, sr.F_SEMI, size, fill=fill, shadow=4)
+    step = int(round(size * 1.48))                                # line pitch (the pads of the two images overlap)
+    im = Image.new("RGBA", (max(top.width, sub.width), step + sub.height), (0, 0, 0, 0))
+    im.alpha_composite(top, ((im.width - top.width) // 2, 0))
+    im.alpha_composite(sub, ((im.width - sub.width) // 2, step))
+    return im
 
 
 def render_logo(n: int, fps: int, every=None):
@@ -203,6 +213,8 @@ def main(argv=None) -> int:
     ap.add_argument("--still-times", default="0.2,2.4", help="seconds into each section")
     ap.add_argument("--only", default="", help="section keys, e.g. logo,shots or ch3,ch4")
     ap.add_argument("--preview", action="store_true", help="960x540 at 30 fps")
+    ap.add_argument("--master", action="store_true",
+                    help="upload master: CRF 12 slow, closed half-second GOP, 384k 48 kHz audio")
     ap.add_argument("--fps", type=int, default=None)
     ap.add_argument("--audio", default=str(F1_DIR / "F1_full.wav"))
     ap.add_argument("--out", default=None)
@@ -270,7 +282,7 @@ def main(argv=None) -> int:
     stem = "f1_sizzle" if not only else "f1_" + "_".join(s["key"] for s in run)
     out = Path(args.out) if args.out else out_dir / f"{stem}{'_preview' if args.preview else ''}.mp4"
     tmp = out.with_suffix(".video.mp4")
-    enc = dr.Encoder(tmp, fps, (960, 540) if args.preview else (sr.W, sr.H), args.preview)
+    enc = dr.Encoder(tmp, fps, (960, 540) if args.preview else (sr.W, sr.H), args.preview, args.master)
     n_frames = 0
     try:
         for s in run:
@@ -295,7 +307,8 @@ def main(argv=None) -> int:
                 "-af", f"afade=t=in:d=0.02,afade=t=out:st={max(0.0, dur - 0.4):.3f}:d=0.4"]
     else:
         cmd += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-shortest"]
-    cmd += ["-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out)]
+    audio = ["-b:a", "384k", "-ar", "48000"] if args.master else ["-b:a", "192k"]
+    cmd += ["-c:v", "copy", "-c:a", "aac", *audio, "-movflags", "+faststart", str(out)]
     subprocess.run(cmd, check=True)
     tmp.unlink()
     print(f"[f1] wrote {out} ({dur:.2f} s, {n_frames} frames) in {time.time() - t_start:.0f} s")

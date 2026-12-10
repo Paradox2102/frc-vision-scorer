@@ -450,7 +450,7 @@ SCOUT_NEW = REPO / "data" / "demo_reel" / "f1_reel" / "scouting"    # Dec 6 reca
 EXPORT = REPO / "data" / "exports" / "2026cur_scouting_export.json"
 TEAM = "3128"
 DATA_MATCH = "2026cur_qm8"          # the match whose paths the data beat draws
-REPO_URL = "github.com/Paradox2102/frc-vision-scorer"
+SITE_URL = "parallax.team2102.org"
 ROUTINE = [(255, 170, 60), (60, 170, 255), (120, 230, 120), (80, 215, 255), (220, 120, 255)]   # BGR
 
 _EXPORT = None
@@ -820,7 +820,7 @@ class ScoutingData:
 
 
 class LogoOut:
-    """Bar 57 to the end: the wordmark resolves on the final chord, the byline and the repo URL under it,
+    """Bar 57 to the end: the wordmark resolves on the final chord, the byline and the site URL under it,
     then everything fades with the music."""
 
     def frames(self, n: int, fps: int, bar_s: float, every=None):
@@ -828,7 +828,7 @@ class LogoOut:
         wm = f1_reel.Wordmark()
         want = set(every) if every is not None else None
         dur = n / fps
-        url = txt(REPO_URL, sr.F_SEMI, 38, fill=(205, 210, 220))
+        url = txt(SITE_URL, sr.F_SEMI, 38, fill=(205, 210, 220))
         by = f1_reel.byline_rgba()
         for k in range(n):
             if want is not None and k not in want:
@@ -838,7 +838,7 @@ class LogoOut:
             fade = 1.0 - sr.ease_io((t - (dur - 2.2 * bar_s)) / (1.8 * bar_s))
             f = wm.frame(5.0 + (1.0 - 5.0) * g, 0.25 * (1.0 - g), 0.94 + 0.06 * g, sr.ease(t / 0.5) * fade)
             sr.blend_rgba(f, by, (W - by.width) // 2, H // 2 + f1_reel.BYLINE_Y, sr.ease((t - 0.6 * bar_s) / 0.6) * fade)
-            sr.blend_rgba(f, url, (W - url.width) // 2, H // 2 + 222, sr.ease((t - bar_s) / 0.6) * fade)
+            sr.blend_rgba(f, url, (W - url.width) // 2, H // 2 + f1_reel.BYLINE_Y + by.height + 26, sr.ease((t - bar_s) / 0.6) * fade)
             yield k, f
 
 

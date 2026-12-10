@@ -312,18 +312,26 @@ def card_image(title: str, subtitle: Optional[str], cfg: dict) -> np.ndarray:
 # ---------------------------------------------------------------- encoding
 
 class Encoder:
-    """Raw BGR frames piped into ffmpeg -> H.264 yuv420p (BT.709) mp4."""
+    """Raw BGR frames piped into ffmpeg -> H.264 yuv420p (BT.709) mp4.
 
-    def __init__(self, path: Path, fps: int, out_wh, preview: bool) -> None:
+    ``master``: an upload master (YouTube's H.264 advice: High profile, 2 B-frames,
+    closed GOP of half the frame rate) at a much higher quality than the review
+    encode, since the site re-encodes whatever it is given."""
+
+    def __init__(self, path: Path, fps: int, out_wh, preview: bool, master: bool = False) -> None:
         self.path, self.out_wh = path, tuple(out_wh)
         crf, preset = ("26", "veryfast") if preview else ("18", "medium")
+        gop, extra = 2 * fps, []
+        if master and not preview:
+            crf, preset, gop = "12", "slow", max(1, fps // 2)
+            extra = ["-profile:v", "high", "-bf", "2", "-flags", "+cgop"]
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
                "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{out_wh[0]}x{out_wh[1]}",
                "-r", str(fps), "-i", "-",
                "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
-               "-c:v", "libx264", "-preset", preset, "-crf", crf,
+               "-c:v", "libx264", "-preset", preset, "-crf", crf, *extra,
                "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-               "-g", str(2 * fps), "-r", str(fps), "-an", "-movflags", "+faststart",
+               "-g", str(gop), "-r", str(fps), "-an", "-movflags", "+faststart",
                str(path)]
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
         self.frames = 0

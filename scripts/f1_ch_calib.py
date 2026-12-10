@@ -5,6 +5,7 @@ reel.json change, not a code change.
 
 reel.json "chapters" options (qm8 defaults in brackets):
   ch1: t0 [72.0]                 replay time the footage starts at
+       corners [true]            tags + wireframe in the corner-camera panels too
   ch2: depth_video [fx_qm8/fx_depth_qm8.mp4], depth_video_t0 [100.0]
                                  the depth render and the video time of its first frame
   ch8: t_handoff, slot           replay time a robot becomes corner-camera-only, and
@@ -75,12 +76,36 @@ def wire_layer(cal, fm, size, colour) -> np.ndarray:
     return np.clip(g[..., None] * np.array(colour, np.float32) * 1.15, 0, 255).astype(np.uint8)
 
 
+def corner_cameras(rp) -> list:
+    """The match's calibrated corner cameras as the job loaded them (the calibration
+    epoch picked for this match): [CameraView], main left out."""
+    from web.field import store as field_store
+    from web.field.camera_view import load_views
+    from web.field.composite_layout import load_layout
+    from web.field.match_order import select_epoch
+    ek, mk = rp.row.get("event_key"), rp.row.get("match_key")
+    if not ek:
+        return []
+    selection = {}
+    for name in load_layout(event_key=ek):
+        pick = select_epoch(field_store.load_versions(ek, name), mk)
+        if pick is not None:
+            selection[name] = pick["version_id"]
+    return [v for v in load_views(ek, selection=selection)
+            if v.name != "main" and v.calibration is not None]
+
+
 class TagsWireframe:
     """Bars 6-9. (1) the tags the decoder reads pop on, one a beat; (2) the camera
     solved from those alone: the field wireframe lands visibly off; (3) the tags the
     decoder cannot read are found by template match and every tag is tied to its
     surveyed spot on the field; (4) the solve from all of them snaps the wireframe on
-    and the error drops. Both solves are run here on this match's own tag corners."""
+    and the error drops. Both solves are run here on this match's own tag corners.
+
+    The two corner cameras get the same treatment in their panels: their tags are read
+    and found here too, and on the snap each one's wireframe comes on through the
+    calibration the pipeline saved for it (a solve from one hub's tags alone bends the
+    far end of the field, so the two-solve story is told on the main camera only)."""
     needs_ctx = True
 
     def __init__(self, ctx, opts):
@@ -119,10 +144,53 @@ class TagsWireframe:
         self.wire_b = wire_layer(self.cal_b, fm, self.size, sr.WIRE)
         self.dec_order = sorted(self.dec, key=lambda t: self.dec[t][:, 0].mean())
         self.loc_order = sorted(self.loc, key=lambda t: self.loc[t][:, 0].mean())
+        self.corners = self._corner_cams() if opts.get("corners", True) else []
+        self.c_dec = sorted(((t, q) for cam in self.corners for t, q in cam["dec"].items()),
+                            key=lambda e: e[1][:, 0].mean())
+        self.c_loc = sorted(((t, q) for cam in self.corners for t, q in cam["loc"].items()),
+                            key=lambda e: e[1][:, 0].mean())
         # top-down tag map
         self.radar, _ = fc.field_radar(34)
         self.map = self.radar.render([])
-        self.map_xy = {t: self.radar.field_to_pixel(fm.tags[t]["t"][:2]) for t in self.all}
+        self.map_xy = {t: self.radar.field_to_pixel(fm.tags[t]["t"][:2])
+                       for t in {*self.all, *(t for t, _ in self.c_dec + self.c_loc)}}
+
+    def _corner_cams(self) -> list:
+        """[{name, crop, wire, dec, loc}] per calibrated corner camera: the tags the decoder
+        reads and the ones template match finds in its panel (frame pixels), taken from a
+        temporal median of the chapter's footage so a passing robot does not hide one, and
+        its wireframe (panel pixels, the broadcast graphics masked out)."""
+        from web.field.apriltag_detect import detect_tags
+        from web.field.tag_locator import tag_pairs
+        ctx, fm = self.ctx, self.ctx.fm
+        try:
+            views = corner_cameras(ctx.rp) if int(ctx.rp.vw) == W else []
+        except Exception as e:                                   # no saved corner calibration: main only
+            print(f"[ch1] corner cameras not loaded: {e}", flush=True)
+            return []
+        if not views:
+            return []
+        step = max(1, int(round(sr.FPS)))
+        stack = [frame_1080(img).copy() for _, _, _, img in
+                 ctx.frames(self.t0, self.t0 + 8.0, every=[i * step for i in range(8)])]
+        if not stack:
+            return []
+        med = np.median(np.stack(stack), 0).astype(np.uint8)
+        pairs, out = tag_pairs(fm), []
+        for v in views:
+            x, y, w, h = (int(c) for c in v.crop)
+            cal = v.calibration
+            dec, loc = ctx.xl.tag_layers(v.extract(med), ctx.xl.predicted_tags(cal, fm), pairs, detect_tags)
+            quad = lambda d: np.array(d["corners"], float).reshape(4, 2) + (x, y)      # noqa: E731
+            dq = {int(d["id"]): quad(d) for d in dec if int(d["id"]) in fm.tags}
+            lq = {int(d["id"]): quad(d) for d in loc if int(d["id"]) in fm.tags and int(d["id"]) not in dq}
+            wire = wire_layer(cal, fm, (w, h), sr.WIRE)
+            for mx, my, mw, mh in v.masks:
+                wire[my:my + mh, mx:mx + mw] = 0
+            wire[:max(0, ctx.main_h - y)] = 0                    # rows that belong to the main view
+            out.append({"name": v.name, "crop": (x, y, w, h), "wire": wire, "dec": dq, "loc": lq})
+            print(f"[ch1] {v.name}: {len(dq)} tags read {sorted(dq)}, {len(lq)} found {sorted(lq)}", flush=True)
+        return out
 
     def _err(self, cal) -> float:
         e = []
@@ -154,6 +222,10 @@ class TagsWireframe:
         ctx, mh, beat = self.ctx, self.ctx.main_h, bar_s / 4.0
         n_all = len(self.all)
         mx, my = (W - self.map.shape[1]) // 2, H - 190 - self.map.shape[0] - 14
+        if self.corners:                                        # keep the corner panels' tags in view
+            my = mh - self.map.shape[0] - 14
+        cams = " across three cameras" if len(self.corners) == 2 else ""
+        main_cam = "main camera: " if self.corners else ""
         for k, t, c, img in ctx.frames(self.t0, self.t0 + n / fps, every):
             tl = k / fps
             b = tl / beat
@@ -173,6 +245,13 @@ class TagsWireframe:
                         wl[:, int(W * sr.ease((tl - 12 * beat) / 0.35)):] = 0
                 flash = 1.0 - sr.ease((tl - 12 * beat) / 0.6)
                 sr.glow_add(main, wl, sigma=5 + 6 * flash, gain=1.2 + 1.6 * flash)
+                for cam in self.corners:                        # each corner camera's own saved solve
+                    cx, cy, cw, ch = cam["crop"]
+                    cwl = cam["wire"]
+                    if tl - 12 * beat < 0.35:
+                        cwl = cwl.copy()
+                        cwl[:, int(cw * sr.ease((tl - 12 * beat) / 0.35)):] = 0
+                    sr.glow_add(frame[cy:cy + ch, cx:cx + cw], cwl, sigma=3 + 4 * flash, gain=1.1 + 1.6 * flash)
             elif b >= 4 and self.wire_a is not None:
                 wl = self.wire_a.copy()
                 since = tl - 4 * beat
@@ -199,17 +278,33 @@ class TagsWireframe:
                 q = self.loc[tid]
                 ctr = q.mean(0)
                 self._quad(main, ctr + (q - ctr) * (1.0 + 1.6 * (1.0 - sr.ease(since / 0.16))), YELLOW, 2)
+            # the corner cameras' tags: read ones through bar 1, found ones with the main camera's
+            for j, (tid, q) in enumerate(self.c_dec):
+                since = tl - (j + 0.5) * 4 * beat / len(self.c_dec)
+                if since < 0:
+                    continue
+                shown += 1
+                ctr = q.mean(0)
+                self._quad(frame, ctr + (q - ctr) * (1.0 + 1.6 * (1.0 - sr.ease(since / 0.16))), GREEN, 2)
+            for j, (tid, q) in enumerate(self.c_loc):
+                since = tl - (8 * beat + (j + 0.5) * 2 * beat / len(self.c_loc))
+                if since < 0:
+                    continue
+                found += 1
+                ctr = q.mean(0)
+                self._quad(frame, ctr + (q - ctr) * (1.0 + 1.6 * (1.0 - sr.ease(since / 0.16))), YELLOW, 2)
             # the tag map and the ties, second half of bar 3; gone a beat into bar 4
             a_map = sr.ease((b - 10) / 0.5) * (1.0 - sr.ease((b - 12.2) / 0.8))
             if a_map > 0:
                 paste(frame, self.map, mx, my, 0.92 * a_map)
-                order = self.dec_order + self.loc_order
-                for j, tid in enumerate(sorted(order, key=lambda t: self.all[t][:, 0].mean())):
-                    p = sr.ease((b - 10 - j * 1.2 / len(order)) / 0.7)
+                ties = ([(t, self.all[t], t in self.dec) for t in self.dec_order + self.loc_order]
+                        + [(t, q, True) for t, q in self.c_dec] + [(t, q, False) for t, q in self.c_loc])
+                for j, (tid, q, read) in enumerate(sorted(ties, key=lambda e: e[1][:, 0].mean())):
+                    p = sr.ease((b - 10 - j * 1.2 / len(ties)) / 0.7)
                     if p <= 0:
                         continue
-                    col = GREEN if tid in self.dec else YELLOW
-                    a = self.all[tid].mean(0)
+                    col = GREEN if read else YELLOW
+                    a = q.mean(0)
                     e = np.array([mx + self.map_xy[tid][0], my + self.map_xy[tid][1]], float)
                     h = lerp(a, e, p)
                     lay = np.zeros_like(frame)
@@ -218,15 +313,17 @@ class TagsWireframe:
                     cv2.addWeighted(lay, 0.85 * a_map, frame, 1.0, 0, frame)
             # numbers
             if b < 4:
-                value, label = str(shown), "AprilTags the decoder can read"
+                value, label = str(shown), f"AprilTags the decoder can read{cams}"
             elif b < 8 and self.err_a is not None:
-                value, label = f"{self.err_a:.1f} px", f"mean error over all {n_all} tags, solved from {len(self.dec)}"
+                value, label = (f"{self.err_a:.1f} px",
+                                f"{main_cam}mean error over all {n_all} tags, solved from {len(self.dec)}")
             elif b < 12:
-                value, label = str(len(self.dec) + found), "tags: the unreadable ones found by template match"
+                value, label = (str(len(self.dec) + len(self.c_dec) + found),
+                                f"tags{cams}: the unreadable ones found by template match")
             else:
                 g = sr.ease((tl - 12 * beat) / 0.6)
                 e = lerp(self.err_a, self.err_b, g) if self.err_a is not None else self.err_b
-                value, label = f"{e:.1f} px", f"mean error, solved from all {n_all} tags"
+                value, label = f"{e:.1f} px", f"{main_cam}mean error, solved from all {n_all} tags"
             for bar in (1, 2, 3):
                 frame = fc.settle(frame, tl - bar * bar_s, amount=0.025, dur=0.14) if tl >= bar * bar_s else frame
             frame = fc.settle(frame, tl)

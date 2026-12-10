@@ -213,3 +213,104 @@ def test_metric_on_no_matches_and_a_team_without_samples():
     md.teams[5] = TeamMatch(team=5, alliance="blue", station=2, samples=[])
     out = m.compute([md], {**m.default_params})
     assert out["teams"]["5"]["n_counted"] == 0 and out["teams"]["5"]["rank"] is None
+
+
+# ----------------------------------------------------------------- (f) positions, crossings, where
+def test_episodes_carry_mean_absolute_positions_and_none_for_an_unseen_target():
+    n = 300
+    res = defense_core.analyze_match(_match(30, {4: _still(n, 2.2, 4.2), 1: _still(n, 3.2, 4.2)}))
+    (e,) = _gave(res, 1)
+    assert e["dxy"] == pytest.approx([3.2, 4.2], abs=0.05)
+    assert e["txy"] == pytest.approx([2.2, 4.2], abs=0.05)
+    tgt = _hidden_target()
+    held = defense_core.analyze_match(_match(31, {4: tgt, 1: _still(len(tgt), 6.0, 2.5)}))
+    (h,) = _gave(held, 1)
+    assert h["hidden"] and h["txy"] is None
+    assert h["dxy"] == pytest.approx([6.0, 2.5], abs=0.05)
+
+
+def _row(out, team, num=0):
+    return out["teams"][str(team)]["matches"][num]
+
+
+def test_row_episode_positions_are_in_the_row_teams_own_frame():
+    n = 300
+    md = _match(32, {4: _still(n, 2.2, 4.2), 1: _still(n, 3.2, 4.2)})
+    m = DefenseTypes()
+    out = m.compute([md], {**m.default_params})
+    (blue,) = _row(out, 4)["episodes"]               # blue target: frame = absolute
+    assert blue["role"] == "got" and blue["team"] == 1
+    assert (blue["x"], blue["y"]) == pytest.approx((2.2, 4.2), abs=0.05)
+    assert (blue["ox"], blue["oy"]) == pytest.approx((3.2, 4.2), abs=0.05)
+    (red,) = _row(out, 1)["episodes"]                # red defender: rotated into red's frame
+    assert red["role"] == "gave" and red["team"] == 4
+    assert (red["x"], red["y"]) == pytest.approx((L - 3.2, W - 4.2), abs=0.05)
+    assert (red["ox"], red["oy"]) == pytest.approx((L - 2.2, W - 4.2), abs=0.05)
+    for v in (red["x"], red["y"], red["ox"], red["oy"]):
+        assert v == round(v, 2)
+
+    tgt = _hidden_target()                           # hidden hold: the target's spot is unknown
+    out2 = m.compute([_match(33, {4: tgt, 1: _still(len(tgt), 6.0, 2.5)})], {**m.default_params})
+    (g,) = _row(out2, 1)["episodes"]
+    assert g["hidden"] and g["ox"] is None and g["oy"] is None
+    assert (g["x"], g["y"]) == pytest.approx((L - 6.0, W - 2.5), abs=0.05)
+    (h,) = _row(out2, 4)["episodes"]
+    assert h["x"] is None and h["y"] is None and h["ox"] == pytest.approx(6.0, abs=0.05)
+
+
+def test_row_crossings_list_the_teams_crossings_home():
+    path = _approach(3.0)
+    m = DefenseTypes()
+    out = m.compute([_match(34, {4: path, 1: _still(len(path), 5.6, 3.0)}),
+                     _match(35, {4: _approach(0.0)})], {**m.default_params})
+    by_key = {x["match_key"]: x for x in out["teams"]["4"]["matches"]}
+    (b,) = by_key["2026tst_qm34"]["crossings"]
+    assert set(b) == {"t0", "dur", "outcome", "lane", "blocked", "clean", "stuck", "blockers"}
+    assert b["outcome"] == "success" and b["lane"] == "bump"
+    assert b["blocked"] is True and b["clean"] is False and b["blockers"] == [1]
+    (a,) = defense_core.analyze_match(_match(34, {4: path, 1: _still(len(path), 5.6, 3.0)})
+                                      ).attempts[4]
+    assert b["t0"] == round(a["t0"], 1) and b["dur"] == round(a["dur"], 1) > 3.0
+    assert b["stuck"] == round(a["stuck"], 1)
+    (c,) = by_key["2026tst_qm35"]["crossings"]
+    assert c["blocked"] is False and c["clean"] is True and c["blockers"] == []
+    assert c["dur"] < b["dur"] - 2.0
+    assert _row(out, 1)["crossings"] == []          # the defender made no crossing home
+
+
+def _grid(es, who, kind):
+    return {(ix, iy): s for ix, iy, s in es["where"][who][kind]}
+
+
+def test_where_grids_land_in_the_targets_frame_and_only_count_counted_defenders():
+    n = 300
+    blue_t = _match(36, {4: _still(n, 2.2, 4.2), 1: _still(n, 3.2, 4.2)})
+    red_t = _match(37, {1: _still(n, L - 2.2, W - 4.2), 4: _still(n, L - 3.2, W - 4.2)})
+    path = _approach(3.0)
+    cross = _match(38, {4: path, 1: _still(len(path), 5.6, 3.3)})
+    m = DefenseTypes()
+    out = m.compute([blue_t, red_t, cross], {**m.default_params, "min_tracked_s": 10.0})
+    es = out["event_summary"]
+    w = es["where"]
+    assert w["cell_m"] == 0.5 and w["field_m"] == [pytest.approx(L), pytest.approx(W)]
+    assert set(w["defender"]) == set(w["target"]) == {"crossing", "zone", "neutral"}
+    dz, tz = _grid(es, "defender", "zone"), _grid(es, "target", "zone")
+    # both zone matches (blue and red target) land on the same target-frame cells
+    assert set(dz) == {(6, 8)} and set(tz) == {(4, 8)}
+    assert dz[(6, 8)] == pytest.approx(2 * n * DT, abs=2.0) == es["seconds_by_type"]["zone"]
+    dc, tc = _grid(es, "defender", "crossing"), _grid(es, "target", "crossing")
+    assert set(dc) == {(11, 6)}
+    assert dc[(11, 6)] == pytest.approx(es["seconds_by_type"]["crossing"], abs=0.11)
+    top = max(tc, key=tc.get)
+    assert top[0] == 12 and AZ <= top[0] * 0.5 <= BF + 1.5
+    assert not w["defender"]["neutral"] and not w["target"]["neutral"]
+    assert all(s > 0 for g in w.values() if isinstance(g, dict)
+               for cells in g.values() for _, _, s in cells)
+    assert es["zones"] == {"alliance_zone_x": pytest.approx(AZ), "barrier_far_x": pytest.approx(BF)}
+    assert es["clock"] == {"auto_s": 20.0, "teleop_s": 140.0}
+    assert m.version == 2
+
+    # an uncounted defender (too little tracking) adds nothing to the grids
+    out2 = m.compute([blue_t], {**m.default_params, "min_tracked_s": 100.0})
+    assert all(not cells for g in ("defender", "target")
+               for cells in out2["event_summary"]["where"][g].values())

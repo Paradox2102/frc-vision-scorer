@@ -25,7 +25,13 @@ The study also had a RESOURCE type (standing between a robot and the floor
 fuel in its zone); it is not ported: that contact simply follows the rules
 above. Labelled steps merge into EPISODES per (type, target): steps closer than
 ``merge_gap_s`` join, episodes shorter than ``min_episode_s`` of labelled steps
-are dropped. Seconds are labelled steps only (merged gaps never count).
+are dropped. Seconds are labelled steps only (merged gaps never count). Each
+episode also carries the mean ABSOLUTE position of the defender (``dxy``) and of
+the target (``txy``) over its labelled steps (None when that robot was never
+tracked in it: the target of a hidden hold), and every labelled step of a kept
+episode lands in ``MatchDefense.where``: per defender, seconds per
+``WHERE_CELL_M`` cell of the defender's and of the target's position, both in
+the TARGET's alliance perspective (its own wall at x = 0).
 
 Positions are always compared in one alliance's perspective
 (``geometry.to_alliance``-consistent, so a mirror-symmetric season would still
@@ -64,6 +70,7 @@ _NAME = {v: k for k, v in _CODE.items()}
 _EPS = 1e-9
 BLOCK_WINDOW_S = 1.0      # an attempt is judged blocked on its first second ...
 BLOCK_MIN_S = 0.4         # ... with at least this much crossing defense against it
+WHERE_CELL_M = 0.5        # heat-grid cell size of MatchDefense.where
 
 
 @dataclass
@@ -71,7 +78,8 @@ class MatchDefense:
     """One match's defense labels. Teams are ints; times are match seconds."""
     grid_s: float
     alliance: dict = field(default_factory=dict)       # team -> "red" | "blue"
-    # defender -> [{type, target, t0, t1, s, hidden}] (teleop, sorted by t0)
+    # defender -> [{type, target, t0, t1, s, hidden, dxy, txy}] (teleop, sorted by t0);
+    # dxy / txy = mean absolute [x, y] of defender / target over the labelled steps, or None
     episodes: dict = field(default_factory=dict)
     side_s: dict = field(default_factory=dict)         # defender -> teleop s on the opponent's side
     # target -> [{t0, t1, dur, outcome, lane, stuck, blocked, blockers, contested_s,
@@ -79,6 +87,9 @@ class MatchDefense:
     attempts: dict = field(default_factory=dict)
     hold_given: dict = field(default_factory=dict)     # defender -> hidden-hold s (inside crossing)
     hold_received: dict = field(default_factory=dict)  # target -> hidden-hold s
+    # defender -> {"defender" | "target": {type: {(ix, iy): s}}}: labelled seconds per
+    # WHERE_CELL_M cell, positions in the target's alliance perspective (NaN steps skipped)
+    where: dict = field(default_factory=dict)
 
 
 def grid_step(md) -> float:
@@ -196,7 +207,8 @@ def shoot_mask(md, team, tg, pad, action="shooting") -> np.ndarray:
 
 
 def episodes(tg, lab, tgt, hid, G, p) -> list:
-    """Merge per-step labels into [{type, target, t0, t1, s, hidden, hold_s}] episodes."""
+    """Merge per-step labels into [{type, target, t0, t1, s, hidden, hold_s, i0, i1, idx}]
+    episodes (``idx`` = the grid indices of the episode's labelled steps)."""
     out = []
     keys = lab.astype(np.int64) * 100000 + tgt
     for key in np.unique(keys[lab > 0]):
@@ -214,9 +226,32 @@ def episodes(tg, lab, tgt, hid, G, p) -> list:
             out.append({"type": _NAME[int(key // 100000)], "target": int(key % 100000),
                         "t0": float(tg[gi[0]]), "t1": float(tg[gi[-1]]), "s": float(s),
                         "hidden": nh * 2 > len(gi), "hold_s": float(nh * G),
-                        "i0": int(gi[0]), "i1": int(gi[-1])})
+                        "i0": int(gi[0]), "i1": int(gi[-1]), "idx": gi})
     out.sort(key=lambda e: (e["t0"], e["target"]))
     return out
+
+
+def _mean_xy(x: np.ndarray, y: np.ndarray):
+    """Mean [x, y] over the steps where both are known, or None."""
+    ok = ~(np.isnan(x) | np.isnan(y))
+    return [float(x[ok].mean()), float(y[ok].mean())] if ok.any() else None
+
+
+def _cells(x: np.ndarray, y: np.ndarray, G: float, L: float, W: float) -> dict:
+    """{(ix, iy): seconds} of the steps at (x, y) (NaN skipped, clipped to the field)."""
+    ok = ~(np.isnan(x) | np.isnan(y))
+    if not ok.any():
+        return {}
+    nx, ny = int(np.ceil(L / WHERE_CELL_M - _EPS)), int(np.ceil(W / WHERE_CELL_M - _EPS))
+    ix = np.clip(np.floor(x[ok] / WHERE_CELL_M), 0, nx - 1).astype(int)
+    iy = np.clip(np.floor(y[ok] / WHERE_CELL_M), 0, ny - 1).astype(int)
+    keys, counts = np.unique(ix * 1000 + iy, return_counts=True)
+    return {(int(k // 1000), int(k % 1000)): float(c * G) for k, c in zip(keys, counts)}
+
+
+def add_cells(into: dict, cells: dict) -> None:
+    for c, v in cells.items():
+        into[c] = into.get(c, 0.0) + v
 
 
 def analyze_match(md, params: Optional[dict] = None, rules=None) -> MatchDefense:
@@ -229,7 +264,7 @@ def analyze_match(md, params: Optional[dict] = None, rules=None) -> MatchDefense
     res = MatchDefense(grid_s=G, alliance={t: gd["alliance"] for t, gd in g.items()})
     if rules is None or not g:
         return res
-    L, _W = field_dims(md.year)
+    L, W = field_dims(md.year)
     az, bf = float(rules.alliance_zone_x), float(rules.barrier_far_x)
     n = len(tg)
     teams = sorted(g)
@@ -293,8 +328,17 @@ def analyze_match(md, params: Optional[dict] = None, rules=None) -> MatchDefense
                 hidm[better] = is_hid
         eps = episodes(tg, lab, tgt, hidm, G, p)
         eps_by_def[d] = eps
-        res.episodes[d] = [{k: e[k] for k in ("type", "target", "t0", "t1", "s", "hidden")}
-                           for e in eps]
+        wd = {"defender": {}, "target": {}}
+        for e in eps:
+            gi, gt = e["idx"], g[e["target"]]
+            e["dxy"] = _mean_xy(gd["x"][gi], gd["y"][gi])
+            e["txy"] = _mean_xy(gt["x"][gi], gt["y"][gi])
+            add_cells(wd["defender"].setdefault(e["type"], {}), _cells(hx[gi], hy[gi], G, L, W))
+            add_cells(wd["target"].setdefault(e["type"], {}),
+                       _cells(gt["ax"][gi], gt["ay"][gi], G, L, W))
+        res.where[d] = wd
+        res.episodes[d] = [{k: e[k] for k in ("type", "target", "t0", "t1", "s", "hidden",
+                                              "dxy", "txy")} for e in eps]
         res.hold_given[d] = float(sum(e["hold_s"] for e in eps if e["type"] == CROSSING))
         for e in eps:
             if e["type"] == CROSSING and e["hold_s"] > 0:

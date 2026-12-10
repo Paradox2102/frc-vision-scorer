@@ -62,6 +62,7 @@ from typing import Optional
 
 DEFAULT_REMOTE = "gdrive:"
 JSON_TIMEOUT_S = 300
+EXPORT_TIMEOUT_S = 1800    # a full event's export is ~100 MB: as long as a video
 VIDEO_TIMEOUT_S = 1800
 
 _lock = threading.Lock()
@@ -170,12 +171,12 @@ def list_folder() -> list:
 
 
 # ----------------------------------------------------------------- synchronous uploads
-def _upload_text(text: str, name: str, rel: str) -> dict:
+def _upload_text(text: str, name: str, rel: str, timeout: float = JSON_TIMEOUT_S) -> dict:
     t0 = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix="gdrive-") as d:
         local = Path(d) / name
         local.write_text(text)
-        _copyto(local, rel, JSON_TIMEOUT_S)
+        _copyto(local, rel, timeout)
     return {"remote": rel, "bytes": len(text.encode()),
             "seconds": round(time.perf_counter() - t0, 1)}
 
@@ -205,7 +206,7 @@ def upload_match(event_key: str, match_key: str) -> dict:
 
 def upload_event_export(event_key: str) -> dict:
     return _upload_text(event_export_json(event_key), f"{event_key}_scouting_export.json",
-                        event_export_path(event_key))
+                        event_export_path(event_key), EXPORT_TIMEOUT_S)
 
 
 def upload_video(event_key: str, match_key: str, local_video) -> dict:

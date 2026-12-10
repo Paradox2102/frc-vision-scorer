@@ -209,7 +209,7 @@ def test_match_upload_stages_pretty_match_file_and_compact_export(on):
                                                             "xs": [1, 2, 3]}})
     assert a2[2] == "gdrive:2026cur/2026cur_scouting_export.json"
     assert c2 == '{"event_key":"2026cur","paths":true,"matches":[]}'
-    assert t1 == t2 == gd.JSON_TIMEOUT_S
+    assert (t1, t2) == (gd.JSON_TIMEOUT_S, gd.EXPORT_TIMEOUT_S)     # the ~100 MB export gets longer
     last = gd.status()["last"][EV]
     assert last["ok"] is True and last["matches"] == ["2026cur_qm8"]
 

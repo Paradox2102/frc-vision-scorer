@@ -132,6 +132,39 @@ class MantaClient:
             refresh=refresh,
         )
 
+    def pit(self, team: int, year: int = 2026, refresh: bool = False) -> dict:
+        """Pit-scouting entries for one team (one per event it was scouted at):
+        ``entries[].data.responses`` holds "Robot Archetype", "Obstacle
+        Navigation", "Fuel Per Second", ... Cached as ``pit_{year}_{team}.json``
+        so a test never re-pulls it (the API has a daily quota)."""
+        return self._get(f"/pit/{year}/{int(team)}", cache_key=f"pit_{year}_{int(team)}", refresh=refresh)
+
+    def cached_event_teams(self, event_key: str) -> list[int]:
+        """Team numbers seen in this event's cached match files (no API call)."""
+        teams: set[int] = set()
+        for f in self.cache_dir.glob(f"{event_key}_*_*.json"):
+            try:
+                for r in json.loads(f.read_text()).get("robots") or []:
+                    if r.get("team_number"):
+                        teams.add(int(r["team_number"]))
+            except (ValueError, OSError):
+                continue
+        return sorted(teams)
+
+    def pit_for_teams(self, teams, year: int = 2026, refresh: bool = False) -> tuple[dict, list[int]]:
+        """Cache pit data for ``teams``; already-cached teams cost no request.
+        Returns ({team: doc}, teams still missing because the quota ran out)."""
+        out: dict[int, dict] = {}
+        todo = [int(t) for t in teams]
+        for i, t in enumerate(todo):
+            try:
+                out[t] = self.pit(t, year, refresh=refresh)
+            except RateLimitError:
+                return out, todo[i:]
+            except RuntimeError as e:
+                print(f"  pit {t}: {e}", file=sys.stderr)
+        return out, []
+
     # -- high-level: trajectories for an event --
     def auto_paths(
         self,
@@ -191,9 +224,28 @@ if __name__ == "__main__":
     ap.add_argument("--type", default="qual")
     ap.add_argument("--max", type=int, default=200)
     ap.add_argument("--refresh", action="store_true")
+    ap.add_argument("--pit", action="store_true",
+                    help="Cache pit-scouting data (robot archetype, obstacle navigation) instead of auto paths")
+    ap.add_argument("--teams", default="", help="With --pit: comma-separated team numbers "
+                    "(default: the teams in this event's cached match files, else the event's team list)")
+    ap.add_argument("--year", type=int, default=None, help="With --pit: season (default: from the event key)")
     args = ap.parse_args()
 
     client = MantaClient()
+    if args.pit:
+        year = args.year or int(args.event_key[:4])
+        teams = [int(t) for t in args.teams.split(",") if t.strip()] or client.cached_event_teams(args.event_key)
+        if not teams:
+            try:
+                teams = sorted(int(t.get("team_number") or t.get("number")) for t in client.teams(args.event_key))
+            except RateLimitError as e:
+                raise SystemExit(f"Manta daily quota exhausted (resets ~UTC midnight): {e}")
+        docs, missing = client.pit_for_teams(teams, year, refresh=args.refresh)
+        print(f"{args.event_key}: pit data cached for {len(docs)}/{len(teams)} teams under {client.cache_dir}")
+        if missing:
+            raise SystemExit(f"Manta daily quota exhausted (resets ~UTC midnight); still missing: "
+                             f"{','.join(map(str, missing))} - re-run the same command to finish")
+        raise SystemExit(0)
     try:
         paths = client.auto_paths(args.event_key, mtype=args.type, max_matches=args.max, refresh=args.refresh)
     except RateLimitError as e:

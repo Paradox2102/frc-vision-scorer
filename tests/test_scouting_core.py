@@ -242,7 +242,11 @@ class _M(Metric):
     key, title, version = "m", "M", 3
 
 
-def test_envelope_shape_and_team_filter(tmp_path):
+def test_envelope_shape_and_team_filter(tmp_path, monkeypatch):
+    # RoboReconSink falls back to the environment; a developer's .env (loaded when
+    # another test imports web.app) must not configure it behind this test's back.
+    monkeypatch.delenv("ROBORECON_URL", raising=False)
+    monkeypatch.delenv("ROBORECON_TOKEN", raising=False)
     env = envelope(_M(), "2026cur", 2026, [], [{"match_key": "x", "reason": "y"}],
                    {"teams": {"3128": {"v": 1}, "6773": {"v": 2}}, "legend": {"a": 1}}, {"p": 1})
     assert env["schema"] == "frc-vision-scorer.scouting" and env["schema_version"] == 1

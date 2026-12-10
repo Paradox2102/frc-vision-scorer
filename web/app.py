@@ -18085,6 +18085,11 @@ async def infer(
     JobConfig registry — a bad knob fails the submit with 400 instead of
     failing minutes into inference. config_json wins over named fields.
     """
+    # The match key names per-match files (replay meta, sidecars under data/):
+    # refuse anything that is not a plain key before a job exists.
+    if match_key and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", match_key):
+        return JSONResponse(status_code=400, content={
+            "error": "match_key may only hold letters, digits, '_' and '-'"})
     job_id = str(uuid.uuid4())
 
     # Resolve and validate the job config BEFORE touching the video source.

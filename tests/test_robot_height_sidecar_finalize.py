@@ -109,3 +109,15 @@ def test_finalize_skips_and_swallows_errors(tmp_path, data_dir, monkeypatch, cap
     (tmp_path / "draw.jsonl.gz").unlink()
     _run(_job(), tmp_path, frames)
     assert "no draw-log boxes" in capsys.readouterr().out and not path.exists()
+
+
+@pytest.mark.parametrize("key", ["../x", "2026tst/qm1", "..", "a b", "2026tst_qm1.json"])
+def test_job_submit_refuses_a_match_key_that_is_not_a_plain_key(key):
+    """The match key names per-match files, so /api/infer answers 400 before a job exists."""
+    import asyncio
+    import web.app as webapp
+    before = set(webapp.jobs) if hasattr(webapp, "jobs") else None
+    resp = asyncio.run(webapp.infer(match_key=key))
+    assert resp.status_code == 400 and b"match_key" in resp.body
+    if before is not None:
+        assert set(webapp.jobs) == before

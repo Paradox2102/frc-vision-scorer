@@ -12063,7 +12063,10 @@ class InferenceJob:
                 # reference so the cache release below can actually hand the
                 # memory to the vLLM server (empty_cache cannot free live
                 # tensors).
-                del mask_tracker
+                # The finished load task still holds its result tuple, tracker
+                # included: without dropping it too the predictor stays on the
+                # GPU through the whole analysis loop.
+                del mask_tracker, model_load_task
 
                 if self.config.hardneg_mine:
                     try:

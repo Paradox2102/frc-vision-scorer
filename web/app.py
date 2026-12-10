@@ -9,6 +9,13 @@ Clean rebuild focused on per-robot scoring attribution
 # explicit shell/.env value still wins.
 import os
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+# AMD (ROCm) only: only the MIOpen conv path reads it. PyTorch hands MIOpen the
+# channels-last (NHWC) layout whenever a conv input has channels-last strides,
+# which SAM 3's ViT features do after their permute. For bf16/fp16 NHWC on RDNA3
+# (e.g. RX 7900 XTX) MIOpen has only its reference "naive_conv" kernels: the SAM 3
+# segmentation-head 3x3 conv at 288x288 takes 641 ms vs 3.9 ms with this set, and
+# SAM 3 tracking ran 3.70 -> 0.65 s/frame. setdefault so an explicit value wins.
+os.environ.setdefault("PYTORCH_MIOPEN_SUGGEST_NHWC", "0")
 # ultralytics/__init__.py sets OMP_NUM_THREADS=1 when unset, pinning torch's CPU
 # ops to one thread for the whole server; seed it (cgroup-aware) first.
 import sys  # noqa: E402
@@ -22,6 +29,12 @@ _seed_omp_env()
 from web.malloc_tune import configure_malloc as _configure_malloc  # noqa: E402
 _MALLOC_TUNING = _configure_malloc()
 print(f"  [malloc] glibc tuning: {_MALLOC_TUNING}")
+# AMD RDNA3 only (no-op on CUDA builds): route plain SDPA calls to a Triton flash
+# kernel, ~3x faster than PyTorch's ROCm kernels at SAM 3's head_dim 256
+# (web/rocm_attention.py). ROCM_TRITON_SDPA=0 turns it off.
+from web.rocm_attention import install as _install_rocm_sdpa  # noqa: E402
+if _install_rocm_sdpa():
+    print("  [rocm] Triton SDPA installed for RDNA3")
 
 import asyncio
 import base64

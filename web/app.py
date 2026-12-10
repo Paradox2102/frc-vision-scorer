@@ -1520,6 +1520,95 @@ jobs: Dict[str, "InferenceJob"] = {}
 # client gets "queued" heartbeats. Raise for multi-GPU / spare-VRAM setups.
 MAX_CONCURRENT_JOBS = int(os.environ.get("MAX_CONCURRENT_JOBS", "1") or "1")
 _job_slots = asyncio.Semaphore(max(1, MAX_CONCURRENT_JOBS))
+# Staggered jobs: with MAX_CONCURRENT_JOBS > 1 (or several app processes sharing
+# SAM_PHASE_LOCK_FILE), only one job at a time is in its GPU-bound SAM propagation
+# phase. The next job tracks while the previous one runs its mostly-CPU analysis
+# loop, so the GPU stays busy and two propagations never compete for VRAM.
+# SAM_PHASE_EXCLUSIVE=0 lets concurrent jobs propagate at the same time again.
+SAM_PHASE_EXCLUSIVE = os.environ.get("SAM_PHASE_EXCLUSIVE", "1") != "0"
+# SAM_PHASE_LOCK_FILE: share the lock between app processes (one job per process,
+# several processes on one GPU). Separate processes avoid the GIL contention of two
+# jobs in one interpreter: the tracker's Python loop vs the analysis loop.
+SAM_PHASE_LOCK_FILE = os.environ.get("SAM_PHASE_LOCK_FILE", "").strip()
+# Staggered jobs: run SAM propagation on a high-priority GPU stream (=0 to disable).
+SAM_STREAM_HIGH_PRIORITY = os.environ.get("SAM_STREAM_HIGH_PRIORITY", "1") != "0"
+
+
+class _SamPhaseLock:
+    """asyncio.Lock in-process; plus an fcntl.flock on SAM_PHASE_LOCK_FILE across processes."""
+
+    def __init__(self, path: str):
+        self._local = asyncio.Lock()
+        self._path = path
+        self._fd = None
+
+    @property
+    def enabled(self) -> bool:
+        return SAM_PHASE_EXCLUSIVE and (MAX_CONCURRENT_JOBS > 1 or bool(self._path))
+
+    def locked(self) -> bool:
+        if self._local.locked():
+            return True
+        if not self._path:
+            return False
+        import fcntl
+        fd = os.open(self._path, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
+
+    async def acquire(self) -> None:
+        await self._local.acquire()
+        if not self._path:
+            return
+        import fcntl
+        fd = os.open(self._path, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            while True:  # poll so the event loop (and stop requests) stay live
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    await asyncio.sleep(1.0)
+        except BaseException:
+            os.close(fd)
+            self._local.release()
+            raise
+        self._fd = fd
+
+    def release(self) -> None:
+        if self._fd is not None:
+            import fcntl
+            fcntl.flock(self._fd, fcntl.LOCK_UN)
+            os.close(self._fd)
+            self._fd = None
+        self._local.release()
+
+
+_sam_phase_lock = _SamPhaseLock(SAM_PHASE_LOCK_FILE)
+
+
+def _staggering_reader_conflict() -> str:
+    """Staggered jobs overlap one job's tracking with another's analysis. A local
+    bumper reader that is stopped for tracking and started for analysis (phase-
+    exclusive vLLM / FRC Judge, the 24 GB-card default) can't serve both: return a
+    warning in that case, else ""."""
+    if not _sam_phase_lock.enabled:
+        return ""
+    cfg = JobConfig()
+    reader = os.environ.get("TEAM_READER", "")
+    if reader == "vllm" and cfg.vllm_phase_exclusive:
+        return "TEAM_READER=vllm with VLLM_PHASE_EXCLUSIVE=1"
+    if reader == "jev" and cfg.judge_phase_exclusive:
+        from web import judge_lifecycle
+        if judge_lifecycle.is_local_jev_url():
+            return "a local FRC Judge (JEV_URL on localhost) with JUDGE_PHASE_EXCLUSIVE=1"
+    return ""
 _QUEUE_POLL_SECONDS = 2.0
 # Finished jobs kept in `jobs` for inspection; older ones are pruned at the
 # next submit so completed jobs stop pinning their YOLO models and frame
@@ -1583,6 +1672,7 @@ async def _run_job_serialized(job: "InferenceJob") -> None:
             job._release_gpu()
         except Exception:
             pass
+        job._release_sam_phase()
         _job_slots.release()
 
 
@@ -1864,6 +1954,7 @@ class InferenceJob:
                  config: Optional[JobConfig] = None):
         self.job_id = job_id
         self.video_path = video_path
+        self._holds_sam_phase = False  # staggered jobs: see _sam_phase_lock
         # Per-job knob values (override > env > default), validated at submit.
         # Legacy callers that don't pass a config get pure env/defaults.
         self.config = config if config is not None else JobConfig()
@@ -7791,6 +7882,21 @@ class InferenceJob:
     # __init__; ultralytics moves them to the GPU on first predict).
     _GPU_MODEL_ATTRS = ("model", "bumper_model", "corner_model", "person_model")
 
+    def _release_sam_phase(self) -> None:
+        """Let the next queued job start SAM propagation (idempotent)."""
+        if self._holds_sam_phase:
+            self._holds_sam_phase = False
+            # Hand the next job this job's cached SAM blocks before it probes free VRAM.
+            try:
+                import gc
+                import torch
+                gc.collect()
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+            _sam_phase_lock.release()
+            print(f"  [{getattr(self, 'tracker_tag', 'SAM')}] SAM phase lock released")
+
     def _release_gpu(self) -> None:
         """End of job (``_run_job_serialized``'s finally, after process_video
         returned on success / error / stop): drop this job's GPU models, then
@@ -10957,6 +11063,18 @@ class InferenceJob:
                             else:
                                 await asyncio.sleep(2)  # let CUDA reclaim VRAM
 
+                    if _sam_phase_lock.enabled and not self._holds_sam_phase:
+                        if _sam_phase_lock.locked():
+                            await self._send_ws({
+                                "type": "status", "status": "processing",
+                                "message": "Waiting for the previous job to finish tracking…",
+                                "progress": 8.0,
+                            })
+                        _t_wait = time.time()
+                        await _sam_phase_lock.acquire()
+                        self._holds_sam_phase = True
+                        print(f"  [{self.tracker_tag}] SAM phase lock acquired after {time.time() - _t_wait:.1f}s")
+
                     offload_vid = True
                     offload_st = True
                     # Target FPS is a fixed speed knob (SAM3_TRACK_FPS), independent of
@@ -10974,11 +11092,12 @@ class InferenceJob:
                             free_vram_gb = free_mem_bytes / (1024 ** 3)
                             total_vram_gb = total_mem_bytes / (1024 ** 3)
                             print(f"  [{self.tracker_tag}] GPU VRAM: {free_vram_gb:.2f} GB free of {total_vram_gb:.2f} GB total")
-                            if free_vram_gb >= 16.0:
+                            _min_free = float(os.environ.get("SAM3_STATE_GPU_MIN_FREE_GB", "16"))
+                            if free_vram_gb >= _min_free:
                                 offload_st = False
-                                print(f"  [{self.tracker_tag}] Free VRAM >= 16GB: keeping tracker state on GPU.")
+                                print(f"  [{self.tracker_tag}] Free VRAM >= {_min_free:g}GB: keeping tracker state on GPU.")
                             else:
-                                print(f"  [{self.tracker_tag}] Free VRAM < 16GB: offloading tracker state to CPU.")
+                                print(f"  [{self.tracker_tag}] Free VRAM < {_min_free:g}GB: offloading tracker state to CPU.")
                         except Exception as e:
                             print(f"  [{self.tracker_tag}] Error querying GPU VRAM info: {e}. Using conservative defaults.")
                     
@@ -11991,6 +12110,14 @@ class InferenceJob:
                                     _frame_detect_fn, _par.lock)
                                 _par_hooks = dict(call_lock=_par.lock,
                                                   cuda_stream=_par.stream)
+                            elif (SAM_STREAM_HIGH_PRIORITY and device == "cuda"
+                                  and _sam_phase_lock.enabled):
+                                # Staggered jobs: the previous job's analysis
+                                # (YOLO, embedder) shares the GPU; let tracking
+                                # kernels go first.
+                                import torch
+                                _hi = torch.cuda.Stream.priority_range()[1]
+                                _par_hooks = dict(cuda_stream=torch.cuda.Stream(priority=_hi))
                             view_tracks = await self._run_view_tracking(
                                 mask_tracker, view, track_kwargs,
                                 _frame_detect_fn,
@@ -12048,6 +12175,7 @@ class InferenceJob:
                         [mask_tracker] + list(self._sam3_extra_trackers),
                         EXPORT_PCT)
 
+                self._release_sam_phase()
                 if not self.tracker_raw:
                     await self._warn_degraded(
                         self.tracker_tag.lower(),
@@ -13819,6 +13947,11 @@ async def startup():
     """Initialize database on startup."""
     from database import init_db
     await init_db()
+    _conflict = _staggering_reader_conflict()
+    if _conflict:
+        print(f"  [queue] WARNING: staggered jobs are on, but the bumper reader is {_conflict}: "
+              "one job's tracking stops the reader while another job's analysis needs it. "
+              "Use a hosted reader, or keep the reader loaded (needs a >=40 GB GPU).")
     # Size torch's intra-op pool to min(physical cores, CPUs this container can
     # really use) -- cgroup quota on RunPod; undoes an import-time pin to 1.
     # Once per process, early, before job worker threads init OpenMP pools.

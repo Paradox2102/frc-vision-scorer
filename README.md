@@ -386,6 +386,38 @@ rp swarm run --name myevent --local                        # runs them one by on
 
 Results land in the local app as each match finishes.
 
+### Overlapping matches on one GPU
+
+A match spends about two thirds of its time in SAM 3 tracking (GPU) and the
+rest in an analysis loop that mostly uses the CPU. With staggering, the next
+match tracks while the previous one is analysed; only one job tracks at a
+time. Run one app per job, sharing a lock file:
+
+```bash
+export SAM_PHASE_LOCK_FILE=/tmp/frc-sam-phase.lock
+FRC_PORT=8004 .venv/bin/python web/app.py > /tmp/frc-8004.log 2>&1 &
+FRC_PORT=8005 .venv/bin/python web/app.py > /tmp/frc-8005.log 2>&1 &
+```
+
+and send matches to both ports. `MAX_CONCURRENT_JOBS=2` in a single app also
+staggers, but two jobs in one Python process slow each other down (the
+earlier job's analysis took up to 4.8x longer per stage in testing).
+
+On an RX 7900 XTX, two matches finished in 34 minutes instead of about 47
+one after the other, with identical scores; peak VRAM was 16.9 GB. The bumper
+reader has to stay available during tracking: a local FRC Judge or vLLM that
+is stopped for tracking (the default on 24 GB cards) does not work with
+staggering, and the app warns about it at startup. Use a hosted reader, or a
+GPU with room to keep the reader loaded (`JUDGE_PHASE_EXCLUSIVE=0`).
+
+| Variable | What it does |
+|---|---|
+| `SAM_PHASE_LOCK_FILE` | Lock file shared by several apps on one GPU; enables staggering. |
+| `MAX_CONCURRENT_JOBS` | Jobs per app (default 1); above 1 also enables staggering in that app. |
+| `SAM_PHASE_EXCLUSIVE` | `0` lets jobs track at the same time again. |
+| `SAM3_STATE_GPU_MIN_FREE_GB` | Free VRAM needed to keep SAM 3's tracker state on the GPU (default 16). |
+| `SAM_STREAM_HIGH_PRIORITY` | `0` stops running tracking on a high-priority GPU stream while staggering. |
+
 ## Running in the Cloud
 
 The pipeline is CPU-bound (the GPU sits about 25% busy), so a bigger GPU barely

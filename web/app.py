@@ -508,6 +508,21 @@ def _logging_print(*args, **kwargs):
 print = _logging_print  # all bare print() in this module now mirrors to job logs
 # -----------------------------------------------------------------------------
 
+
+def _is_gpu_oom(text) -> bool:
+    """True for a CUDA out-of-memory error or its text (torch's
+    OutOfMemoryError message, or a stage's 'error: OutOfMemoryError: ...')."""
+    s = text if isinstance(text, str) else f"{type(text).__name__}: {text}"
+    return "OutOfMemoryError" in s or "out of memory" in s.lower()
+
+
+def _clip_reason(text: str, limit: int = 240) -> str:
+    """A failure reason short enough for a warning banner (torch's OOM text
+    runs to several hundred characters)."""
+    s = " ".join(str(text).split())
+    return s if len(s) <= limit else s[:limit - 1] + "…"
+
+
 OVERHEAD_CROP_RATIO = 0.67
 FRAME_SKIP = 2
 LOST_TRACK_BUFFER = 150
@@ -5946,11 +5961,30 @@ class InferenceJob:
             return
         warnings.append({"component": component, "message": message, "count": 1})
         print(f"  [DEGRADED] {component}: {message}")
+        self._append_to_closed_job_log(f"[DEGRADED] {component}: {message}")
         await self._send_ws({
             "type": "degradation_warning",
             "component": component,
             "message": message,
         })
+
+    def _append_to_closed_job_log(self, text: str) -> None:
+        """The post-job stages (window labels, floor-fuel save, replay save)
+        run after _close_log_file, so their prints reach only the server's
+        stdout. A degradation warning still belongs in the match log, where a
+        finished job is reviewed: append it there. No-op while the log is open
+        (print already mirrors into it) or when no log was opened."""
+        if getattr(self, "_log_file", None) is not None:
+            return
+        path = getattr(self, "_log_path", None)
+        if not path:
+            return
+        try:
+            stamp = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3]
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(f"[{stamp}] (post-job) {text}\n")
+        except Exception:
+            pass
 
     async def _send_ws(self, payload: dict) -> bool:
         """Serialize websocket writes and isolate transport failures from inference."""
@@ -6943,9 +6977,32 @@ class InferenceJob:
                 snap["launches"] = active_launches
                 self._floor_fuel_frames.append(snap)
         except Exception as e:
+            # This step is sync: the analysis loop turns these into a
+            # degradation warning whose count is the frames that failed.
+            # Text only, never the exception: its traceback would pin the
+            # frame's tensors, the worst thing to hold during a CUDA OOM.
+            pending = getattr(self, "_floor_fuel_err_pending", None) or []
+            pending.append((frame_num, f"{type(e).__name__}: {e}"))
+            self._floor_fuel_err_pending = pending
             if not getattr(self, "_floor_fuel_err_logged", False):
                 self._floor_fuel_err_logged = True
                 print(f"  [floor-fuel] step error (further errors suppressed): {e}")
+
+    async def _flush_floor_fuel_warnings(self) -> None:
+        """Raise _step_floor_fuel's pending errors as the floor_fuel
+        degradation warning: the first failure names the frame, each later
+        one bumps the warning's count."""
+        pending = getattr(self, "_floor_fuel_err_pending", None)
+        if not pending:
+            return
+        self._floor_fuel_err_pending = None
+        for frame_num, why in pending:
+            msg = (f"floor-fuel step failed at frame {frame_num} ({_clip_reason(why)}); "
+                   f"failed frames are missing from the floor-fuel results")
+            if _is_gpu_oom(why):
+                msg += ("; the GPU ran out of memory: close GPU-heavy apps "
+                        "(browser, games) and re-run this match")
+            await self._warn_degraded("floor_fuel", msg)
 
     def _final_fuel_labels(self, replay_frames):
         """FinalLabels over the finalized replay rows (fuel_final_labels knob),
@@ -9812,6 +9869,27 @@ class InferenceJob:
                if any((getattr(self, "_camera_gaps", None) or {}).values()) else {}),
         }
 
+    # window_labels aborts that mean "nothing to label", not a failure.
+    _WINDOW_LABELS_QUIET_ABORTS = ("no windows", "no roster")
+
+    async def _warn_window_labels_abort(self, reason: str) -> None:
+        """An aborted window_labels stage leaves the tracking pass's labels in
+        the replay, yet the job still ends "completed" (Dec 5: a CUDA OOM
+        dropped labelled coverage 71% -> 59% with nothing but a stdout line).
+        Raise it as a degradation warning. Never raises: the stage must not
+        fail a finished job."""
+        if reason.startswith(self._WINDOW_LABELS_QUIET_ABORTS):
+            return
+        msg = (f"window labels aborted, team labels kept from the tracking pass "
+               f"({_clip_reason(reason)})")
+        if _is_gpu_oom(reason):
+            msg += ("; the GPU ran out of memory: close GPU-heavy apps "
+                    "(browser, games) and re-run this match")
+        try:
+            await self._warn_degraded("window_labels", msg)
+        except Exception as e:
+            print(f"[window-labels] could not raise the warning: {type(e).__name__}: {e}")
+
     async def _apply_window_labels(self, rec, summary: dict, timings: dict) -> None:
         """window_labels knob: relabel the finished replay from Jev reads on
         short track windows (web/field/window_labels.py). Runs only for a
@@ -9976,6 +10054,7 @@ class InferenceJob:
         if stats.get("aborted"):
             timings["window_labels.aborted"] = 1
             print(f"[window-labels] aborted, labels unchanged: {stats['aborted']}")
+            await self._warn_window_labels_abort(str(stats["aborted"]))
         else:
             print(f"[window-labels] {stats.get('windows')} windows: {stats.get('digit_named')} by "
                   f"digits, {stats.get('lineup_named')} by lineup, {stats.get('unlabelled')} "
@@ -12898,6 +12977,8 @@ class InferenceJob:
                         prev_frame=(_prev_raw_frame if _prev_raw_fn == frame_num - 1 else None),
                         prev2_frame=(_prev2_raw_frame if _prev2_raw_fn == frame_num - 2 else None),
                     )
+                if getattr(self, "_floor_fuel_err_pending", None):
+                    await self._flush_floor_fuel_warnings()
                 if (frame_num + 1) in analysis_frame_set or (frame_num + 2) in analysis_frame_set:
                     _prev2_raw_frame, _prev2_raw_fn = _prev_raw_frame, _prev_raw_fn
                     _prev_raw_frame = frame.copy()
@@ -13306,6 +13387,12 @@ class InferenceJob:
                         self._apply_output_center_push(rec, summary)
                     except Exception as e:
                         print(f"[output-push] skipped: {e}")
+                    # Every degradation warning rides with the replay, the
+                    # post-job ones included (window labels runs after the
+                    # "complete" message went out), so a batch or a later
+                    # review can see a run that only looks clean.
+                    summary["degradation_warnings"] = [
+                        dict(w) for w in (getattr(self, "degradation_warnings", None) or [])]
                     artifacts = rec.finalize(
                         status=status,
                         summary=summary,

@@ -474,3 +474,57 @@ def test_a_stopped_event_job_touches_neither_store_nor_stage(monkeypatch):
     job._stopped = True
     summary, _ = _apply(job, rec)
     assert order == [] and "window_labels" not in summary and rec.frames == FRAMES
+
+
+def _aborted(reason):
+    return {"aborted": reason, "labels": None, "segments": None, "lineup_jpeg": None,
+            "stats": {**_ok_result()["stats"], "aborted": reason}}
+
+
+def test_an_oom_abort_raises_a_degradation_warning(monkeypatch):
+    # Dec 5: a full 3090 killed the stage; the job ended "completed" and only
+    # the server's stdout said so.
+    _stub(monkeypatch, exc=type("OutOfMemoryError", (RuntimeError,), {})(
+        "CUDA out of memory. Tried to allocate 20.00 MiB."))
+    job, rec = _job()
+    job.websocket = None
+    summary, _ = _apply(job, rec)
+    assert rec.frames == FRAMES
+    [w] = job.degradation_warnings
+    assert w["component"] == "window_labels"
+    assert "OutOfMemoryError" in w["message"] and "ran out of memory" in w["message"]
+
+
+def test_any_real_abort_warns_without_the_oom_hint(monkeypatch):
+    _stub(monkeypatch, _aborted("request errors: 300 of 2000 in the digit pass"))
+    job, rec = _job()
+    job.websocket = None
+    _apply(job, rec)
+    [w] = job.degradation_warnings
+    assert "request errors" in w["message"] and "memory" not in w["message"]
+
+
+@pytest.mark.parametrize("reason", ["no windows",
+                                    "no roster: the match has no red or blue teams"])
+def test_nothing_to_label_is_not_a_warning(monkeypatch, reason):
+    _stub(monkeypatch, _aborted(reason))
+    job, rec = _job()
+    job.websocket = None
+    summary, _ = _apply(job, rec)
+    assert summary["window_labels"]["aborted"] == reason
+    assert not getattr(job, "degradation_warnings", None)
+
+
+def test_a_success_raises_no_warning(monkeypatch):
+    _stub(monkeypatch, _ok_result())
+    job, rec = _job()
+    _apply(job, rec)
+    assert not getattr(job, "degradation_warnings", None)
+
+
+def test_a_broken_websocket_never_fails_the_stage(monkeypatch):
+    _stub(monkeypatch, _aborted("deadline passed in the lineup pass"))
+    job, rec = _job()                                  # no websocket attributes at all
+    summary, timings = _apply(job, rec)
+    assert timings["window_labels.aborted"] == 1
+    assert job.degradation_warnings[0]["component"] == "window_labels"

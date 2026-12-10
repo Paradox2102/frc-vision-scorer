@@ -56,7 +56,8 @@ scoring doesn't exist yet.
    paths and heatmaps, event-wide rankings, and a JSON export.
 
 A full match takes about 5 minutes on a rented RTX 5090, or 7-9 minutes on a
-home RTX 3090.
+home RTX 3090. On an AMD RX 7900 XTX (ROCm) it takes about 22 minutes
+(see [AMD GPUs](#amd-gpus-rocm)).
 
 ## Results So Far
 
@@ -221,6 +222,7 @@ beats that noise and no match gets worse.
 | | |
 |---|---|
 | GPU | NVIDIA with 24 GB VRAM recommended (RTX 3090/4090/5090 class). Peak use is about 13 GB with the defaults. CUDA 12.8 builds: Ampere, Ada, Hopper and Blackwell all work. |
+| AMD GPU | RX 7900 XTX (RDNA3, 24 GB) works with the ROCm 7.1 PyTorch wheels: about 22 minutes a match, 10 GB peak VRAM. See [AMD GPUs](#amd-gpus-rocm). Other AMD GPUs are untested. |
 | CPU | The pipeline is mostly serial Python and uses about 3-4 cores per match, so a fast single-thread CPU matters as much as the GPU. |
 | RAM | 32 GB or more. |
 | Disk | About 20 GB for the environment and model caches, plus about 120 MB per match video. |
@@ -262,6 +264,49 @@ uv pip install --python .venv/bin/python --reinstall --no-deps opencv-python-hea
 SAM2_BUILD_CUDA=0 uv pip install --python .venv/bin/python --no-deps --no-build-isolation \
   -r deploy/runpod/requirements-runpod-git.txt
 ```
+
+#### AMD GPUs (ROCm)
+
+Replace the first `uv pip install` above with the ROCm wheels of the same torch
+pins, then run the remaining lines unchanged. The `grep` drops the CUDA index and
+the torch pins from the pinned list, so everything else stays in step with it:
+
+```bash
+uv pip install --python .venv/bin/python --index-url https://download.pytorch.org/whl/rocm7.1 \
+  torch==2.10.0+rocm7.1 torchvision==0.25.0+rocm7.1
+grep -vE '^(--extra-index-url|torch==|torchvision==)' deploy/runpod/requirements-runpod.txt \
+  > /tmp/requirements-rocm.txt
+uv pip install --python .venv/bin/python \
+  --override deploy/runpod/requirements-runpod-overrides.txt -r /tmp/requirements-rocm.txt
+```
+
+Three things in the app make RDNA3 cards fast enough, all automatic on ROCm:
+
+- `PYTORCH_MIOPEN_SUGGEST_NHWC=0` (top of `web/app.py`). SAM 3's features reach
+  its convolutions in channels-last layout, and MIOpen has only its slow
+  reference kernels for bf16 channels-last on RDNA3: a 3x3 conv at 288x288 took
+  641 ms instead of 3.9 ms.
+- A Triton flash-attention kernel (`web/rocm_attention.py`) replaces PyTorch's
+  SDPA on gfx11 GPUs. PyTorch's ROCm kernels reach about 12 TFLOPS at SAM 3's
+  head_dim 256; this one about 40. `ROCM_TRITON_SDPA=0` turns it off.
+- SAM 3's memory attention projects its 64-d memory values to 256-d before
+  attention. Since attention weights sum to 1, the same projection can be
+  applied after it, so half of the attention work runs at 64-d instead of 256-d
+  (same result up to bf16 rounding; 1.9x faster on that kernel).
+  `ROCM_SAM3_DEFER_V=0` turns it off.
+
+Measured on an RX 7900 XTX (Ryzen 7 9800X3D, 2026cur qm8, Jev reads off):
+
+| | SAM 3 tracking | Full match |
+|---|---|---|
+| Stock PyTorch on ROCm | about 2.5 s/frame | about 60 min (estimated: run stopped at 50%) |
+| + `PYTORCH_MIOPEN_SUGGEST_NHWC=0` | 0.37-0.48 s/frame | 35 min |
+| + Triton attention | 0.22-0.28 s/frame | 24 min |
+| + value projection after attention | 0.21-0.23 s/frame | 22 min |
+
+On distributions that ship Tesseract without English data (Arch: install
+`tesseract-data-eng`), point `TESSDATA_PREFIX` at a directory holding
+`eng.traineddata`.
 
 ### 4. API keys
 

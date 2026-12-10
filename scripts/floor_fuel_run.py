@@ -400,7 +400,8 @@ def run_replay(args) -> dict:
                                                       stream_floor=args.stream_floor,
                                                       pass_gate=getattr(args, "pass_gate", True),
                                                       roi_alliance_wide=args.roi_wide,
-                                                      hidden_shooter=args.hidden_shooter),
+                                                      hidden_shooter=args.hidden_shooter,
+                                                      zone_visitor_rule=getattr(args, "zone_visitor", True)),
                             prisms=prisms, alliance_zone_x=az)
         if (launch_det is not None and not getattr(args, "no_high_hz", False)) else None
     )
@@ -810,6 +811,10 @@ def main():
     ap.add_argument("--hidden-shooter", action=argparse.BooleanOptionalAction, default=False,
                     help="Credit balls rising over a hub to the robot behind it "
                          "(knob airborne_hidden_shooter)")
+    ap.add_argument("--zone-visitor", action=argparse.BooleanOptionalAction, default=True,
+                    help="A robot in the opponent's zone keeps only balls that leave it; one that "
+                         "flies at that zone's hub goes to a home robot "
+                         "(knob airborne_zone_visitor, default on)")
     ap.add_argument("--no-launches", action="store_true", help="Disable shooting/passing detector")
     ap.add_argument("--no-high-hz", action="store_true", help="Disable adaptive 60 Hz airborne ball tracker")
     ap.add_argument("--no-yolo-pieces", action="store_true", help="Use BEV peaks instead of models/fuel_yolo26s.pt")

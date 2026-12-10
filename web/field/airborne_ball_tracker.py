@@ -168,6 +168,27 @@ class AirborneTrackerConfig:
     # ``_apply_pass_gate``). Needs a pose calibration (not homography).
     pass_gate: bool = True
     pass_gate_cfg: PassGateConfig = field(default_factory=PassGateConfig)
+    # Zone visitor rule (knob airborne_zone_visitor): a robot standing in the
+    # OPPONENT's alliance zone (a defender) can only be the origin of a ball
+    # that leaves that zone. The origin is picked from a ball's first ~33 ms
+    # by the nearest box along its backward path, so a defender in contact
+    # with a shooter takes that shooter's HUB shots; as the defender's they are
+    # "passing" candidates, fail the pass gate and count for nobody (2026cur,
+    # teleop, defender within 1.6 m of an in-zone opponent: ~1,100 such balls
+    # next to ~4,600 shots left with the shooters). With the rule on, a ball
+    # credited to such a visitor that is bound for the zone's HUB (the
+    # hub_bound image test, against the home hub) and does not leave the zone
+    # is given to the best home-alliance candidate of the backward trace, as a
+    # hub-bound shot. It leaves the zone (and stays the visitor's: defenders do
+    # lob fuel out of the zone) when its track is seen past that hub on the
+    # midfield side (98% of real shots end at the hub), or when its arc peaks
+    # past the hub: a ball still climbing over the hub is not dropping into it
+    # (3.6% of real shots read that way). With no home candidate it stays as it
+    # was. The visitor's key goes to ``CountedBallEvent.visitor``.
+    zone_visitor_rule: bool = True
+    zone_visitor_margin_m: float = 0.85       # "in the zone" reaches this far past its line (the shooting-zone edge)
+    zone_visitor_past_hub_frac: float = 1.0   # track ends > this many hopper half-widths past the hub centre: it left the zone
+    zone_visitor_apex_past_frac: float = 0.5  # arc apex > this many half-widths past the hub centre: flying over, it left the zone
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -215,6 +236,10 @@ class CountedBallEvent:
     # Pass gate verdict for a passing candidate: "pass" (kept as "passing") or
     # the failed stage (kind became "airborne"); None = not gated.
     pass_gate: Optional[str] = None
+    # Zone visitor rule: the opponent-alliance robot standing in this ball's
+    # alliance zone that the backward trace picked first (the ball flew at the
+    # zone's HUB, so it went to ``robot``); None = rule did not move the ball.
+    visitor: Optional[str] = None
 
     @classmethod
     def from_dict(cls, d: Mapping) -> "CountedBallEvent":
@@ -232,6 +257,7 @@ class CountedBallEvent:
             fusion=d.get("fusion"), robot_live=d.get("robot_live"),
             hidden=list(d.get("hidden") or ()),
             pass_gate=d.get("pass_gate"),
+            visitor=d.get("visitor"),
         )
 
     def to_dict(self) -> dict:
@@ -268,6 +294,8 @@ class CountedBallEvent:
             d["hidden"] = list(self.hidden)
         if self.pass_gate is not None:
             d["pass_gate"] = self.pass_gate
+        if self.visitor is not None:
+            d["visitor"] = self.visitor
         return d
 
 
@@ -298,6 +326,9 @@ class _BallTrack:
     hub_bound: bool = False
     hub_alliance: Optional[str] = None
     min_hopper_dist: float = 99.0
+    # Zone visitor rule: closest approach to the HUB of the zone the origin
+    # robot is visiting (same measure as min_hopper_dist, other alliance's hub).
+    home_hub_dist: float = 99.0
     emitted: bool = False
 
 
@@ -350,6 +381,8 @@ class AirborneBallTracker:
         self._hidden_cache: dict[tuple, bool] = {}
         self.hidden_stats: dict[str, int] = {"cands": 0, "won": 0}
         self._gate_cams: dict[str, Optional[BallisticCam]] = {}
+        self.zone_visitor_stats: dict[str, int] = self._zone_visitor_zero()
+        self._hub_out: dict[tuple, float] = {}      # (view, alliance) -> image-u sign toward midfield
 
         self._tracks: dict[str, dict[int, _BallTrack]] = {vname: {} for vname in self.views}
         self._next_track_id: int = 1
@@ -407,6 +440,7 @@ class AirborneBallTracker:
         self._relabelled = None
         self._rising.clear()
         self.hidden_stats = {"cands": 0, "won": 0}
+        self.zone_visitor_stats = self._zone_visitor_zero()
         self.air_samples.clear()
         self.high_hz_steps = 0
         self._recent_emitted.clear()
@@ -926,6 +960,130 @@ class AirborneBallTracker:
         ][:6]
         tr.origin_hidden = sorted(hidden_keys)
 
+    def _hopper_min_dist(self, tr: _BallTrack, hop: tuple) -> float:
+        """Closest approach of ``tr`` to the hopper ellipse ``hop`` (hu, hv, rx,
+        ry), in ellipse radii (<= 1 = inside): its points so far and its forward
+        ballistic path from the latest one."""
+        hu, hv, rx, ry = hop
+        best = 99.0
+        # 1) Observed points
+        for _t, pu, pv in tr.points:
+            d = math.hypot((pu - hu) / rx, (pv - hv) / ry)
+            if d < best:
+                best = d
+        # 2) Forward ballistic extrapolation from latest point (only if moving toward hub horizontally)
+        dx_to_hub = hu - tr.u
+        moving_toward = (abs(dx_to_hub) < rx * 1.1) or (tr.vu * dx_to_hub > -40.0 * abs(dx_to_hub))
+        if moving_toward:
+            for dt_f in (0.04, 0.08, 0.14, 0.20, 0.28, 0.36, 0.46, 0.58, self.cfg.hopper_extrap_s):
+                pu = tr.u + tr.vu * dt_f
+                pv = tr.v + tr.vv * dt_f + 0.5 * tr.g_px * (dt_f ** 2)
+                d = math.hypot((pu - hu) / rx, (pv - hv) / ry)
+                if d < best:
+                    best = d
+        return best
+
+    # ------------------------------------------------------------ zone visitor rule
+
+    @staticmethod
+    def _zone_visitor_zero() -> dict[str, int]:
+        return {"hub_balls": 0, "reassigned": 0, "left_zone": 0, "no_home_candidate": 0}
+
+    def _visited_zone(self, al: Optional[str], x: float) -> Optional[str]:
+        """The alliance whose zone a robot of alliance ``al`` at field x stands
+        in as a visitor (within ``zone_visitor_margin_m`` of its line), or None."""
+        if al not in ("blue", "red"):
+            return None
+        from_their_wall = (self.L - x) if al == "blue" else x
+        if from_their_wall <= self.alliance_zone_x + self.cfg.zone_visitor_margin_m:
+            return "red" if al == "blue" else "blue"
+        return None
+
+    def _hub_out_sign(self, vspec: ViewSpec, al: str) -> float:
+        """Image-u direction (+1 / -1) from ``al``'s HUB toward midfield in this
+        view, i.e. the way a ball leaves ``al``'s zone; 0.0 when unknown."""
+        key = (vspec.name, al)
+        if key not in self._hub_out:
+            sgn = 0.0
+            hop = (self._hopper_regions.get(vspec.name) or {}).get(al)
+            tgt = self.hub_targets.get(al)
+            if hop is not None and tgt is not None:
+                hx, hy, hz = tgt
+                step = 2.0 if hx < self.L * 0.5 else -2.0
+                try:
+                    uv = vspec.cal.field_to_image_visible((hx + step, hy, hz), margin_px=600.0,
+                                                          image_size=vspec.cal.image_size)
+                except Exception:
+                    uv = None
+                if uv is not None and abs(float(uv[0]) - hop[0]) > 1.0:
+                    sgn = 1.0 if float(uv[0]) > hop[0] else -1.0
+            self._hub_out[key] = sgn
+        return self._hub_out[key]
+
+    @staticmethod
+    def _arc_apex_u(tr: _BallTrack) -> Optional[float]:
+        """Image u of the top of ``tr``'s ballistic arc: least-squares fit of
+        its raw detections (u linear in t, v under the track's image gravity),
+        which reaches past the end of a short track. None with too few points."""
+        obs = tr.obs if len(tr.obs) >= 4 else tr.points
+        if len(obs) < 4 or tr.g_px <= 0.0:
+            return None
+        o = np.asarray(obs, np.float64)
+        t = o[:, 0] - o[0, 0]
+        if t[-1] < 0.04:
+            return None
+        A = np.stack([np.ones(len(t)), t], axis=1)
+        cu, *_ = np.linalg.lstsq(A, o[:, 1], rcond=None)
+        cv_, *_ = np.linalg.lstsq(A, o[:, 2] - 0.5 * tr.g_px * t * t, rcond=None)
+        t_apex = max(0.0, -float(cv_[1]) / tr.g_px)     # falling from the start: the first point
+        return float(cu[0] + cu[1] * t_apex)
+
+    def _apply_zone_visitor_rule(self, tr: _BallTrack, vspec: ViewSpec) -> Optional[str]:
+        """Zone visitor rule (cfg.zone_visitor_rule), on a finished track: a
+        ball credited to a robot visiting the opponent's zone that flew at that
+        zone's HUB, and not on past it, goes to the best home-alliance candidate
+        of the backward trace as a hub-bound shot. Returns the visitor's key
+        when the ball was moved, else None (``tr`` untouched)."""
+        cfg = self.cfg
+        if not cfg.zone_visitor_rule or tr.origin_robot is None or tr.origin_xy is None:
+            return None
+        home = self._visited_zone(tr.origin_alliance, tr.origin_xy[0])
+        if home is None or tr.home_hub_dist > 1.0 or not tr.points:
+            return None
+        st = self.zone_visitor_stats
+        st["hub_balls"] += 1
+        # Left the zone: the track is seen past the hub on the midfield side,
+        # or its arc peaks past the hub (still climbing as it crosses it).
+        hop = (self._hopper_regions.get(vspec.name) or {}).get(home)
+        sgn = self._hub_out_sign(vspec, home)
+        if hop is not None and sgn:
+            past = (tr.points[-1][1] - hop[0]) * sgn / hop[2]
+            apex_u = self._arc_apex_u(tr)
+            apex_past = (apex_u - hop[0]) * sgn / hop[2] if apex_u is not None else -99.0
+            if past > cfg.zone_visitor_past_hub_frac or apex_past > cfg.zone_visitor_apex_past_frac:
+                st["left_zone"] += 1
+                return None
+        # Home robots the backward trace also accepted, standing where a robot
+        # shoots at its hub from (as _shot_kind for a hub-bound ball); by cost.
+        homes = [c for c in tr.origin_cands
+                 if c[4] == home and self._shot_kind(home, c[2], True, "passing") == "shooting"]
+        if not homes:
+            st["no_home_candidate"] += 1
+            return None
+        rk, cost, x, y, _al = homes[0]
+        visitor = tr.origin_robot
+        tr.origin_robot = rk
+        tr.origin_alliance = home
+        tr.origin_kind = "shooting"
+        tr.origin_cost = float(cost)
+        tr.origin_xy = (float(x), float(y))
+        tr.origin_ambiguous = bool(len(homes) > 1 and (homes[1][1] - cost) < cfg.origin_ambig_margin)
+        tr.hub_bound = True
+        tr.hub_alliance = home
+        tr.min_hopper_dist = float(tr.home_hub_dist)
+        st["reassigned"] += 1
+        return visitor
+
     def _check_hopper_bound(self, tr: _BallTrack, vspec: ViewSpec) -> None:
         """Check if ``tr`` passes near (or ballistically extrapolates into) the top hopper entrance."""
         hoppers = self._hopper_regions.get(vspec.name) or {}
@@ -942,24 +1100,17 @@ class AirborneBallTracker:
         best_al = tr.hub_alliance
 
         for al in alliances:
-            hu, hv, rx, ry = hoppers[al]
-            # 1) Observed points
-            for _t, pu, pv in tr.points:
-                d = math.hypot((pu - hu) / rx, (pv - hv) / ry)
-                if d < best_d:
-                    best_d = d
-                    best_al = al
-            # 2) Forward ballistic extrapolation from latest point (only if moving toward hub horizontally)
-            dx_to_hub = hu - tr.u
-            moving_toward = (abs(dx_to_hub) < rx * 1.1) or (tr.vu * dx_to_hub > -40.0 * abs(dx_to_hub))
-            if moving_toward:
-                for dt_f in (0.04, 0.08, 0.14, 0.20, 0.28, 0.36, 0.46, 0.58, self.cfg.hopper_extrap_s):
-                    pu = tr.u + tr.vu * dt_f
-                    pv = tr.v + tr.vv * dt_f + 0.5 * tr.g_px * (dt_f ** 2)
-                    d = math.hypot((pu - hu) / rx, (pv - hv) / ry)
-                    if d < best_d:
-                        best_d = d
-                        best_al = al
+            d = self._hopper_min_dist(tr, hoppers[al])
+            if d < best_d:
+                best_d = d
+                best_al = al
+
+        # Zone visitor rule: also follow the ball against the HUB of the zone
+        # its origin robot is visiting (judged when the track ends).
+        if self.cfg.zone_visitor_rule and tr.origin_robot is not None and tr.origin_xy is not None:
+            home = self._visited_zone(tr.origin_alliance, tr.origin_xy[0])
+            if home in hoppers:
+                tr.home_hub_dist = min(tr.home_hub_dist, self._hopper_min_dist(tr, hoppers[home]))
 
         tr.min_hopper_dist = float(best_d)
         if best_d <= 1.0:
@@ -997,6 +1148,9 @@ class AirborneBallTracker:
         vv0 = (v_i - v0) / dt_i - 0.5 * tr.g_px * dt_i
         if initial_rise_px < self.cfg.min_launch_rise_px and vv0 > -self.cfg.min_launch_rise_px_s:
             return None
+        # Before the fragment dedup below: a ball handed back to a home robot
+        # is one of that robot's launches.
+        visitor = self._apply_zone_visitor_rule(tr, vspec)
         if tr.origin_robot is None and not tr.hub_bound:
             return None
 
@@ -1070,6 +1224,7 @@ class AirborneBallTracker:
             cands=[[rk, round(c, 3), round(x, 2), round(y, 2), al]
                    for rk, c, x, y, al in tr.origin_cands],
             hidden=list(tr.origin_hidden),
+            visitor=visitor,
         )
         self._next_event_id += 1
         if corner_evidence:
@@ -1684,6 +1839,11 @@ class AirborneBallTracker:
             **({"final_labels": relabelled} if relabelled is not None else {}),
             **({"hidden_shooter": dict(self.hidden_stats)} if self.cfg.hidden_shooter else {}),
             **({"pass_gate": self._pass_gate_summary()} if self.cfg.pass_gate else {}),
+            # tracks judged by the zone visitor rule (before the fragment dedup)
+            # and "balls": counted balls it moved to a home robot
+            **({"zone_visitor": {**self.zone_visitor_stats,
+                                 "balls": sum(1 for ev in self.events if ev.visitor is not None)}}
+               if self.cfg.zone_visitor_rule else {}),
         }
 
     def _pass_gate_summary(self) -> dict:

@@ -123,7 +123,10 @@ def analyze_match(
         prisms=prisms, alliance_zone_x=az,
     )
     airborne = AirborneBallTracker(
-        (fm.length_m, fm.width_m), [v_main], cfg=AirborneTrackerConfig(),
+        (fm.length_m, fm.width_m), [v_main],
+        # AIRBORNE_ZONE_VISITOR=0: A/B the zone visitor rule (default on)
+        cfg=AirborneTrackerConfig(
+            zone_visitor_rule=os.environ.get("AIRBORNE_ZONE_VISITOR", "1") != "0"),
         prisms=prisms, alliance_zone_x=az,
     )
     m13_xp = match13.get_match_team_xp(ctx["event_key"], ctx["match_key"], allow_network=False)

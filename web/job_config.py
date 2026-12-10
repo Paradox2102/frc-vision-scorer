@@ -1601,6 +1601,15 @@ KNOBS = [
     # (AirborneTrackerConfig.hidden_shooter). AIRBORNE_HIDDEN_SHOOTER=1 to enable.
     Knob("airborne_hidden_shooter", "AIRBORNE_HIDDEN_SHOOTER", bool, False,
          section="Streaming & output"),
+    # Zone visitor rule: a robot standing in the OPPONENT's alliance zone (a
+    # defender) is only the origin of balls that leave that zone. A ball the
+    # backward trace gives it that flies at the zone's HUB and not on past it
+    # goes to the best home-alliance candidate as a hub-bound shot (before,
+    # the defended robot's shots became the defender's failed "passes" and
+    # counted for nobody) (AirborneTrackerConfig.zone_visitor_rule). DEFAULT ON.
+    # AIRBORNE_ZONE_VISITOR=0 = nearest box keeps the ball.
+    Knob("airborne_zone_visitor", "AIRBORNE_ZONE_VISITOR", bool, True,
+         section="Streaming & output"),
     # Shots/passes are keyed live by the robot's display label then (its slot,
     # "B3", when the live tracker had no team). At finalize, re-key every ball,
     # launch state and volley to the FINAL label of the replay row at that

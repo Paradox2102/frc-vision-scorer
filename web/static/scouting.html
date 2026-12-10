@@ -149,6 +149,11 @@
   .sc-rank td.score { font-weight:600; color:var(--foreground); }
   .sc-rank tr.low td.score { color:var(--text-secondary); font-weight:500; }
   .sc-rank td.rk { color:var(--text-secondary); }
+  /* the Team column stays put when a wide table (Defense) scrolls sideways */
+  .sc-rank td.team, .sc-rank th:nth-child(2) { position:sticky; left:0; background:var(--card); }
+  .sc-rank th:nth-child(2) { z-index:2; }
+  .sc-rank tr.sc-rrow:hover td.team { background:var(--accent); }
+  .sc-rank tr.active td.team { background:linear-gradient(rgba(59,130,246,0.16), rgba(59,130,246,0.16)), var(--card); }
 
   /* ---- shooting & passing analytics ---- */
   #rankTabs { display:flex; flex-wrap:nowrap; overflow-x:auto; scrollbar-width:none; gap:0.25rem; }
@@ -1327,6 +1332,8 @@ const COMMON_COLS = [
    get: t => t.coverage, show: t => pct(t.coverage)},
 ];
 const fmtSigned = v => v == null ? '—' : `${v > 0 ? '+' : ''}${Number(v).toFixed(1)} s`;
+// the older opponent-side metric's row for a team (shown as columns of the Defense tab)
+const oppSide = t => S.rank.defense?.teams?.[t.team_number] || {};
 const RANK_TABS = [
   {key: 'shooting_passing', label: 'Shooting & Passing', noCoverage: true, cols: [
     {id: 'role', label: 'Role', title: 'Derived play style from shooting vs passing volume',
@@ -1384,16 +1391,9 @@ const RANK_TABS = [
     {id: 'rs', label: 'Resets', title: 'Tracking gaps longer than max_gap_s that reset the zone state machine (all counted matches)',
      get: t => t.resets, show: t => t.resets ?? '—'},
   ]},
-  {key: 'defense', label: 'Defense', cols: [
-    {id: 'score', label: 'Opp side %', title: "Rank score: share of tracked teleop time in (or near) the opponent's alliance zone",
-     get: t => t.opp_side_frac, show: t => pct(t.opp_side_frac), score: true},
-    {id: 'os', label: 's/match', title: 'Raw seconds there per counted match', get: t => t.opp_side_s_per_match, show: t => fmtS(t.opp_side_s_per_match)},
-    {id: 'on', label: 'per 140 s', title: 'Share × 140 s: what a fully tracked teleop would show', get: t => t.opp_side_s_norm, show: t => fmtS(t.opp_side_s_norm)},
-    {id: 'ol', label: 'Long matches', title: 'Counted matches with at least long_visit_s there', get: t => t.matches_long, show: t => t.matches_long ?? '—'},
-    {id: 'st', label: 'By station', title: 'Share there per alliance + station', get: () => null, nosort: true,
-     show: t => Object.entries(t.by_station || {}).map(([k, v]) => `${k} ${pct(v.opp_side_frac)} (${v.n_counted})`).join(', ') || '—'},
-  ]},
-  {key: 'defense_types', label: 'Defense types', cols: [
+  // One Defense tab: labelled defense (defense_types) ranks it; the older
+  // opponent-side metric (defense) is fetched alongside and adds its columns.
+  {key: 'defense_types', label: 'Defense', also: ['defense'], cols: [
     {id: 'score', label: 'Defense s/match', title: 'Rank score: seconds of labelled defense per counted match (crossing + zone + neutral). A lower bound: both robots must be tracked.',
      get: t => t.def_s_per_match, show: t => fmtS(t.def_s_per_match), score: true},
     {id: 'dtm', label: 'Main type', title: 'Type with at least 60% of the labelled seconds, else mixed. Provisional.',
@@ -1418,6 +1418,28 @@ const RANK_TABS = [
      get: t => t.cross_blocked_n, show: t => t.cross_blocked_n != null || t.cross_clean_n != null ? `${t.cross_blocked_n ?? 0} / ${t.cross_clean_n ?? 0}` : '—'},
     {id: 'dto', label: 'Own delay', title: 'Median seconds to get home when blocked minus when clean (needs 3 blocked and 5 clean crossings)',
      get: t => t.cross_delay_s, show: t => fmtSigned(t.cross_delay_s)},
+    {id: 'dsh', label: 'Defense %', title: 'Labelled defense seconds as a share of its tracked teleop time',
+     get: t => t.def_share, show: t => pct(t.def_share)},
+    {id: 'dts', label: 'Stalls caused', title: 'Share of the crossings it blocked where the opponent sat on its barrier for 1 s or more (needs 3 blocks)',
+     get: t => t.block_stall_rate, show: t => pct(t.block_stall_rate)},
+    {id: 'drc', label: 'Recv crossing', title: 'Crossing defense this robot received, s/match',
+     get: t => t.defended_crossing_s_per_match, show: t => fmtS(t.defended_crossing_s_per_match)},
+    {id: 'drz', label: 'Recv zone', title: 'Zone defense this robot received, s/match',
+     get: t => t.defended_zone_s_per_match, show: t => fmtS(t.defended_zone_s_per_match)},
+    {id: 'drn', label: 'Recv neutral', title: 'Neutral defense this robot received, s/match',
+     get: t => t.defended_neutral_s_per_match, show: t => fmtS(t.defended_neutral_s_per_match)},
+    {id: 'drh', label: 'Held', title: 'Part of received crossing: seconds it was out of sight at its own barrier while an opponent guarded the exit, s/match',
+     get: t => t.held_s_per_match, show: t => fmtS(t.held_s_per_match)},
+    {id: 'dcc', label: 'Home clean', title: 'Median seconds for its own trip home across the barrier with no opponent on that side (needs 5 clean trips)',
+     get: t => t.cross_clean_s, show: t => fmtS(t.cross_clean_s)},
+    {id: 'dcb', label: 'Home blocked', title: 'Median seconds for its own trip home when a defender was on it at the start',
+     get: t => t.cross_blocked_s, show: t => fmtS(t.cross_blocked_s)},
+    {id: 'oss', label: 'Opp side %', title: "Share of tracked teleop time in (or near) the opponent's alliance zone, whether or not it was defending anyone",
+     get: t => oppSide(t).opp_side_frac, show: t => pct(oppSide(t).opp_side_frac)},
+    {id: 'osm', label: 'Opp side s/match', title: 'Raw seconds there per counted match',
+     get: t => oppSide(t).opp_side_s_per_match, show: t => fmtS(oppSide(t).opp_side_s_per_match)},
+    {id: 'osl', label: 'Long visits', title: 'Counted matches with a long stay on the opponent side',
+     get: t => oppSide(t).matches_long, show: t => oppSide(t).matches_long ?? '—'},
   ]},
   {key: 'archetype', label: 'Archetypes', noCoverage: true, defaultSort: {id: 'hc', dir: 1}, cols: [
     {id: 'hc', label: 'Height', title: 'Height class: Trench = fits under the 22.25 in trench, Bump = too tall. Decided from trench use and from the robot\'s measured height.',
@@ -1450,6 +1472,7 @@ const RANK_TABS = [
   ]},
 ];
 try { S.rankTab = localStorage.getItem('scouting.rankTab') || 'shooting_passing'; } catch (_) { S.rankTab = 'shooting_passing'; }
+if (S.rankTab === 'defense') S.rankTab = 'defense_types';   // the two defense tabs are one now
 S.rank = {}; S.rankSort = {};
 S.spPreset = 'pts_rate'; S.spScatterHits = [];
 
@@ -1470,7 +1493,15 @@ async function loadRankings(eventKey, tok) {
     if (t.key === S.rankTab) renderRankings();
     if (t.key === 'shooting_passing') renderShootingPassing();
     if (t.key === 'defense_types') renderDefenseTypes();
-  }));
+  }).concat(
+    [...new Set(tabs.flatMap(t => t.also || []))]
+      .filter(k => S.metrics.includes(k) && !tabs.some(t => t.key === k))
+      .map(async k => {
+        const env = await getJSON(`/api/scouting/${ek}/metric/${k}`).catch(e => ({error: e.message}));
+        if (tok !== S.evToken) return;
+        S.rank[k] = env;
+        if (tabs.find(t => t.key === S.rankTab)?.also?.includes(k)) renderRankings();
+      })));
 }
 
 function rankSortState(key) {

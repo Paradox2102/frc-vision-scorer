@@ -2401,6 +2401,14 @@ class InferenceJob:
                 acc = self._loop_stage_s = defaultdict(float)
             acc[name] += time.perf_counter() - t0
 
+    def _stage_add(self, name, seconds) -> None:
+        """Add ``seconds`` to one stage's total: for spans a ``with`` block
+        does not fit (same accumulator and lazy init as ``_stage``)."""
+        acc = getattr(self, "_loop_stage_s", None)
+        if acc is None:
+            acc = self._loop_stage_s = defaultdict(float)
+        acc[name] += seconds
+
     def _bumper_crop_b64(
         self,
         frame: np.ndarray,
@@ -6625,6 +6633,7 @@ class InferenceJob:
         self._match13_xp = {}
         self._high_hz_ring = deque(maxlen=15)
         self._high_hz_was_active = False
+        self._floor_fuel_perf = {}
         self._live_solo_pts = {}
         self._live_solo_s = {}
         if not bool(getattr(self.config, "floor_fuel_track", True)):
@@ -6665,7 +6674,9 @@ class InferenceJob:
             dims = (self.field_model.length_m, self.field_model.width_m)
             self._floor_fuel_tracker = FloorFuelTracker(
                 dims, specs,
-                config=FloorFuelConfig(yolo_piece_weights="models/fuel_yolo26s.pt"),
+                config=FloorFuelConfig(
+                    yolo_piece_weights="models/fuel_yolo26s.pt",
+                    yolo_piece_rect=bool(getattr(self.config, "floor_fuel_yolo_rect", False))),
                 prisms=self.hub_prisms,
                 alliance_zone_x=az,
             )
@@ -6686,6 +6697,11 @@ class InferenceJob:
                 video_fps=(float(self.video_fps) if getattr(self, "video_fps", 0) else None),
             )
             self._high_hz_ring = deque(maxlen=self._airborne_ball_tracker.lookback_frames)
+            # Seconds per part inside the trackers (tracker.* / launch.* keys),
+            # folded into the loop profile as loop.floor_fuel/<key>.
+            self._floor_fuel_perf = {}
+            self._floor_fuel_tracker.set_perf(self._floor_fuel_perf)
+            self._fuel_launch_detector.perf = self._floor_fuel_perf
             try:
                 self._match13_xp = match13.get_match_team_xp(
                     self.event_key or "", self.match_key, allow_network=True,
@@ -6820,9 +6836,17 @@ class InferenceJob:
         try:
             t_s = float(frame_num) / float(self.video_fps or 30.0)
             view_frames = {}
-            for v in self.views:
-                if v.name in tr.view_maps:
-                    view_frames[v.name] = v.extract(frame)
+            # part timers ("[profile] floor_fuel parts"); through the class so a
+            # duck-typed job (tests) is timed like a real one
+            def stage(name):
+                return InferenceJob._stage(self, name)
+
+            def stage_add(name, seconds):
+                InferenceJob._stage_add(self, name, seconds)
+            with stage("loop.floor_fuel/views"):
+                for v in self.views:
+                    if v.name in tr.view_maps:
+                        view_frames[v.name] = v.extract(frame)
             if not view_frames:
                 return
 
@@ -6840,17 +6864,18 @@ class InferenceJob:
             # Refresh foreground person masks across ALL views every 0.5 s
             # (prevents yellow-shirted staff from leaking via main OR corner cams)
             if getattr(self, "person_model", None) is not None and (t_s - self._floor_fuel_persons_t) >= 0.45:
-                names = list(view_frames.keys())
-                imgs = [view_frames[n] for n in names]
-                res_list = self.person_model(imgs, classes=[0], conf=0.30, verbose=False)
-                pboxes = {}
-                for n, r in zip(names, res_list or ()):
-                    pboxes[n] = (
-                        r.boxes.xyxy.cpu().numpy().tolist()
-                        if r is not None and r.boxes is not None else []
-                    )
-                self._floor_fuel_persons = pboxes
-                self._floor_fuel_persons_t = t_s
+                with stage("loop.floor_fuel/person_det"):
+                    names = list(view_frames.keys())
+                    imgs = [view_frames[n] for n in names]
+                    res_list = self.person_model(imgs, classes=[0], conf=0.30, verbose=False)
+                    pboxes = {}
+                    for n, r in zip(names, res_list or ()):
+                        pboxes[n] = (
+                            r.boxes.xyxy.cpu().numpy().tolist()
+                            if r is not None and r.boxes is not None else []
+                        )
+                    self._floor_fuel_persons = pboxes
+                    self._floor_fuel_persons_t = t_s
 
             rpos = [
                 (float(t.pos[0]), float(t.pos[1]))
@@ -6870,6 +6895,7 @@ class InferenceJob:
             ldet = getattr(self, "_fuel_launch_detector", None)
             active_launches = []
             if ldet is not None:
+                _t_ff = time.perf_counter()
                 roster_al = {
                     **{str(t): "blue" for t in (getattr(self, "match_blue_teams", None) or ())},
                     **{str(t): "red" for t in (getattr(self, "match_red_teams", None) or ())},
@@ -6925,6 +6951,8 @@ class InferenceJob:
                                 "x": float(t_obj.pos[0]), "y": float(t_obj.pos[1]),
                                 "box": det.box[:4],
                             })
+                stage_add("loop.floor_fuel/robot_lists", time.perf_counter() - _t_ff)
+                _t_ff = time.perf_counter()
                 # Per view, fi-1 or (when fi-1 repeats fi's camera image, as in
                 # progressive 30p-in-60p broadcasts) fi-2; see pick_motion_prev.
                 prev_vf = None
@@ -6936,18 +6964,21 @@ class InferenceJob:
                             continue
                         mp = pick_motion_prev(
                             view_frames[v.name], v.extract(prev_frame),
-                            v.extract(prev2_frame) if prev2_frame is not None else None,
+                            # fi-2's view is cut out only if fi-1 turns out a copy
+                            (lambda v=v: v.extract(prev2_frame)) if prev2_frame is not None else None,
                         )
                         if mp is not None:
                             prev_vf[v.name] = mp
                     prev_vf = prev_vf or None
-                launch_states = ldet.update(
-                    t_s, view_frames, robots_by_view,
-                    person_boxes=self._floor_fuel_persons,
-                    all_robot_boxes=rboxes,
-                    prev_view_frames=prev_vf,
-                    prev_dt_s=1.0 / float(self.video_fps or 30.0),
-                )
+                stage_add("loop.floor_fuel/motion_prev", time.perf_counter() - _t_ff)
+                with stage("loop.floor_fuel/launch"):
+                    launch_states = ldet.update(
+                        t_s, view_frames, robots_by_view,
+                        person_boxes=self._floor_fuel_persons,
+                        all_robot_boxes=rboxes,
+                        prev_view_frames=prev_vf,
+                        prev_dt_s=1.0 / float(self.video_fps or 30.0),
+                    )
                 self._fuel_launch_timeline.append(
                     (float(t_match) if t_match is not None else t_s, launch_states)
                 )
@@ -6959,6 +6990,7 @@ class InferenceJob:
 
                 # Adaptive high-Hz airborne ball tracking (capped to video FPS): wake up & replay lookback ring on burst start
                 ab = getattr(self, "_airborne_ball_tracker", None)
+                _t_ff = time.perf_counter()
                 if ab is not None:
                     now_active = ab.update_launch_state(
                         t_s, launch_states, robots_by_view,
@@ -6980,13 +7012,15 @@ class InferenceJob:
                             all_robot_boxes=rboxes,
                         )
                     self._high_hz_was_active = now_active
+                stage_add("loop.floor_fuel/airborne", time.perf_counter() - _t_ff)
 
-            snap = tr.update(
-                frame_num=frame_num, t_s=t_s, view_frames=view_frames,
-                robot_boxes=rboxes, person_boxes=self._floor_fuel_persons,
-                robot_positions_m=rpos, t_match=t_match, period=period,
-                remaining=remaining,
-            )
+            with stage("loop.floor_fuel/tracker"):
+                snap = tr.update(
+                    frame_num=frame_num, t_s=t_s, view_frames=view_frames,
+                    robot_boxes=rboxes, person_boxes=self._floor_fuel_persons,
+                    robot_positions_m=rpos, t_match=t_match, period=period,
+                    remaining=remaining,
+                )
             if snap is not None:
                 snap["launches"] = active_launches
                 self._floor_fuel_frames.append(snap)
@@ -13124,16 +13158,27 @@ class InferenceJob:
 
             # Fold the per-stage accumulators into timings as flat "loop.<stage>"
             # keys (survive the end-of-job round pass) and print one hot-path line.
+            # The parts of one floor_fuel step ("loop.floor_fuel/<part>": the
+            # job's own sections plus the trackers' tracker.* / launch.* keys)
+            # sit inside loop.floor_fuel and get their own line.
+            for _k, _v in (getattr(self, "_floor_fuel_perf", None) or {}).items():
+                self._loop_stage_s["loop.floor_fuel/" + _k] += _v
             for _k, _v in sorted(self._loop_stage_s.items(), key=lambda kv: -kv[1]):
                 self.timings[_k] = round(_v, 2)
             if self._loop_stage_s:
                 _tot = time.perf_counter() - _loop_t0
-                _acct = sum(v for k, v in self._loop_stage_s.items()
+                _top = {k: v for k, v in self._loop_stage_s.items() if "/" not in k}
+                _acct = sum(v for k, v in _top.items()
                             if k not in ("loop.person_det", "loop.embed", "loop.crop_encode",
                                          "loop.bumper_colour"))  # nested inside evidence_build / fuse_track
                 print("  [profile] analysis loop stages (s): "
-                      + ", ".join(f"{k.split('.',1)[1]}={v:.1f}" for k, v in sorted(self._loop_stage_s.items(), key=lambda kv: -kv[1]))
+                      + ", ".join(f"{k.split('.',1)[1]}={v:.1f}" for k, v in sorted(_top.items(), key=lambda kv: -kv[1]))
                       + f" | accounted {_acct:.1f}/{_tot:.1f}s")
+                _ff = {k.split("/", 1)[1]: v for k, v in self._loop_stage_s.items()
+                       if k.startswith("loop.floor_fuel/")}
+                if _ff:
+                    print("  [profile] floor_fuel parts (s): "
+                          + ", ".join(f"{k}={v:.1f}" for k, v in sorted(_ff.items(), key=lambda kv: -kv[1])))
             self.timings["analysis_loop"] = round(time.perf_counter() - _loop_t0, 2)
             self.timings["total"] = round(time.perf_counter() - self._proc_t0, 2)
             self.detection_archive.close()

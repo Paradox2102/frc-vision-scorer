@@ -15,6 +15,8 @@ washed-out arena lighting).
 """
 from __future__ import annotations
 
+import math
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Optional, Sequence
@@ -22,7 +24,7 @@ from typing import Mapping, Optional, Sequence
 import cv2
 import numpy as np
 
-from web.field.floor_fuel import ViewSpec
+from web.field.floor_fuel import ViewSpec, perf_tick
 
 
 @dataclass
@@ -34,6 +36,65 @@ class YOLOPieceConfig:
     ball_radius_m: float = 0.075
     merge_dist_m: float = 0.14
     max_field_margin_m: float = 0.15
+    # Run the model on the smallest stride-32 rectangle that holds every view at
+    # its ``imgsz`` scale, in place of ``imgsz`` squares (a 1920x723 view fills
+    # 38% of a 1280 square). Same image scale, less grey padding: about 2.5x
+    # fewer pixels on the GPU, but boxes near the padded edges can move, so the
+    # detections are close to, not equal to, the square ones (knob
+    # floor_fuel_yolo_rect).
+    rect: bool = False
+
+
+def rect_imgsz(shapes_hw: Sequence[tuple[int, int]], imgsz: int, stride: int = 32) -> tuple[int, int]:
+    """``(height, width)`` of the smallest stride-multiple rectangle that holds
+    every ``(h, w)`` image scaled so its longer side is ``imgsz``: the scale the
+    square letterbox uses, so each image is resized exactly as before."""
+    need_h = need_w = stride
+    for h, w in shapes_hw:
+        r = float(imgsz) / max(h, w)
+        need_h = max(need_h, int(round(h * r)))
+        need_w = max(need_w, int(round(w * r)))
+    return (int(math.ceil(need_h / stride) * stride), int(math.ceil(need_w / stride) * stride))
+
+
+def _greedy_merge(raw_dets: Sequence[tuple], merge_dist_m: float) -> list[tuple[float, float, float]]:
+    """Greedy spatial NMS over ``(score, x, y, ...)`` rows already sorted best
+    first: keep a row unless a kept one lies within ``merge_dist_m`` of it.
+    Returns ``[(x, y, min(1, score)), ...]`` in keep order.
+
+    A few hundred balls a frame made the all-pairs test the detector's main CPU
+    cost, so kept points are bucketed on a grid of ``2 * merge_dist_m`` cells and
+    a row is only compared with the 3x3 cells around it. Two points within
+    ``merge_dist_m`` are at most one cell apart, so the same rows are compared
+    with the same expression and the same rows are kept."""
+    kept: list[tuple[float, float, float]] = []
+    r2 = merge_dist_m ** 2
+    cell = 2.0 * float(merge_dist_m)
+    if not cell > 0.0:
+        for row in raw_dets:
+            score, x, y = row[0], row[1], row[2]
+            if any((x - kx) ** 2 + (y - ky) ** 2 <= r2 for kx, ky, _ks in kept):
+                continue
+            kept.append((x, y, min(1.0, score)))
+        return kept
+    grid: dict[tuple[int, int], list[tuple[float, float]]] = {}
+    for row in raw_dets:
+        score, x, y = row[0], row[1], row[2]
+        ci, cj = math.floor(x / cell), math.floor(y / cell)
+        dup = False
+        for i in (ci - 1, ci, ci + 1):
+            for j in (cj - 1, cj, cj + 1):
+                bucket = grid.get((i, j))
+                if bucket and any((x - kx) ** 2 + (y - ky) ** 2 <= r2 for kx, ky in bucket):
+                    dup = True
+                    break
+            if dup:
+                break
+        if dup:
+            continue
+        kept.append((x, y, min(1.0, score)))
+        grid.setdefault((ci, cj), []).append((x, y))
+    return kept
 
 
 class YOLOPieceDetector:
@@ -52,6 +113,7 @@ class YOLOPieceDetector:
         self.views: dict[str, ViewSpec] = {v.name: v for v in views}
         self.prisms = list(prisms or ())
         self._model = model
+        self.perf: Optional[dict] = None    # seconds per part (floor_fuel.perf_tick)
         if self._model is None:
             p = Path(self.cfg.weights)
             if not p.is_absolute():
@@ -84,9 +146,14 @@ class YOLOPieceDetector:
             imgs.append(im)
             scales.append((w, h))
 
+        _t = time.perf_counter()
+        imgsz = self.cfg.imgsz
+        if self.cfg.rect:
+            imgsz = rect_imgsz([im.shape[:2] for im in imgs], self.cfg.imgsz)
         results = self._model.predict(
-            imgs, imgsz=self.cfg.imgsz, conf=self.cfg.conf, iou=self.cfg.iou, verbose=False,
+            imgs, imgsz=imgsz, conf=self.cfg.conf, iou=self.cfg.iou, verbose=False,
         )
+        _t = perf_tick(self.perf, "tracker.piece_yolo_predict", _t)
 
         raw_dets: list[tuple[float, float, float, str]] = []  # (conf, x, y, view)
         for vn, res, (w, h) in zip(vnames, results or (), scales):
@@ -121,10 +188,6 @@ class YOLOPieceDetector:
 
         # Greedy multi-view spatial NMS in field meters
         raw_dets.sort(key=lambda t: -t[0])
-        kept: list[tuple[float, float, float]] = []
-        r2 = self.cfg.merge_dist_m ** 2
-        for score, x, y, _vn in raw_dets:
-            if any((x - kx) ** 2 + (y - ky) ** 2 <= r2 for kx, ky, _ks in kept):
-                continue
-            kept.append((x, y, min(1.0, score)))
+        kept = _greedy_merge(raw_dets, self.cfg.merge_dist_m)
+        perf_tick(self.perf, "tracker.piece_yolo_project", _t)
         return kept, None

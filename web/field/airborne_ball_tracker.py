@@ -37,11 +37,14 @@ from scipy.optimize import linear_sum_assignment
 from web.field.floor_fuel import FloorFuelConfig, ViewSpec, score_yellow_fuel
 from web.field.fuel_launch import (
     FuelLaunchConfig,
+    ProjectionMemo,
     _absdiff_max,
     _hub_targets_2026,
+    _yellow_candidates,
+    ge_u8,
     interlace_vote,
     is_interlaced_frame,
-    project_robot_fallback_box,
+    sparse_components,
 )
 from web.field.occlusion import occluded_by_hub
 from web.field.pass_gate import BallisticCam, PassGateConfig, evaluate_pass, event_obs
@@ -401,6 +404,9 @@ class AirborneBallTracker:
                 self._cam_xy[vname] = (float(cc[0]), float(cc[1]))
                 self._hub_sil[vname] = self._compute_hub_silhouettes(vspec)
         self._hidden_cache: dict[tuple, bool] = {}
+        # Robot fallback boxes / target pixels: the same robots are projected for
+        # every ball track on every field step until the next analysis frame.
+        self._proj = ProjectionMemo()
         self.hidden_stats: dict[str, int] = {"cands": 0, "won": 0}
         self._gate_cams: dict[str, Optional[BallisticCam]] = {}
         self.zone_visitor_stats: dict[str, int] = self._zone_visitor_zero()
@@ -453,6 +459,7 @@ class AirborneBallTracker:
         self._last_robots_by_view.clear()
         self._last_all_robot_boxes.clear()
         self._last_person_boxes.clear()
+        self._proj.clear()
         self._prev_raw.clear()
         self._prev_field.clear()
         self._view_interlaced.clear()
@@ -595,8 +602,8 @@ class AirborneBallTracker:
 
     def _local_px_per_m(self, vspec: ViewSpec, x: float, y: float) -> float:
         w, h = vspec.cal.image_size
-        p0 = vspec.cal.field_to_image_visible((x, y, 0.5), margin_px=200.0, image_size=(w, h))
-        p1 = vspec.cal.field_to_image_visible((x, y, 1.5), margin_px=200.0, image_size=(w, h))
+        p0 = self._proj.visible(vspec.cal, (x, y, 0.5), 200.0, (w, h))
+        p1 = self._proj.visible(vspec.cal, (x, y, 1.5), 200.0, (w, h))
         if p0 is not None and p1 is not None:
             d = abs(float(p0[1]) - float(p1[1]))
             if 15.0 <= d <= 300.0:
@@ -615,6 +622,7 @@ class AirborneBallTracker:
 
         Returns ``True`` if high-Hz ball tracking should be active right now.
         """
+        self._proj.clear()      # new robot positions: last frame's projections are done with
         self._last_launch_states = dict(launch_states or {})
         self._last_robots_by_view = {k: list(v) for k, v in (robots_by_view or {}).items()}
         if person_boxes is not None:
@@ -681,17 +689,15 @@ class AirborneBallTracker:
                 continue
             box = r.get("box")
             if box is None:
-                box = project_robot_fallback_box(vspec.cal, float(r["x"]), float(r["y"]), (w, h))
+                box = self._proj.fallback_box(vspec.cal, float(r["x"]), float(r["y"]), (w, h))
             if box is None:
                 continue
             x1, y1, x2, y2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
             bw, bh = max(16.0, x2 - x1), max(16.0, y2 - y1)
             xs0.append(x1 - 2.2 * bw)
             xs1.append(x2 + 2.2 * bw)
-            ceil_uv = vspec.cal.field_to_image_visible(
-                (float(r["x"]), float(r["y"]), self.cfg.corridor_up_m),
-                margin_px=200.0, image_size=(w, h),
-            )
+            ceil_uv = self._proj.visible(
+                vspec.cal, (float(r["x"]), float(r["y"]), self.cfg.corridor_up_m), 200.0, (w, h))
             cy0 = min(y1 - 2.6 * bh, float(ceil_uv[1]) - 30.0) if ceil_uv is not None else (y1 - 2.8 * bh)
             ys0.append(cy0)
             ys1.append(y1 + 0.35 * bh)
@@ -766,15 +772,7 @@ class AirborneBallTracker:
                 allow[by0:by1, bx0:bx1] = 0
 
         # Fast uint8 BGR yellow superset pre-filter before full HSV+Lab scoring
-        b_ch = b_roi[:, :, 0]
-        g_ch = b_roi[:, :, 1]
-        r_ch = b_roi[:, :, 2]
-        yellow_cand = (
-            (r_ch >= 55) & (g_ch >= 50)
-            & (cv2.subtract(r_ch, b_ch) >= 10)
-            & (cv2.subtract(g_ch, b_ch) >= 8)
-        )
-        moving = (diff >= cfg.motion_diff_min) & (allow > 0) & yellow_cand
+        moving = ge_u8(diff, cfg.motion_diff_min) & (allow > 0) & _yellow_candidates(b_roi)
         my_i, mx_i = np.nonzero(moving)
         if len(mx_i) == 0:
             return []
@@ -792,18 +790,17 @@ class AirborneBallTracker:
         if not np.any(on_b):
             return []
 
-        mask = np.zeros((mh, mw), np.uint8)
-        mask[my_i[on_b], mx_i[on_b]] = 255
-        n_cc, _labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        # components of the on_b pixels (the mask is never built: sparse_components)
+        areas, widths, heights, centroids = sparse_components(my_i[on_b], mx_i[on_b])
         min_a = cfg.blob_area_min_px / y_scale
         max_a = cfg.blob_area_max_px / y_scale
         out: list[tuple[float, float, float]] = []
-        for i in range(1, n_cc):
-            area = float(stats[i, cv2.CC_STAT_AREA])
+        for i in range(len(areas)):
+            area = float(areas[i])
             if area < min_a or area > max_a:
                 continue
-            bw = float(stats[i, cv2.CC_STAT_WIDTH])
-            bh = float(stats[i, cv2.CC_STAT_HEIGHT]) * y_scale
+            bw = float(widths[i])
+            bh = float(heights[i]) * y_scale
             if min(bw, bh) < 1.0:
                 continue
             if max(bw, bh) / min(bw, bh) > cfg.blob_max_aspect:
@@ -875,7 +872,7 @@ class AirborneBallTracker:
         for r in robots:
             box = r.get("box")
             if box is None:
-                box = project_robot_fallback_box(vspec.cal, float(r["x"]), float(r["y"]), (w, h))
+                box = self._proj.fallback_box(vspec.cal, float(r["x"]), float(r["y"]), (w, h))
             if box is None:
                 continue
             x1, y1, x2, y2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
@@ -919,7 +916,7 @@ class AirborneBallTracker:
             else:
                 tx = self.alliance_zone_x * 0.55 if al == "blue" else (self.L - self.alliance_zone_x * 0.55)
                 tgt3 = (tx, ry, 1.10)
-            tgt_uv = vspec.cal.field_to_image_visible(tgt3, margin_px=600.0, image_size=(w, h))
+            tgt_uv = self._proj.visible(vspec.cal, tgt3, 600.0, (w, h))
             dx_tgt = (float(tgt_uv[0]) - rcx) if tgt_uv is not None else (-100.0 if al == "blue" else 100.0)
             if not hidden and abs(dx_tgt) >= 35.0:
                 sgn = 1.0 if dx_tgt > 0 else -1.0

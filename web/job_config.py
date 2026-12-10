@@ -1560,6 +1560,15 @@ KNOBS = [
     # calibrated 2026 jobs only; FLOOR_FUEL_TRACK=0 to disable.
     Knob("floor_fuel_track", "FLOOR_FUEL_TRACK", bool, True,
          section="Streaming & output"),
+    # Floor-fuel piece detector (models/fuel_yolo26s.pt) on a tight rectangle:
+    # the three views batch as 1280x1280 squares that are 62% grey padding; with
+    # this on they batch as 1280x512 (same image scale, about 2.5x fewer pixels
+    # on the GPU). Faster, but NOT identical: boxes near the padded top and
+    # bottom edges can move, so tracked pieces differ slightly (density grid and
+    # shots/passes are untouched). Default OFF until checked against ground
+    # truth. FLOOR_FUEL_YOLO_RECT=1 to enable.
+    Knob("floor_fuel_yolo_rect", "FLOOR_FUEL_YOLO_RECT", bool, False,
+         section="Streaming & output"),
     # Robot-height sidecar (data/robot_height/{event}/{match}.json) written at
     # finalize from the replay's own draw log (tight whole-robot tracker boxes)
     # for the archetype metric's image height (web/scouting/robot_height.py).

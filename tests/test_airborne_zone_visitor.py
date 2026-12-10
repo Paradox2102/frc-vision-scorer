@@ -167,15 +167,15 @@ def test_two_close_home_candidates_make_the_moved_ball_ambiguous():
 
 def test_a_moved_ball_is_deduplicated_against_the_home_robots_own_launch():
     """The rule runs before the fragment dedup: a moved ball starting at the
-    same instant as a launch already counted for 5712 is its fragment,
-    not a second ball."""
+    same instant as a launch already counted for 5712 is its fragment / volley
+    mate, not a second ball."""
     tr = _tracker()
     first = _visitor_ball(tr)
     assert tr._finalize_track(first, tr.views["main"]) is not None
     second = _visitor_ball(tr)
     second.track_id = 2
     assert tr._finalize_track(second, tr.views["main"]) is None
-    assert len(tr.events) == 1
+    assert len(tr.events) == 1 and tr.events[0].frag + tr.events[0].volley == 1
     zv = tr.summary()["zone_visitor"]
     assert zv["reassigned"] == 2 and zv["balls"] == 1            # tracks judged vs balls counted
 

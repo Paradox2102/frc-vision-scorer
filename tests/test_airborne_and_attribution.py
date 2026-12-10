@@ -6,6 +6,7 @@ import math
 
 import cv2
 import numpy as np
+import pytest
 
 from tests.test_fuel_launch import _make_side_cal, _weave_fields
 from web import match13
@@ -763,3 +764,60 @@ def test_hub_rule_event_and_summary_export():
     assert tr.summary()["hidden_shooter"] == {"cands": 1, "won": 1}
     assert "hidden" not in CountedBallEvent(1, 0.0, 0.1, "main", "shooting", "blue", "x",
                                             False, True, 0.5).to_dict()
+
+
+# --- volley mates (diagnostics only): same-instant same-robot tracks dropped as fragments ---
+
+def _volley_tracker():
+    L, W = 16.54, 8.07
+    tr = AirborneBallTracker((L, W), [ViewSpec("main", _make_side_cal(L, W))],
+                             cfg=AirborneTrackerConfig(), alliance_zone_x=4.03)
+    tr._hopper_regions = {}
+    return tr
+
+
+def _launch(tid, t0, u, v, robot="254"):
+    from web.field.airborne_ball_tracker import _BallTrack
+    pts = [(t0 + k / 60, u + k, v - 8 * k) for k in range(7)]
+    return _BallTrack(track_id=tid, view="main", u=pts[-1][1], v=pts[-1][2], g_px=700.0,
+                      hits=7, points=pts, obs=list(pts), origin_robot=robot,
+                      origin_alliance="blue", origin_kind="shooting", hub_bound=True)
+
+
+def test_volley_mates_are_recorded_without_changing_emission():
+    tr = _volley_tracker()
+    vs = tr.views["main"]
+    bd = tr.cfg.ball_diam_m * tr._view_px_per_m.get("main", tr.cfg.default_px_per_m)
+    first = tr._finalize_track(_launch(1, 12.0, 300, 400), vs)
+    assert first is not None
+    # same instant, same robot: one ball 2 diameters to the side, one fragment 0.3 away
+    assert tr._finalize_track(_launch(2, 12.01, 300 + 2 * bd, 400), vs) is None
+    assert tr._finalize_track(_launch(3, 12.02, 300, 400 + 0.3 * bd), vs) is None
+    # another robot at the same instant, and the same robot 0.1 s later: emitted as before
+    assert tr._finalize_track(_launch(4, 12.01, 500, 400, robot="9023"), vs) is not None
+    assert tr._finalize_track(_launch(5, 12.10, 300 + 2 * bd, 400), vs) is not None
+    assert len(tr.events) == 3
+    assert (first.volley, first.frag) == (1, 1)
+    assert first.volley_sep_bd == pytest.approx(2.0, abs=0.01)
+    assert first.multiplicity == 1
+    d = first.to_dict()
+    assert (d["volley"], d["volley_sep_bd"], d["frag"]) == (1, 2.0, 1)
+    back = CountedBallEvent.from_dict(d)
+    assert (back.volley, back.volley_sep_bd, back.frag) == (1, 2.0, 1)
+    # untouched events keep the old shape; old dicts read back as zero
+    plain = tr.events[2].to_dict()
+    assert not {"volley", "volley_sep_bd", "frag"} & set(plain)
+    old = CountedBallEvent.from_dict(plain)
+    assert (old.volley, old.volley_sep_bd, old.frag) == (0, 0.0, 0)
+    s = tr.summary()
+    assert s["total_events"] == 3 and s["events"][0]["volley"] == 1
+
+
+def test_volley_threshold_is_configurable():
+    tr = _volley_tracker()
+    tr.cfg.volley_min_sep_bd = 3.0
+    vs = tr.views["main"]
+    bd = tr.cfg.ball_diam_m * tr._view_px_per_m.get("main", tr.cfg.default_px_per_m)
+    first = tr._finalize_track(_launch(1, 12.0, 300, 400), vs)
+    tr._finalize_track(_launch(2, 12.01, 300 + 2 * bd, 400), vs)
+    assert (first.volley, first.frag) == (0, 1)

@@ -106,6 +106,13 @@ class AirborneTrackerConfig:
     min_launch_rise_px: float = 12.0   # ball must genuinely arc upward (kills hub-exit falling balls!)
     min_launch_rise_px_s: float = 85.0
     dedup_window_s: float = 0.055     # dedup cross-view duplicates (same-view requires spatial overlap)
+    # Volley mates (diagnostics only): a same-view, same-robot track starting
+    # within 0.035 s of an emitted launch is dropped as a fragment split, but a
+    # drum's side-by-side balls look exactly like that. A dropped track whose
+    # start is >= this many ball diameters from the kept launch's start counts
+    # as a distinct ball (``volley`` on the kept event), a closer one as a
+    # fragment (``frag``). Counts and emitted events are unchanged.
+    volley_min_sep_bd: float = 0.7
 
     # Corner-camera evidence (main_only_high_hz=False, knob airborne_corner_views):
     # corner views are tracked at the same rate, but their balls are NOT counted
@@ -236,6 +243,13 @@ class CountedBallEvent:
     # Pass gate verdict for a passing candidate: "pass" (kept as "passing") or
     # the failed stage (kind became "airborne"); None = not gated.
     pass_gate: Optional[str] = None
+    # Volley mates (diagnostics; see AirborneConfig.volley_min_sep_bd): same-
+    # instant same-robot tracks dropped as fragments of this launch, split into
+    # distinct balls (start >= volley_min_sep_bd ball diameters away) and close
+    # fragments; volley_sep_bd = the largest distinct-ball separation.
+    volley: int = 0
+    volley_sep_bd: float = 0.0
+    frag: int = 0
     # Zone visitor rule: the opponent-alliance robot standing in this ball's
     # alliance zone that the backward trace picked first (the ball flew at the
     # zone's HUB, so it went to ``robot``); None = rule did not move the ball.
@@ -257,6 +271,9 @@ class CountedBallEvent:
             fusion=d.get("fusion"), robot_live=d.get("robot_live"),
             hidden=list(d.get("hidden") or ()),
             pass_gate=d.get("pass_gate"),
+            volley=int(d.get("volley") or 0),
+            volley_sep_bd=float(d.get("volley_sep_bd") or 0.0),
+            frag=int(d.get("frag") or 0),
             visitor=d.get("visitor"),
         )
 
@@ -294,6 +311,11 @@ class CountedBallEvent:
             d["hidden"] = list(self.hidden)
         if self.pass_gate is not None:
             d["pass_gate"] = self.pass_gate
+        if self.volley:
+            d["volley"] = int(self.volley)
+            d["volley_sep_bd"] = round(float(self.volley_sep_bd), 2)
+        if self.frag:
+            d["frag"] = int(self.frag)
         if self.visitor is not None:
             d["visitor"] = self.visitor
         return d
@@ -411,7 +433,8 @@ class AirborneBallTracker:
         self._relabelled: Optional[dict] = None       # final-label swap stats, once
         self.air_samples: list[tuple[float, dict[str, int]]] = []
         self.high_hz_steps: int = 0
-        self._recent_emitted: list[tuple[float, Optional[str], Optional[str], str]] = []
+        # (t0, u0, v0, robot, alliance, view, event) of emitted launches
+        self._recent_emitted: list[tuple] = []
 
     @property
     def corner_fusion_on(self) -> bool:
@@ -1164,7 +1187,7 @@ class AirborneBallTracker:
         corner_evidence = self.corner_fusion_on and tr.view != "main"
         # Deduplicate cross-view duplicates (dedup_window_s) and same-view rapid track-fragment
         # splits (0.035s => still allows up to ~28.5 balls/s per robot for dual-barrel shooters!)
-        for rt, ru, rv, rrob, ral, rview in self._recent_emitted[-32:]:
+        for rt, ru, rv, rrob, ral, rview, rev in self._recent_emitted[-32:]:
             if self.corner_fusion_on and rview != tr.view:
                 continue    # corner balls are fused into main balls, never deduplicated
             dt_d = abs(t0 - rt)
@@ -1175,6 +1198,7 @@ class AirborneBallTracker:
                     return None
             elif rview == tr.view and dt_d <= 0.035:
                 if tr.origin_robot is not None and rrob == tr.origin_robot:
+                    self._note_volley_mate(rev, u0 - ru, v0 - rv, vspec)
                     return None
 
         # Estimate ball multiplicity for merged double-ball blobs in dense streams
@@ -1234,10 +1258,28 @@ class AirborneBallTracker:
             return None
         self._apply_pass_gate(ev, vspec)
         self.events.append(ev)
-        self._recent_emitted.append((float(t0), float(u0), float(v0), ev.robot, ev.alliance, ev.view))
+        self._recent_emitted.append((float(t0), float(u0), float(v0), ev.robot, ev.alliance,
+                                     ev.view, ev))
         if len(self._recent_emitted) > 64:
             self._recent_emitted = self._recent_emitted[-64:]
         return ev
+
+    def _note_volley_mate(self, ev: Optional[CountedBallEvent], du: float, dv: float,
+                          vspec: ViewSpec) -> None:
+        """Diagnostics only: record a dropped same-instant track on the kept
+        event ``ev`` (still in ``self.events``; serialised at summary time) as a
+        distinct side-by-side ball or a fragment of the same one, by the start
+        separation in ball diameters. Never changes counts or emission."""
+        if ev is None:
+            return
+        px_m = self._view_px_per_m.get(vspec.name, self.cfg.default_px_per_m)
+        bd_px = max(1e-6, self.cfg.ball_diam_m * px_m)
+        sep = math.hypot(du, dv) / bd_px
+        if sep >= self.cfg.volley_min_sep_bd:
+            ev.volley += 1
+            ev.volley_sep_bd = max(ev.volley_sep_bd, sep)
+        else:
+            ev.frag += 1
 
     def _gate_cam(self, vspec: ViewSpec) -> Optional[BallisticCam]:
         """The view's calibration prepared for the 3-D pass fit; None without a

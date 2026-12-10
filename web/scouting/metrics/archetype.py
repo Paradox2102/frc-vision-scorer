@@ -250,7 +250,7 @@ def stretch_height(anchored_m: Optional[float], nominal_m: float, g: float) -> O
 class Archetype(Metric):
     key = "archetype"
     title = "Robot archetypes"
-    version = 10
+    version = 11            # 11: peak/burst count a re-acquired ball once
     years = (2026,)
     description = ("Height class (fits under the TRENCH or too tall: from trench use and from "
                    "image height) and a provisional shooter type (drum vs turret) per team.")

@@ -80,3 +80,56 @@ def test_metric_reports_the_rate_hit_five_times_across_matches():
     one = ShootingPassingMetric().compute([m1], {"min_matches": 1, "cell_m": 0.5})
     assert one["teams"]["254"]["peak_fire_rate_bps"] is None      # three windows only: not hit five times
     assert one["teams"]["254"]["peak_fire_rate_best_bps"] == 41.0
+
+
+# --- one count per ball: a track the tracker picked up again is not a launch ---
+
+G = 600.0     # image gravity, px/s^2
+
+
+def _ball(robot: str, t0: float, u0: float, v0: float, vu: float, vv: float, n: int) -> dict:
+    """A 60 Hz track from (u0, v0) moving (vu, vv) px/s under image gravity."""
+    obs = [[round(k * 1000 / 60), round(u0 + vu * k / 60), round(v0 + vv * k / 60 + 0.5 * G * (k / 60) ** 2)]
+           for k in range(n)]
+    return {"t_launch": t0, "t_end": t0 + (n - 1) / 60, "robot": robot, "kind": "shooting",
+            "ambiguous": False, "view": "main", "obs": obs}
+
+
+def _picked_up_again(robot: str, t0: float, u0: float, v0: float, vu: float, vv: float,
+                     n0: int, gap_s: float, n1: int) -> list[dict]:
+    """One ball tracked for n0 steps, lost for gap_s, then tracked again for n1."""
+    a = _ball(robot, t0, u0, v0, vu, vv, n0)
+    tb = a["t_end"] + gap_s
+    s = tb - t0
+    b = _ball(robot, tb, u0 + vu * s, v0 + vv * s + 0.5 * G * s * s, vu, vv + G * s, n1)
+    return [a, b]
+
+
+def test_a_ball_picked_up_again_mid_air_counts_once():
+    ev = _picked_up_again("254", 10.0, 1000, 400, -60, -900, 6, 0.15, 10)
+    ev.append(_ball("254", 10.05, 1000, 400, -60, -900, 6))    # in the air with the first: a second ball
+    ev.append(_ball("254", 10.25, 1000, 400, -60, -900, 6))    # launched from the robot again: a third
+    assert fire_rate.continuations(ev) == {1}
+    assert fire_rate.peak_windows_by_robot(ev) == {"254": [3]}
+    assert fire_rate.peak_windows_by_robot(ev, dedup=False) == {"254": [4]}
+
+
+def test_continuation_needs_the_same_robot_and_a_short_gap():
+    a, b = _picked_up_again("254", 10.0, 1000, 400, -60, -900, 6, 0.15, 10)
+    b["robot"] = "R2"                                           # another robot's ball: left alone
+    assert fire_rate.continuations([a, b]) == set()
+    a, b = _picked_up_again("254", 10.0, 1000, 400, -60, -900, 6, 0.6, 10)
+    assert fire_rate.continuations([a, b]) == set()             # gone too long to call it the same ball
+    no_obs = [{k: v for k, v in e.items() if k != "obs"}
+              for e in _picked_up_again("254", 10.0, 1000, 400, -60, -900, 6, 0.15, 10)]
+    assert fire_rate.peak_windows_by_robot(no_obs) == {"254": [2]}   # no raw detections: counted as is
+
+
+def test_a_stream_of_fragmented_balls_counts_each_ball_once():
+    ev = []
+    for k in range(10):                                         # 10 balls in 1 s, each lost once mid-climb
+        ev += _picked_up_again("254", 20.0 + 0.1 * k, 1000, 400, -60, -900, 6, 0.1, 12)
+    whole = [_ball("254", 20.0 + 0.1 * k, 1000, 400, -60, -900, 30) for k in range(10)]
+    assert fire_rate.peak_windows_by_robot(ev) == {"254": [10]}
+    assert sum(fire_rate.peak_windows_by_robot(ev, dedup=False)["254"]) == 20   # 19 in the first window
+    assert fire_rate.peak_windows_by_robot(whole) == {"254": [10]}   # balls tracked whole: none dropped

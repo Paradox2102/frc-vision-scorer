@@ -86,7 +86,7 @@ def _cells_to_list(cell_map: dict[tuple[int, int], float]) -> list[list]:
 class ShootingPassingMetric(Metric):
     key = "shooting_passing"
     title = "Shooting & passing"
-    version = 2
+    version = 3             # 3: peak fire rate counts a re-acquired ball once
     years = (2026,)
     description = (
         "Attributed scoring, high-Hz fire rates, shooting & passing spatial "

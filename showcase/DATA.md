@@ -13,8 +13,11 @@ site/field/<year>.jpg                        top-down field image for that seaso
 site/events/<event>/event.json               one event: matches, team table, leaders, maps
 site/events/<event>/teams/<team>.json        one team at one event
 site/events/<event>/matches/<match_key>.json one match: lineup, phases, robot paths, shots
+site/teams/<team>.json                       one team across every published event
 media/<event>/<match_key>/hud.mp4            replay video (H.264, faststart), optional
 media/<event>/<match_key>/thumb.jpg          its poster frame, optional
+media/<event>/teams/<team>/photo<N>.jpg      robot photos (square crops of the broadcast), optional
+media/<event>/teams/<team>/clip_<kind>.mp4   highlight clips, with clip_<kind>.jpg posters, optional
 ```
 
 The server maps them to URLs:
@@ -179,9 +182,117 @@ Analysed matches only: a match the pipeline could not clock is left out of
     "shoot_cells": [[ix, iy, value]], "pass_cells": [[ix, iy, value]],   // value = share of the max cell
     "dist_bins_m": [0, 1, 2, 3, 4, 5, 6, 7],  // lower edge of each bin (m); the last bin is open-ended
     "shoot_dist_hist": [0, 3, 40, 51, 9, 1, 0, 0]
-  }
+  },
+  "facts": [                                 // what the tracking says about the robot, one sentence each;
+                                             // [] when nothing is known. Show label + text as given
+    {"key": "build", "label": "Build",       // build | shooter | scoring | fire_rate | range | intake |
+                                             // driving | cycles | far_side | auto | best_match
+     "text": "A low robot: 57 of its 132 barrier crossings went under the trench, and it measures about 22 in tall."}
+  ],
+  "photos": [                                // two to five, one per view of the robot; [] when fewer than two are usable
+    {"url": "2026cur/teams/254/photo1.jpg?v=3f2a9c01be",   // under /media/, versioned like every media ref
+     "width": 480, "height": 480,
+     "match_key": "2026cur_qm8", "label": "Qual 8", "alliance": "red",   // bumper colour in that match
+     "frame": 4296,                          // source-video frame the crop was cut from
+     "camera": "main"}                       // main | corner_left | corner_right; missing = main
+  ],
+  "highlights": [                            // [] when no moment had the robot on screen; at most 3,
+                                             // each 15 s at most (9 s as built)
+    {"kind": "volley",                       // volley | pass | sprint | crossing | auto
+     "title": "Biggest volley",
+     "caption": "21 balls shot in 3 s from 2.6 m out. Qual 8.",
+     "match_key": "2026cur_qm8", "label": "Qual 8",
+     "url": "2026cur/teams/254/clip_volley.mp4?v=8ed1808f52",
+     "poster": "2026cur/teams/254/clip_volley.jpg?v=61d5ffd5f0",      // or null
+     "width": 960, "height": 540, "fps": 30.0, "duration_s": 5.33,
+     "start_frame": 9366, "end_frame": 9684,                         // source-video frames
+     "stats": {"balls": 21, "duration_s": 3.0, "distance_m": 2.6},   // what the caption was written from
+     "rank": 2, "ranked": 74}                // where the team's best of this kind ranks among the event's
+                                             // teams that have one; null when the clip is not that best
+  ]
 }
 ```
+
+### Facts, photos and highlights
+
+All three come from the tracking and the broadcast video alone
+(`scripts/showcase_teams.py`); scout labels, pit answers, measured-height tables and
+partner data are never read. A team file written before these existed has none of
+the three keys: treat a missing key as `[]`.
+
+`facts` are written from the numbers in the same team file, so the text and the
+stats on the page cannot disagree. They are rewritten on every publish.
+
+`photos` are 480 px square crops of the broadcast around one of the tracker's
+robot boxes, two to five per team, one per view. The broadcast is a composite:
+a high main camera on top and low corner cameras underneath. The views are the
+main camera with the robot in the left, middle and right third of the picture
+(the camera looks at a different side of the robot in each; two main-camera
+photos are also at least 18% of the picture's width apart) and each corner
+camera (side-on, at field level). `camera` says which. An event without
+tracked corner cameras gives at most three.
+
+A frame is used only where the slot's label came from a digit read with a high
+score, no other robot box was within a few pixels and the robot was slow. No
+photo is taken within 1.5 s of the box leaping or changing shape between two
+analysed frames, since a box that does that was parked on something else
+(field equipment, usually) on one side of the leap. A corner frame is skipped
+when its crop would take in a broadcast overlay. Each view gives its best frame
+(largest and sharpest). A stock person detector (COCO weights) looks at every
+candidate's crop: a frame with a person in front of the robot, typically a
+referee at the near wall, is a last resort, as is a frame far worse than the
+camera's best and a second frame of the same view; those are used only when
+the team would otherwise have fewer than two photos. On an interlaced
+broadcast a moving robot tears into comb teeth: such frames rank low, and one
+that is still picked is cut from a single field. A wrong label can still put a
+neighbour in a photo, and a pole or rail can still stand in front of the robot.
+
+`highlights` are 30 fps clips with a fixed crop and no audio, cut from the
+broadcast. The robot's tracker box is drawn as white corner brackets with its
+number; `volley` and `pass` clips also draw the balls the ball tracker credited to
+the team (gold = shot, pale blue = pass). `kind` is: `volley` / `pass` the volley
+with the most balls counted, `sprint` the fastest two seconds of driving,
+`crossing` a barrier crossing in the lane that names the build (`stats.lane` is
+`trench` or `bump`), `auto` the start of the most-used auto routine. A moment is
+used only when the robot's box is on screen for most of it and the label does not
+hop to another robot inside it. A team gets its three most notable kinds, one clip
+each: the kind that is its main job first (`volley`, or `pass` for a feeder), then
+the kinds in which its best moment ranks highest among the event's teams. `rank` /
+`ranked` give that rank; the caption states it for the top ten (not for `auto`). `stats` by kind: volley/pass `balls`,
+`duration_s`, `distance_m`; sprint `speed_mps`, `distance_m`, `duration_s`;
+crossing `lane`, `duration_s`; auto `routine_n`, `autos`, `clip_s`.
+
+`publish_showcase.py <event> --teams-only` builds photos and highlights for an
+event that is already published (team files and `media/<event>/teams/` only; no
+match file, HUD video or render). A full publish keeps the photos and highlights a
+team file already has; `--team-media` rebuilds them in the same run. Re-run
+`--teams-only` after an event is re-analysed.
+
+## site/teams/<team>.json
+
+One team across every published event, for the "Across events" part of its page.
+Rewritten for every team at the end of every publish (and after `--unpublish`), from
+the event and team files in storage.
+
+```jsonc
+{
+  "schema": "parallax.showcase.team_index", "version": 1,
+  "team_number": 254, "generated_at": "...",
+  "events": [                                // oldest start_date first; one entry even for a single event
+    {"event_key": "2026cascmp", "name": "...", "year": 2026,
+     "start_date": "2026-04-09", "end_date": "2026-04-12",
+     "summary": { /* the same row as that event's teams[] */ },
+     "ranks": {"points_per_match": 1}, "n_ranked": 60,      // as in that event's team file
+     "matches": [{"match_key": "2026cascmp_qm10", "label": "Qual 10", "points": 155.7, "shots": 156,
+                  "avg_speed_mps": 0.9, "cycles": 3, "tracked_s": 88.0}]}   // play order
+  ],
+  "notes": ["Read as a multi-ball (drum-style) shooter at both events."]
+                                             // how the build / shooter read across events; [] with one event
+}
+```
+
+Numbers are per event and are not adjusted for how much of each broadcast could be
+tracked: show `summary.coverage` next to any comparison.
 
 ## site/events/<event>/matches/<match_key>.json
 
@@ -286,7 +397,8 @@ the server on request from the published files of that event:
 }
 ```
 
-The team and match lists come from `event.json` itself; a listed file that is
+Team files carry their `facts`, `photos` and `highlights` (media references, not
+the media). The team and match lists come from `event.json` itself; a listed file that is
 missing is left out rather than failing the export. The wrapper carries no export
 time, so the file (and its ETag) only changes when the event is republished; it is
 cached for the same 60 s as `/data/`. Media references inside (`video.url`,

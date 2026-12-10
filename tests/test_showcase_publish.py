@@ -717,3 +717,43 @@ def test_media_uploads_are_immutable(tmp_path):
     w.put_json("site/x.json", {"a": 1}, "json")
     assert calls == [("media/e/m/hud.mp4", "public, max-age=31536000, immutable"),
                      ("site/x.json", "public, max-age=60")]
+
+
+# ------------------------------------------------------------------ archetypes
+def _arch_entry(cls="bump", shooter="drum", rng=(26.5, 29.0)):
+    return {"height": {"class": cls,
+                       "trench": {"class": "bump", "crossings": 138, "trench_crossings": 2,
+                                  "bump_crossings": 133},
+                       "image": {"height_in": 26.5, "height_range_in": list(rng) if rng else None}},
+            "shooter": {"type": shooter, "computed_type": shooter, "scout_label": "turret",
+                        "scout_agrees": False, "side_by_side_rel": 1.5234}}
+
+
+def test_archetype_row_is_tracking_only():
+    row = P.archetype_row(_arch_entry())
+    assert row == {"height_class": "bump", "height_in": 26.5, "height_range_in": [26.5, 29.0],
+                   "crossings": 138, "trench_crossings": 2, "bump_crossings": 133,
+                   "shooter": "drum", "side_by_side_rel": 1.52}
+    assert "scout" not in json.dumps(row)
+    assert P.archetype_row(None) is None
+    blank = P.archetype_row({"height": {"class": "unknown", "trench": {}, "image": {}},
+                              "shooter": {"type": None, "computed_type": None}})
+    assert blank == {"height_class": None, "height_in": None, "height_range_in": None,
+                     "crossings": None, "trench_crossings": None, "bump_crossings": None,
+                     "shooter": None, "side_by_side_rel": None}
+
+
+def test_archetype_summary_counts_the_published_rows():
+    teams = [{"team_number": 1, "archetype": P.archetype_row(_arch_entry())},
+             {"team_number": 2, "archetype": P.archetype_row(_arch_entry("trench", None, None))},
+             {"team_number": 3, "archetype": None}]
+    env = {"trench_clearance_m": 0.565,
+           "height_calibration": {"estimate_references": [{"team": 3128, "estimate_in": 29.0}]}}
+    assert P.archetype_summary(env, teams) == {
+        "height_class": {"trench": 1, "bump": 1, "unknown": 1},
+        "shooter": {"drum": 1, "turret": 0, "unclear": 2},
+        "trench_clearance_in": 22.24, "heights_measured": True,
+        "height_estimate": {"team_number": 3128, "inches": 29.0}}
+    assert P.archetype_summary(None, teams) is None
+    assert P.archetype_summary({"height_calibration": {}}, teams)["height_estimate"] is None
+

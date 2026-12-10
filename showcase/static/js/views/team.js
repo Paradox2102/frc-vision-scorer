@@ -1,5 +1,6 @@
-import { h, num, pct, isNum, fmtUnit, fmtClock, stationTag, matchHref, eventHref, prefersReducedMotion, archHeight, archTag } from '../ui.js';
-import { getEvent, getTeam } from '../data.js';
+import { h, num, pct, isNum, fmtUnit, fmtClock, fmtDateRange, stationTag, matchHref, teamHref, eventHref, prefersReducedMotion, archHeight, archTag, ALLIANCE_NAME } from '../ui.js';
+import { getEvent, getTeam, getTeamIndex, mediaUrl } from '../data.js';
+import { availableMetrics, trendSeries, trendChart, shortEventName } from '../trend.js';
 import { loadField, FieldView, drawCells, drawHub, allianceExtent, season, COLORS, DEFAULT_FIELD_M } from '../field.js';
 
 const STATS = [
@@ -26,7 +27,7 @@ const ordinal = (n) => {
 const letter = (i) => String.fromCharCode(65 + (i % 26));
 
 export async function render({ ev, team }) {
-  const [event, data] = await Promise.all([getEvent(ev), getTeam(ev, team)]);
+  const [event, data, index] = await Promise.all([getEvent(ev), getTeam(ev, team), getTeamIndex(team).catch(() => null)]);
   const field = await loadField(event.field);
   const views = [];
   const cleanups = [];
@@ -62,13 +63,21 @@ export async function render({ ev, team }) {
       h('p.arch-more', h('a', { href: '/how-it-works#archetypes' }, 'How these are worked out')));
   }
 
+  const facts = Array.isArray(data.facts) ? data.facts.filter((f) => f && f.text) : [];
+  const allEvents = index && Array.isArray(index.events) ? index.events : [];
+  const others = allEvents.filter((e) => e.event_key !== ev);
+  const alsoAt = others.length ? h('p.page-meta.also-at', 'Also tracked at ',
+    others.map((e, i) => [i ? ', ' : '', h('a', { href: teamHref(e.event_key, team) }, `${shortEventName(e.name) || e.event_key}${e.year ? ` ${e.year}` : ''}`)]),
+    '. ', h('a', { href: '#across-title' }, 'See what changed'), '.') : null;
+
   const header = h('header.page-head',
     h('p.crumbs', h('a', { href: '/events' }, 'Events'), ' / ', h('a', { href: eventHref(ev) }, evName)),
     h('h1.page-title', `Team ${data.team_number ?? team}`, h('span.title-year', ` at ${evName}`)),
     isNum(s.n_matches) ? h('p.page-meta', `${num(s.n_matches)} matches at this event.`) : null,
-    profile,
+    alsoAt,
+    facts.length ? null : profile,
     s.low_data ? h('p.notice', 'We tracked this team for too little of its matches to rank it. Treat these numbers as rough.') : null,
-    archRow,
+    facts.length ? null : archRow,
     statItems.length ? h('dl.stat-grid', statItems) : null,
     statItems.length && isNum(nRanked) ? h('p.section-note', `Ranks are out of the ${nRanked} teams with enough tracked time. Rates, not totals, because tracked time varies.`) : null);
 
@@ -208,12 +217,173 @@ export async function render({ ev, team }) {
           has('shots') ? h('td.tnum', num(m.shots)) : null,
           h('td', m.has_video ? h('span.flag-video', 'Replay') : '')))))) : h('p.empty', 'No matches for this team.'));
 
-  const node = h('div.wrap.page-pad.team-page', header, autoSec, heatSec, shootSec, matchSec);
+  const node = h('div.wrap.page-pad.team-page', header,
+    factsSection(facts, arch), photoSection(data.photos, ev, team, cleanups), highlightSection(data.highlights, ev, team),
+    acrossSection(allEvents, index, ev, team, cleanups),
+    autoSec, heatSec, shootSec, matchSec);
   return {
     title: `Team ${team}, ${evName}`,
     node,
     destroy() { cleanups.forEach((f) => f()); views.forEach((v) => v.destroy()); },
   };
+}
+
+// ---- what we know: one sentence per thing the tracking says (written by the publisher)
+function factsSection(facts, arch) {
+  if (!facts.length) return null;
+  const tagFor = (f) => (f.key === 'build' && arch ? archTag('build', arch.height_class)
+    : f.key === 'shooter' && arch ? archTag('shooter', arch.shooter) : null);
+  return h('section.section', { 'aria-labelledby': 'know-title' },
+    h('h2#know-title', 'What we know about this robot'),
+    h('p.section-note', 'Worked out from the match video alone: where the robot drove, what it shot and how its fuel flew. No scouting notes and nothing the team told anyone. ',
+      h('a', { href: '/how-it-works#archetypes' }, 'How the build and shooter are worked out'), '.'),
+    h('dl.fact-list', facts.map((f) => h('div.fact',
+      h('dt', f.label, tagFor(f) ? [' ', tagFor(f)] : null),
+      h('dd', f.text)))));
+}
+
+// ---- robot photos: crops of the broadcast around the tracker's box
+function photoSection(photos, ev, team, cleanups) {
+  const list = Array.isArray(photos) ? photos.filter((p) => p && p.url) : [];
+  if (!list.length) return null;
+  const big = h('img', { alt: '' });
+  const cap = h('p.lightbox-cap');
+  const close = h('button.btn.btn-quiet', { type: 'button' }, 'Close');
+  const dlg = h('dialog.lightbox', { 'aria-label': `Photo of team ${team}'s robot` }, big, h('div.lightbox-row', cap, close));
+  close.addEventListener('click', () => dlg.close());
+  dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });
+  cleanups.push(() => { if (dlg.open) dlg.close(); });
+  const bumper = (p) => (p.alliance ? `${(ALLIANCE_NAME[p.alliance] || p.alliance).toLowerCase()} bumpers` : null);
+  // which camera of the broadcast the crop is from (files written before `camera` existed are the main one)
+  const camera = (p) => (p.camera && p.camera !== 'main' ? 'corner camera' : 'main camera');
+  const sub = (p) => [camera(p), bumper(p)].filter(Boolean).join(', ');
+  const alt = (p) => `Team ${team}'s robot in ${p.label}, from the ${sub(p)}.`;
+  const open = (p) => {
+    big.src = mediaUrl(p.url);
+    big.alt = alt(p);
+    cap.replaceChildren(h('a', { href: matchHref(ev, p.match_key) }, p.label), `, ${sub(p)}`);
+    if (typeof dlg.showModal === 'function') dlg.showModal(); else dlg.setAttribute('open', '');
+  };
+  return h('section.section', { 'aria-labelledby': 'photos-title' },
+    h('h2#photos-title', 'The robot'),
+    h('p.section-note', 'One photo per view of the robot: the high main camera with it on different sides of the field, and the low corner cameras. Each is cut from the broadcast at a moment when the tracker had read this team’s number off its bumper and no other robot was close. They are picked by the software, so now and then one may show a neighbour.'),
+    h('ul.photo-grid', list.map((p) => h('li', h('figure.photo',
+      h('button.photo-btn', { type: 'button', 'aria-label': `Enlarge the photo from ${p.label}`, onclick: () => open(p) },
+        h('img', { src: mediaUrl(p.url), alt: alt(p), loading: 'lazy', width: p.width || 480, height: p.height || 480 })),
+      h('figcaption', h('a', { href: matchHref(ev, p.match_key) }, p.label), h('span.photo-sub', sub(p))))))),
+    dlg);
+}
+
+// ---- highlights: short clips with the robot bracketed
+function highlightSection(highlights, ev, team) {
+  const list = Array.isArray(highlights) ? highlights.filter((c) => c && c.url) : [];
+  if (!list.length) return null;
+  const videos = [];
+  const cards = list.map((c) => {
+    const v = h('video', { src: mediaUrl(c.url), poster: c.poster ? mediaUrl(c.poster) : null, controls: true, muted: true, loop: true, playsinline: true, preload: 'none',
+      width: c.width || 960, height: c.height || 540, 'aria-label': `${c.title}: ${c.caption}` });
+    v.muted = true;
+    v.addEventListener('play', () => videos.forEach((o) => { if (o !== v) o.pause(); }));
+    videos.push(v);
+    return h('li', h('figure.clip',
+      v,
+      h('figcaption', h('h3.clip-title', c.title), h('p.clip-cap', c.caption, ' ', h('a', { href: matchHref(ev, c.match_key) }, 'Open the match')))));
+  });
+  return h('section.section', { 'aria-labelledby': 'clips-title' },
+    h('h2#clips-title', 'Highlights'),
+    h('p.section-note', `The moments that stand out most in the tracking, cut from the broadcast. The white brackets are the tracker’s box for team ${team}; gold trails are balls it counted as shots, pale blue ones as passes. No sound.`),
+    h('ul.clip-grid', cards));
+}
+
+// ---- across events: the same numbers at every event we tracked this team at
+const ACROSS = [
+  ['points_per_match', 'HUB points per match', 'pts'],
+  ['shots_per_match', 'Shots per match', 'balls'],
+  ['peak_fire_rate_bps', 'Peak fire rate', 'balls/s'],
+  ['intake_balls_per_match', 'Fuel collected per match', 'balls'],
+  ['avg_speed_mps', 'Average speed', 'm/s'],
+  ['max_sustained_mps', 'Top sustained speed', 'm/s'],
+  ['cycles_per_min', 'Cycles per minute', null],
+  ['opp_side_frac', 'Time on the opponent’s side', '%'],
+  ['coverage', 'Share of match time tracked', '%'],
+];
+
+/** "▲ +12", "▼ −0.3", "no change" from first to last value, in the stat's own unit. */
+function changeText(a, b, unit) {
+  if (!isNum(a) || !isNum(b)) return '–';
+  const d = unit === '%' ? (b - a) * 100 : b - a;
+  const digits = unit === '%' || unit === 'pts' || unit === 'balls' ? 0 : unit === 'm/s' ? 2 : Math.abs(d) < 10 ? 1 : 0;
+  const shown = num(Math.abs(d), digits);
+  if (Number(shown.replace(/,/g, '')) === 0) return 'no change';
+  return `${d > 0 ? '▲ +' : '▼ −'}${shown}${unit === '%' ? ' pts' : ''}`;
+}
+
+function acrossSection(events, index, ev, team, cleanups) {
+  if (!Array.isArray(events) || events.length < 2) return null;
+  const sum = (e) => e.summary || {};
+  const first = events[0], last = events[events.length - 1];
+  const rows = ACROSS.filter(([k]) => events.filter((e) => isNum(sum(e)[k])).length >= 2);
+  const head = h('tr', h('th.th-left', { scope: 'col' }, 'Stat'),
+    events.map((e) => h('th', { scope: 'col' },
+      e.event_key === ev ? h('span', shortEventName(e.name) || e.event_key) : h('a', { href: teamHref(e.event_key, team) }, shortEventName(e.name) || e.event_key),
+      h('span.th-sub', [fmtDateRange(e.start_date, e.end_date), e.event_key === ev ? 'this page' : null].filter(Boolean).join(' · ')))),
+    h('th', { scope: 'col' }, 'Change', h('span.th-sub', events.length > 2 ? 'first to last' : 'between them')));
+  const cell = (e, k, unit) => {
+    const v = sum(e)[k], rk = (e.ranks || {})[k];
+    return h('td.tnum', fmtUnit(v, unit), isNum(rk) && isNum(e.n_ranked) ? h('span.cell-rank', `${rk} of ${e.n_ranked}`) : null);
+  };
+  const archCell = (e, kind) => {
+    const a = sum(e).archetype;
+    if (!a) return h('td', '–');
+    const ht = kind === 'build' ? archHeight(a) : null;
+    return h('td', archTag(kind, kind === 'build' ? a.height_class : a.shooter), ht ? h('span.cell-rank', ht) : null);
+  };
+  const hasArch = events.some((e) => sum(e).archetype);
+  const table = h('div.table-scroll', { tabindex: 0, role: 'region', 'aria-label': 'Stats by event, scrolls sideways' },
+    h('table.data-table.across-table',
+      h('thead', head),
+      h('tbody',
+        h('tr', h('th', { scope: 'row' }, 'Matches'), events.map((e) => h('td.tnum', num(sum(e).n_matches))), h('td', '')),
+        hasArch ? h('tr', h('th', { scope: 'row' }, 'Build'), events.map((e) => archCell(e, 'build')), h('td', '')) : null,
+        hasArch ? h('tr', h('th', { scope: 'row' }, 'Shooter'), events.map((e) => archCell(e, 'shooter')), h('td', '')) : null,
+        rows.map(([k, label, unit]) => h('tr', h('th', { scope: 'row' }, label), events.map((e) => cell(e, k, unit)),
+          h('td.tnum.cell-change', changeText(sum(first)[k], sum(last)[k], unit)))))));
+
+  // per-match chart, one metric at a time
+  const metrics = availableMetrics(events);
+  let chartBlock = null;
+  if (metrics.length) {
+    let cur = metrics[0][0];
+    const holder = h('div.trend-holder');
+    let width = 0;
+    const draw = () => {
+      const [k, title, dec] = metrics.find(([key]) => key === cur);
+      holder.replaceChildren(trendChart(trendSeries(events, k), title, dec, width || undefined));
+    };
+    // drawn at the holder's real width (known only once it is in the page), so labels keep their size
+    const ro = new ResizeObserver(() => {
+      const w = Math.round(holder.clientWidth);
+      if (w && Math.abs(w - width) > 8) { width = w; draw(); }
+    });
+    ro.observe(holder);
+    cleanups.push(() => ro.disconnect());
+    const seg = h('div.seg', { role: 'group', 'aria-label': 'What to plot' }, metrics.map(([k, title]) => {
+      const b = h('button.seg-btn', { type: 'button', 'aria-pressed': String(k === cur) }, title);
+      b.addEventListener('click', () => { cur = k; seg.querySelectorAll('button').forEach((x) => x.setAttribute('aria-pressed', String(x === b))); draw(); });
+      return b;
+    }));
+    draw();
+    chartBlock = h('figure.trend-fig',
+      h('figcaption', h('h3.sub-head', 'Match by match'),
+        h('span.section-note', 'One dot per match, in the order they were played, grouped by event. The line is that event’s average. Every match is listed on each event’s team page.')),
+      seg, holder);
+  }
+  const notes = index && Array.isArray(index.notes) ? index.notes : [];
+  return h('section.section', { 'aria-labelledby': 'across-title' },
+    h('h2#across-title', 'Across events'),
+    h('p.section-note', `Team ${team} at the ${events.length} events we have tracked it at, oldest first. Ranks are within each event. A difference between events mixes real change with how much of each broadcast we could track, so read the tracked share with it.`),
+    notes.length ? h('ul.across-notes', notes.map((n) => h('li', n))) : null,
+    table, chartBlock);
 }
 
 function drawAutoPaths(ctx, mp, paths, colourOf, tNow) {

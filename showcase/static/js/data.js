@@ -24,6 +24,8 @@ const enc = encodeURIComponent;
 export const getIndex = () => getJSON('index.json');
 export const getEvent = (ev) => getJSON(`events/${enc(ev)}/event.json`);
 export const getTeam = (ev, team) => getJSON(`events/${enc(ev)}/teams/${enc(team)}.json`);
+/** One team across every published event (change over time); null when the site has no index for it. */
+export const getTeamIndex = (team) => getJSON(`teams/${enc(team)}.json`).catch((e) => { if (e instanceof NotFound) return null; throw e; });
 export const getMatch = (ev, mk) => getJSON(`events/${enc(ev)}/matches/${enc(mk)}.json`);
 
 // Published paths are opaque: encode the path segments, keep any query (e.g. "?v=<hash>") as given,

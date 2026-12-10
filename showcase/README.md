@@ -1,8 +1,9 @@
 # Parallax showcase site
 
 The public, read-only site for Parallax (parallax.team2102.org). It shows events
-we have processed: match replays with a live field map, team pages, leader
-boards. It does **no processing**: there is no upload, no login, no write
+we have processed: match replays with a live field map, team pages (stats,
+robot photos, highlight clips, what the tracking says about the robot, change
+across events), leader boards. It does **no processing**: there is no upload, no login, no write
 endpoint. A publish script on the machine that has the replays builds JSON
 bundles and web-sized replay videos and writes them to object storage; the
 server only reads that storage.
@@ -41,6 +42,7 @@ Local data lives in `data/showcase/` (git-ignored); transcodes are cached in
 .venv/bin/python scripts/publish_showcase.py 2026cur --dry-run            # build, write nothing
 .venv/bin/python scripts/publish_showcase.py --reel-youtube ZpAQoMeAiNk   # the reel shown on the home page
 .venv/bin/python scripts/publish_showcase.py --home-match 2026cur_f1m1   # pin the match the home page plays ('' clears)
+.venv/bin/python scripts/publish_showcase.py 2026cur --teams-only          # team photos, highlight clips, facts
 .venv/bin/python scripts/publish_showcase.py --list
 .venv/bin/python scripts/publish_showcase.py --unpublish 2026cur --yes
 ```
@@ -71,6 +73,22 @@ Local data lives in `data/showcase/` (git-ignored); transcodes are cached in
 * The summary ends with `videos: N fresh, N re-rendered, N kept-stale, N dropped,
   N pruned`; a failed render publishes that match without video and the script
   exits 1.
+* `--teams-only` builds each team's robot photos (two to five, one per camera
+  view), its three most notable highlight clips and its facts
+  (`scripts/showcase_teams.py`) for events that are already published. It reads
+  the published event, team and match files plus the local replays and source
+  videos, and writes team files and `media/<event>/teams/` only: no match file,
+  HUD video or render. CPU only, a few minutes per event (`--workers N` clips at
+  a time, `--only-teams 254,2102` for a few teams, `--dry-run` lists the picks).
+  Photos and clips are cached under `data/showcase_cache/teams/`. Photos with a
+  person standing in front of the robot are skipped when the stock COCO weights
+  `yolov8m.pt` are at the repo root (ultralytics fetches them on first use of
+  `YOLO("yolov8m.pt")`); without the file the run says so and skips that check.
+* A full publish keeps the photos and clips each team file already has and
+  rewrites the facts; add `--team-media` to rebuild the media in the same run.
+  `--prune-videos` never touches team media.
+* Every run rewrites `site/teams/<team>.json` (one team across all published
+  events, which the team page's "Across events" section reads).
 * `--dest local|s3` (default: s3 when a bucket is configured, else local).
 * Partner-simulator events (`2026manta*`, `2026sonar*`) are refused unless
   `--allow-partner-sim`: they come from a partner team's private simulator.

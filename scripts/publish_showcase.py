@@ -5,6 +5,7 @@
   .venv/bin/python scripts/publish_showcase.py 2026cur --videos qm8,f1m1     # + 2 replays
   .venv/bin/python scripts/publish_showcase.py 2026cur --dest local --dry-run
   .venv/bin/python scripts/publish_showcase.py --home-match 2026cur_f1m1     # pin the home page match
+  .venv/bin/python scripts/publish_showcase.py 2026cur --teams-only          # team photos, clips, facts
   .venv/bin/python scripts/publish_showcase.py --list
   .venv/bin/python scripts/publish_showcase.py --unpublish 2026cur --yes
 
@@ -15,7 +16,10 @@ writes. For each named event this builds, from the same in-process code the
   site/index.json                       merged: only the named events' entries change
   site/field/<year>.jpg                 AdvantageScope top-down field image
   site/events/<ev>/event.json           matches, team table, leader boards, event maps
-  site/events/<ev>/teams/<team>.json    one team: ranks, matches, auto paths, heat, shooting
+  site/events/<ev>/teams/<team>.json    one team: ranks, matches, auto paths, heat, shooting,
+                                        facts, robot photos, highlight clips
+  site/teams/<team>.json                one team across every published event (change over time)
+  media/<ev>/teams/<team>/...           its robot photos and highlight clips (--teams-only)
   site/events/<ev>/matches/<mk>.json    one match: lineup, phases, robot paths, shots
   media/<ev>/<mk>/hud.mp4 + thumb.jpg   web copies of the HUD replay (--videos only)
 
@@ -52,6 +56,14 @@ and an out-of-date published one is KEPT with a warning (and the command that
 refreshes it) unless the replay changed or its mp4 is gone. ``--prune-videos``
 removes every published video outside the ``--videos`` selection.
 
+TEAM PAGES. Robot photos and highlight clips are cut from the broadcast with
+the tracker's own boxes (scripts/showcase_teams.py); nothing a scout or a
+partner supplied is read. ``--teams-only`` builds them for events that are
+already published and touches only team files and ``media/<ev>/teams/``; a
+full publish keeps the photos and clips a team file already has (add
+``--team-media`` to rebuild them in the same run). Every run rewrites
+``site/teams/<team>.json`` for every published team.
+
 Unchanged files are not rewritten (JSON compared without ``generated_at``,
 binaries by MD5), so re-publishing is cheap. Transcodes are cached under
 data/showcase_cache/ keyed by replay id + height + render time, so a re-render
@@ -80,6 +92,8 @@ from typing import Optional
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
+if str(REPO / "scripts") not in sys.path:          # showcase_teams, when imported as a module
+    sys.path.insert(1, str(REPO / "scripts"))
 
 from showcase import config as sc_config  # noqa: E402
 from showcase.storage import from_settings, md5_bytes, md5_file, unversioned, versioned  # noqa: E402,F401
@@ -87,7 +101,7 @@ from showcase.storage import from_settings, md5_bytes, md5_file, unversioned, ve
 VERSION = 1
 PARTNER_SIM_PREFIXES = ("2026manta", "2026sonar")
 METRIC_KEYS = ("movement", "cycles", "defense", "shooting_passing", "fuel_harvest",
-               "auto_paths", "shift_heatmap")
+               "auto_paths", "shift_heatmap", "archetype")
 HEAT_BUCKETS = ("auto", "transition", "active", "inactive", "endgame")
 SLOT_LABEL_WINDOW_S = 3.0
 LEADER_TOP_N = 8
@@ -513,6 +527,44 @@ def grid_block(env: Optional[dict]) -> Optional[dict]:
 
 
 # ================================================================= event bundle
+def archetype_row(entry: Optional[dict]) -> Optional[dict]:
+    """A team's archetype for the site, from the archetype metric's team entry.
+    Tracking only: scout labels in the metric (ground truth for checking it) are
+    never published."""
+    if not entry:
+        return None
+    hgt, sh = entry.get("height") or {}, entry.get("shooter") or {}
+    tr, im = hgt.get("trench") or {}, hgt.get("image") or {}
+    cls = hgt.get("class")
+    rng = im.get("height_range_in")
+    n = tr.get("crossings")
+    return {"height_class": cls if cls in ("trench", "bump") else None,
+            "height_in": r(im.get("height_in"), 1),
+            "height_range_in": [r(rng[0], 1), r(rng[1], 1)] if rng else None,
+            "crossings": int(n) if n is not None else None,
+            "trench_crossings": int(tr.get("trench_crossings") or 0) if n is not None else None,
+            "bump_crossings": int(tr.get("bump_crossings") or 0) if n is not None else None,
+            "shooter": sh.get("computed_type") if sh.get("computed_type") in ("drum", "turret") else None,
+            "side_by_side_rel": r(sh.get("side_by_side_rel"), 2)}
+
+
+def archetype_summary(env: Optional[dict], teams: list) -> Optional[dict]:
+    """Event-level archetype counts over the published team rows."""
+    if not env:
+        return None
+    rows = [t.get("archetype") or {} for t in teams]
+    hc = Counter(a.get("height_class") or "unknown" for a in rows)
+    sc = Counter(a.get("shooter") or "unclear" for a in rows)
+    est = (env.get("height_calibration") or {}).get("estimate_references") or []
+    clr = env.get("trench_clearance_m")
+    return {"height_class": {k: hc.get(k, 0) for k in ("trench", "bump", "unknown")},
+            "shooter": {k: sc.get(k, 0) for k in ("drum", "turret", "unclear")},
+            "trench_clearance_in": r(clr / 0.0254, 2) if clr else None,
+            "heights_measured": any(a.get("height_in") is not None for a in rows),
+            "height_estimate": ({"team_number": int(est[0]["team"]), "inches": est[0]["estimate_in"]}
+                                if est else None)}
+
+
 def team_row(team: int, n_matches: int, envs: dict) -> dict:
     row = {"team_number": int(team), "n_matches": int(n_matches)}
     for stat, (metric, field) in STAT_SOURCES.items():
@@ -523,9 +575,11 @@ def team_row(team: int, n_matches: int, envs: dict) -> dict:
     if mv is not None:
         row["low_data"] = bool(mv.get("low_data"))
     else:
-        flags = [bool(e.get("low_data")) for m in envs
+        flags = [bool(e.get("low_data")) for m in envs if m != "archetype"
                  for e in [team_entry(envs, m, team)] if e and "low_data" in e]
         row["low_data"] = all(flags) if flags else True
+    if "archetype" in envs:
+        row["archetype"] = archetype_row(team_entry(envs, "archetype", team))
     return row
 
 
@@ -643,12 +697,13 @@ def build_event(event_key: str, year: int, info: dict, matches: list, envs: dict
         "matches": rows_m, "teams": teams,
         "leaders": build_leaders(teams, envs),
         "maps": build_event_maps(envs, year),
+        "archetypes": archetype_summary(envs.get("archetype"), teams),
     }
 
 
 # ================================================================= team bundle
 def build_team(event_key: str, year: int, team: int, event_doc: dict, envs: dict,
-               ranks: dict, n_ranked: int) -> dict:
+               ranks: dict, n_ranked: int, previous: Optional[dict] = None) -> dict:
     summary = next(t for t in event_doc["teams"] if t["team_number"] == int(team))
     mv = match_rows_by_team(envs, "movement")
     cy = match_rows_by_team(envs, "cycles")
@@ -676,15 +731,27 @@ def build_team(event_key: str, year: int, team: int, event_doc: dict, envs: dict
                      "shots": int(spr["shots_counted"]) if spr.get("shots_counted") is not None else None,
                      "has_video": bool(m["video"])})
     labels = {m["match_key"]: m["label"] for m in event_doc["matches"]}
-    return {"schema": "parallax.showcase.team", "version": VERSION,
-            "event_key": event_key, "team_number": int(team), "generated_at": now_iso(),
-            "summary": summary, "ranks": ranks.get(int(team), {}), "n_ranked": n_ranked,
-            "matches": rows,
-            "auto": team_auto(team_entry(envs, "auto_paths", team), labels),
-            "heat": team_heat(envs.get("shift_heatmap"), team_entry(envs, "shift_heatmap", team),
-                              year),
-            "shooting": team_shooting(envs.get("shooting_passing"),
-                                      team_entry(envs, "shooting_passing", team))}
+    doc = {"schema": "parallax.showcase.team", "version": VERSION,
+           "event_key": event_key, "team_number": int(team), "generated_at": now_iso(),
+           "summary": summary, "ranks": ranks.get(int(team), {}), "n_ranked": n_ranked,
+           "matches": rows,
+           "auto": team_auto(team_entry(envs, "auto_paths", team), labels),
+           "heat": team_heat(envs.get("shift_heatmap"), team_entry(envs, "shift_heatmap", team),
+                             year),
+           "shooting": team_shooting(envs.get("shooting_passing"),
+                                     team_entry(envs, "shooting_passing", team))}
+    return with_team_extras(doc, previous)
+
+
+def with_team_extras(doc: dict, previous: Optional[dict] = None) -> dict:
+    """``doc`` with ``facts`` written from its own numbers, and the ``photos``
+    and ``highlights`` an earlier publish made (media blocks are only rebuilt
+    by --teams-only / --team-media; their files stay in storage meanwhile)."""
+    import showcase_teams
+    doc["facts"] = showcase_teams.team_facts(doc)
+    doc["photos"] = list((previous or {}).get("photos") or [])
+    doc["highlights"] = list((previous or {}).get("highlights") or [])
+    return doc
 
 
 def team_auto(entry: Optional[dict], labels: dict) -> Optional[dict]:
@@ -1146,9 +1213,9 @@ def publish_event(event_key: str, storage, writer: Writer, videos_spec: str, hei
     writer.put_json(f"site/events/{event_key}/event.json", event_doc, "event json")
     for row in event_doc["teams"]:
         t = row["team_number"]
-        writer.put_json(f"site/events/{event_key}/teams/{t}.json",
-                        build_team(event_key, year, t, event_doc, envs, ranks, n_ranked),
-                        "team json")
+        key = f"site/events/{event_key}/teams/{t}.json"
+        writer.put_json(key, build_team(event_key, year, t, event_doc, envs, ranks, n_ranked,
+                                        previous=read_json(storage, key)), "team json")
     fb = event_doc.get("field")
     if fb:
         from web.scouting import geometry
@@ -1228,6 +1295,166 @@ def publish_video(event_key: str, md, replay_dir: Optional[Path], draw: Optional
     return video
 
 
+def patch_archetypes(event_key: str, storage, writer: Writer, log) -> dict:
+    """--archetypes-only: add (or refresh) the archetype fields on an event that
+    is already published, touching only its event.json and team files. No match
+    file, video or HUD render is read or written."""
+    from web.scouting import api, loader, registry
+
+    doc = read_json(storage, f"site/events/{event_key}/event.json")
+    if not doc:
+        raise ValueError(f"{event_key} is not published yet: publish it in full first")
+    year = loader.event_season_year(event_key)
+    if "archetype" not in {m.key for m in registry.available_metrics(year)}:
+        raise ValueError(f"{event_key}: the archetype metric does not apply to {year}")
+    env = registry.run_metric(event_key, "archetype", None, api.DB_PATH)
+    envs = {"archetype": env}
+    for row in doc.get("teams") or []:
+        row["archetype"] = archetype_row(team_entry(envs, "archetype", row["team_number"]))
+    doc["archetypes"] = archetype_summary(env, doc.get("teams") or [])
+    writer.put_json(f"site/events/{event_key}/event.json", doc, "event json")
+    missing = []
+    for row in doc.get("teams") or []:
+        key = f"site/events/{event_key}/teams/{row['team_number']}.json"
+        tdoc = read_json(storage, key)
+        if not tdoc:
+            missing.append(row["team_number"])
+            continue
+        tdoc["summary"] = row
+        writer.put_json(key, with_team_extras(tdoc, tdoc), "team json")
+    a = doc["archetypes"]
+    log(f"{event_key}: {len(doc.get('teams') or [])} teams, height {a['height_class']}, "
+        f"shooter {a['shooter']}" + (f"; no team file for {missing}" if missing else ""))
+    return {"event_doc": doc, "missing_team_files": missing}
+
+
+def patch_teams(event_key: str, storage, writer: Writer, log, workers: int = 4,
+                only_teams: Optional[set] = None) -> dict:
+    """--teams-only / --team-media: build every team's robot photos, highlight
+    clips and facts for an event that is already published. Reads the
+    published event, team and match files plus the local replays; writes
+    team files and media/<ev>/teams/ only (no match file, HUD video or
+    render). A dry run picks and reports, and renders nothing."""
+    import showcase_teams as st
+    from web.scouting import api
+
+    t0 = time.time()
+    event_doc = read_json(storage, f"site/events/{event_key}/event.json")
+    if not event_doc:
+        raise ValueError(f"{event_key} is not published yet: publish it in full first")
+    team_docs, match_docs = {}, {}
+    for row in event_doc.get("teams") or []:
+        d = read_json(storage, f"site/events/{event_key}/teams/{row['team_number']}.json")
+        if d:
+            team_docs[row["team_number"]] = d
+    for m in event_doc.get("matches") or []:
+        d = read_json(storage, f"site/events/{event_key}/matches/{m['match_key']}.json")
+        if d:
+            match_docs[m["match_key"]] = d
+    matches, _ = api._load(event_key)
+    mds = {m.match_key: m for m in matches}
+    stale = sorted(short_match(mk) for mk, d in match_docs.items()
+                   if (d.get("video") or {}).get("replay_id") and mk in mds
+                   and d["video"]["replay_id"] != mds[mk].replay_id)
+    if stale:
+        log(f"  WARNING {event_key}: {len(stale)} matches were re-analysed since they were "
+            f"published ({', '.join(stale[:8])}{' ...' if len(stale) > 8 else ''}); their "
+            "highlights use the new tracking with the published shot list. Publish the event "
+            "in full to line them up")
+    plan = st.plan_event(event_key, event_doc, team_docs, match_docs, mds, log, workers,
+                         only_teams)
+    teams = [t for t in plan if t != "_ctx" and t in team_docs]
+    n_ph = sum(len(plan[t]["photos"]) for t in teams)
+    n_cl = sum(len(plan[t]["moments"]) for t in teams)
+    out = {"teams": len(teams), "photos": n_ph, "clips": n_cl, "no_photos": [], "no_clips": [],
+           "deleted": []}
+    if writer.dry_run:
+        for t in teams:
+            log(f"  {t}: would cut {len(plan[t]['photos'])} photos, "
+                f"{', '.join(m['kind'] + ' ' + short_match(m['match_key']) for m in plan[t]['moments']) or 'no clips'}")
+        return out
+    rendered = st.render_event(event_key, plan, log, workers)
+    for t in teams:
+        base = f"media/{event_key}/teams/{t}"
+        keep, photos, clips = set(), [], []
+        for i, ph in enumerate(rendered[t]["photos"], 1):
+            key = f"{base}/photo{i}.jpg"
+            writer.put_file(key, ph["path"], "image/jpeg", "team photo")
+            keep.add(key)
+            row = ph["row"]
+            photos.append({"url": versioned(f"{event_key}/teams/{t}/photo{i}.jpg", md5_file(ph["path"])),
+                           "width": st.PHOTO_OUT_PX, "height": st.PHOTO_OUT_PX,
+                           "match_key": ph["match_key"], "label": ph["label"],
+                           "alliance": ph.get("alliance"), "frame": row[st.R_FRAME],
+                           "camera": ph.get("camera") or "main"})
+        for cl in rendered[t]["clips"]:
+            name = f"clip_{cl['kind']}"
+            writer.put_file(f"{base}/{name}.mp4", cl["path"], "video/mp4", "team clip")
+            keep.add(f"{base}/{name}.mp4")
+            poster = None
+            if Path(cl["poster"]).is_file():
+                writer.put_file(f"{base}/{name}.jpg", cl["poster"], "image/jpeg", "team clip poster")
+                keep.add(f"{base}/{name}.jpg")
+                poster = versioned(f"{event_key}/teams/{t}/{name}.jpg", md5_file(cl["poster"]))
+            title, caption = st.highlight_text(cl, t)
+            meta = cl["meta"]
+            clips.append({"kind": cl["kind"], "title": title, "caption": caption,
+                          "match_key": cl["match_key"], "label": cl["label"],
+                          "url": versioned(f"{event_key}/teams/{t}/{name}.mp4", md5_file(cl["path"])),
+                          "poster": poster, "width": meta["width"], "height": meta["height"],
+                          "fps": meta["fps"], "duration_s": meta["duration_s"],
+                          "start_frame": cl["f0"], "end_frame": cl["f1"], "stats": cl["stats"],
+                          "rank": cl.get("rank"), "ranked": cl.get("ranked")})
+        for key in sorted(k for k in storage.list(f"{base}/") if k not in keep):
+            storage.delete(key)                    # a photo or clip this team no longer has
+            out["deleted"].append(key)
+        tdoc = team_docs[t]
+        tdoc["facts"] = st.team_facts(tdoc)
+        tdoc["photos"], tdoc["highlights"] = photos, clips
+        writer.put_json(f"site/events/{event_key}/teams/{t}.json", tdoc, "team json")
+        if not photos:
+            out["no_photos"].append(t)
+        if not clips:
+            out["no_clips"].append(t)
+    out["photos"] = sum(len(rendered[t]["photos"]) for t in teams)
+    out["clips"] = sum(len(rendered[t]["clips"]) for t in teams)
+    log(f"{event_key}: {len(teams)} teams, {out['photos']} photos, {out['clips']} clips "
+        f"({time.time() - t0:.0f} s); no photos: {out['no_photos'] or 'none'}; "
+        f"no clips: {out['no_clips'] or 'none'}")
+    return out
+
+
+def rebuild_team_indexes(storage, writer: Writer, log) -> int:
+    """site/teams/<team>.json for every team of every published event (read
+    back from storage, so it is right after any kind of publish), and delete
+    the index of a team that is no longer published anywhere."""
+    import showcase_teams as st
+    idx = read_json(storage, "site/index.json") or {}
+    per_team: dict = {}
+    for e in idx.get("events") or []:
+        ek = e["event_key"]
+        ev = read_json(storage, f"site/events/{ek}/event.json")
+        if not ev:
+            continue
+        for row in ev.get("teams") or []:
+            t = row["team_number"]
+            tdoc = read_json(storage, f"site/events/{ek}/teams/{t}.json") or {"summary": row}
+            per_team.setdefault(t, []).append(st.index_event_entry(ev, tdoc))
+    stamp = now_iso()
+    for t, entries in sorted(per_team.items()):
+        writer.put_json(f"site/teams/{t}.json", st.build_team_index(t, entries, stamp),
+                        "team index json")
+    keep = {f"site/teams/{t}.json" for t in per_team}
+    gone = [k for k in storage.list("site/teams/") if k not in keep]
+    for k in gone:
+        if not writer.dry_run:
+            storage.delete(k)
+    multi = sum(1 for v in per_team.values() if len(v) > 1)
+    log(f"team index: {len(per_team)} teams, {multi} at more than one event"
+        + (f", {len(gone)} removed" if gone else ""))
+    return len(per_team)
+
+
 def read_json_file(path: Path) -> Optional[dict]:
     try:
         return json.loads(Path(path).read_text())
@@ -1237,12 +1464,12 @@ def read_json_file(path: Path) -> Optional[dict]:
 
 def prune_keys(keys, event_key: str, keep_match_keys) -> list:
     """Published media keys (media/<ev>/<match>/...) of matches NOT in
-    ``keep_match_keys``."""
+    ``keep_match_keys``. Team media (media/<ev>/teams/...) is never a match's."""
     out = []
     for k in keys:
         parts = k.split("/")
         if len(parts) >= 4 and parts[0] == "media" and parts[1] == event_key \
-                and parts[2] not in keep_match_keys:
+                and parts[2] != "teams" and parts[2] not in keep_match_keys:
             out.append(k)
     return sorted(out)
 
@@ -1406,6 +1633,7 @@ def unpublish(storage, event_key: str, yes: bool, dry_run: bool) -> int:
         new = merge_index(idx, [], docs, removed=(event_key,))
         if not dry_run:
             storage.put_bytes("site/index.json", dumps(new), "application/json", JSON_CACHE_CONTROL)
+            rebuild_team_indexes(storage, Writer(storage, dry_run), print)
     print(f"{'(dry run) would delete' if dry_run else 'deleted'} {len(keys)} objects for "
           f"{event_key}; index updated")
     return 0
@@ -1500,6 +1728,19 @@ def main(argv=None) -> int:
     ap.add_argument("--home-match", default=None, metavar="MATCH",
                     help="pin the match the home page plays, kept across publishes; '' clears it "
                          "and the home page goes back to the newest event's featured match")
+    ap.add_argument("--archetypes-only", action="store_true",
+                    help="only add/refresh robot archetypes on events already published "
+                         "(event.json + team files; no match files, videos or renders)")
+    ap.add_argument("--teams-only", action="store_true",
+                    help="only build team photos, highlight clips and facts for events already "
+                         "published (team files + media/<ev>/teams/; no match files or HUD videos)")
+    ap.add_argument("--team-media", action="store_true",
+                    help="with a full publish: rebuild team photos and highlight clips too "
+                         "(without it a publish keeps the ones the team files already have)")
+    ap.add_argument("--only-teams", default="", metavar="N,N",
+                    help="limit --teams-only / --team-media to these team numbers")
+    ap.add_argument("--workers", type=int, default=4,
+                    help="clips and photos cut at a time (CPU; default 4)")
     ap.add_argument("--list", action="store_true", help="show what is published")
     ap.add_argument("--unpublish", metavar="EVENT", help="delete an event's keys (needs --yes)")
     ap.add_argument("--yes", action="store_true")
@@ -1535,6 +1776,34 @@ def main(argv=None) -> int:
     print(f"publishing to {storage.describe()}{' (dry run)' if args.dry_run else ''}")
     t0 = time.time()
     writer = Writer(storage, args.dry_run)
+    if args.archetypes_only:
+        for ek in args.events:
+            try:
+                patch_archetypes(ek, storage, writer, print)
+            except ValueError as e:
+                print(f"{ek}: {e}", file=sys.stderr)
+                return 2
+        rebuild_team_indexes(storage, writer, print)
+        for kind, st in sorted(writer.stats.items()):
+            print(f"  {kind}: {st['written']} {'would be ' if args.dry_run else ''}written, "
+                  f"{st['skipped']} unchanged")
+        return 0
+    try:
+        only_teams = {int(x) for x in args.only_teams.split(",") if x.strip()} or None
+    except ValueError:
+        ap.error("--only-teams takes team numbers: 254,2102")
+    if args.teams_only:
+        for ek in args.events:
+            try:
+                patch_teams(ek, storage, writer, print, args.workers, only_teams)
+            except ValueError as e:
+                print(f"{ek}: {e}", file=sys.stderr)
+                return 2
+        rebuild_team_indexes(storage, writer, print)
+        for kind, st in sorted(writer.stats.items()):
+            print(f"  {kind}: {st['written']} {'would be ' if args.dry_run else ''}written "
+                  f"({st['bytes'] / 1e6:.1f} MB), {st['skipped']} unchanged")
+        return 0
     results = {}
     for ek in args.events:
         try:
@@ -1559,6 +1828,10 @@ def main(argv=None) -> int:
         print(str(e), file=sys.stderr)
         return 2
     writer.put_json("site/index.json", index, "index json")
+    if args.team_media:
+        for ek in args.events:
+            patch_teams(ek, storage, writer, print, args.workers, only_teams)
+    rebuild_team_indexes(storage, writer, print)
     print_summary(writer, results, time.time() - t0, args.dry_run)
     failed = [f for res in results.values() for f in res["render_failures"]]
     if failed:

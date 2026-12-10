@@ -1562,24 +1562,41 @@ class _SamPhaseLock:
         finally:
             os.close(fd)
 
-    async def acquire(self) -> None:
-        await self._local.acquire()
+    async def acquire(self, should_stop=None) -> bool:
+        """Wait for the lock. Returns False, holding nothing, once ``should_stop()``
+        turns true while waiting (a stopped job must not wait out a whole tracking
+        phase, nor start tracking afterwards)."""
+        def _stop() -> bool:
+            return should_stop is not None and bool(should_stop())
+
+        while True:  # poll so a stop request is seen within a second
+            try:
+                await asyncio.wait_for(self._local.acquire(), timeout=1.0)
+                break
+            except asyncio.TimeoutError:
+                if _stop():
+                    return False
         if not self._path:
-            return
+            return True
         import fcntl
         fd = os.open(self._path, os.O_RDWR | os.O_CREAT, 0o644)
         try:
-            while True:  # poll so the event loop (and stop requests) stay live
+            while True:  # non-blocking, so the event loop stays live
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
                 except BlockingIOError:
+                    if _stop():
+                        os.close(fd)
+                        self._local.release()
+                        return False
                     await asyncio.sleep(1.0)
         except BaseException:
             os.close(fd)
             self._local.release()
             raise
         self._fd = fd
+        return True
 
     def release(self) -> None:
         if self._fd is not None:
@@ -7883,19 +7900,24 @@ class InferenceJob:
     _GPU_MODEL_ATTRS = ("model", "bumper_model", "corner_model", "person_model")
 
     def _release_sam_phase(self) -> None:
-        """Let the next queued job start SAM propagation (idempotent)."""
-        if self._holds_sam_phase:
+        """Let the next queued job start SAM propagation (idempotent). Safe on a
+        job that never reached tracking (or was built without __init__)."""
+        if getattr(self, "_holds_sam_phase", False):
             self._holds_sam_phase = False
             # Hand the next job this job's cached SAM blocks before it probes free VRAM.
+            _left = ""
             try:
                 import gc
                 import torch
                 gc.collect()
                 torch.cuda.empty_cache()
+                if torch.cuda.is_available():
+                    _left = (f" (this job still holds {torch.cuda.memory_allocated() / 2**30:.2f} GiB, "
+                             f"{torch.cuda.mem_get_info()[0] / 2**30:.1f} GB free)")
             except Exception:
                 pass
             _sam_phase_lock.release()
-            print(f"  [{getattr(self, 'tracker_tag', 'SAM')}] SAM phase lock released")
+            print(f"  [{getattr(self, 'tracker_tag', 'SAM')}] SAM phase lock released{_left}")
 
     def _release_gpu(self) -> None:
         """End of job (``_run_job_serialized``'s finally, after process_video
@@ -11071,7 +11093,8 @@ class InferenceJob:
                                 "progress": 8.0,
                             })
                         _t_wait = time.time()
-                        await _sam_phase_lock.acquire()
+                        if not await _sam_phase_lock.acquire(should_stop=lambda: self._stopped):
+                            raise JobStopped()  # stopped while waiting; nothing is held
                         self._holds_sam_phase = True
                         print(f"  [{self.tracker_tag}] SAM phase lock acquired after {time.time() - _t_wait:.1f}s")
 
@@ -11214,6 +11237,8 @@ class InferenceJob:
                     # Optimistic: the plan/export phase needs no tracker; the
                     # barrier after the export downgrades on load failure.
                     self.use_mask_tracker = True
+                except JobStopped:
+                    raise  # user stop (e.g. while waiting for the SAM phase lock)
                 except Exception as e:
                     backend_label = (
                         "SAM3.1" if self.tracking_backend == "sam3" and self.config.sam3_multiplex
@@ -12175,7 +12200,6 @@ class InferenceJob:
                         [mask_tracker] + list(self._sam3_extra_trackers),
                         EXPORT_PCT)
 
-                self._release_sam_phase()
                 if not self.tracker_raw:
                     await self._warn_degraded(
                         self.tracker_tag.lower(),
@@ -12195,6 +12219,10 @@ class InferenceJob:
                 # included: without dropping it too the predictor stays on the
                 # GPU through the whole analysis loop.
                 del mask_tracker, model_load_task
+                # Staggered jobs: hand the SAM phase to the next job only now, so
+                # the cache release in _release_sam_phase returns the predictor's
+                # VRAM too and that job's free-VRAM probe sees it.
+                self._release_sam_phase()
 
                 if self.config.hardneg_mine:
                     try:

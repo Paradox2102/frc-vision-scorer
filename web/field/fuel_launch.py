@@ -27,6 +27,7 @@ How it beats unoriented moving-yellow blob counting:
 from __future__ import annotations
 
 import math
+import time
 from collections import deque
 from dataclasses import asdict, dataclass
 from typing import Mapping, Optional, Sequence
@@ -34,7 +35,7 @@ from typing import Mapping, Optional, Sequence
 import cv2
 import numpy as np
 
-from web.field.floor_fuel import FloorFuelConfig, ViewSpec, score_yellow_fuel
+from web.field.floor_fuel import FloorFuelConfig, ViewSpec, perf_tick, score_yellow_fuel
 
 
 @dataclass
@@ -111,7 +112,10 @@ def _air_fuel_cfg(cfg: FuelLaunchConfig) -> FloorFuelConfig:
 
 def _extract_blobs(mask_u8: np.ndarray, cfg: FuelLaunchConfig,
                    y_scale: float = 1.0, y_offset: float = 0.0) -> list[tuple[float, float, float]]:
-    """Return ``[(u_full, v_full, area_full), ...]`` for ball-sized connected components."""
+    """Return ``[(u_full, v_full, area_full), ...]`` for ball-sized connected components.
+
+    The detector itself goes through ``_extract_blobs_sparse`` (same blobs from
+    the list of set pixels); this full-mask form is what it is tested against."""
     n, _labels, stats, centroids = cv2.connectedComponentsWithStats(mask_u8, connectivity=8)
     min_a = cfg.blob_area_min_px / y_scale
     max_a = cfg.blob_area_max_px / y_scale
@@ -134,6 +138,130 @@ def _extract_blobs(mask_u8: np.ndarray, cfg: FuelLaunchConfig,
     return out
 
 
+def sparse_components(ys: np.ndarray, xs: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """8-connected components of the pixels ``(ys[i], xs[i])`` of an otherwise
+    empty mask: ``(area, width, height, centroids)`` per component, in the label
+    order (and with the exact values) ``cv2.connectedComponentsWithStats`` gives
+    for the full mask, background row left out. ``centroids`` is (N, 2) float64
+    ``(x, y)`` in full-mask pixels. Each pixel is listed once.
+
+    Labelling scans the whole image, and the moving-yellow masks hold a few
+    hundred pixels scattered over a frame of a million. Components do not change
+    when empty rows and columns are taken out, as long as a gap stays a gap, so
+    the pixels are labelled on a small mask where every run of empty rows (or
+    columns) is one row (column) wide. Area, box and centroid come from the real
+    coordinates: OpenCV's centroid is ``double(sum of x) / area`` over integer
+    sums, which is what is computed here. OpenCV labels in 2x2 blocks and numbers
+    a component by its first block in raster order; the components are put in
+    that order. (tests/test_fuel_step_speed.py holds all of it against OpenCV on
+    full masks.)"""
+    if len(xs) == 0:
+        z = np.zeros(0, np.int32)
+        return z, z, z, np.zeros((0, 2), np.float64)
+    ys = np.asarray(ys, np.int64)
+    xs = np.asarray(xs, np.int64)
+    uy, iy = np.unique(ys, return_inverse=True)
+    ux, ix = np.unique(xs, return_inverse=True)
+    cy = np.zeros(len(uy), np.int64)
+    cx = np.zeros(len(ux), np.int64)
+    np.cumsum(np.minimum(np.diff(uy), 2), out=cy[1:])
+    np.cumsum(np.minimum(np.diff(ux), 2), out=cx[1:])
+    py, px = cy[iy], cx[ix]
+    mask = np.zeros((int(cy[-1]) + 1, int(cx[-1]) + 1), np.uint8)
+    mask[py, px] = 255
+    n, labels = cv2.connectedComponents(mask, connectivity=8)
+    k = n - 1
+    lab = labels[py, px] - 1
+    area = np.bincount(lab, minlength=k)
+    sum_x = np.bincount(lab, weights=xs, minlength=k)      # exact: integers in float64
+    sum_y = np.bincount(lab, weights=ys, minlength=k)
+    by_label = np.argsort(lab, kind="stable")
+    starts = np.zeros(k, np.int64)
+    np.cumsum(area[:-1], out=starts[1:])
+    xo, yo = xs[by_label], ys[by_label]
+    width = np.maximum.reduceat(xo, starts) - np.minimum.reduceat(xo, starts) + 1
+    height = np.maximum.reduceat(yo, starts) - np.minimum.reduceat(yo, starts) + 1
+    block = (yo >> 1) * ((int(ux[-1]) >> 1) + 1) + (xo >> 1)
+    order = np.argsort(np.minimum.reduceat(block, starts), kind="stable")
+    area = area[order]
+    a = area.astype(np.float64)
+    centroids = np.empty((k, 2), np.float64)
+    centroids[:, 0] = sum_x[order] / a
+    centroids[:, 1] = sum_y[order] / a
+    return (area.astype(np.int32), width[order].astype(np.int32),
+            height[order].astype(np.int32), centroids)
+
+
+def _extract_blobs_sparse(ys: np.ndarray, xs: np.ndarray, cfg: FuelLaunchConfig,
+                          y_scale: float = 1.0, y_offset: float = 0.0) -> list[tuple[float, float, float]]:
+    """``_extract_blobs`` of the mask whose set pixels are ``(ys, xs)``, without
+    building or scanning the mask."""
+    areas, widths, heights, centroids = sparse_components(ys, xs)
+    min_a = cfg.blob_area_min_px / y_scale
+    max_a = cfg.blob_area_max_px / y_scale
+    out = []
+    for i in range(len(areas)):
+        area = float(areas[i])
+        if area < min_a or area > max_a:
+            continue
+        bw = float(widths[i])
+        bh = float(heights[i]) * y_scale
+        if min(bw, bh) < 1.0:
+            continue
+        if max(bw, bh) / min(bw, bh) > cfg.blob_max_aspect:
+            continue
+        out.append((
+            float(centroids[i, 0]),
+            float(centroids[i, 1]) * y_scale + y_offset,
+            area * y_scale,
+        ))
+    return out
+
+
+class ProjectionMemo:
+    """Remembers camera projections the fuel trackers ask for again and again.
+
+    Between two analysis frames the 60 Hz ball tracker re-projects the same robot
+    positions for every ball track on every field (a robot without a box needs 8
+    projected corners). Each entry is the untouched result of the call it stands
+    for, keyed by the calibration object and the exact arguments, so a hit is the
+    value a fresh call returns. The 60 Hz tracker empties it at every analysis
+    frame, so a calibration edited in place is picked up there."""
+
+    def __init__(self, max_entries: int = 20000):
+        self._d: dict = {}
+        self.max_entries = int(max_entries)
+
+    def clear(self) -> None:
+        self._d.clear()
+
+    def _put(self, key, val):
+        if len(self._d) >= self.max_entries:
+            self._d.clear()
+        self._d[key] = val
+        return val
+
+    def fallback_box(self, cal, x: float, y: float,
+                     image_size: Optional[tuple[int, int]] = None) -> Optional[list[float]]:
+        """``project_robot_fallback_box(cal, x, y, image_size)`` (a fresh list)."""
+        key = ("box", id(cal), x, y, image_size)
+        try:
+            box = self._d[key]
+        except KeyError:
+            box = project_robot_fallback_box(cal, x, y, image_size)
+            box = self._put(key, None if box is None else tuple(box))
+        return None if box is None else list(box)
+
+    def visible(self, cal, point_xyz, margin_px, image_size) -> Optional[tuple]:
+        """``cal.field_to_image_visible(point_xyz, margin_px=..., image_size=...)``."""
+        key = ("uv", id(cal), tuple(point_xyz), margin_px, image_size)
+        try:
+            return self._d[key]
+        except KeyError:
+            return self._put(key, cal.field_to_image_visible(
+                point_xyz, margin_px=margin_px, image_size=image_size))
+
+
 def _score_yellow_pixels(bgr_flat: np.ndarray, cfg: FuelLaunchConfig) -> np.ndarray:
     """Fast yellow probability on an (N, 3) uint8 slice of moving pixels only."""
     n = len(bgr_flat)
@@ -141,6 +269,31 @@ def _score_yellow_pixels(bgr_flat: np.ndarray, cfg: FuelLaunchConfig) -> np.ndar
         return np.zeros(0, np.float32)
     patch = bgr_flat.reshape(1, n, 3)
     return score_yellow_fuel(patch, _air_fuel_cfg(cfg)).reshape(n)
+
+
+def ge_u8(arr: np.ndarray, thr: float) -> np.ndarray:
+    """``arr >= thr`` for a uint8 array and any real threshold, as a bool array,
+    compared in uint8. A Python float threshold makes NumPy widen the whole
+    frame to float64 first; for integers ``x >= thr`` is ``x >= ceil(thr)``."""
+    if thr <= 0:
+        return np.ones(arr.shape, bool)
+    if not thr <= 255:                   # above every uint8, or NaN
+        return np.zeros(arr.shape, bool)
+    return arr >= np.uint8(math.ceil(thr))
+
+
+def _yellow_candidates(img: np.ndarray) -> np.ndarray:
+    """Fast BGR superset of moving-yellow pixels: R>=55, G>=50, R>B+10, G>B+8
+    (saturating differences), as a bool array."""
+    b0, g0, r0 = cv2.split(img)
+    return ((r0 >= np.uint8(55)) & (g0 >= np.uint8(50))
+            & (cv2.subtract(r0, b0) >= np.uint8(10)) & (cv2.subtract(g0, b0) >= np.uint8(8)))
+
+
+def _exceeds_by_more_than_14(d_inter: np.ndarray, d_edge: np.ndarray) -> np.ndarray:
+    """``d_inter > d_edge + 14`` for two uint8 images without widening them: the
+    saturating difference is above 14 exactly when the true one is."""
+    return cv2.subtract(d_inter, d_edge) > np.uint8(14)
 
 
 def _absdiff_max(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -164,9 +317,11 @@ def is_duplicate_frame(a: Optional[np.ndarray], b: Optional[np.ndarray],
 
 
 def pick_motion_prev(cur: np.ndarray, prev1: Optional[np.ndarray],
-                     prev2: Optional[np.ndarray]) -> Optional[np.ndarray]:
+                     prev2) -> Optional[np.ndarray]:
     """The frame to difference ``cur`` against for launch detection: frame fi-1,
-    or fi-2 when fi-1 is a copy of ``cur``.
+    or fi-2 when fi-1 is a copy of ``cur``. ``prev2`` is the fi-2 view, None, or
+    a function that returns it: it is only looked at when fi-1 does not do, so a
+    caller can leave cutting that view out of the frame until then.
 
     In a 30p-in-60p broadcast every other frame repeats the one before it; when
     the sampled frame is the second of a pair, diffing it against fi-1 shows no
@@ -176,6 +331,8 @@ def pick_motion_prev(cur: np.ndarray, prev1: Optional[np.ndarray],
     pair gives, so callers keep the dt they already pass."""
     if prev1 is not None and not is_duplicate_frame(prev1, cur):
         return prev1
+    if callable(prev2):
+        prev2 = prev2()
     if prev2 is not None and not is_duplicate_frame(prev2, cur):
         return prev2
     return prev1
@@ -184,6 +341,8 @@ def pick_motion_prev(cur: np.ndarray, prev1: Optional[np.ndarray],
 # A comb pixel only counts as interlacing if it also changed by this much since the
 # previous frame (see is_interlaced_frame).
 INTERLACE_MOTION_MIN = 12
+# Inter-field difference a comb pixel needs (is_interlaced_frame / interlace_vote).
+INTERLACE_COMB_DIFF_MIN = 24
 
 
 def _moving_half_rows(bgr: np.ndarray, prev_bgr: np.ndarray, nh: int,
@@ -198,13 +357,13 @@ def _moving_half_rows(bgr: np.ndarray, prev_bgr: np.ndarray, nh: int,
     return moving, motion
 
 
-def _comb_mask(bgr: np.ndarray, nh: int, diff_min: int = 24) -> np.ndarray:
+def _comb_mask(bgr: np.ndarray, nh: int, diff_min: int = INTERLACE_COMB_DIFF_MIN) -> np.ndarray:
     even = bgr[0::2]
     odd = bgr[1::2]
     e_mid = cv2.addWeighted(even[:nh], 0.5, even[1:nh + 1], 0.5, 0.0)
     d_inter = _absdiff_max(e_mid, odd[:nh])
     d_edge = _absdiff_max(even[:nh], even[1:nh + 1])
-    return ((d_inter >= diff_min) & (d_inter.astype(np.int16) > d_edge.astype(np.int16) + 14)).astype(np.uint8)
+    return (ge_u8(d_inter, diff_min) & _exceeds_by_more_than_14(d_inter, d_edge)).astype(np.uint8)
 
 
 def is_interlaced_frame(bgr: np.ndarray, min_comb_frac: float = 0.00015,
@@ -250,9 +409,15 @@ def extract_field_tracklets(
     dt_prev_s: float = 1.0 / 30.0,
     static_masks: Sequence = (),
     exclude_boxes: Sequence = (),
+    info: Optional[dict] = None,
 ) -> tuple[list[tuple[float, float, float, float]], float]:
     """Extract oriented rising airborne ball tracklets ``[(u0, v0, du, dv), ...]``
     normalized to a 1/60 s field step, plus the actual ``dt_s`` used.
+
+    With ``prev_bgr`` and an ``info`` dict, ``info["interlaced_vs_prev"]`` is set
+    to the interlace decision made here: the value ``is_interlaced_frame(bgr,
+    prev_bgr=prev_bgr)`` returns when ``cfg.motion_diff_min`` is that function's
+    ``diff_min`` (INTERLACE_COMB_DIFF_MIN), so a caller need not run it again.
 
     Auto-detects interlaced 30i vs progressive 60p video via eroded vertical comb
     detection (``is_interlaced_frame``):
@@ -275,11 +440,14 @@ def extract_field_tracklets(
             use_interlaced = True
         else:
             d_edge = _absdiff_max(even[:nh], even[1:nh + 1])
-            comb = ((diff_inter >= cfg.motion_diff_min) & (diff_inter.astype(np.int16) > d_edge.astype(np.int16) + 14)).astype(np.uint8)
+            comb = (ge_u8(diff_inter, cfg.motion_diff_min)
+                    & _exceeds_by_more_than_14(diff_inter, d_edge)).astype(np.uint8)
             # only combing on pixels that moved since prev_bgr (see is_interlaced_frame)
             moving, motion = _moving_half_rows(bgr, prev_bgr, nh)
             comb &= moving
             use_interlaced = float(cv2.erode(comb, np.ones((2, 3), np.uint8)).mean()) >= 0.00015
+    if info is not None and prev_bgr is not None:
+        info["interlaced_vs_prev"] = use_interlaced
 
     if use_interlaced and diff_inter is not None:
         a, b = f0_half, f1_half
@@ -314,13 +482,8 @@ def extract_field_tracklets(
 
     # Fast BGR yellow superset pre-filter: a moving yellow ball pixel in either `a` or `b`
     # always satisfies R>=55, G>=50, R>B+10, G>B+8; skips ~95% of non-yellow motion pixels!
-    def _ycand(img: np.ndarray) -> np.ndarray:
-        b0 = img[:, :, 0]
-        g0 = img[:, :, 1]
-        r0 = img[:, :, 2]
-        return (r0 >= 55) & (g0 >= 50) & (cv2.subtract(r0, b0) >= 10) & (cv2.subtract(g0, b0) >= 8)
-
-    moving = (diff >= cfg.motion_diff_min) & (allow > 0) & (_ycand(a) | _ycand(b))
+    moving = ge_u8(diff, cfg.motion_diff_min) & (allow > 0)
+    moving &= _yellow_candidates(a) | _yellow_candidates(b)
     my_i, mx_i = np.nonzero(moving)
     if len(mx_i) == 0:
         return [], dt_s
@@ -328,15 +491,10 @@ def extract_field_tracklets(
     pa_m = _score_yellow_pixels(a[my_i, mx_i], cfg)
     pb_m = _score_yellow_pixels(b[my_i, mx_i], cfg)
 
-    mask_a = np.zeros((mh, w), np.uint8)
-    mask_b = np.zeros((mh, w), np.uint8)
     on_a = (pa_m >= cfg.yellow_on_thresh) & (pb_m <= cfg.yellow_off_max)
     on_b = (pb_m >= cfg.yellow_on_thresh) & (pa_m <= cfg.yellow_off_max)
-    mask_a[my_i[on_a], mx_i[on_a]] = 255
-    mask_b[my_i[on_b], mx_i[on_b]] = 255
-
-    blobs_a = _extract_blobs(mask_a, cfg, y_scale=y_scale, y_offset=y_offset)
-    blobs_b = _extract_blobs(mask_b, cfg, y_scale=y_scale, y_offset=y_offset)
+    blobs_a = _extract_blobs_sparse(my_i[on_a], mx_i[on_a], cfg, y_scale=y_scale, y_offset=y_offset)
+    blobs_b = _extract_blobs_sparse(my_i[on_b], mx_i[on_b], cfg, y_scale=y_scale, y_offset=y_offset)
     if not blobs_a or not blobs_b:
         return [], dt_s
 
@@ -444,9 +602,15 @@ class FuelLaunchDetector:
         self._last_states: dict[str, dict] = {}
         self._last_tracklets: dict[str, list] = {}
         self._net_buf: deque = deque(maxlen=5)
+        # (robot key, alliance fallback) -> what the current ``_net_buf`` gives that
+        # robot: its clip and the buffer-only scalars, or None (under 2 frames).
+        # Emptied on every buffer append, so an entry is reused only on the
+        # frames between two appends (every other frame at 10 Hz analysis).
+        self._net_clip_cache: dict = {}
         self._net_last_t: float = -1e9
         self._net_model = None
         self._net_device = None
+        self.perf: Optional[dict] = None    # seconds per part (floor_fuel.perf_tick)
         self._load_net_if_available()
 
     def _load_net_if_available(self) -> None:
@@ -478,6 +642,7 @@ class FuelLaunchDetector:
         self._last_states.clear()
         self._last_tracklets.clear()
         self._net_buf.clear()
+        self._net_clip_cache.clear()
         self._net_last_t = -1e9
 
     def _robot_target_3d(self, alliance: str, x: float, y: float) -> tuple[str, tuple[float, float, float]]:
@@ -596,6 +761,57 @@ class FuelLaunchDetector:
 
         return {k: (v[0], v[1]) for k, v in scores.items()}
 
+    def _build_net_clip(self, rk, rcur: dict, v_main: ViewSpec, main_wh: tuple,
+                        static_masks: Sequence) -> Optional[tuple]:
+        """One robot's LaunchNet input from the current ``_net_buf``:
+        ``(clip, hub_rim_suppress, box_height, has_real_box, mean_clip_t)``, or
+        None when the robot is in fewer than 2 buffered frames."""
+        from web.field.fuel_launch_net import build_launch_clip
+        mw, mh = main_wh
+        frs, pfrs, rbs, obs, ts_clip, meta_clip = [], [], [], [], [], []
+        for item in self._net_buf:
+            rr = item["by_r"].get(rk)
+            if rr is None:
+                continue
+            frs.append(item["bgr"])
+            pfrs.append(item["prev_bgr"])
+            rbs.append(rr["box"])
+            obs.append([b for b in item["other"] if b != rr["box"]])
+            ts_clip.append(float(item["t"]))
+            meta_clip.append(rr)
+        if len(frs) < 2:
+            return None
+        mid = len(frs) // 2
+        rmid = meta_clip[mid]
+        al = str(rmid.get("alliance") or rcur.get("alliance") or "blue")
+        rx, ry = float(rmid["x"]), float(rmid["y"])
+        kd_mid, tgt3 = self._robot_target_3d(al, rx, ry)
+        tgt_uv = v_main.cal.field_to_image_visible(tgt3, margin_px=600.0, image_size=(mw, mh))
+        rcx = 0.5 * (rbs[mid][0] + rbs[mid][2])
+        bh = max(16.0, rbs[mid][3] - rbs[mid][1])
+        dx_tgt = (tgt_uv[0] - rcx) if tgt_uv is not None else (-100.0 if al == "blue" else 100.0)
+        clip = build_launch_clip(frs, rbs, dx_tgt, other_boxes_per_frame=obs,
+                                 static_masks=static_masks, cfg=self.cfg,
+                                 prev_frames_bgr=pfrs)
+        # Hub-front overhead suppression: when a robot is parked directly in front of
+        # its own Hub (<= 2.2 m), teammates' shots from behind the Hub or far corners
+        # arrive at the Hub rim in the upper/forward half of the canonical 96x96 crop
+        # while the immediate chassis-exit zone (y=42..68, x=12..49) has little motion.
+        suppress = False
+        if kd_mid == "shooting":
+            d_hub = math.hypot(rx - float(tgt3[0]), ry - float(tgt3[1]))
+            if d_hub <= 2.20:
+                mov_y = clip[:10]
+                near_exit = float(mov_y[:, 42:68, 12:49].sum()) / 255.0
+                far_zone = (
+                    float(mov_y[:, :42, :].sum())
+                    + float(mov_y[:, 42:68, 49:].sum())
+                ) / 255.0
+                if far_zone >= 150.0 and (near_exit / (near_exit + far_zone)) < 0.22:
+                    suppress = True
+        has_real = 0.0 if rmid.get("fallback") else 1.0
+        return clip, suppress, bh, has_real, float(np.mean(ts_clip))
+
     def update(
         self,
         t_s: float,
@@ -620,6 +836,9 @@ class FuelLaunchDetector:
         per_robot_pass: dict[str, float] = {}
         robot_meta: dict[str, tuple[float, float, str]] = {}
         self._last_tracklets = {}
+        # Main view's interlace decision against the caller's previous frame, when
+        # the tracklet pass below already made it on the same two images.
+        main_inter_vs_prev: Optional[bool] = None
 
         for vname, bgr in view_frames.items():
             vspec = self.views.get(vname)
@@ -629,7 +848,8 @@ class FuelLaunchDetector:
             if bgr.shape[1] != w or bgr.shape[0] != h:
                 bgr = cv2.resize(bgr, (w, h), interpolation=cv2.INTER_AREA)
 
-            if vname in prev_view_frames and prev_view_frames[vname] is not None:
+            prev_from_caller = vname in prev_view_frames and prev_view_frames[vname] is not None
+            if prev_from_caller:
                 prev_bgr = prev_view_frames[vname]
                 if prev_bgr.shape[1] != w or prev_bgr.shape[0] != h:
                     prev_bgr = cv2.resize(prev_bgr, (w, h), interpolation=cv2.INTER_AREA)
@@ -653,12 +873,19 @@ class FuelLaunchDetector:
                 excl.extend(r["box"] for r in rlist if r.get("box") is not None)
 
             static_masks = list(getattr(vspec.cal, "masks", ()) or ()) + list(vspec.masks or ())
+            _t = time.perf_counter()
+            tl_info: dict = {}
             tracklets, _dt = extract_field_tracklets(
                 bgr, self.cfg, prev_bgr=prev_bgr, dt_prev_s=dt_prev,
-                static_masks=static_masks, exclude_boxes=excl,
+                static_masks=static_masks, exclude_boxes=excl, info=tl_info,
             )
+            if (vname == "main" and prev_from_caller
+                    and self.cfg.motion_diff_min == INTERLACE_COMB_DIFF_MIN):
+                main_inter_vs_prev = tl_info.get("interlaced_vs_prev")
+            _t = perf_tick(self.perf, "launch.tracklets", _t)
             self._last_tracklets[vname] = tracklets
             v_scores = self._attribute_view(vspec, tracklets, rlist)
+            perf_tick(self.perf, "launch.attribute", _t)
             for rk, (sc_s, sc_p) in v_scores.items():
                 # Take max across views (main + corners) so occluded-in-main shots still fire
                 per_robot_shoot[rk] = max(per_robot_shoot.get(rk, 0.0), sc_s)
@@ -678,6 +905,7 @@ class FuelLaunchDetector:
                         corner_real_keys.add(str(r["key"]))
         real_box_keys = main_real_keys | corner_real_keys
 
+        _t = time.perf_counter()
         if self._net_model is not None and "main" in view_frames and "main" in self.views:
             v_main = self.views["main"]
             mw, mh = v_main.cal.image_size
@@ -703,7 +931,13 @@ class FuelLaunchDetector:
             main_prev = prev_view_frames.get("main")
             if main_prev is not None and (main_prev.shape[1] != mw or main_prev.shape[0] != mh):
                 main_prev = cv2.resize(main_prev, (mw, mh), interpolation=cv2.INTER_AREA)
-            main_is_inter = is_interlaced_frame(mbgr, prev_bgr=main_prev) if main_prev is not None else True
+            if main_prev is None:
+                main_is_inter = True
+            elif main_inter_vs_prev is not None:
+                # extract_field_tracklets ran this very test on (mbgr, main_prev)
+                main_is_inter = main_inter_vs_prev
+            else:
+                main_is_inter = is_interlaced_frame(mbgr, prev_bgr=main_prev)
             if (float(t_s) - self._net_last_t) >= 0.16 or not self._net_buf:
                 self._net_buf.append({
                     "t": float(t_s),
@@ -711,60 +945,31 @@ class FuelLaunchDetector:
                     "by_r": main_by_r, "other": main_other,
                 })
                 self._net_last_t = float(t_s)
+                self._net_clip_cache.clear()    # clips are a function of the buffer
+            _t = perf_tick(self.perf, "launch.net_prep", _t)
             if len(self._net_buf) >= 2 and main_by_r:
                 import torch
-                from web.field.fuel_launch_net import build_launch_clip
                 static_masks = list(getattr(v_main.cal, "masks", ()) or ()) + list(v_main.masks or ())
                 clips, scs, keys, lags, hub_rim_suppress = [], [], [], [], []
                 for rk, rcur in main_by_r.items():
-                    frs, pfrs, rbs, obs, ts_clip, meta_clip = [], [], [], [], [], []
-                    for item in self._net_buf:
-                        rr = item["by_r"].get(rk)
-                        if rr is None:
-                            continue
-                        frs.append(item["bgr"])
-                        pfrs.append(item["prev_bgr"])
-                        rbs.append(rr["box"])
-                        obs.append([b for b in item["other"] if b != rr["box"]])
-                        ts_clip.append(float(item["t"]))
-                        meta_clip.append(rr)
-                    if len(frs) < 2:
+                    # Everything but the classical score and the lag depends only
+                    # on the buffer (and on rcur's alliance as a fallback).
+                    ck = (rk, rcur.get("alliance"))
+                    if ck in self._net_clip_cache:
+                        cached = self._net_clip_cache[ck]
+                    else:
+                        cached = self._net_clip_cache[ck] = self._build_net_clip(
+                            rk, rcur, v_main, (mw, mh), static_masks)
+                    if cached is None:
                         continue
-                    mid = len(frs) // 2
-                    rmid = meta_clip[mid]
-                    al = str(rmid.get("alliance") or rcur.get("alliance") or "blue")
-                    rx, ry = float(rmid["x"]), float(rmid["y"])
-                    kd_mid, tgt3 = self._robot_target_3d(al, rx, ry)
-                    tgt_uv = v_main.cal.field_to_image_visible(tgt3, margin_px=600.0, image_size=(mw, mh))
-                    rcx = 0.5 * (rbs[mid][0] + rbs[mid][2])
-                    bh = max(16.0, rbs[mid][3] - rbs[mid][1])
-                    dx_tgt = (tgt_uv[0] - rcx) if tgt_uv is not None else (-100.0 if al == "blue" else 100.0)
-                    clip = build_launch_clip(frs, rbs, dx_tgt, other_boxes_per_frame=obs,
-                                             static_masks=static_masks, cfg=self.cfg,
-                                             prev_frames_bgr=pfrs)
-                    # Hub-front overhead suppression: when a robot is parked directly in front of
-                    # its own Hub (<= 2.2 m), teammates' shots from behind the Hub or far corners
-                    # arrive at the Hub rim in the upper/forward half of the canonical 96x96 crop
-                    # while the immediate chassis-exit zone (y=42..68, x=12..49) has little motion.
-                    suppress = False
-                    if kd_mid == "shooting":
-                        d_hub = math.hypot(rx - float(tgt3[0]), ry - float(tgt3[1]))
-                        if d_hub <= 2.20:
-                            mov_y = clip[:10]
-                            near_exit = float(mov_y[:, 42:68, 12:49].sum()) / 255.0
-                            far_zone = (
-                                float(mov_y[:, :42, :].sum())
-                                + float(mov_y[:, 42:68, 49:].sum())
-                            ) / 255.0
-                            if far_zone >= 150.0 and (near_exit / (near_exit + far_zone)) < 0.22:
-                                suppress = True
+                    clip, suppress, bh, has_real, mean_t = cached
                     clips.append(clip)
                     hub_rim_suppress.append(suppress)
                     cl_max = min(max(per_robot_shoot.get(rk, 0.0), per_robot_pass.get(rk, 0.0)), 3.0) / 3.0
-                    has_real = 0.0 if rmid.get("fallback") else 1.0
                     scs.append([0.0, 0.0, 0.0, 0.0, min(bh / 300.0, 1.0), has_real, cl_max, 0.0])
                     keys.append(rk)
-                    lags.append(max(0.0, float(t_s) - float(np.mean(ts_clip))))
+                    lags.append(max(0.0, float(t_s) - mean_t))
+                _t = perf_tick(self.perf, "launch.net_clips", _t)
                 if clips:
                     with torch.no_grad():
                         xb = torch.from_numpy(np.stack(clips).astype(np.float32) / 255.0).to(self._net_device)
@@ -774,6 +979,7 @@ class FuelLaunchDetector:
                         pf = float(p) * (0.25 if sup else 1.0)
                         net_probs[rk] = pf
                         net_lags[rk] = float(lag)
+                    _t = perf_tick(self.perf, "launch.net_forward", _t)
 
         # Update rolling temporal window per robot (avoid double-smoothing LaunchNet's 5-frame clip)
         use_net_scoring = self._net_model is not None
@@ -847,6 +1053,7 @@ class FuelLaunchDetector:
                 "dist_hub_m": round(d_hub, 2),
             }
         self._last_states = states
+        perf_tick(self.perf, "launch.smooth", _t)
         return states
 
     def needs_high_hz(self) -> bool:

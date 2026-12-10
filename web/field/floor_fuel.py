@@ -20,6 +20,7 @@ from __future__ import annotations
 import gzip
 import json
 import math
+import time
 from collections import deque
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -27,6 +28,16 @@ from typing import Mapping, Optional, Sequence
 
 import cv2
 import numpy as np
+
+
+def perf_tick(perf, key: str, t0: float) -> float:
+    """Add the wall time since ``t0`` to ``perf[key]`` and return now. ``perf``
+    is a plain dict of seconds, or None (nothing recorded): the fuel trackers
+    carry one so the analysis job can report where a ``floor_fuel`` step goes."""
+    t1 = time.perf_counter()
+    if perf is not None:
+        perf[key] = perf.get(key, 0.0) + (t1 - t0)
+    return t1
 
 
 FUEL_DIAMETER_M = 0.1501   # 5.91 in (2026 REBUILT FUEL ball)
@@ -103,6 +114,7 @@ class FloorFuelConfig:
     # Individual floor piece tracking (hybrid mode: 2026 BEV peaks or YOLO + 2027-ready tracker)
     track_pieces: bool = True
     yolo_piece_weights: Optional[str] = None  # e.g. "models/fuel_yolo26s.pt" when available
+    yolo_piece_rect: bool = False             # YOLOPieceConfig.rect (knob floor_fuel_yolo_rect)
     piece_peak_thresh: float = 0.28
     piece_smooth_sigma_m: float = 0.055
     piece_nms_radius_m: float = 0.14
@@ -131,8 +143,40 @@ def _ramp_down(x: np.ndarray, lo: float, hi: float) -> np.ndarray:
     return np.clip((hi - x) / (hi - lo), 0.0, 1.0).astype(np.float32)
 
 
-def score_yellow_fuel(bgr: np.ndarray, cfg: FloorFuelConfig) -> np.ndarray:
-    """Per-pixel soft probability in [0, 1] that a BGR pixel is yellow FUEL."""
+_YELLOW_FIELDS = (
+    "hue_lo_0", "hue_lo_1", "hue_hi_1", "hue_hi_0", "sat_lo", "sat_hi",
+    "val_lo", "val_hi", "lab_b_lo", "lab_b_hi", "lab_a_hi_1", "lab_a_hi_0",
+)
+_YELLOW_LUTS: dict[tuple, tuple] = {}
+
+
+def _yellow_luts(cfg) -> tuple:
+    """Five (256,) float32 tables ``(hue, sat, val, lab_b, lab_a)`` holding the
+    chroma ramps of ``cfg`` at every 8-bit channel value, cached per set of ramp
+    limits. The hue table is ``ramp_up * ramp_down``, the first product
+    ``score_yellow_fuel`` forms."""
+    key = tuple(getattr(cfg, f) for f in _YELLOW_FIELDS)
+    luts = _YELLOW_LUTS.get(key)
+    if luts is None:
+        x = np.arange(256, dtype=np.float32)
+        t_h = _ramp_up(x, cfg.hue_lo_0, cfg.hue_lo_1)
+        t_h *= _ramp_down(x, cfg.hue_hi_1, cfg.hue_hi_0)
+        luts = (
+            t_h,
+            _ramp_up(x, cfg.sat_lo, cfg.sat_hi),
+            _ramp_up(x, cfg.val_lo, cfg.val_hi),
+            _ramp_up(x, cfg.lab_b_lo, cfg.lab_b_hi),
+            _ramp_down(x, cfg.lab_a_hi_1, cfg.lab_a_hi_0),
+        )
+        if len(_YELLOW_LUTS) >= 32:
+            _YELLOW_LUTS.clear()
+        _YELLOW_LUTS[key] = luts
+    return luts
+
+
+def score_yellow_fuel_reference(bgr: np.ndarray, cfg: FloorFuelConfig) -> np.ndarray:
+    """``score_yellow_fuel`` written out as float ramps on every pixel: the
+    definition the table version must equal bit for bit (kept for the tests)."""
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
     lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
 
@@ -148,6 +192,24 @@ def score_yellow_fuel(bgr: np.ndarray, cfg: FloorFuelConfig) -> np.ndarray:
     p *= _ramp_up(v, cfg.val_lo, cfg.val_hi)
     p *= _ramp_up(b, cfg.lab_b_lo, cfg.lab_b_hi)
     p *= _ramp_down(a, cfg.lab_a_hi_1, cfg.lab_a_hi_0)
+    return p
+
+
+def score_yellow_fuel(bgr: np.ndarray, cfg: FloorFuelConfig) -> np.ndarray:
+    """Per-pixel soft probability in [0, 1] that a BGR pixel is yellow FUEL.
+
+    Every ramp depends on one 8-bit channel, so each is a 256-entry table and
+    the score is the same chain of float32 products as the reference
+    (``((((hue * sat) * val) * lab_b) * lab_a)``), without the per-pixel float
+    conversions, subtractions, divisions and clips."""
+    t_h, t_s, t_v, t_b, t_a = _yellow_luts(cfg)
+    h, s, v = cv2.split(cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV))
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+    p = cv2.LUT(h, t_h)
+    np.multiply(p, cv2.LUT(s, t_s), out=p)
+    np.multiply(p, cv2.LUT(v, t_v), out=p)
+    np.multiply(p, cv2.LUT(cv2.extractChannel(lab, 2), t_b), out=p)
+    np.multiply(p, cv2.LUT(cv2.extractChannel(lab, 1), t_a), out=p)
     return p
 
 
@@ -267,6 +329,7 @@ class ViewBEVMap:
         self.spec = spec
         self.name = spec.name
         self.cfg = cfg
+        self.perf: Optional[dict] = None    # seconds per part (see perf_tick)
         L, W = float(field_dims[0]), float(field_dims[1])
         self.L, self.W = L, W
         self.nx = max(1, int(math.ceil(L / cfg.cell_m)))
@@ -333,6 +396,21 @@ class ViewBEVMap:
         self.map_u = u_2d.astype(np.float32)
         self.map_v = v_2d.astype(np.float32)
         self.valid_sub = valid_2d
+        # The image rectangle the bilinear lookup can read: every valid map point
+        # with the 2x2 pixels it interpolates and one more pixel each way (OpenCV
+        # rounds the map to 1/32 px). project_frame scores only this rectangle
+        # (the floor is the lower part of a view); the rest of ``_p_yellow``
+        # stays 0 and is never sampled. ``(row0, row1, col0, col1)``, end open.
+        self._need_box = (0, 0, 0, 0)
+        mu, mv = self.map_u[valid_2d], self.map_v[valid_2d]
+        if mu.size:
+            self._need_box = (
+                max(0, int(math.floor(float(mv.min()))) - 1),
+                min(int(h), int(math.floor(float(mv.max()))) + 3),
+                max(0, int(math.floor(float(mu.min()))) - 1),
+                min(int(w), int(math.floor(float(mu.max()))) + 3),
+            )
+        self._p_yellow = np.zeros((int(h), int(w)), np.float32)
 
         sin_2d = sin_elev.reshape(self.sub_ny, self.sub_nx).astype(np.float32)
         # Per-cell mean sin(elev) over statically valid sub-cells
@@ -401,7 +479,14 @@ class ViewBEVMap:
         if bgr.shape[1] != w or bgr.shape[0] != h:
             bgr = cv2.resize(bgr, (w, h), interpolation=cv2.INTER_AREA)
 
-        p_yellow = score_yellow_fuel(bgr, self.cfg)
+        _t = time.perf_counter()
+        # Yellow score over the rectangle the lookup reads (a per-pixel function,
+        # so scoring the rectangle gives the values of scoring the whole frame).
+        p_yellow = self._p_yellow
+        r0, r1, c0, c1 = self._need_box
+        if r1 > r0 and c1 > c0:
+            p_yellow[r0:r1, c0:c1] = score_yellow_fuel(bgr[r0:r1, c0:c1], self.cfg)
+        _t = perf_tick(self.perf, "tracker.chroma", _t)
         occ = self.build_occluder_mask(robot_boxes, person_boxes)
 
         bev_y = cv2.remap(p_yellow, self.map_u, self.map_v,
@@ -410,6 +495,7 @@ class ViewBEVMap:
         bev_occ = cv2.remap(occ, self.map_u, self.map_v,
                             interpolation=cv2.INTER_NEAREST,
                             borderMode=cv2.BORDER_CONSTANT, borderValue=255)
+        _t = perf_tick(self.perf, "tracker.remap", _t)
 
         clear = self.valid_sub & (bev_occ == 0)
         sd = self.sd
@@ -425,6 +511,7 @@ class ViewBEVMap:
         cell_density = np.clip(raw_mean * self.grazing_scale, 0.0, 1.0).astype(np.float32)
         # Cells with too few unobstructed sub-cells do not count as observed
         vis_frac = np.where(vis_frac >= self.cfg.cell_min_vis_frac, vis_frac, 0.0).astype(np.float32)
+        perf_tick(self.perf, "tracker.cell_reduce", _t)
         if return_sub:
             return cell_density, vis_frac, bev_y, clear
         return cell_density, vis_frac
@@ -529,6 +616,7 @@ class FloorFuelTracker:
         self._piece_tracker = None
         self._yolo_piece_det = None
         self._last_pieces: list[dict] = []
+        self.perf: Optional[dict] = None    # seconds per part (see set_perf)
         if self.cfg.track_pieces:
             from web.field.piece_tracker import FieldPieceTracker, PieceTrackerConfig
             self._piece_tracker = FieldPieceTracker(
@@ -555,10 +643,21 @@ class FloorFuelTracker:
                         from web.field.yolo_piece_detector import YOLOPieceConfig, YOLOPieceDetector
                         self._yolo_piece_det = YOLOPieceDetector(
                             (self.L, self.W), views,
-                            cfg=YOLOPieceConfig(weights=str(wp)), prisms=prisms,
+                            cfg=YOLOPieceConfig(weights=str(wp),
+                                                rect=bool(self.cfg.yolo_piece_rect)),
+                            prisms=prisms,
                         )
                     except Exception:
                         self._yolo_piece_det = None
+
+    def set_perf(self, perf: Optional[dict]) -> None:
+        """Record per-part wall time (``tracker.*`` keys, seconds) into ``perf``,
+        or stop recording with None."""
+        self.perf = perf
+        for vmap in self.view_maps.values():
+            vmap.perf = perf
+        if self._yolo_piece_det is not None:
+            self._yolo_piece_det.perf = perf
 
     def reset(self) -> None:
         self.density.fill(0.0)
@@ -625,6 +724,7 @@ class FloorFuelTracker:
         robot_boxes = robot_boxes or {}
         person_boxes = person_boxes or {}
 
+        _t = time.perf_counter()
         for name, bgr in view_frames.items():
             vmap = self.view_maps.get(name)
             if vmap is None or bgr is None:
@@ -648,6 +748,9 @@ class FloorFuelTracker:
             w = vis_v * vmap.fusion_weight
             num += d_v * w
             den += w
+        # tracker.project = the whole per-view loop (chroma + remap + cell_reduce
+        # are inside it, the rest is the sub-grid fusion)
+        _t = perf_tick(self.perf, "tracker.project", _t)
 
         observed = (den > 1e-6) & self.floor_mask
         fused = np.where(observed, num / np.maximum(den, 1e-6), 0.0).astype(np.float32)
@@ -683,6 +786,7 @@ class FloorFuelTracker:
                 cv2.circle(bev_sub, (sx, sy), r_px, 0.0, -1)
                 cv2.circle(obs_u8, (sx, sy), r_px, 0, -1)
             obs_sub = obs_u8 > 0
+        _t = perf_tick(self.perf, "tracker.fuse", _t)
         if self._yolo_piece_det is not None:
             piece_dets, _ = self._yolo_piece_det.detect(
                 view_frames, robot_boxes=robot_boxes, person_boxes=person_boxes,
@@ -700,6 +804,7 @@ class FloorFuelTracker:
         else:
             piece_dets = self._extract_sub_peaks(bev_sub, obs_sub)
         obs_piece_cell = obs_sub.reshape(self.ny, self.sd, self.nx, self.sd).mean(axis=(1, 3)) >= 0.30
+        perf_tick(self.perf, "tracker.piece_detect", _t)
         return fused, observed, piece_dets, obs_piece_cell
 
     def push_frame(self, view_frames: Mapping[str, np.ndarray],
@@ -714,10 +819,12 @@ class FloorFuelTracker:
                 view_frames, robot_boxes=robot_boxes, person_boxes=person_boxes,
                 robot_positions_m=robot_positions_m, return_piece_dets=True,
             )
+            _t = time.perf_counter()
             pieces = self._piece_tracker.update(
                 float(t_s), piece_dets, obs_grid=obs_piece_cell, obs_cell_m=self.cfg.cell_m,
             )
             self._last_pieces = [p.to_dict() for p in pieces]
+            perf_tick(self.perf, "tracker.piece_track", _t)
         else:
             fused, observed = self.fuse_views(
                 view_frames, robot_boxes=robot_boxes, person_boxes=person_boxes,
@@ -1001,11 +1108,14 @@ class FloorFuelTracker:
         )
         if not should_emit:
             return None
+        _t = time.perf_counter()
         self.step_state(t_s)
         self._last_emit_t = float(t_s)
-        return self.snapshot(
+        snap = self.snapshot(
             frame_num=frame_num, t_match=t_match, period=period, remaining=remaining,
         )
+        perf_tick(self.perf, "tracker.emit", _t)
+        return snap
 
     def build_document(self, frames: list[dict], season: str = "2026-rebuilt-welded",
                        meta: Optional[dict] = None) -> dict:

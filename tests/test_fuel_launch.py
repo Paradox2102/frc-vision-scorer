@@ -316,6 +316,12 @@ def test_duplicate_frame_ignores_animated_overlay_and_picks_fi_minus_2():
     assert pick_motion_prev(cur, prev2, None) is prev2       # a real fi-1 is kept
     assert pick_motion_prev(cur, prev1, None) is prev1       # nothing better: keep fi-1
     assert pick_motion_prev(cur, None, None) is None
+    # fi-2 may be handed over as a function: called only when fi-1 does not do
+    asked = []
+    lazy2 = lambda: asked.append(1) or prev2
+    assert pick_motion_prev(cur, prev2, lazy2) is prev2 and not asked
+    assert pick_motion_prev(cur, prev1, lazy2) is prev2 and asked == [1]
+    assert pick_motion_prev(cur, prev1, lambda: None) is prev1
 
 
 def _striped_scene(dx: int = 0) -> np.ndarray:

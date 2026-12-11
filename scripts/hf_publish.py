@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""Publish Parallax's trained models (and the det_v5 training set) to Hugging Face.
+
+Every model also ships in this repo through Git LFS; Hugging Face is a mirror with model
+cards, under the TeamParadox organisation. Each card is docs/hf/<repo>.md and becomes the
+Hugging Face repo's README.md.
+
+Repos marked ``hold`` were trained partly on renders of team 3128's Manta Sim match
+(data/blender_sim/manta_qm8_drive), which is partner data: they are only published with
+``--include-held`` once that is cleared.
+
+    .venv/bin/python scripts/hf_publish.py --list
+    .venv/bin/python scripts/hf_publish.py --repo parallax-team-number-reader
+    .venv/bin/python scripts/hf_publish.py --all            # every model repo not on hold
+    .venv/bin/python scripts/hf_publish.py --dataset        # package + upload the det_v5 set
+    .venv/bin/python scripts/hf_publish.py --collection     # (re)build the "Parallax" collection
+
+Needs a write token for the organisation in HF_TOKEN (read from .env when unset).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+import zipfile
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+REPO = Path(__file__).resolve().parents[1]
+CARDS = REPO / "docs/hf"
+ORG = "TeamParadox"
+GITHUB = "https://github.com/Paradox2102/frc-vision-scorer"
+MANTA_HOLD = "trained partly on renders of team 3128's Manta Sim match (partner data)"
+
+
+def _main_checkout() -> Path:
+    """The main checkout (git common dir's parent): untracked data such as data/det_v5 lives there."""
+    out = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=REPO,
+                         capture_output=True, text=True, check=True).stdout.strip()
+    common = Path(out)
+    return (common if common.is_absolute() else REPO / common).resolve().parent
+
+
+@dataclass
+class HFRepo:
+    name: str
+    files: List[Tuple[str, str]]  # (source path relative to the repo, path in the HF repo)
+    hold: Optional[str] = None
+    extra_cards: List[Tuple[str, str]] = field(default_factory=list)  # (docs/hf file, HF path)
+    tar_members: Optional[str] = None  # unpack this .tar's members to the HF repo root
+
+
+MODELS: List[HFRepo] = [
+    HFRepo("parallax-frc-judge-gemma4-e4b", [], tar_members="data/teacher/models/frc_judge_e4b_v3.tar"),
+    HFRepo("parallax-team-number-reader", [("data/teacher/models/s1_digits.pt", "s1_digits.pt")]),
+    HFRepo("parallax-robot-embedder", [("data/teacher/models/s4_embedder.pt", "s4_embedder.pt")],
+           extra_cards=[("DINOV3_LICENSE.md", "LICENSE.md")]),
+    HFRepo("parallax-bumper-detector", [
+        ("runs/train/frc_bumpers_2026cur_v3/weights/best.pt", "frc_bumpers_2026cur_v3.pt"),
+        ("runs/train/frc_bumpers_equipment_hardneg/weights/best.pt", "frc_bumpers_equipment_hardneg.pt"),
+    ]),
+    HFRepo("parallax-field-detector", [
+        ("runs/train/hub_zone_yolo26s_2026cur_v2/weights/best.pt", "hub_zone_yolo26s_2026cur_v2.pt"),
+    ]),
+    HFRepo("parallax-det-v5", [
+        ("runs/train/det_v5_yolo26l_1280/weights/best.pt", "det_v5_main_yolo26l.pt"),
+        ("runs/train/det_v5_rtdetrl_1024/weights/best.pt", "det_v5_corner_rtdetrl.pt"),
+        ("runs/train/det_v5_yolo26l_1280/summary.json", "det_v5_main_summary.json"),
+        ("runs/train/det_v5_rtdetrl_1024/summary.json", "det_v5_corner_summary.json"),
+    ], hold=MANTA_HOLD),
+    HFRepo("parallax-det-v4", [
+        ("runs/train/det_v4_yolo26l_synth/weights/best.pt", "det_v4_main_yolo26l_synth.pt"),
+        ("runs/train/det_v4_rtdetrl_1024/weights/best.pt", "det_v4_corner_rtdetrl.pt"),
+        ("runs/train/det_v4_yolo26l_synth/summary.json", "det_v4_main_summary.json"),
+        ("runs/train/det_v4_rtdetrl_1024/summary.json", "det_v4_corner_summary.json"),
+    ], hold=MANTA_HOLD),
+    HFRepo("parallax-field-keypoints-2026", [
+        ("data/teacher/models/field_keypoints_2026.pt", "field_keypoints_2026.pt"),
+    ], hold=MANTA_HOLD),
+    HFRepo("parallax-fuel-detector", [("models/fuel_yolo26s.pt", "fuel_yolo26s.pt")], hold=MANTA_HOLD),
+    HFRepo("parallax-fuel-launch", [("models/fuel_launch_net.pt", "fuel_launch_net.pt")], hold=MANTA_HOLD),
+]
+
+DATASET = "parallax-det-v5"
+# Partner data, never published: Blender renders of team 3128's Manta Sim scene (bl_synth_*) and
+# frames of its simulated match videos, which the pipeline loads as fake events (2026manta*,
+# 2026sonar*). Matched anywhere in a file name, so harvested frames (mv_2026mantatru_...) count too.
+PARTNER_RE = re.compile(r"bl_synth|manta|sonar|sim_qm8", re.IGNORECASE)
+# build_det_v5.py names an augmented frame aug_<kind>_<idx>_<first 24 chars of its source's stem>.
+AUG_RE = re.compile(r"^aug_(?:comb|occ)_\d{5}_(.+)$")
+AUG_SRC_CHARS = 24
+
+
+def _token() -> str:
+    tok = os.environ.get("HF_TOKEN")
+    if not tok:
+        env = REPO / ".env"
+        if not env.exists():
+            env = _main_checkout() / ".env"
+        if env.exists():
+            for line in env.read_text().splitlines():
+                if line.startswith("HF_TOKEN="):
+                    tok = line.split("=", 1)[1].strip().strip("\"'")
+    if not tok:
+        sys.exit("HF_TOKEN is not set (and not found in .env)")
+    return tok
+
+
+def _git_head() -> str:
+    return subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=REPO,
+                          capture_output=True, text=True, check=True).stdout.strip()
+
+
+def _check_real_file(path: Path) -> None:
+    """Refuse LFS pointer files (a clone that skipped this model) and missing files."""
+    if not path.exists():
+        sys.exit(f"missing: {path}")
+    with open(path, "rb") as f:
+        head = f.read(64)
+    if head.startswith(b"version https://git-lfs"):
+        sys.exit(f"{path} is an LFS pointer: run  git lfs pull -I '{path.relative_to(REPO)}' -X ''")
+
+
+def publish_model(api, spec: HFRepo, dry_run: bool) -> str:
+    from huggingface_hub import CommitOperationAdd
+
+    repo_id = f"{ORG}/{spec.name}"
+    card = CARDS / f"{spec.name}.md"
+    if not card.exists():
+        sys.exit(f"missing model card {card}")
+    ops = [CommitOperationAdd("README.md", str(card))]
+    for src, dst in spec.extra_cards:
+        ops.append(CommitOperationAdd(dst, str(CARDS / src)))
+    for src, dst in spec.files:
+        p = REPO / src
+        _check_real_file(p)
+        ops.append(CommitOperationAdd(dst, str(p)))
+    tmp = None
+    if spec.tar_members:
+        tar_path = REPO / spec.tar_members
+        _check_real_file(tar_path)
+        tmp = tempfile.TemporaryDirectory()
+        with tarfile.open(tar_path) as tf:
+            for m in tf.getmembers():
+                if not m.isfile() or "/" in m.name.strip("./"):
+                    continue
+                tf.extract(m, tmp.name, filter="data")
+                ops.append(CommitOperationAdd(m.name, str(Path(tmp.name) / m.name)))
+    print(f"{repo_id}: {', '.join(op.path_in_repo for op in ops)}")
+    if dry_run:
+        return repo_id
+    api.create_repo(repo_id, repo_type="model", private=False, exist_ok=True)
+    api.create_commit(repo_id, operations=ops, repo_type="model",
+                      commit_message=f"Publish from {GITHUB} @ {_git_head()}")
+    if tmp:
+        tmp.cleanup()
+    print(f"  -> https://huggingface.co/{repo_id}")
+    return repo_id
+
+
+def _partner_reason(stem: str, by_prefix: Dict[str, List[str]]) -> Optional[str]:
+    """Why a frame must not be published, or None. Fails closed: an augmented frame whose source
+    can't be traced is treated as partner data."""
+    if PARTNER_RE.search(stem):
+        return "partner"
+    m = AUG_RE.match(stem)
+    if not m:
+        return None
+    sources = by_prefix.get(m.group(1), [])
+    if not sources:
+        return "aug_untraced"
+    if any(PARTNER_RE.search(src) for src in sources):
+        return "aug_of_partner"
+    return None
+
+
+def _aug_source_index(src: Path) -> Dict[str, List[str]]:
+    """Map a 24-character stem prefix to every non-augmented frame that has it, both splits."""
+    by_prefix: Dict[str, List[str]] = {}
+    for split in ("train", "val"):
+        for ip in (src / split / "images").glob("*.jpg"):
+            if not AUG_RE.match(ip.stem):
+                by_prefix.setdefault(ip.stem[:AUG_SRC_CHARS], []).append(ip.stem)
+    return by_prefix
+
+
+def build_dataset(src: Path, out: Path) -> Dict[str, object]:
+    """Zip data/det_v5 (YOLO layout) without partner frames; return per-source counts."""
+    out.mkdir(parents=True, exist_ok=True)
+    by_prefix = _aug_source_index(src)
+    stats: Dict[str, object] = {"partner_filter": PARTNER_RE.pattern}
+    for split in ("train", "val"):
+        imgs = sorted((src / split / "images").glob("*.jpg"))
+        reasons = {ip: _partner_reason(ip.stem, by_prefix) for ip in imgs}
+        keep = [ip for ip in imgs if reasons[ip] is None]
+        excluded = Counter(r for r in reasons.values() if r)
+        counts = Counter()
+        zpath = out / f"{split}.zip"
+        with zipfile.ZipFile(zpath, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
+            for ip in keep:
+                lp = src / split / "labels" / f"{ip.stem}.txt"
+                zf.write(ip, f"{split}/images/{ip.name}")
+                if lp.exists():
+                    zf.write(lp, f"{split}/labels/{lp.name}")
+                counts[_source_of(ip.name)] += 1
+        stats[split] = {"images": len(keep), "excluded": dict(excluded),
+                        "by_source": dict(counts.most_common())}
+        print(f"{split}: {len(keep)} images (excluded {dict(excluded)}) -> {zpath}")
+    (out / "dataset.yaml").write_text(
+        "# Unzip train.zip and val.zip here, then: yolo train data=dataset.yaml\n"
+        "path: .\ntrain: train/images\nval: val/images\nnames:\n"
+        "  0: fuel_ball\n  1: robot\n  2: hub_opening\n  3: blue_bumper\n  4: red_bumper\n")
+    (out / "stats.json").write_text(json.dumps(stats, indent=2) + "\n")
+    verify_dataset(src, out)
+    return stats
+
+
+def verify_dataset(src: Path, out: Path) -> None:
+    """Gate before any upload: re-read the zips and stop if a single entry is partner data."""
+    by_prefix = _aug_source_index(src)
+    bad: List[str] = []
+    n = 0
+    for split in ("train", "val"):
+        with zipfile.ZipFile(out / f"{split}.zip") as zf:
+            for name in zf.namelist():
+                n += 1
+                if _partner_reason(Path(name).stem, by_prefix):
+                    bad.append(name)
+    if bad:
+        sys.exit(f"REFUSING: {len(bad)} partner entries in {out}, e.g. {bad[:3]}. Rebuild with "
+                 "--build-dataset-only.")
+    print(f"verified: {n} zip entries, none partner data")
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _source_of(name: str) -> str:
+    for prefix in ("aug_comb", "aug_occ", "mine_main", "mine_corner", "bumper_equip", "bumper_offpal",
+                   "bumper_karthik", "rf_frc", "ch_corner", "hz_", "mv_", "bl_synth"):
+        if name.startswith(prefix):
+            return prefix.rstrip("_")
+    return name.split("_", 1)[0]
+
+
+def publish_dataset(api, dry_run: bool) -> str:
+    repo_id = f"{ORG}/{DATASET}"
+    src = _main_checkout() / "data/det_v5"
+    out = _main_checkout() / "data/hf_publish" / DATASET
+    if not (out / "train.zip").exists():
+        build_dataset(src, out)
+    verify_dataset(src, out)  # also catches a stale zip built by an older filter
+    card = CARDS / f"dataset-{DATASET}.md"
+    if not card.exists():
+        sys.exit(f"missing dataset card {card}")
+    if dry_run:
+        print(f"{repo_id}: README.md + {sorted(p.name for p in out.iterdir())}")
+        return repo_id
+    # Upload private; go public only once the hosted zips are byte-identical to the verified ones.
+    api.create_repo(repo_id, repo_type="dataset", private=True, exist_ok=True)
+    api.update_repo_settings(repo_id, repo_type="dataset", private=True)
+    api.upload_file(path_or_fileobj=str(card), path_in_repo="README.md", repo_id=repo_id,
+                    repo_type="dataset", commit_message="Dataset card")
+    api.upload_folder(folder_path=str(out), repo_id=repo_id, repo_type="dataset",
+                      commit_message=f"Publish det_v5 training set from {GITHUB} @ {_git_head()}")
+    info = api.dataset_info(repo_id, files_metadata=True)
+    remote = {f.rfilename: (f.lfs.sha256 if f.lfs else None) for f in info.siblings}
+    for z in ("train.zip", "val.zip"):
+        if remote.get(z) != _sha256(out / z):
+            sys.exit(f"{repo_id}: hosted {z} does not match the verified local zip; left private")
+    api.update_repo_settings(repo_id, repo_type="dataset", private=False)
+    print(f"  -> https://huggingface.co/datasets/{repo_id}")
+    return repo_id
+
+
+def build_collection(api, include_held: bool) -> None:
+    coll = api.create_collection(
+        title="Parallax", namespace=ORG, exists_ok=True,
+        description=f"FRC Team 2102's vision scouting models and data. Code: {GITHUB}")
+    existing = {item.item_id for item in coll.items}
+    for spec in MODELS:
+        repo_id = f"{ORG}/{spec.name}"
+        if (spec.hold and not include_held) or repo_id in existing:
+            continue
+        if api.repo_exists(repo_id):
+            api.add_collection_item(coll.slug, repo_id, "model", exists_ok=True)
+    ds = f"{ORG}/{DATASET}"
+    if ds not in existing and api.repo_exists(ds, repo_type="dataset"):
+        api.add_collection_item(coll.slug, ds, "dataset", exists_ok=True)
+    print(f"collection: https://huggingface.co/collections/{coll.slug}")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--repo", action="append", default=[], help="publish this model repo (repeatable)")
+    ap.add_argument("--all", action="store_true", help="publish every model repo not on hold")
+    ap.add_argument("--include-held", action="store_true", help="also publish repos on hold")
+    ap.add_argument("--dataset", action="store_true", help="package and publish the det_v5 dataset")
+    ap.add_argument("--build-dataset-only", action="store_true", help="package the dataset, no upload")
+    ap.add_argument("--collection", action="store_true", help="(re)build the Parallax collection")
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args()
+
+    if a.list:
+        for spec in MODELS:
+            state = f"HOLD ({spec.hold})" if spec.hold else "ready"
+            print(f"{ORG}/{spec.name:34s} {state}")
+        print(f"{ORG}/{DATASET:34s} dataset (excludes partner frames: /{PARTNER_RE.pattern}/)")
+        return
+    if a.build_dataset_only:
+        build_dataset(_main_checkout() / "data/det_v5", _main_checkout() / "data/hf_publish" / DATASET)
+        return
+
+    from huggingface_hub import HfApi
+    api = HfApi(token=_token())
+    by_name = {s.name: s for s in MODELS}
+    todo = [by_name[n] for n in a.repo] if a.repo else (MODELS if a.all else [])
+    for spec in todo:
+        if spec.hold and not a.include_held:
+            print(f"skip {spec.name}: on hold, {spec.hold} (use --include-held once cleared)")
+            continue
+        publish_model(api, spec, a.dry_run)
+    if a.dataset:
+        publish_dataset(api, a.dry_run)
+    if a.collection and not a.dry_run:
+        build_collection(api, a.include_held)
+
+
+if __name__ == "__main__":
+    main()

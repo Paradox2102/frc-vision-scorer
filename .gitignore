@@ -232,3 +232,6 @@ data/demo_reel/
 data/cd_capability_test/
 data/clips/
 data/blender_assets/
+
+# Hugging Face publish staging (scripts/hf_publish.py)
+data/hf_publish/

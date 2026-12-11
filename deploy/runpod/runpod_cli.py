@@ -59,7 +59,7 @@ STATE_PATH = HERE / ".state.json"
 TUNE_DIR = HERE / "tune_results"
 PULL_ROOT = REPO / "data" / "runpod_pull"
 
-REST = "https://rest.runpod.io/v1"
+REST = "https://api.runpod.io/v2"   # REST v1 (rest.runpod.io/v1) was retired on 2026-11-15
 GRAPHQL = "https://api.runpod.io/graphql"
 UA = "frc-runpod-cli/1.0"
 
@@ -253,6 +253,7 @@ class WeightSpec:
     rel: str            # path relative to the main checkout == path on the pod
     reader: str         # who loads it (for the manifest)
     required: bool = True
+    judge: bool = False  # local FRC Judge only; skipped by `up --no-judge`
 
 
 # Every weight file the DEFAULT config loads (Nov 12 2026), resolved the same
@@ -273,7 +274,7 @@ WEIGHTS = (
     WeightSpec("data/teacher/models/s4_embedder.pt",
                "robot_embedder=s4 (S4 same-robot embedder)"),
     WeightSpec("data/teacher/models/frc_judge_e4b_v3.tar",
-               "web/frc_judge/server.py (Gemma 4 E4B FRC Judge v3 LoRA adapter)"),
+               "web/frc_judge/server.py (Gemma 4 E4B FRC Judge v3 LoRA adapter)", judge=True),
     WeightSpec("checkpoints/sam2.1_hiera_small.pt",
                "tracking_backend=sam2 fallback only (if facebook/sam3 access fails)",
                required=False),
@@ -339,10 +340,12 @@ def filtered_code_tar(ref: str, repo: Path = REPO) -> tuple[bytes, list]:
     return buf.getvalue(), names
 
 
-def weights_manifest(main: Path, include_optional: bool = True) -> list:
+def weights_manifest(main: Path, include_optional: bool = True, include_judge: bool = True) -> list:
     rows = []
     for w in WEIGHTS:
         if not w.required and not include_optional:
+            continue
+        if w.judge and not include_judge:
             continue
         p = main / w.rel
         if not p.exists():
@@ -377,14 +380,15 @@ def snapshot_db(main: Path, dest: Path) -> Path:
 
 
 def plan_bundle(ref: str, *, include_db: bool, include_event_state: bool,
-                include_sam2: bool, scratch: Path, code_only: bool = False) -> BundlePlan:
+                include_sam2: bool, scratch: Path, code_only: bool = False,
+                include_judge: bool = True) -> BundlePlan:
     main = main_checkout()
     commit = git("rev-parse", "--short", ref)
     code, names = filtered_code_tar(ref)
     plan = BundlePlan(ref=ref, commit=commit, code_bytes=code, code_files=names)
     if code_only:
         return plan
-    plan.extra += weights_manifest(main, include_optional=include_sam2)
+    plan.extra += weights_manifest(main, include_optional=include_sam2, include_judge=include_judge)
     if include_event_state:
         plan.extra += event_state_files(main)
     if include_db:
@@ -435,6 +439,14 @@ def api_key() -> str:
     return k
 
 
+class RunPodHTTPError(SystemExit):
+    """An HTTP error from the RunPod API. A SystemExit (as before), with the status."""
+
+    def __init__(self, msg: str, status: int):
+        super().__init__(msg)
+        self.status = status
+
+
 def _request(method: str, url: str, body=None, timeout: float = 60):
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, method=method, headers={
@@ -444,7 +456,8 @@ def _request(method: str, url: str, body=None, timeout: float = 60):
             raw = r.read()
             return json.loads(raw) if raw.strip() else {}
     except urllib.error.HTTPError as e:
-        raise SystemExit(f"RunPod {method} {url} -> HTTP {e.code}: {e.read()[:400].decode(errors='replace')}")
+        raise RunPodHTTPError(f"RunPod {method} {url} -> HTTP {e.code}: "
+                              f"{e.read()[:400].decode(errors='replace')}", e.code)
 
 
 def graphql(query: str) -> dict:
@@ -454,8 +467,60 @@ def graphql(query: str) -> dict:
     return d["data"]
 
 
+def pod_view(pod: dict) -> dict:
+    """Map a REST v2 pod onto the v1 field names the rest of this CLI reads
+    (desiredStatus, costPerHr, lastStartedAt, publicIp, portMappings)."""
+    v = dict(pod or {})
+    status = v.get("status")
+    # v1 desiredStatus stayed RUNNING while the pod was being placed and started
+    v["desiredStatus"] = {"PROVISIONING": "RUNNING", "STARTING": "RUNNING"}.get(status, status)
+    v["costPerHr"] = v.get("cost")
+    v["lastStartedAt"] = v.get("startedAt")
+    direct = (v.get("ssh") or {}).get("direct") or {}
+    ip, port = direct.get("host"), direct.get("port")
+    if not (ip and port):
+        for pm in (v.get("runtime") or {}).get("ports") or []:
+            if pm.get("private") == 22 and pm.get("ip") and pm.get("public"):
+                ip, port = pm["ip"], pm["public"]
+    v["publicIp"] = ip
+    v["portMappings"] = {"22": port} if port else {}
+    return v
+
+
 def get_pod(pod_id: str) -> dict:
-    return _request("GET", f"{REST}/pods/{pod_id}")
+    return pod_view(_request("GET", f"{REST}/pods/{pod_id}"))
+
+
+def api_body(body: dict) -> dict:
+    """The body without this CLI's private keys (``_gpus``, ``_idx``): v2 rejects unknown fields."""
+    return {k: v for k, v in body.items() if not k.startswith("_")}
+
+
+def create_pod(body: dict, request=None, out=print) -> dict:
+    """POST /v2/pods for each GPU type in ``body["_gpus"]`` until one is placed.
+    v2 places one GPU type per call and has no fallback list, and a GPU with no
+    capacity returns 400. Returns the pod, v1-shaped (pod_view)."""
+    request = request or _request
+    gpus = body.get("_gpus") or [body["gpu"]["id"]]
+    last = None
+    for g in gpus:
+        b = json.loads(json.dumps(api_body(body)))
+        b["gpu"]["id"] = g
+        try:
+            return pod_view(request("POST", f"{REST}/pods", b))
+        except RunPodHTTPError as e:
+            if e.status != 400:
+                raise
+            last = e
+            if len(gpus) > 1:
+                out(f"  {g}: not placed ({str(e)[-200:]})")
+    raise SystemExit(f"no GPU type could be placed ({', '.join(gpus)}). If every type failed the same "
+                     f"way, the request is at fault, not capacity. Last error: {last}")
+
+
+def pod_action(pod_id: str, action: str, request=None) -> dict:
+    """start / stop / restart / terminate (v2 has one action endpoint)."""
+    return (request or _request)("POST", f"{REST}/pods/{pod_id}/action", {"action": action})
 
 
 def gpu_types() -> list:
@@ -468,39 +533,37 @@ def build_create_body(*, name: str, gpus: list, cloud: str, image: str, volume_g
                       container_gb: int, pubkey: str, min_vcpu: int, min_ram: int,
                       data_centers: list | None = None, min_download_mbps: float | None = None,
                       network_volume_id: str | None = None) -> dict:
-    """POST /v1/pods body. Only the PUBLIC ssh key goes in `env` — secrets are
+    """POST /v2/pods body. Only the PUBLIC ssh key goes in `env` — secrets are
     installed over ssh later. Only 22/tcp is exposed: the app has no auth, so
-    it is reached through an ssh tunnel, never the public HTTP proxy."""
+    it is reached through an ssh tunnel, never the public HTTP proxy.
+
+    v2 takes one GPU type per create. ``_gpus`` keeps the priority list for
+    create_pod, which tries each in turn; api_body strips it before sending.
+    v2 pods are on-demand (no ``interruptible``) and get a public IP on Secure
+    cloud; v2 has no ``minDownloadMbps`` filter."""
     if cloud not in ("SECURE", "COMMUNITY"):
         raise ValueError("cloud must be SECURE or COMMUNITY")
+    gpu = {"id": gpus[0], "count": 1,
+           "minVcpuCountPerGpu": int(min_vcpu), "minRamPerGpu": int(min_ram)}
+    if needs_cuda_filter(gpus):
+        gpu["allowedCudaVersions"] = list(ALLOWED_CUDA)
     body = {
         "name": name,
-        "computeType": "GPU",
-        "cloudType": cloud,
-        "gpuTypeIds": list(gpus),
-        "gpuTypePriority": "custom",
-        "gpuCount": 1,
-        "imageName": image,
-        "containerDiskInGb": int(container_gb),
-        "volumeInGb": int(volume_gb),
-        "volumeMountPath": POD_WS,
+        "cloud": cloud,
+        "gpu": gpu,
+        "image": image,
+        "disk": int(container_gb),
+        "mounts": {"persistent": {"size": int(volume_gb), "path": POD_WS}},
         "ports": ["22/tcp"],
         "env": {"PUBLIC_KEY": pubkey.strip()},
-        "supportPublicIp": True,
-        "interruptible": False,
-        "minVCPUPerGPU": int(min_vcpu),
-        "minRAMPerGPU": int(min_ram),
+        "_gpus": list(gpus),
     }
-    if needs_cuda_filter(gpus):
-        body["allowedCudaVersions"] = list(ALLOWED_CUDA)
     if data_centers:
         body["dataCenterIds"] = list(data_centers)
-        body["dataCenterPriority"] = "custom"
     if min_download_mbps:
-        body["minDownloadMbps"] = float(min_download_mbps)
+        print(f"WARNING: --min-download-mbps {min_download_mbps} ignored (RunPod REST v2 has no such filter)")
     if network_volume_id:
-        body["networkVolumeId"] = network_volume_id
-        body.pop("volumeInGb")
+        body["mounts"] = {"network": [{"volumeId": network_volume_id, "path": POD_WS}]}
     return body
 
 
@@ -856,9 +919,11 @@ def cmd_up(args) -> int:
     with tempfile.TemporaryDirectory(dir=args.scratch) as td:
         td = Path(td)
         plan = plan_bundle(args.ref, include_db=not args.no_db, include_event_state=not args.no_db,
-                           include_sam2=not args.no_sam2_fallback, scratch=td)
+                           include_sam2=not args.no_sam2_fallback, scratch=td,
+                           include_judge=not args.no_judge)
         if args.dry_run:
-            print("DRY RUN — nothing is created. POST https://rest.runpod.io/v1/pods with body:")
+            print(f"DRY RUN — nothing is created. POST {REST}/pods with body "
+                  f"(one GPU type per call, tried in `_gpus` order; `_gpus` is not sent):")
             print(json.dumps(redact_body(body), indent=2))
             print_plan(plan)
             if args.keep_bundle:
@@ -881,14 +946,14 @@ def cmd_up(args) -> int:
             if pod.get("desiredStatus") == "EXITED":
                 if not args.yes and not confirm("Pod is stopped; starting it resumes billing.", "start"):
                     return 1
-                _request("POST", f"{REST}/pods/{st['pod_id']}/start")
+                pod_action(st["pod_id"], "start")
         else:
             print(json.dumps(redact_body(body), indent=2))
             if not args.yes and not confirm(
                     f"This RENTS a GPU pod ({', '.join(gpus)}; {args.cloud}) and bills per hour "
                     f"until you stop/terminate it.", "rent"):
                 return 1
-            pod = _request("POST", f"{REST}/pods", body)
+            pod = create_pod(body)
             st = {"pod_id": pod["id"], "created_at": time.time(), "gpu_priority": gpus,
                   "cost_per_hr": pod.get("costPerHr"), "image": args.image}
             save_state(st)
@@ -921,8 +986,23 @@ def deploy_to_pod(st: dict, args, plan: BundlePlan, td: Path, secrets: dict) -> 
     install_secrets(st, secrets)
     if args.cookies:
         upload_cookies(st, args.cookies)
+    # remembered so `push --bootstrap` / `push --with-weights` keep the choice
+    st["no_judge"] = bool(args.no_judge)
+    st["no_vllm"] = bool(getattr(args, "no_vllm", False))
+    save_state(st)
     print("bootstrapping (first boot: ~10-15 min for venv + ~3.5 GB SAM3 download)...", flush=True)
-    run_bootstrap(st)
+    run_bootstrap(st, boot_args=pod_boot_args(st))
+
+
+def pod_boot_args(st: dict) -> str:
+    """bootstrap.sh flags for the choices made at `up`: --no-judge (cloud Jev
+    reader) and --no-vllm (skip the optional vLLM reader for tune arm Q)."""
+    flags = []
+    if st.get("no_judge"):
+        flags.append("--no-judge")
+    if st.get("no_vllm"):
+        flags.append("--no-vllm")
+    return " ".join(flags)
 
 
 def finish_up(st: dict, args) -> int:
@@ -968,7 +1048,8 @@ def cmd_up_vast(args, st: dict) -> int:
     with tempfile.TemporaryDirectory(dir=args.scratch) as td:
         td = Path(td)
         plan = plan_bundle(args.ref, include_db=not args.no_db, include_event_state=not args.no_db,
-                           include_sam2=not args.no_sam2_fallback, scratch=td)
+                           include_sam2=not args.no_sam2_fallback, scratch=td,
+                           include_judge=not args.no_judge)
         if args.dry_run:
             if st.get("pod_id"):
                 print(f"DRY RUN — nothing is created. `up` would REUSE vast instance {st['pod_id']} "
@@ -1040,11 +1121,12 @@ def cmd_push(args) -> int:
         plan = plan_bundle(args.ref, include_db=False, include_event_state=False,
                            include_sam2=False, scratch=Path(td), code_only=not args.with_weights)
         if args.with_weights:
-            plan.extra = weights_manifest(main_checkout(), include_optional=True)
+            plan.extra = weights_manifest(main_checkout(), include_optional=True,
+                                          include_judge=not st.get("no_judge"))
         print_plan(plan)
         push_bundle(st, plan, Path(td), replace_code=True)
     if args.bootstrap:
-        run_bootstrap(st)
+        run_bootstrap(st, boot_args=pod_boot_args(st))
     else:
         restart_server(st, force=True)
     st["pushed_ref"] = args.ref
@@ -1793,7 +1875,7 @@ def cmd_stop(args) -> int:
         vast.stop_instance(pod_id)
         print("stop requested")
         return 0
-    _request("POST", f"{REST}/pods/{pod_id}/stop")
+    pod_action(pod_id, "stop")
     print("stop requested")
     return 0
 
@@ -1864,6 +1946,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--overwrite-db", action="store_true",
                    help="reusing a pod that already has a DB: replace it (and event state) with the local copy")
     p.add_argument("--scratch", default=None, help="temp dir for the bundle (default system temp)")
+    p.add_argument("--no-judge", action="store_true",
+                   help="skip the local Gemma 4 FRC Judge (no frc_judge_e4b_v3.tar needed); "
+                        "the bumper reader uses cloud Jev (JEV_TYPESAFE_API_TOKEN)")
+    p.add_argument("--no-vllm", action="store_true",
+                   help="skip the optional vLLM reader install (only `tune` arm Q uses it; saves ~7 min)")
     _common_bundle_flags(p)
     p.set_defaults(fn=cmd_up)
 

@@ -72,7 +72,10 @@ pydantic==2.12.5
 anthropic==0.84.0
 qwen-vl-utils==0.0.14
 # older yt-dlp releases get HTTP 403 from YouTube (Nov 2026)
-yt-dlp==2026.10.26
+# team1241: 2026.10.26 + its solver fail YouTube's JS challenge (Dec 2026: only images
+# offered). yt-dlp-ejs is the challenge solver; it runs on deno (bootstrap installs it).
+yt-dlp==2026.12.6
+yt-dlp-ejs==0.9.0
 
 # --- profiling (`runpod_cli.py tune`: pod_job.py attaches it to the server) ---
 # static binary wheel -> .venv/bin/py-spy

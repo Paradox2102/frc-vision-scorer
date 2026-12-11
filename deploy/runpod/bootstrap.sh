@@ -207,7 +207,13 @@ arch = f"sm_{cap[0]}{cap[1]}"
 archs = torch.cuda.get_arch_list()
 name = torch.cuda.get_device_name(0)
 print(f"GPU {name} {arch}; torch built for {archs}")
-if arch not in archs and f"compute_{cap[0]}{cap[1]}" not in archs:
+# A cubin runs on any GPU of the same major version and an equal or higher
+# minor version, so sm_86 kernels serve sm_89 (L40S, RTX 4090, Ada). PTX
+# (compute_XY) also JIT-compiles forward. The matmul below proves it runs.
+ok = arch in archs or f"compute_{cap[0]}{cap[1]}" in archs or any(
+    a.startswith(f"sm_{cap[0]}") and a[3:].isdigit() and int(a[3:]) // 10 == cap[0]
+    and int(a[3:]) % 10 <= cap[1] for a in archs)
+if not ok:
     sys.exit(f"torch {torch.__version__} has no kernels for {arch}")
 x = torch.randn(512, 512, device="cuda")
 assert torch.isfinite((x @ x).sum()).item()

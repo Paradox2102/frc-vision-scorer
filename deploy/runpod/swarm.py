@@ -219,7 +219,7 @@ def create_pods(sw: Swarm, bodies: list, request=None, out=print) -> list:
     errors = []
     for body in bodies:
         try:
-            pod = request("POST", f"{cli.REST}/pods", body)
+            pod = cli.create_pod(body, request=request, out=out)
             if not pod or not pod.get("id"):
                 raise RuntimeError(f"no pod id in response: {str(pod)[:200]}")
         except (Exception, SystemExit) as e:
@@ -230,8 +230,8 @@ def create_pods(sw: Swarm, bodies: list, request=None, out=print) -> list:
             out(f"  create FAILED {msg}")
             continue
         m = {"pod_id": pod["id"], "name": body["name"], "idx": body.get("_idx"),
-             "created_at": _now(), "gpu_priority": body["gpuTypeIds"],
-             "cost_per_hr": pod.get("costPerHr"), "image": body["imageName"],
+             "created_at": _now(), "gpu_priority": body["_gpus"],
+             "cost_per_hr": pod.get("costPerHr"), "image": body["image"],
              "status": "created"}
         with sw.lock:
             sw.members.append(m)
@@ -2495,7 +2495,7 @@ def cmd_stop(args, request=None) -> int:
     request = request or cli._request
     for m in todo:
         try:
-            request("POST", f"{cli.REST}/pods/{m['pod_id']}/stop")
+            cli.pod_action(m["pod_id"], "stop", request=request)
             sw.update(m, status="stopped", stopped_at=_now())
             print(f"  {m['pod_id']}: stop requested")
         except (Exception, SystemExit) as e:

@@ -324,7 +324,7 @@ def test_partial_pod_creation_keeps_created_pods(tmp_path):
         calls.append(body["name"])
         if body["name"].endswith("-2"):
             raise SystemExit("RunPod POST -> HTTP 500: There are no longer any instances available")
-        return {"id": f"pod{len(calls)}", "costPerHr": 0.69}
+        return {"id": f"pod{len(calls)}", "cost": 0.69}
     bodies = [cli.build_create_body(name=f"t2-{i}", gpus=["NVIDIA A40"], cloud="SECURE", image="img",
                                     volume_gb=80, container_gb=40, pubkey="k", min_vcpu=8, min_ram=32)
               for i in (1, 2, 3)]
@@ -362,7 +362,7 @@ def test_swarm_up_dry_run_creates_nothing(monkeypatch, capsys, tmp_path):
                    "--dry-run", "--secrets-from-env"])
     out = capsys.readouterr().out
     assert rc == 0
-    assert out.count('"name": "dry-') == 3 and '"gpuTypeIds": [' in out
+    assert out.count('"name": "dry-') == 3 and '"_gpus": [' in out
     assert "3 pods x $0.86/h" in out and "$2.58/h total" in out
     assert "--no-vllm" in out and "RUNPOD_API" not in out and "jev-1234567890" not in out
     assert not (tmp_path / ".swarm").exists()                       # no state for a dry run
@@ -709,7 +709,7 @@ def test_lost_members_are_stopped_pulled_billed_and_revived(monkeypatch, tmp_pat
     calls = []
     monkeypatch.setattr(cli, "confirm", lambda msg, word: True)
     swarm.cmd_stop(argparse.Namespace(name="f4c"), request=lambda *a, **k: calls.append(a[1]))
-    assert any("/pods/a/stop" in c for c in calls)
+    assert any("/pods/a/action" in c for c in calls)
     pulled = []
     monkeypatch.setattr(swarm, "pull_member", lambda sw_, m, wv=False, out=None: pulled.append(m["pod_id"])
                         or {"dest": "d", "new_replays": [], "replays_on_pod": []})

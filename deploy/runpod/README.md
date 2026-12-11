@@ -42,8 +42,9 @@ CPU work (decode, tesseract OCR), so pick a card with plenty of vCPUs (`rp gpus`
 shows the minimum vCPU/RAM RunPod currently offers for it).
 
 Default `up` priority when `--gpu` is not given: H100 SXM, RTX PRO 6000
-Server, H100 PCIe, A100 SXM 80GB, A100 PCIe 80GB (`gpuTypePriority=custom`,
-so the first one in stock wins). None of these has been timed on this
+Server, H100 PCIe, A100 SXM 80GB, A100 PCIe 80GB. RunPod REST v2 places one
+GPU type per create, so `up` tries each type in that order and the first one
+placed wins. None of these has been timed on this
 pipeline yet; `tune` is what measures it.
 
 ## 2. Bring it up
@@ -52,11 +53,12 @@ pipeline yet; `tune` is what measures it.
 rp up --dry-run --secrets-from-env        # exact API body + bundle manifest; creates NOTHING
 rp up --gpu "NVIDIA H100 80GB HBM3" --gpu "NVIDIA H100 PCIe"    # interactive
 rp up --gpu "NVIDIA H100 80GB HBM3" --yes  # non-interactive: secrets from local .env, no prompts
+rp up --no-judge --no-vllm               # no local FRC Judge (bumper reads use cloud Jev); skip the vLLM reader (~7 min)
 ```
 
 `up` will:
 
-1. **Create the pod** (`POST /v1/pods`, after you type `rent`): Secure cloud,
+1. **Create the pod** (`POST /v2/pods`, after you type `rent`): Secure cloud,
    1 GPU, image `runpod/pytorch:1.5.1-cu1281-torch291-ubuntu2404` (Ubuntu
    24.04, CUDA 12.8.1, sshd), 150 GB volume at `/workspace`, 40 GB container
    disk, CUDA >= 12.8 hosts only, **only `22/tcp` exposed**. The only `env`
@@ -767,4 +769,9 @@ and run `up` again.
 * **Jobs run but no team labels**: `JEV_TYPESAFE_API_TOKEN` missing or wrong.
   The server log shows Jev errors.
 * **`up` keeps failing to find a GPU**: widen `--gpu` (repeatable), try
-  `--cloud COMMUNITY`, or lower `--min-vcpu` / `--min-ram`.
+  `--cloud COMMUNITY`, or lower `--min-vcpu` / `--min-ram`. REST v2 answers
+  400 both for "no capacity" and for a bad request: if every GPU type fails
+  with the same message, the request is at fault. `--min-download-mbps` is
+  ignored (v2 has no such filter).
+* **RunPod API calls fail with a URL/DNS error**: REST v1 (`rest.runpod.io`)
+  was retired on 2026-11-15; the CLI uses v2 (`api.runpod.io/v2`).

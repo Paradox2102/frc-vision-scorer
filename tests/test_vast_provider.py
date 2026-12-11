@@ -293,7 +293,7 @@ def test_up_runpod_dry_run_unchanged(monkeypatch, tmp_state, no_network, capsys)
     _stub_bundle(monkeypatch)
     assert cli.main(["up", "--dry-run"]) == 0
     out = capsys.readouterr().out
-    assert "POST https://rest.runpod.io/v1/pods" in out and "vast" not in out.lower()
+    assert "POST https://api.runpod.io/v2/pods" in out and "vast" not in out.lower()
 
 
 def test_terminate_vast_destroys_and_archives(monkeypatch, tmp_state, no_network):

@@ -199,17 +199,20 @@ def test_create_body_dry_run_shape():
                                  cloud="SECURE", image=cli.DEFAULT_IMAGE, volume_gb=150,
                                  container_gb=40, pubkey="ssh-ed25519 AAAAkey me@host\n",
                                  min_vcpu=8, min_ram=32)
-    assert body["gpuTypeIds"] == ["NVIDIA H100 80GB HBM3", "NVIDIA H100 PCIe"]
-    assert body["gpuTypePriority"] == "custom" and body["gpuCount"] == 1
+    # REST v2: one GPU type per create; create_pod walks `_gpus` (never sent)
+    assert body["_gpus"] == ["NVIDIA H100 80GB HBM3", "NVIDIA H100 PCIe"]
+    assert body["gpu"]["id"] == "NVIDIA H100 80GB HBM3" and body["gpu"]["count"] == 1
+    assert body["gpu"]["minVcpuCountPerGpu"] == 8 and body["gpu"]["minRamPerGpu"] == 32
+    assert body["cloud"] == "SECURE" and body["image"] == cli.DEFAULT_IMAGE and body["disk"] == 40
     assert body["ports"] == ["22/tcp"]                      # never expose 8004 over http
     assert body["env"] == {"PUBLIC_KEY": "ssh-ed25519 AAAAkey me@host"}   # no secrets in RunPod metadata
-    assert body["volumeMountPath"] == "/workspace" and body["volumeInGb"] == 150
-    assert all(float(v) >= 12.8 for v in body["allowedCudaVersions"])
-    assert body["interruptible"] is False and body["supportPublicIp"] is True
+    assert body["mounts"] == {"persistent": {"size": 150, "path": "/workspace"}}
+    assert all(float(v) >= 12.8 for v in body["gpu"]["allowedCudaVersions"])
+    assert "_gpus" not in cli.api_body(body)
     nv = cli.build_create_body(name="frc", gpus=["NVIDIA A40"], cloud="COMMUNITY", image="x",
                                volume_gb=150, container_gb=40, pubkey="k", min_vcpu=8, min_ram=32,
                                network_volume_id="vol123")
-    assert nv["networkVolumeId"] == "vol123" and "volumeInGb" not in nv
+    assert nv["mounts"] == {"network": [{"volumeId": "vol123", "path": "/workspace"}]}
     with pytest.raises(ValueError):
         cli.build_create_body(name="x", gpus=["g"], cloud="CHEAP", image="x", volume_gb=1,
                               container_gb=1, pubkey="k", min_vcpu=1, min_ram=1)
@@ -314,7 +317,7 @@ def test_requirements_pins():
     assert "torch==2.10.0+cu128" in req and "torchvision==0.25.0+cu128" in req
     assert "opencv-python-headless==" in req and "\nopencv-python==" not in req
     assert not any(l.strip().lower().startswith("vllm") for l in req.splitlines())
-    assert "yt-dlp==2026.10.26" in req
+    assert "yt-dlp==2026.12.6" in req and "yt-dlp-ejs==" in req   # team1241: JS challenge solver
     git_req = (RUNPOD / "requirements-runpod-git.txt").read_text()
     pyproject = (REPO / "pyproject.toml").read_text()
     for commit in ("2b90b9f5ceec907a1c18123530e92e794ad901a4", "8e451d5eb43c817b64ae7577fb7b9ae223db88a9"):

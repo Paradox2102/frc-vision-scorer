@@ -1578,6 +1578,18 @@ KNOBS = [
     # still back-fills by hand).
     Knob("robot_height_sidecar", "ROBOT_HEIGHT_SIDECAR", bool, True,
          section="Streaming & output"),
+    # Announcer commentary (web/announcer.py): at finalize, after window labels,
+    # the local FRC Judge transcribes the match video's audio (Whisper, word
+    # times) and its Gemma model lists per-team notes (dead, stuck, broken,
+    # tipped, defense, penalties) into data/announcer/{event}/{match}.json for
+    # the scouting Announcer tab. LOCAL judge only (hosted Jev has no
+    # transcribe endpoint); skipped without an audio stream or a roster.
+    # Cost ~30 s Whisper word timing + ~20 s Gemma per match, ~5 GB transient
+    # VRAM on top of the judge. Never fails the job (a failure is a degradation
+    # warning). ANNOUNCER=0 to disable; scripts/announcer_backfill.py
+    # back-fills old matches.
+    Knob("announcer", "ANNOUNCER", bool, True,
+         section="Streaming & output"),
     # 60 Hz airborne-ball tracking on the corner cameras too (web/field/
     # airborne_ball_tracker.py fuse_corner_evidence). Corner balls are not
     # counted; their per-robot origin costs re-attribute the overlapping main

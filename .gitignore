@@ -138,6 +138,8 @@ data/manta_cache/
 data/match13_cache/
 data/fuel_attribution/
 data/robot_height/
+# Announcer transcripts + extracted events (web/announcer.py; regenerable)
+data/announcer/
 
 # Match replay artifacts (recorded HUD videos + metadata, large/user data)
 web/replays/

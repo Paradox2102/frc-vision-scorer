@@ -100,6 +100,9 @@ class MatchData:
     # (data/robot_height/{event}/{match}.json, robot_height.team_heights with
     # default filters): {team:int -> [height_m, ...]}, or None without a sidecar.
     robot_height: Optional[dict] = None
+    # The announcer sidecar doc (web/announcer.py, data/announcer/{event}/{match}.json:
+    # roster, transcript words, per-team events in source-video seconds), or None.
+    announcer: Optional[dict] = None
 
     def source_ref(self) -> dict:
         return {"match_key": self.match_key, "comp_level": self.comp_level,

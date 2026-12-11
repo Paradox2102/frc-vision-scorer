@@ -338,15 +338,15 @@ def build_collection(api, include_held: bool) -> None:
     coll = api.create_collection(
         title="Parallax", namespace=ORG, exists_ok=True,
         description=f"FRC Team 2102's vision scouting models and data. Code: {GITHUB}")
-    existing = {item.item_id for item in coll.items}
+    existing = {(item.item_id, item.item_type) for item in coll.items}  # a model and dataset can share an id
     for spec in MODELS:
         repo_id = f"{ORG}/{spec.name}"
-        if (spec.hold and not include_held) or repo_id in existing:
+        if (spec.hold and not include_held) or (repo_id, "model") in existing:
             continue
         if api.repo_exists(repo_id):
             api.add_collection_item(coll.slug, repo_id, "model", exists_ok=True)
     ds = f"{ORG}/{DATASET}"
-    if ds not in existing and api.repo_exists(ds, repo_type="dataset"):
+    if (ds, "dataset") not in existing and api.repo_exists(ds, repo_type="dataset"):
         api.add_collection_item(coll.slug, ds, "dataset", exists_ok=True)
     print(f"collection: https://huggingface.co/collections/{coll.slug}")
 

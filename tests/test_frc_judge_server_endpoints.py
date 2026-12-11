@@ -61,10 +61,10 @@ def judge():
         srv.server_close()
 
 
-def _request(url, body=None, *, raw=None, method="POST"):
+def _request(url, body=None, *, raw=None, method="POST", headers=None):
     data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
     req = urllib.request.Request(url, data=data, method=method,
-                                 headers={"Content-Type": "application/json"})
+                                 headers={"Content-Type": "application/json", **(headers or {})})
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
             return resp.status, json.loads(resp.read())
@@ -280,3 +280,54 @@ def test_skip_encoder_attentions_drops_the_flag_for_the_encoder_only():
     judge_server.skip_encoder_attentions(model)          # idempotent: wraps once
     assert encoder.forward("feats", output_attentions=True, return_dict=True) == "enc"
     assert calls == [{"output_attentions": False, "return_dict": True}]
+
+
+# --------------------------------------------------------------------------
+# What a web page could send to the loopback port
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("path", ["/v1/transcribe", "/v1/generate"])
+def test_foreign_host_header_403(judge, tmp_path, path):
+    """DNS rebinding: the browser sends the attacker's host name."""
+    backend, url = judge
+    media = tmp_path / "m.mp4"
+    media.write_bytes(b"x")
+    code, body = _request(url + path, {"media_path": str(media), "prompt": "hi"},
+                          headers={"Host": "evil.example:8105"})
+    assert code == 403 and "Host" in body["error"]
+    assert backend.calls == []
+
+
+@pytest.mark.parametrize("ctype", ["text/plain", "application/x-www-form-urlencoded", ""])
+def test_non_json_content_type_415(judge, tmp_path, ctype):
+    """A cross-site form post can't set application/json without a preflight."""
+    backend, url = judge
+    media = tmp_path / "m.mp4"
+    media.write_bytes(b"x")
+    code, _ = _request(url + "/v1/transcribe", {"media_path": str(media)},
+                       headers={"Content-Type": ctype})
+    assert code == 415
+
+
+def test_json_content_type_with_charset_ok(judge):
+    _, url = judge
+    code, _ = _request(url + "/v1/generate", {"prompt": "hi"},
+                       headers={"Content-Type": "application/json; charset=utf-8"})
+    assert code == 200
+
+
+@pytest.mark.parametrize("host,ok", [
+    ("127.0.0.1:8105", True), ("localhost:8105", True), ("localhost", True),
+    ("[::1]:8105", True), ("LOCALHOST:8105", True),
+    ("evil.example:8105", False), ("127.0.0.1.evil.example", False), ("", False), (None, False),
+])
+def test_host_allowed(host, ok, monkeypatch):
+    monkeypatch.delenv("FRC_JUDGE_ALLOWED_HOSTS", raising=False)
+    assert judge_server.host_allowed(host) is ok
+
+
+def test_host_allowed_extra_from_env(monkeypatch):
+    monkeypatch.setenv("FRC_JUDGE_ALLOWED_HOSTS", "judge.internal, pod-a")
+    assert judge_server.host_allowed("judge.internal:8105")
+    assert judge_server.host_allowed("pod-a")
+    assert not judge_server.host_allowed("evil.example")

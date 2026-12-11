@@ -105,6 +105,21 @@ def normalise_asr_words(chunks) -> list:
     return out
 
 
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def host_allowed(host_header: Optional[str]) -> bool:
+    """True for a loopback ``Host`` header (port optional), or one listed in
+    ``FRC_JUDGE_ALLOWED_HOSTS`` (comma-separated host names)."""
+    host = (host_header or "").strip().lower()
+    if host.startswith("["):                      # [::1]:8105
+        host = host[1:].split("]", 1)[0]
+    elif host.count(":") == 1:                    # 127.0.0.1:8105
+        host = host.split(":", 1)[0]
+    extra = {h.strip().lower() for h in os.environ.get("FRC_JUDGE_ALLOWED_HOSTS", "").split(",") if h.strip()}
+    return bool(host) and host in (LOOPBACK_HOSTS | extra)
+
+
 def skip_encoder_attentions(whisper_model) -> None:
     """Stop Whisper's encoder from returning its attention maps.
 
@@ -135,7 +150,10 @@ def decode_audio_16k(media_path: str):
     import numpy as np
 
     proc = subprocess.run(
-        ["ffmpeg", "-nostdin", "-v", "error", "-i", str(media_path),
+        # protocol_whitelist file: a playlist/concat file cannot make ffmpeg
+        # open network or other protocols.
+        ["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file",
+         "-i", str(media_path),
          "-vn", "-ac", "1", "-ar", str(ASR_SAMPLE_RATE), "-f", "s16le", "-"],
         capture_output=True,
     )
@@ -463,7 +481,20 @@ def make_handler(backend, lock: threading.Lock):
                 self._send(404, {"error": "not found"})
 
         def _json_endpoint(self, fn):
-            """Parse a JSON object body, run ``fn(req) -> (code, body)``; 400/500 on failure."""
+            """Parse a JSON object body, run ``fn(req) -> (code, body)``; 400/500 on failure.
+
+            /v1/transcribe opens a file path given in the request, so these
+            endpoints refuse what a web page could send to this loopback port:
+            a non-loopback Host header (DNS rebinding) gets 403 and a body that
+            is not ``application/json`` (a cross-site form post; JSON needs a
+            CORS preflight, which this server never answers) gets 415."""
+            if not host_allowed(self.headers.get("Host")):
+                self._send(403, {"error": "Host not allowed"})
+                return
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype != "application/json":
+                self._send(415, {"error": "Content-Type must be application/json"})
+                return
             try:
                 try:
                     req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))

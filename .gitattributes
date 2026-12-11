@@ -11,3 +11,5 @@ runs/train/det_v4_yolo26l_synth/weights/best.pt filter=lfs diff=lfs merge=lfs -t
 runs/train/det_v4_rtdetrl_1024/weights/best.pt filter=lfs diff=lfs merge=lfs -text
 models/fuel_launch_net.pt filter=lfs diff=lfs merge=lfs -text
 models/fuel_yolo26s.pt filter=lfs diff=lfs merge=lfs -text
+runs/train/det_v5_yolo26l_1280/weights/best.pt filter=lfs diff=lfs merge=lfs -text
+runs/train/det_v5_rtdetrl_1024/weights/best.pt filter=lfs diff=lfs merge=lfs -text

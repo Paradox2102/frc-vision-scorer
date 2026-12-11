@@ -200,7 +200,8 @@ skills-lock.json
 docs/blog/cmp/data/statbotics_*.json
 
 # Our own trained models ship with the repo (Git LFS, see .gitattributes):
-# 2026cur field model, 2026cur bumper model, digit reader, robot embedder.
+# 2026cur field model, 2026cur bumper model, digit reader, robot embedder,
+# det_v4/det_v5 unified detectors (main view + corner views).
 !runs/train/hub_zone_yolo26s_2026cur_v2/
 runs/train/hub_zone_yolo26s_2026cur_v2/*
 !runs/train/hub_zone_yolo26s_2026cur_v2/weights/
@@ -213,14 +214,30 @@ runs/train/frc_bumpers_2026cur_v3/weights/*
 !runs/train/frc_bumpers_2026cur_v3/weights/best.pt
 !runs/train/det_v4_yolo26l_synth/
 runs/train/det_v4_yolo26l_synth/*
+!runs/train/det_v4_yolo26l_synth/summary.json
 !runs/train/det_v4_yolo26l_synth/weights/
 runs/train/det_v4_yolo26l_synth/weights/*
 !runs/train/det_v4_yolo26l_synth/weights/best.pt
 !runs/train/det_v4_rtdetrl_1024/
 runs/train/det_v4_rtdetrl_1024/*
+!runs/train/det_v4_rtdetrl_1024/summary.json
 !runs/train/det_v4_rtdetrl_1024/weights/
 runs/train/det_v4_rtdetrl_1024/weights/*
 !runs/train/det_v4_rtdetrl_1024/weights/best.pt
+!runs/train/det_v5_yolo26l_1280/
+runs/train/det_v5_yolo26l_1280/*
+!runs/train/det_v5_yolo26l_1280/summary.json
+!runs/train/det_v5_yolo26l_1280/results.csv
+!runs/train/det_v5_yolo26l_1280/weights/
+runs/train/det_v5_yolo26l_1280/weights/*
+!runs/train/det_v5_yolo26l_1280/weights/best.pt
+!runs/train/det_v5_rtdetrl_1024/
+runs/train/det_v5_rtdetrl_1024/*
+!runs/train/det_v5_rtdetrl_1024/summary.json
+!runs/train/det_v5_rtdetrl_1024/results.csv
+!runs/train/det_v5_rtdetrl_1024/weights/
+runs/train/det_v5_rtdetrl_1024/weights/*
+!runs/train/det_v5_rtdetrl_1024/weights/best.pt
 !data/teacher/models/
 data/teacher/models/*
 !data/teacher/models/s1_digits.pt

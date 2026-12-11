@@ -94,6 +94,7 @@ class ShootingPassingMetric(Metric):
     )
     default_params = {"min_matches": 2, "cell_m": 0.5, "peak_min_hits": peak_rate.PEAK_MIN_HITS}
     param_bounds = {"min_matches": (1, 20), "cell_m": (0.1, 2.0), "peak_min_hits": (1, peak_rate.PEAK_KEEP)}
+    honors_exclude_dead = True
 
     def compute(self, matches: list, params: dict) -> dict:
         min_matches = int(params.get("min_matches", self.default_params["min_matches"]))
@@ -229,6 +230,9 @@ class ShootingPassingMetric(Metric):
             for al in ("blue", "red"):
                 al_tot = al_totals.get(al, 0.0)
                 for tid in roster_by_al[al]:
+                    # exclude_dead: an excluded (dead) team's OWN numbers for this match go
+                    # to key None (dropped below); the ev_* event sums still count it.
+                    tk = None if tid in md.excluded_teams else tid
                     _, station = md.station_of(tid)
                     rec = pa_robots.get(str(tid)) or {}
                     svs = sh_vol_by_t.get(tid, [])
@@ -257,7 +261,7 @@ class ShootingPassingMetric(Metric):
                     fire_rate = rec.get("estimated_fire_rate_bps")
                     solo_rate = rec.get("solo_fire_rate_bps")
                     peak_wins = [int(c) for c in (peak_by_robot.get(str(tid)) or ())]
-                    team_peak_windows[tid].extend(peak_wins)
+                    team_peak_windows[tk].extend(peak_wins)
 
                     # Shooting spatial points & distances (alliance perspective)
                     m_sh_pts: list[tuple[float, float]] = []
@@ -276,10 +280,10 @@ class ShootingPassingMetric(Metric):
                             m_sh_pts.append((ax, ay))
                             m_sh_dists.append(d_m)
                             c = to_cell(ax, ay)
-                            shoot_cells[tid][c] += 1.0
+                            shoot_cells[tk][c] += 1.0
                             ev_shoot_cells[c] += 1.0
                             b_idx = _dist_bin(d_m)
-                            team_dist_hist[tid][b_idx] += 1
+                            team_dist_hist[tk][b_idx] += 1
                             ev_dist_hist[b_idx] += 1
                     else:
                         for v in svs:
@@ -292,10 +296,10 @@ class ShootingPassingMetric(Metric):
                                         m_sh_pts.append((ax, ay))
                                         m_sh_dists.append(d_m)
                                         c = to_cell(ax, ay)
-                                        shoot_cells[tid][c] += 1.0
+                                        shoot_cells[tk][c] += 1.0
                                         ev_shoot_cells[c] += 1.0
                                         b_idx = _dist_bin(d_m)
-                                        team_dist_hist[tid][b_idx] += 1
+                                        team_dist_hist[tk][b_idx] += 1
                                         ev_dist_hist[b_idx] += 1
                             elif v.get("mean_pos_alliance"):
                                 ax, ay = float(v["mean_pos_alliance"][0]), float(v["mean_pos_alliance"][1])
@@ -303,17 +307,17 @@ class ShootingPassingMetric(Metric):
                                 m_sh_pts.append((ax, ay))
                                 m_sh_dists.append(d_m)
                                 c = to_cell(ax, ay)
-                                shoot_cells[tid][c] += 1.0
+                                shoot_cells[tk][c] += 1.0
                                 ev_shoot_cells[c] += 1.0
                                 b_idx = _dist_bin(d_m)
-                                team_dist_hist[tid][b_idx] += 1
+                                team_dist_hist[tk][b_idx] += 1
                                 ev_dist_hist[b_idx] += 1
 
                     # Record shooting volley centroids for optional dot overlay
                     for v in svs:
                         mpa = v.get("mean_pos_alliance")
                         if mpa and len(mpa) >= 2:
-                            shoot_volleys_xy[tid].append([
+                            shoot_volleys_xy[tk].append([
                                 round(float(mpa[0]), 2),
                                 round(float(mpa[1]), 2),
                                 round(float(v.get("duration_s") or 0.5), 1),
@@ -331,28 +335,28 @@ class ShootingPassingMetric(Metric):
                                     ax, ay = float(p[3]), float(p[4])
                                     m_pa_pts.append((ax, ay))
                                     c = to_cell(ax, ay)
-                                    pass_cells[tid][c] += 1.0
+                                    pass_cells[tk][c] += 1.0
                                     ev_pass_cells[c] += 1.0
                         elif v.get("mean_pos_alliance"):
                             ax, ay = float(v["mean_pos_alliance"][0]), float(v["mean_pos_alliance"][1])
                             m_pa_pts.append((ax, ay))
                             c = to_cell(ax, ay)
-                            pass_cells[tid][c] += 1.0
+                            pass_cells[tk][c] += 1.0
                             ev_pass_cells[c] += 1.0
                         if v.get("mean_dist_to_target_m") is not None:
                             m_pa_dists.append(float(v["mean_dist_to_target_m"]))
                         mpa = v.get("mean_pos_alliance")
                         if mpa and len(mpa) >= 2:
-                            pass_volleys_xy[tid].append([
+                            pass_volleys_xy[tk].append([
                                 round(float(mpa[0]), 2),
                                 round(float(mpa[1]), 2),
                                 round(float(v.get("duration_s") or 0.5), 1),
                             ])
 
-                    shoot_pts_all[tid].extend(m_sh_pts)
-                    pass_pts_all[tid].extend(m_pa_pts)
-                    shoot_dists_all[tid].extend(m_sh_dists)
-                    pass_dists_all[tid].extend(m_pa_dists)
+                    shoot_pts_all[tk].extend(m_sh_pts)
+                    pass_pts_all[tk].extend(m_pa_pts)
+                    shoot_dists_all[tk].extend(m_sh_dists)
+                    pass_dists_all[tk].extend(m_pa_dists)
                     ev_all_dists.extend(m_sh_dists)
 
                     # Shift points & method totals (rescale event splits gently if TBA reconciled total differs slightly)
@@ -362,14 +366,14 @@ class ShootingPassingMetric(Metric):
                         scale_sh = tot_pts / ev_sh_sum if tot_pts > 0 else 1.0
                         for sk in SHIFT_KEYS:
                             v_s = ev_sh.get(sk, 0.0) * scale_sh
-                            team_shift_pts[tid][sk] += v_s
+                            team_shift_pts[tk][sk] += v_s
                             ev_shift_sums[sk] += v_s
                     elif tot_pts > 0:
-                        team_shift_pts[tid]["auto"] += auto_pts
+                        team_shift_pts[tk]["auto"] += auto_pts
                         ev_shift_sums["auto"] += auto_pts
 
                     for mb, mv in match_method_by_t.get(tid, {}).items():
-                        team_method_pts[tid][mb] += mv
+                        team_method_pts[tk][mb] += mv
 
                     ev_team_match_count += 1
                     sh_pos_mean = (
@@ -389,7 +393,7 @@ class ShootingPassingMetric(Metric):
                     )
                     al_share = (tot_pts / al_tot) if al_tot > 0 else None
 
-                    team_rows[tid].append({
+                    team_rows[tk].append({
                         **ranking.match_head(md, al, station),
                         "auto_points": ranking.r(auto_pts, 1),
                         "teleop_points": ranking.r(tele_pts, 1),
@@ -411,6 +415,8 @@ class ShootingPassingMetric(Metric):
                         "pass_pos": pa_pos_mean,
                         "reconciled_with_tba": bool(pa.get("reconciled_with_tba")),
                     })
+
+        team_rows.pop(None, None)      # the excluded team-matches' rows
 
         # Aggregate per-team profiles & assign ranks
         teams: dict[str, dict] = {}

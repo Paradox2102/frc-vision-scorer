@@ -303,9 +303,11 @@
           <span class="sc-sub" id="rankSub"></span>
           <div class="sc-controls">
             <span class="sc-chips" id="rankTabs" role="tablist" aria-label="Ranking"></span>
+            <label id="optExcludeDeadWrap" style="display:none" title="Leave out matches where the webcast announcer said this team's robot was dead (from the Announcer tab). Only that team's own numbers change. A brief stall the robot recovered from also counts."><input type="checkbox" id="optExcludeDead"> Leave out dead-robot matches</label>
           </div>
         </div>
         <div class="sc-table-wrap" id="rankBody"></div>
+        <p class="sc-note" id="rankExcluded" style="display:none"></p>
         <div class="sc-scatter-box" id="spScatterBox" style="display:none">
           <div class="sc-scatter-head">
             <h3>Event shooting &amp; passing landscape</h3>
@@ -1516,6 +1518,21 @@ if (S.rankTab === 'defense') S.rankTab = 'defense_types';   // the two defense t
 S.rank = {}; S.rankSort = {};
 S.spPreset = 'pts_rate'; S.spScatterHits = [];
 
+// "Leave out dead-robot matches": metrics that honor it (metric info
+// honors_exclude_dead) fetch ?exclude_dead=1, which drops the matches the announcer
+// said a team's robot was dead from that team's own numbers only.
+try { S.excludeDead = localStorage.getItem('scouting.excludeDead') === '1'; } catch (_) { S.excludeDead = false; }
+$('optExcludeDead').checked = S.excludeDead;
+S.deadToken = 0;
+const honorsDead = k => !!S.metricInfo?.[k]?.honors_exclude_dead;
+const rankURL = (ek, k) => `/api/scouting/${ek}/metric/${k}${S.excludeDead && honorsDead(k) ? '?exclude_dead=1' : ''}`;
+// a response is stale once the event changed or, for an honoring metric, the toggle did
+const rankStale = (k, tok, dtok) => tok !== S.evToken || (honorsDead(k) && dtok !== S.deadToken);
+function deadAvailable() {
+  const an = S.rank.announcer;
+  return !!an && !an.error && (an.event_summary?.n_matches_heard ?? 0) > 0;
+}
+
 async function loadRankings(eventKey, tok) {
   const tabs = RANK_TABS.filter(t => S.metrics.includes(t.key));
   $('rankPanel').style.display = tabs.length ? '' : 'none';
@@ -1526,19 +1543,21 @@ async function loadRankings(eventKey, tok) {
   renderShootingPassing();
   renderDefenseTypes();
   const ek = encodeURIComponent(eventKey);
+  const dtok = S.deadToken;
   await Promise.all(tabs.map(async t => {
-    const env = await getJSON(`/api/scouting/${ek}/metric/${t.key}`).catch(e => ({error: e.message}));
-    if (tok !== S.evToken) return;
+    const env = await getJSON(rankURL(ek, t.key)).catch(e => ({error: e.message}));
+    if (rankStale(t.key, tok, dtok)) return;
     S.rank[t.key] = env;
-    if (t.key === S.rankTab) renderRankings();
+    // the announcer env decides whether the dead-robot toggle shows on the current tab
+    if (t.key === S.rankTab || t.key === 'announcer') renderRankings();
     if (t.key === 'shooting_passing') renderShootingPassing();
     if (t.key === 'defense_types') renderDefenseTypes();
   }).concat(
     [...new Set(tabs.flatMap(t => t.also || []))]
       .filter(k => S.metrics.includes(k) && !tabs.some(t => t.key === k))
       .map(async k => {
-        const env = await getJSON(`/api/scouting/${ek}/metric/${k}`).catch(e => ({error: e.message}));
-        if (tok !== S.evToken) return;
+        const env = await getJSON(rankURL(ek, k)).catch(e => ({error: e.message}));
+        if (rankStale(k, tok, dtok)) return;
         S.rank[k] = env;
         if (tabs.find(t => t.key === S.rankTab)?.also?.includes(k)) renderRankings();
       })));
@@ -1557,6 +1576,9 @@ function renderRankings() {
   const env = S.rank[tab.key], body = $('rankBody');
   const scatterBox = $('spScatterBox'), dtBox = $('dtEventBox');
   $('anNotesBox').style.display = env && !env.error && tab.key === 'announcer' ? '' : 'none';
+  const deadOK = honorsDead(tab.key) && deadAvailable();
+  $('optExcludeDeadWrap').style.display = deadOK ? '' : 'none';
+  renderExcluded(deadOK && S.excludeDead && env && !env.error && env.exclude_dead ? env.excluded : null);
   if (!env) {
     body.innerHTML = '<div class="sc-empty" style="padding:1rem">Computing…</div>';
     $('rankSub').textContent = ''; $('rankNote').textContent = '';
@@ -1629,6 +1651,33 @@ function renderRankings() {
   }
   if (tab.key === 'announcer') renderAnNotes(env);
 }
+
+// One muted line under the table: the team-matches left out, quotes on hover.
+function renderExcluded(list) {
+  const el = $('rankExcluded');
+  el.style.display = list?.length ? '' : 'none';
+  el.innerHTML = !list?.length ? '' : `Left out ${list.length} dead-robot match${list.length === 1 ? '' : 'es'}: ` +
+    list.map(x => `<span title="${esc((x.quotes || []).map(q => `“${q}”`).join('\n'))}">${esc(x.team)} ${esc(matchLabel(x))}</span>`).join(', ');
+}
+
+$('optExcludeDead').addEventListener('change', async e => {
+  S.excludeDead = e.target.checked;
+  try { localStorage.setItem('scouting.excludeDead', S.excludeDead ? '1' : '0'); } catch (_) {}
+  if (!S.event) return;
+  const tok = S.evToken, dtok = ++S.deadToken, ek = encodeURIComponent(S.event);
+  const keys = [...new Set(RANK_TABS.filter(t => S.metrics.includes(t.key)).flatMap(t => [t.key, ...(t.also || [])]))]
+    .filter(k => S.metrics.includes(k) && honorsDead(k));
+  keys.forEach(k => delete S.rank[k]);
+  renderRankings(); renderShootingPassing(); renderDefenseTypes();
+  await Promise.all(keys.map(async k => {
+    const env = await getJSON(rankURL(ek, k)).catch(err => ({error: err.message}));
+    if (rankStale(k, tok, dtok)) return;
+    S.rank[k] = env;
+    renderRankings();
+    if (k === 'shooting_passing') renderShootingPassing();
+    if (k === 'defense_types') renderDefenseTypes();
+  }));
+});
 
 $('rankTabs').addEventListener('click', e => {
   const b = e.target.closest('.sc-chip');

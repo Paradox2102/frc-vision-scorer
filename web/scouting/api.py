@@ -3,7 +3,9 @@
   GET /api/scouting/events                      events with complete replays + their metrics
   GET /api/scouting/{event}/metrics             applicable metrics + the replay per match used
   GET /api/scouting/{event}/teams               teams seen (lineup or label) + match counts
-  GET /api/scouting/{event}/metric/{key}        one metric envelope (?team=N, ?<param>=v)
+  GET /api/scouting/{event}/metric/{key}        one metric envelope (?team=N, ?<param>=v,
+                                                ?exclude_dead=1: leave out each team's
+                                                dead-robot matches, see registry.run_metric)
   GET /api/scouting/{event}/export              every applicable metric + per-match video
                                                 timeline + every robot's whole-match path
                                                 (?paths=false drops the paths; format:
@@ -180,7 +182,10 @@ async def event_metric(event_key: str, key: str, request: Request,
                        team: Optional[int] = None):
     metric = _check_metric(event_key, key)
     params = _params_from_query(metric, request.query_params)
-    env = await asyncio.to_thread(registry.run_metric, event_key, key, params, DB_PATH)
+    # 1/true/yes/on; anything else (absent, 0, unknown) = off
+    exclude_dead = str(request.query_params.get("exclude_dead", "")).strip().lower() in _TRUE
+    env = await asyncio.to_thread(registry.run_metric, event_key, key, params, DB_PATH,
+                                  exclude_dead=exclude_dead)
     return export.filter_team(env, team) if team is not None else env
 
 

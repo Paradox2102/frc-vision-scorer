@@ -108,6 +108,7 @@ keys:
 | `event_key`, `year`, `generated_at` | Same meaning as the top-level fields. |
 | `frame` | The coordinate frame: `{units:"m", field_m:[L,W], perspective:"alliance", symmetry, note}`. |
 | `params` | The tuning parameters this metric ran with, kept so the run can be reproduced. You can usually ignore them. |
+| `exclude_dead` | Always `false` in this file: every match counts. (`GET /api/scouting/{event_key}/metric/{key}?exclude_dead=1` can leave out each team's matches where the webcast announcer said its robot was dead; that envelope then has `exclude_dead: true` and an `excluded` list.) |
 | `sources` | `[{match_key, comp_level, set_number, match_number, replay_id, replay_created_at, legacy_labels}]`. The same set of matches as `matches[]`, but **sorted by match_key string** (`f1m1, f1m2, qm1, qm10, qm100, …`), not in play order. |
 | `skipped` | Same as the top-level `skipped`. |
 | `teams` | `{"<team number>": {team_number, ...}}`: one entry for every team in any analysed lineup, including teams the cameras never saw. |

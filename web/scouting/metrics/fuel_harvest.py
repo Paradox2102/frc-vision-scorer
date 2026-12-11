@@ -66,6 +66,7 @@ class FuelHarvest(Metric):
                    "steals), and how well it targets the densest piles.")
     default_params = {**core.DEFAULTS, "min_matches": 1}
     param_bounds = {**core.BOUNDS, "min_matches": (1, 20)}
+    honors_exclude_dead = True
 
     def compute(self, matches: list, params: dict) -> dict:
         p = {**self.default_params, **params}
@@ -84,6 +85,8 @@ class FuelHarvest(Metric):
             if h is None:
                 missing.append(md.match_key)
                 for team in ranking.lineup_teams(md):
+                    if team in md.excluded_teams:
+                        continue
                     alliance, station = md.station_of(team)
                     team_rows[team].append({**ranking.match_head(md, alliance, station),
                                             "counted": False, "floor_fuel": False})
@@ -103,7 +106,11 @@ class FuelHarvest(Metric):
 
             rows = core.team_match_rows(md, h)
             idx = {rb.team: i for i, rb in enumerate(h.robots) if rb.team is not None}
+            # Own rows only: an excluded (dead) team's robot still took part in the
+            # harvest, the event maps and the alliance totals below.
             for team in ranking.lineup_teams(md):
+                if team in md.excluded_teams:
+                    continue
                 la, station = md.station_of(team)
                 tm = md.teams.get(team)
                 alliance = (tm.alliance if tm else None) or la

@@ -61,6 +61,30 @@ def _place(clock: MatchClock, frame: int) -> tuple:
     return "between", None
 
 
+def _events(doc: dict, include_unmatched: bool = False) -> list:
+    """The doc's per-team events that count: a digit team and, unless
+    ``include_unmatched``, a quote found in the transcript (``matched``)."""
+    return [e for e in doc.get("events") or []
+            if isinstance(e, dict) and (e.get("matched") or include_unmatched)
+            and str(e.get("team") or "").isdigit()]
+
+
+def dead_teams(md) -> dict:
+    """{team: [quotes]}: the teams of this match's lineup (``ranking.lineup_teams``)
+    the announcer said were dead, from matched "dead" notes only, quotes in the order
+    they were said. {} without an announcer doc. Feeds the registry's exclude_dead."""
+    doc = md.announcer if isinstance(md.announcer, dict) else None
+    if doc is None:
+        return {}
+    lineup = set(ranking.lineup_teams(md))
+    out: dict = {}
+    for e in sorted(_events(doc), key=lambda e: float(e.get("t0") or 0.0)):
+        team = int(e["team"])
+        if e.get("type") == "dead" and team in lineup:
+            out.setdefault(team, []).append(str(e.get("quote") or ""))
+    return out
+
+
 def _new_team(team: str) -> dict:
     return {"team_number": int(team), "rank": None, "n_counted": 0, "n_matches": 0,
             "low_data": False, **dict.fromkeys(EVENT_TYPES, 0), "issues": 0,
@@ -101,9 +125,7 @@ class Announcer(Metric):
                 continue
             for t in roster:
                 teams[t]["n_counted"] += 1
-            events = [e for e in doc.get("events") or []
-                      if isinstance(e, dict) and (e.get("matched") or unmatched)
-                      and str(e.get("team") or "").isdigit()]
+            events = _events(doc, unmatched)
             if not events:
                 continue
             clock = MatchClock(md.periods)

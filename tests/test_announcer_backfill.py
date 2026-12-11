@@ -195,3 +195,92 @@ def test_match_key_helpers():
     assert bf.full_match_key("2026cur", "qm8") == "2026cur_qm8"
     assert bf.full_match_key("2026cur", "2026cur_f1m1") == "2026cur_f1m1"
     assert bf.short_name("2026cur", "2026cur_f1m1") == "f1m1"
+
+
+# --------------------------------------------------------------------------
+# --reextract
+# --------------------------------------------------------------------------
+
+def _stored(match_key, *, version=None):
+    words = [[1.0 + 0.4 * i, 1.35 + 0.4 * i, w]
+             for i, w in enumerate("Oh no 166 looks dead on the field.".split())]
+    doc = {"version": 1, "event_key": "2026tst", "match_key": match_key,
+           "created_at": "2026-01-01T00:00:00+00:00", "media_path": "/gone/x.mp4", "duration_s": 5.0,
+           "time_base": "video_s", "asr_model": "whisper-fake", "llm_model": "old",
+           "roster": announcer.build_roster(["254"], ["166"], {"254": "The Cheesy Poofs"}),
+           "words": words, "asr_repeats_dropped": 0,
+           "sentences": announcer.sentences_from_words(words),
+           "events": [], "dropped": [], "llm_truncated": False, "timing": {"asr_s": 3.0, "llm_s": 1.0}}
+    if version is not None:
+        doc["extract_version"] = version
+    announcer.save_doc(doc)
+    return doc
+
+
+def test_reextract_processes_v1_skips_v2_force_redoes(env, capsys):
+    _stored("2026tst_qm1")                 # no key = v1
+    _stored("2026tst_qm2", version=2)
+    _stored("2026tst_qm3")                 # no media / no audio exists for it: not needed
+    args = ["--event", "2026tst", "--judge-url", env["url"], "--reextract"]
+    assert bf.main(args) == 0
+    out = capsys.readouterr().out
+    assert "2026tst_qm2" in out and "skip: already extract v2" in out
+    assert "done: 2 run, 1 skipped, 0 failed; 2 events" in out
+    assert "events=1" in out
+    assert [c[0] for c in env["backend"].calls] == ["generate", "generate"]  # never transcribe
+    d1 = announcer.load_doc("2026tst", "2026tst_qm1")
+    assert d1["extract_version"] == 2 and d1["events"][0]["team"] == "166" and "reextracted_at" in d1
+    assert d1["created_at"] == "2026-01-01T00:00:00+00:00" and d1["asr_model"] == "whisper-fake"
+    assert "reextracted_at" not in announcer.load_doc("2026tst", "2026tst_qm2")
+
+    env["backend"].calls.clear()
+    assert bf.main(args) == 0  # everything is v2 now
+    assert env["backend"].calls == []
+    assert bf.main(args + ["--force", "--matches", "qm2"]) == 0
+    assert [c[0] for c in env["backend"].calls] == ["generate"]
+    assert "reextracted_at" in announcer.load_doc("2026tst", "2026tst_qm2")
+
+
+def test_reextract_limit_and_missing_doc(env, capsys):
+    _stored("2026tst_qm1")
+    _stored("2026tst_qm2")
+    assert bf.main(["--event", "2026tst", "--judge-url", env["url"], "--reextract", "--limit", "1"]) == 0
+    assert len(env["backend"].calls) == 1 and "--limit 1 reached" in capsys.readouterr().out
+    assert bf.main(["--event", "2026tst", "--judge-url", env["url"], "--reextract", "--matches", "qm3"]) == 0
+    assert "no doc to re-extract" in capsys.readouterr().out
+
+
+def test_reextract_stops_when_pipeline_busy_and_hint_has_flag(env, monkeypatch, capsys):
+    _stored("2026tst_qm1")
+    monkeypatch.setattr(bf, "active_job", lambda: {"job_id": "j1", "match_key": "2026tst_qm9", "status": "running"})
+    assert bf.main(["--event", "2026tst", "--judge-url", env["url"], "--reextract"]) == 0
+    out = capsys.readouterr().out
+    assert "pipeline job j1" in out and "announcer_backfill.py --event 2026tst --reextract" in out
+    assert env["backend"].calls == []
+    assert announcer.load_doc("2026tst", "2026tst_qm1").get("extract_version") is None
+
+
+def test_reextract_failure_is_counted_and_run_continues(env, monkeypatch, capsys):
+    _stored("2026tst_qm1")
+    _stored("2026tst_qm2")
+    real = announcer.reextract_doc
+    n = {"i": 0}
+
+    def flaky(doc, **kw):
+        n["i"] += 1
+        if n["i"] == 1:
+            raise announcer.AnnouncerError("boom")
+        return real(doc, **kw)
+
+    monkeypatch.setattr(announcer, "reextract_doc", flaky)
+    assert bf.main(["--event", "2026tst", "--judge-url", env["url"], "--reextract"]) == 0
+    assert "done: 1 run, 0 skipped, 1 failed" in capsys.readouterr().out
+
+
+def test_resume_hint_carries_reextract():
+    import argparse
+    a = argparse.Namespace(event="2026tst", matches="", force=False, reextract=True,
+                           judge_url_given=False, judge_url="", keep_judge=False)
+    assert "--reextract" in bf._resume_hint(a, ["2026tst_qm1"])
+    a.reextract = False
+    assert "--reextract" not in bf._resume_hint(a, ["2026tst_qm1"])

@@ -10,6 +10,13 @@ local FRC Judge (Whisper transcript + Gemma extraction).
     .venv/bin/python scripts/announcer_backfill.py --event 2026cur
     .venv/bin/python scripts/announcer_backfill.py --event 2026cur --matches qm8,f1m1 --force
 
+--reextract redoes only the Gemma step (no media, no Whisper) on the EXISTING
+docs of --event, from their stored transcripts, with the current extraction
+prompt (web.announcer.EXTRACT_VERSION). Docs already at that version are
+skipped unless --force; --matches and --limit still apply; TBA is not needed.
+
+    .venv/bin/python scripts/announcer_backfill.py --event 2026cur --reextract
+
 Matches with a doc are skipped unless --force. A pipeline job on :8004 stops
 the judge before tracking, so the script checks /api/job/active before every
 match and stops cleanly if a job is running (--allow-busy skips the check).
@@ -22,6 +29,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -145,8 +153,22 @@ def stop_judge(base_url: str) -> None:
     asyncio.run(judge_lifecycle.ensure_stopped(check_fn=lambda: judge_healthy(base_url)))
 
 
+def _natural_key(key: str) -> list:
+    return [int(p) if p.isdigit() else p for p in re.split(r"(\d+)", key)]
+
+
+def existing_doc_keys(event: str) -> list:
+    """Match keys that have a doc file under data/announcer/{event}, naturally sorted."""
+    d = announcer.data_dir() / event
+    if not d.is_dir():
+        return []
+    return sorted((p.stem for p in d.glob("*.json")), key=_natural_key)
+
+
 def _resume_hint(args, remaining: list) -> str:
     parts = [f"{sys.executable} scripts/announcer_backfill.py --event {args.event}"]
+    if args.reextract:
+        parts.append("--reextract")
     # Without --matches/--force a plain re-run resumes: finished matches are skipped.
     if remaining and (args.matches.strip() or args.force):
         parts.append("--matches " + ",".join(short_name(args.event, k) for k in remaining))
@@ -164,7 +186,11 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--event", required=True, help="TBA event key, e.g. 2026cur")
     ap.add_argument("--matches", default="", help="comma-separated match names or keys (qm8,f1m1 or 2026cur_qm8)")
-    ap.add_argument("--force", action="store_true", help="redo matches that already have a doc")
+    ap.add_argument("--force", action="store_true", help="redo matches that already have a doc "
+                    "(with --reextract: docs already at the current extract version)")
+    ap.add_argument("--reextract", action="store_true",
+                    help="redo only the Gemma step on the existing docs from their stored transcripts "
+                         "(no media, no Whisper, no TBA)")
     ap.add_argument("--judge-url", default=None, help="judge base URL (default: from JEV_URL, else http://127.0.0.1:8105)")
     ap.add_argument("--keep-judge", action="store_true", help="leave a judge this script started running")
     ap.add_argument("--allow-busy", action="store_true", help="skip the :8004 running-job check")
@@ -189,26 +215,39 @@ def main(argv=None) -> int:
     base_url = (args.judge_url or announcer.judge_base_url()).rstrip("/")
     args.judge_url = base_url
 
-    try:
-        data = asyncio.run(tba.load_event_data(event))
-    except Exception as e:
-        print(f"error: could not load {event} from TBA: {type(e).__name__}: {e}", file=sys.stderr)
-        return 2
-    names = {num: t.get("name") for num, t in (data.get("teams") or {}).items()}
-    by_key = {m["key"]: m for m in data.get("matches") or []}
-    if not by_key:
-        print(f"error: TBA lists no matches for {event}", file=sys.stderr)
-        return 2
-
-    if args.matches.strip():
-        wanted = [full_match_key(event, n) for n in args.matches.split(",") if n.strip()]
-        unknown = [k for k in wanted if k not in by_key]
-        if unknown:
-            print(f"error: not in the {event} TBA schedule: {', '.join(unknown)}", file=sys.stderr)
+    names: dict = {}
+    by_key: dict = {}
+    if args.reextract:
+        have = existing_doc_keys(event)
+        if args.matches.strip():
+            wanted = list(dict.fromkeys(full_match_key(event, n) for n in args.matches.split(",") if n.strip()))
+            keys = wanted  # one with no doc is reported as a skip below
+        else:
+            keys = have
+        if not keys:
+            print(f"error: no announcer docs for {event} in {announcer.data_dir() / event}", file=sys.stderr)
             return 2
-        keys = list(dict.fromkeys(wanted))
     else:
-        keys = list(by_key)
+        try:
+            data = asyncio.run(tba.load_event_data(event))
+        except Exception as e:
+            print(f"error: could not load {event} from TBA: {type(e).__name__}: {e}", file=sys.stderr)
+            return 2
+        names = {num: t.get("name") for num, t in (data.get("teams") or {}).items()}
+        by_key = {m["key"]: m for m in data.get("matches") or []}
+        if not by_key:
+            print(f"error: TBA lists no matches for {event}", file=sys.stderr)
+            return 2
+
+        if args.matches.strip():
+            wanted = [full_match_key(event, n) for n in args.matches.split(",") if n.strip()]
+            unknown = [k for k in wanted if k not in by_key]
+            if unknown:
+                print(f"error: not in the {event} TBA schedule: {', '.join(unknown)}", file=sys.stderr)
+                return 2
+            keys = list(dict.fromkeys(wanted))
+        else:
+            keys = list(by_key)
 
     print(f"{event}: {len(keys)} match(es); judge {base_url}; docs in {announcer.data_dir() / event}", flush=True)
 
@@ -218,18 +257,32 @@ def main(argv=None) -> int:
     try:
         for i, key in enumerate(keys):
             label = f"{key:<18}"
-            if not args.force and announcer.load_doc(event, key) is not None:
+            old_doc = None
+            if args.reextract:
+                old_doc = announcer.load_doc(event, key)
+                if old_doc is None:
+                    print(f"{label} skip: no doc to re-extract", flush=True)
+                    n_skip += 1
+                    continue
+                have_v = old_doc.get("extract_version") or 1
+                if not args.force and have_v >= announcer.EXTRACT_VERSION:
+                    print(f"{label} skip: already extract v{have_v} (--force to redo)", flush=True)
+                    n_skip += 1
+                    continue
+            elif not args.force and announcer.load_doc(event, key) is not None:
                 print(f"{label} skip: doc exists (--force to redo)", flush=True)
                 n_skip += 1
                 continue
             if args.limit and n_run + n_err >= args.limit:
                 print(f"--limit {args.limit} reached", flush=True)
                 break
-            media, reason = find_media(key)
-            if media is None:
-                print(f"{label} skip: {reason}", flush=True)
-                n_skip += 1
-                continue
+            media = None
+            if not args.reextract:
+                media, reason = find_media(key)
+                if media is None:
+                    print(f"{label} skip: {reason}", flush=True)
+                    n_skip += 1
+                    continue
             if not args.allow_busy:
                 job = active_job()
                 if job:
@@ -244,11 +297,14 @@ def main(argv=None) -> int:
                 print(f"error: {e}", file=sys.stderr)
                 return 2
 
-            m = by_key[key]
-            roster = announcer.build_roster(m.get("red_teams") or [], m.get("blue_teams") or [], names)
             t = time.perf_counter()
             try:
-                doc = announcer.run_for_match(media, roster, event_key=event, match_key=key, base_url=base_url)
+                if args.reextract:
+                    doc = announcer.reextract_doc(old_doc, base_url=base_url)
+                else:
+                    m = by_key[key]
+                    roster = announcer.build_roster(m.get("red_teams") or [], m.get("blue_teams") or [], names)
+                    doc = announcer.run_for_match(media, roster, event_key=event, match_key=key, base_url=base_url)
             except announcer.AnnouncerError as e:
                 print(f"{label} error: {e}", flush=True)
                 n_err += 1

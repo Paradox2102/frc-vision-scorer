@@ -21,6 +21,7 @@ Importable in the app venv: stdlib only at module level.
 """
 from __future__ import annotations
 
+import copy
 import difflib
 import json
 import os
@@ -38,6 +39,9 @@ from typing import Callable, Optional
 REPO = Path(__file__).resolve().parents[1]
 
 SCHEMA_VERSION = 1
+# Version of the extraction prompt that produced a doc's events. 1 = the original
+# prompt (a doc without the key is version 1); 2 = adds the "only what happened" rules.
+EXTRACT_VERSION = 2
 EVENT_TYPES = ("dead", "stuck", "broken", "tipped", "defense_played", "defended", "penalty", "other")
 # Default sidecar root; the ANNOUNCER_DATA_DIR env var overrides it (read at call time).
 DATA_DIR = REPO / "data" / "announcer"
@@ -250,7 +254,11 @@ def sentences_from_words(words: list) -> list:
 
 
 def build_extract_prompt(roster: dict, sentences: list, year: Optional[int] = None) -> str:
-    """The validated extraction prompt (roster, timestamped commentary, JSON spec)."""
+    """The validated extraction prompt (roster, timestamped commentary, JSON spec).
+
+    This is version EXTRACT_VERSION. A hand-graded test found v1 mislabelled near
+    misses and game state (hub offline, bulldozing fuel); the extra rules raised precision 70% -> 80%.
+    """
     season = _season(year)
     game = f" ({season['game']})" if season else ""
     team_lines = []
@@ -271,12 +279,17 @@ def build_extract_prompt(roster: dict, sentences: list, year: Optional[int] = No
         *lines,
         "",
         "List every statement about a SPECIFIC team's robot that a scout would want to know: "
-        "robot dead/disabled/lost power/rebooting, stuck (on a bump, on fuel, pinned), mechanism "
+        "robot dead/disabled/lost power/rebooting, stuck (on a bump or on fuel), mechanism "
         "broken or falling off, tipped over, playing defense, being defended, penalties, or "
         "anything else notable. Skip generic scoring play-by-play.",
         "Types: dead = not moving, lost power, disabled, rebooting or \"powered back on\"; "
-        "stuck = beached, high-centered or pinned; broken = a part broken, falling off or hanging; "
-        "defense_played = this team defends; defended = this team is being defended.",
+        "stuck = beached, high-centered or hung up on a bump, fuel or field element; "
+        "broken = a part broken, falling off or hanging; "
+        "defense_played = this team defends; "
+        "defended = this team is being defended, pushed or pinned by an opponent.",
+        'Only list what actually happened: "almost", "nearly" or "able to avoid" means it did not. '
+        "A hub or goal going offline or inactive is part of the game, not a robot being dead. "
+        "Bulldozing fuel or driving under a trench is driving, not stuck.",
         "If one statement is about two teams, output one item per team.",
         "Output a JSON array only, each item:",
         '{"t": seconds, "team": "number", "type": "' + types + '", '
@@ -607,6 +620,33 @@ def _model_seconds(res: dict, wall: float) -> float:
     return round(float(t), 2) if isinstance(t, (int, float)) else round(wall, 2)
 
 
+def extract_events(roster: dict, sentences: list, words: list, *, year: Optional[int],
+                   base: str, post: PostFn, timeout: float) -> dict:
+    """The Gemma step: ``/v1/generate`` on the transcript, linked to words.
+
+    Returns ``{"events", "dropped", "llm_model", "llm_truncated", "llm_s"}``;
+    with no words nothing is posted and the result is empty. Raises
+    ``AnnouncerError`` on transport/parse failure.
+    """
+    out = {"events": [], "dropped": [], "llm_model": None, "llm_truncated": False, "llm_s": 0.0}
+    if not words:
+        return out
+    t = time.perf_counter()
+    gen = _call(post, f"{base}/v1/generate",
+                {"prompt": build_extract_prompt(roster, sentences, year=year),
+                 "max_new_tokens": DEFAULT_MAX_NEW_TOKENS},
+                timeout)
+    out["llm_s"] = _model_seconds(gen, time.perf_counter() - t)
+    out["llm_model"] = gen.get("model")
+    items, truncated = parse_events_ex(gen.get("text") or "")
+    out_tokens = (gen.get("usage") or {}).get("output_tokens")
+    if isinstance(out_tokens, (int, float)) and out_tokens >= DEFAULT_MAX_NEW_TOKENS:
+        truncated = True
+    out["llm_truncated"] = bool(truncated)
+    out["events"], out["dropped"] = link_events(items, roster, words)
+    return out
+
+
 def run_for_match(media_path, roster: dict, *, event_key: str, match_key: str,
                   base_url: Optional[str] = None, timeout: float = 600.0,
                   post: Optional[PostFn] = None) -> dict:
@@ -616,11 +656,13 @@ def run_for_match(media_path, roster: dict, *, event_key: str, match_key: str,
     ``AnnouncerError`` on transport/HTTP errors or unparseable model output.
     The doc::
 
-        {"version": 1, "event_key", "match_key", "created_at", "media_path",
+        {"version": 1, "extract_version": EXTRACT_VERSION, "event_key", "match_key", "created_at", "media_path",
          "duration_s", "time_base": "video_s", "asr_model", "llm_model",
          "roster", "words": [[t0, t1, "word"]], "sentences": [{"t0", "t1", "text"}],
          "events": [{"t0", "t1", "team", "alliance", "type", "quote", "matched"}],
          "dropped": [{"reason", "raw"}], "llm_truncated": bool, "timing": {"asr_s", "llm_s"}}
+
+    ``extract_version`` is the EXTRACT_VERSION of the prompt that made ``events``.
     """
     base = (base_url or judge_base_url()).rstrip("/")
     post = post or _http_post
@@ -635,27 +677,13 @@ def run_for_match(media_path, roster: dict, *, event_key: str, match_key: str,
     words, n_repeats = collapse_repeats(_clean_words(tr.get("words")))
     sentences = sentences_from_words(words)
 
-    llm_model = None
-    llm_s = 0.0
-    truncated = False
-    events: list = []
-    dropped: list = []
-    if words:
-        t = time.perf_counter()
-        gen = _call(post, f"{base}/v1/generate",
-                    {"prompt": build_extract_prompt(roster, sentences, year=year),
-                     "max_new_tokens": DEFAULT_MAX_NEW_TOKENS},
-                    timeout)
-        llm_s = _model_seconds(gen, time.perf_counter() - t)
-        llm_model = gen.get("model")
-        items, truncated = parse_events_ex(gen.get("text") or "")
-        out_tokens = (gen.get("usage") or {}).get("output_tokens")
-        if isinstance(out_tokens, (int, float)) and out_tokens >= DEFAULT_MAX_NEW_TOKENS:
-            truncated = True
-        events, dropped = link_events(items, roster, words)
+    ext = extract_events(roster, sentences, words, year=year, base=base, post=post, timeout=timeout)
+    llm_model, llm_s, truncated = ext["llm_model"], ext["llm_s"], ext["llm_truncated"]
+    events, dropped = ext["events"], ext["dropped"]
 
     return {
         "version": SCHEMA_VERSION,
+        "extract_version": EXTRACT_VERSION,
         "event_key": event_key,
         "match_key": match_key,
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -673,3 +701,34 @@ def run_for_match(media_path, roster: dict, *, event_key: str, match_key: str,
         "llm_truncated": bool(truncated),
         "timing": {"asr_s": asr_s, "llm_s": llm_s},
     }
+
+
+def reextract_doc(doc: dict, *, base_url: Optional[str] = None, timeout: float = 600.0,
+                  post: Optional[PostFn] = None) -> dict:
+    """Redo only the Gemma step on a stored doc's transcript; returns a NEW doc.
+
+    The ASR fields (words, sentences, roster, media_path, duration_s, asr_model,
+    asr_repeats_dropped, created_at, timing.asr_s) are kept; events, dropped,
+    llm_model, llm_truncated, timing.llm_s and extract_version are fresh and
+    ``reextracted_at`` (UTC, seconds) is set. Never calls /v1/transcribe.
+    Raises ``AnnouncerError`` like ``run_for_match``.
+    """
+    base = (base_url or judge_base_url()).rstrip("/")
+    post = post or _http_post
+    event_key = doc["event_key"]
+    roster = doc["roster"]
+    words = doc.get("words") or []
+    sentences = doc.get("sentences") or []
+    ext = extract_events(roster, sentences, words, year=year_from_event_key(event_key),
+                         base=base, post=post, timeout=timeout)
+    new = copy.deepcopy(doc)
+    new.update({
+        "extract_version": EXTRACT_VERSION,
+        "events": ext["events"],
+        "dropped": ext["dropped"],
+        "llm_model": ext["llm_model"],
+        "llm_truncated": ext["llm_truncated"],
+        "reextracted_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    })
+    new["timing"] = {**(new.get("timing") or {}), "llm_s": ext["llm_s"]}
+    return new

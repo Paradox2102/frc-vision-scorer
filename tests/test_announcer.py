@@ -160,6 +160,16 @@ def test_build_extract_prompt():
         '{"t": seconds, "team": "number", "type": '
         '"dead|stuck|broken|tipped|defense_played|defended|penalty|other", '
         '"quote": "exact words from the commentary"}')
+    # v2 rules: near misses, game state, driving vs stuck
+    assert "stuck (on a bump or on fuel)" in p and "stuck (on a bump, on fuel, pinned)" not in p
+    assert "stuck = beached, high-centered or hung up on a bump, fuel or field element;" in p
+    assert "stuck = beached, high-centered or pinned" not in p
+    assert "defended = this team is being defended, pushed or pinned by an opponent." in p
+    assert 'Only list what actually happened: "almost", "nearly" or "able to avoid" means it did not.' in p
+    assert "A hub or goal going offline or inactive is part of the game, not a robot being dead." in p
+    assert "Bulldozing fuel or driving under a trench is driving, not stuck." in p
+    assert p.index("Only list what actually happened") > p.index("Types: dead")
+    assert p.index("Only list what actually happened") < p.index("If one statement is about two teams")
     # default year = current season; unknown year = no game sentence
     assert announcer.build_extract_prompt(roster, sents) == p
     g = announcer.build_extract_prompt(roster, sents, year=2031)
@@ -483,6 +493,7 @@ def test_run_for_match_both_calls(tmp_path):
     assert "[ 80.0s] Oh no, 166 looks dead on the field." in gbody["prompt"]
     assert gbody["max_new_tokens"] == 4096
     assert doc["llm_truncated"] is False
+    assert doc["extract_version"] == announcer.EXTRACT_VERSION == 2
     assert all(c[2] == 42.0 for c in post.calls)
 
     assert doc["version"] == announcer.SCHEMA_VERSION
@@ -655,3 +666,55 @@ def test_run_for_match_collapses_whisper_loop(tmp_path):
     assert doc["asr_repeats_dropped"] == 9
     assert _texts(doc["words"]) == "Oh no 166 looks dead the COVID -19,".split()
     assert "COVID -19, the COVID" not in post.calls[1][1]["prompt"]
+
+
+# --------------------------------------------------------------------------
+# reextract_doc
+# --------------------------------------------------------------------------
+
+def _v1_doc(tmp_path):
+    media = tmp_path / "m.mp4"
+    media.write_bytes(b"")
+    old = FakePost(_words(), json.dumps([{"t": 80, "team": "166", "type": "stuck",
+                                          "quote": "166 looks dead on the field"}]))
+    doc = announcer.run_for_match(media, _roster(), event_key="2026cur", match_key="2026cur_f1m1",
+                                  base_url="http://h:1", post=old)
+    doc.pop("extract_version")  # a v1 doc has no key
+    doc["created_at"] = "2026-01-01T00:00:00+00:00"
+    return doc
+
+
+def test_reextract_doc_keeps_asr_replaces_events(tmp_path):
+    import copy
+    doc = _v1_doc(tmp_path)
+    before = copy.deepcopy(doc)
+    post = FakePost(None, json.dumps([{"t": 80, "team": "166", "type": "dead",
+                                       "quote": "166 looks dead on the field"}]))
+    new = announcer.reextract_doc(doc, base_url="http://h:1/", timeout=7.0, post=post)
+
+    assert doc == before and new is not doc  # input not mutated
+    assert [c[0] for c in post.calls] == ["http://h:1/v1/generate"]
+    assert post.calls[0][2] == 7.0
+    assert "Only list what actually happened" in post.calls[0][1]["prompt"]
+    for k in ("words", "sentences", "roster", "media_path", "duration_s", "asr_model",
+              "asr_repeats_dropped", "created_at", "event_key", "match_key", "version", "time_base"):
+        assert new[k] == before[k], k
+    assert new["created_at"] == "2026-01-01T00:00:00+00:00"
+    assert new["timing"]["asr_s"] == before["timing"]["asr_s"]
+    assert new["timing"]["llm_s"] == 18.6
+    assert [(e["team"], e["type"]) for e in new["events"]] == [("166", "dead")]
+    assert new["extract_version"] == announcer.EXTRACT_VERSION
+    assert new["llm_truncated"] is False and new["llm_model"] == "gemma-4-e4b-it+frc_judge_e4b_v3"
+    assert "T" in new["reextracted_at"] and new["reextracted_at"].endswith("+00:00")
+    assert "." not in new["reextracted_at"]
+    json.dumps(new)
+
+
+def test_reextract_doc_transport_error_and_no_words(tmp_path):
+    doc = _v1_doc(tmp_path)
+    with pytest.raises(AnnouncerError, match="connection refused"):
+        announcer.reextract_doc(doc, base_url="http://h:1", post=FakePost(None, "[]", fail_on="/v1/generate"))
+    empty = dict(doc, words=[], sentences=[])
+    post = FakePost(None, "[]")
+    new = announcer.reextract_doc(empty, base_url="http://h:1", post=post)
+    assert post.calls == [] and new["events"] == [] and new["extract_version"] == 2

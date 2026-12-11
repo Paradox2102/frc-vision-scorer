@@ -328,15 +328,15 @@ The app loads `.env` itself; there's no need to export it.
 ## Model Weights
 
 Every model we trained ships in the repo through Git LFS. A clone gets the ones the pipeline loads; older and ablation
-models stay as small pointer files until you run `git lfs pull -I "*" -X ""`. Most are also on Hugging Face under
-[TeamParadox](https://huggingface.co/TeamParadox), with model cards. Third-party models download themselves on first
+models stay as small pointer files until you run `git lfs pull -I "*" -X ""`. The ones in use are also on Hugging Face
+under [TeamParadox](https://huggingface.co/TeamParadox), with model cards. Third-party models download themselves on first
 use.
 
 | Model | Path | Hugging Face |
 |---|---|---|
-| Unified detector det_v5, main view (default) | `runs/train/det_v5_yolo26l_1280/weights/best.pt` | |
-| Unified detector det_v5, corner views (default) | `runs/train/det_v5_rtdetrl_1024/weights/best.pt` | |
-| Unified detector det_v4 (fallback) | `runs/train/det_v4_yolo26l_synth/weights/best.pt`, `runs/train/det_v4_rtdetrl_1024/weights/best.pt` | |
+| Unified detector det_v5, main view (default) | `runs/train/det_v5_yolo26l_1280/weights/best.pt` | [parallax-det-v5](https://huggingface.co/TeamParadox/parallax-det-v5) |
+| Unified detector det_v5, corner views (default) | `runs/train/det_v5_rtdetrl_1024/weights/best.pt` | [parallax-det-v5](https://huggingface.co/TeamParadox/parallax-det-v5) |
+| Unified detector det_v4 (fallback) | `runs/train/det_v4_yolo26l_synth/weights/best.pt`, `runs/train/det_v4_rtdetrl_1024/weights/best.pt` | [parallax-det-v4](https://huggingface.co/TeamParadox/parallax-det-v4) |
 | Field model, 2026cur (robots, fuel, hub openings; two-model fallback) | `runs/train/hub_zone_yolo26s_2026cur_v2/weights/best.pt` | [parallax-field-detector](https://huggingface.co/TeamParadox/parallax-field-detector) |
 | Field model, original (fallback) | `runs/train/hub_zone_yolo26s/weights/best.pt` | |
 | Bumper detector (with equipment hard negatives) | `runs/train/frc_bumpers_equipment_hardneg/weights/best.pt` | [parallax-bumper-detector](https://huggingface.co/TeamParadox/parallax-bumper-detector) |
@@ -345,9 +345,9 @@ use.
 | Our digit reader | `data/teacher/models/s1_digits.pt` | [parallax-team-number-reader](https://huggingface.co/TeamParadox/parallax-team-number-reader) |
 | Our robot embedder (DINOv3 derivative, [DINOv3 License](docs/hf/DINOV3_LICENSE.md)) | `data/teacher/models/s4_embedder.pt` | [parallax-robot-embedder](https://huggingface.co/TeamParadox/parallax-robot-embedder) |
 | FRC Judge (Gemma 4 E4B LoRA) | `data/teacher/models/frc_judge_e4b_v3.tar` | [parallax-frc-judge-gemma4-e4b](https://huggingface.co/TeamParadox/parallax-frc-judge-gemma4-e4b) |
-| Field keypoints (auto-calibration) | `data/teacher/models/field_keypoints_2026.pt` | |
-| Fuel piece detector | `models/fuel_yolo26s.pt` | |
-| Fuel launch detector | `models/fuel_launch_net.pt` | |
+| Field keypoints (auto-calibration) | `data/teacher/models/field_keypoints_2026.pt` | [parallax-field-keypoints-2026](https://huggingface.co/TeamParadox/parallax-field-keypoints-2026) |
+| Fuel piece detector | `models/fuel_yolo26s.pt` | [parallax-fuel-detector](https://huggingface.co/TeamParadox/parallax-fuel-detector) |
+| Fuel launch detector | `models/fuel_launch_net.pt` | [parallax-fuel-launch](https://huggingface.co/TeamParadox/parallax-fuel-launch) |
 | Person detector (downloaded) | `yolo26n.pt`, from Ultralytics | |
 | SAM 3 (downloaded) | Hugging Face [`facebook/sam3`](https://huggingface.co/facebook/sam3), gated: needs `HF_TOKEN` | |
 | DINOv3 (downloaded) | Hugging Face `timm/vit_small_patch16_dinov3.lvd1689m` | |

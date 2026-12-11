@@ -38,7 +38,9 @@ REPO = Path(__file__).resolve().parents[1]
 CARDS = REPO / "docs/hf"
 ORG = "TeamParadox"
 GITHUB = "https://github.com/Paradox2102/frc-vision-scorer"
-MANTA_HOLD = "trained partly on renders of team 3128's Manta Sim match (partner data)"
+# Team 3128 (Nick, Dec 11 2026): models WE trained on images their Manta Sim produced may be published.
+# Their own assets (the sim scene, .glb/.blend, renders and sim-video frames themselves) never are:
+# those stay out of the dataset (PARTNER_RE below) and no HF repo ships them.
 
 
 def _main_checkout() -> Path:
@@ -75,18 +77,18 @@ MODELS: List[HFRepo] = [
         ("runs/train/det_v5_rtdetrl_1024/weights/best.pt", "det_v5_corner_rtdetrl.pt"),
         ("runs/train/det_v5_yolo26l_1280/summary.json", "det_v5_main_summary.json"),
         ("runs/train/det_v5_rtdetrl_1024/summary.json", "det_v5_corner_summary.json"),
-    ], hold=MANTA_HOLD),
+    ]),
     HFRepo("parallax-det-v4", [
         ("runs/train/det_v4_yolo26l_synth/weights/best.pt", "det_v4_main_yolo26l_synth.pt"),
         ("runs/train/det_v4_rtdetrl_1024/weights/best.pt", "det_v4_corner_rtdetrl.pt"),
         ("runs/train/det_v4_yolo26l_synth/summary.json", "det_v4_main_summary.json"),
         ("runs/train/det_v4_rtdetrl_1024/summary.json", "det_v4_corner_summary.json"),
-    ], hold=MANTA_HOLD),
+    ]),
     HFRepo("parallax-field-keypoints-2026", [
         ("data/teacher/models/field_keypoints_2026.pt", "field_keypoints_2026.pt"),
-    ], hold=MANTA_HOLD),
-    HFRepo("parallax-fuel-detector", [("models/fuel_yolo26s.pt", "fuel_yolo26s.pt")], hold=MANTA_HOLD),
-    HFRepo("parallax-fuel-launch", [("models/fuel_launch_net.pt", "fuel_launch_net.pt")], hold=MANTA_HOLD),
+    ]),
+    HFRepo("parallax-fuel-detector", [("models/fuel_yolo26s.pt", "fuel_yolo26s.pt")]),
+    HFRepo("parallax-fuel-launch", [("models/fuel_launch_net.pt", "fuel_launch_net.pt")]),
 ]
 
 DATASET = "parallax-det-v5"

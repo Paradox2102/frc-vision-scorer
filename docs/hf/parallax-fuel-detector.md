@@ -29,13 +29,14 @@ model = YOLO(hf_hub_download("TeamParadox/parallax-fuel-detector", "fuel_yolo26s
 
 ## Training
 
-1,001 frames (142,435 ball boxes) rendered in Blender from a simulated 2026 match provided by FRC team 3128, with exact
-3-D ball positions as labels, across all three broadcast cameras; validation on a later, unseen part of the same match.
-It is used zero-shot on real video. Script: `scripts/build_fuel_yolo_dataset.py`.
+1,001 training images (142,435 ball boxes): frames rendered in Blender from a simulated 2026 match provided by FRC
+team 3128, with exact 3-D ball positions as labels, across all three broadcast cameras, plus 80 ball-free crops from
+real 2026 broadcasts (yellow shirts, referees, banners) as hard negatives. Validation is a later, unseen part of the
+same simulated match (t >= 138 s). It is used zero-shot on real video. Script: `scripts/build_fuel_yolo_dataset.py`.
 
 ## Limitations
 
-Validated on synthetic frames only; dense piles and balls in motion blur are where it misses on real video.
+Validated on simulated frames only. In the simulation it finds 69% of visible floor balls at 96% precision, and 68% of airborne balls.
 
 ## About Parallax
 

@@ -31,7 +31,8 @@ ckpt = hf_hub_download("TeamParadox/parallax-field-keypoints-2026", "field_keypo
 
 ## Evaluation
 
-Held-out real frames from 2026 Curie (28 frames, main and corner cameras):
+Held-out real frames from five events (2026cur, 2026hop, 2026casnd, 2026cabl, 2026utwv; 28 frames, main and corner
+cameras):
 
 | Metric | Median |
 |---|---|
@@ -40,8 +41,8 @@ Held-out real frames from 2026 Curie (28 frames, main and corner cameras):
 | Pose solved | 24/28 frames |
 | Camera position error | 0.41 m |
 
-On the real validation frames used to pick the checkpoint (2026 CMP, 24 frames) the median keypoint error is 1.8 px:
-venues that look different from the training renders are the weak point.
+On the 24 real frames from four other events used to pick the checkpoint (2026cascmp, 2026casgv, 2026cass, 2026cc)
+the median keypoint error is 1.8 px, so expect accuracy to vary a lot from venue to venue.
 
 ## Training
 

@@ -29,14 +29,21 @@ weights = hf_hub_download("TeamParadox/parallax-fuel-launch", "fuel_launch_net.p
 
 ## Training
 
-Clips from a simulated 2026 match rendered in Blender (provided by FRC team 3128, with exact launch truth), two
-hand-labelled 2026 Curie matches (qm22, qm84), and pseudo-labels from Qwen3-VL-32B over more events. Scripts:
-`scripts/fuel_launch_train.py`, `scripts/distill_launch_net.py`.
+2,938 clips from a simulated 2026 match rendered in Blender (provided by FRC team 3128, with exact launch
+truth), two hand-labelled 2026 Curie matches (qm22, qm84), and Qwen3-VL-32B pseudo-labels on 923 clips from other
+2026cur, 2026cascmp and 2026cabl matches. Scripts: `scripts/fuel_launch_train.py`, `scripts/distill_launch_net.py`.
 
 ## Evaluation
 
-Only two matches have hand-labelled launches and the final checkpoint trains on both, so there is no clean held-out
-number for this checkpoint yet.
+The published checkpoint trains on both hand-labelled matches. Trained the same way with one of them held out, scored
+per tracked robot-second (average precision; launching robot-seconds in brackets):
+
+| Held-out match | Shooting AP | Passing AP |
+|---|---|---|
+| 2026cur_qm84 | 0.80 (167) | 0.30 (41) |
+| 2026cur_qm22 | 0.78 (97) | no passes |
+
+Shooting is reliable; passing is not yet.
 
 ## About Parallax
 

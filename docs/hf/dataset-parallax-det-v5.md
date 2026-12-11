@@ -62,6 +62,8 @@ File names start with their source.
 Each source's missing classes were filled in by a teacher ensemble of earlier Parallax models, with the curated labels
 kept authoritative, so expect some label noise outside each source's own classes.
 
+**det_v4's training set** is this release without the `mine_` and `aug_` frames, with the same validation split.
+
 **Held out:** no frame comes from the hand-tracked test matches (2026cur_qm8, 2026hop_qm45, 2026casnd_qm14,
 2025hop_qm2) or the four 254 evaluation matches (2026cur_qm59, qm90, qm119, sf3m1).
 

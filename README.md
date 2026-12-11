@@ -353,8 +353,11 @@ use.
 | DINOv3 (downloaded) | Hugging Face `timm/vit_small_patch16_dinov3.lvd1689m` | |
 | Gemma 4 E4B, base of the FRC Judge (downloaded) | Hugging Face [`google/gemma-4-E4B-it`](https://huggingface.co/google/gemma-4-E4B-it) | |
 
-The det_v5 training set is on Hugging Face too:
-[datasets/TeamParadox/parallax-det-v5](https://huggingface.co/datasets/TeamParadox/parallax-det-v5).
+The training sets are on Hugging Face too, in YOLO format:
+[det_v5](https://huggingface.co/datasets/TeamParadox/parallax-det-v5) (det_v4's set is a subset),
+[bumper detector](https://huggingface.co/datasets/TeamParadox/parallax-bumper-detector) and
+[field detector](https://huggingface.co/datasets/TeamParadox/parallax-field-detector). Frames rendered from team 3128's
+simulator are left out, so the fuel detector and field keypoint sets are not published.
 `scripts/hf_publish.py` publishes the models and the dataset; the model cards are in `docs/hf/`.
 
 ## Running Locally

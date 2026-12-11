@@ -33,8 +33,8 @@ results = model(frame, conf=0.25)
 
 ## Training
 
-Fine-tuned from Parallax's first YOLO26s field model (spring 2026) on 2026 Curie division broadcast frames labelled
-by distillation (`data/hub_zone_distill`), 40 epochs.
+Fine-tuned from Parallax's first YOLO26s field model (spring 2026) for 40 epochs at 640 px on 1,024 broadcast frames
+from 13 events of the 2026 season (294 of them from Curie), labelled by distillation (`data/hub_zone_distill`).
 
 ## Limitations
 

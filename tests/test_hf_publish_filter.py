@@ -47,3 +47,25 @@ def test_unknown_provenance_fails_closed():
 
 def test_no_listed_event_is_a_sim():
     assert not any(hp.PARTNER_RE.search(ev) for ev in hp.REAL_EVENTS)
+
+
+def _ds(name):
+    return next(d for d in hp.DATASETS if d.name == name)
+
+
+def test_bumper_and_field_sets_allowlist():
+    bump, fld = _ds("parallax-bumper-detector"), _ds("parallax-field-detector")
+    ok = [
+        (bump, ("0120_jpg.rf.8ffd5ac2ba499d638153de321b6f1c09", "neg_equipment_2026alhu_qm51_tablet2_frame00002400",
+               "neg2026cur_qm11_bin_hub_robot_47_12_frame000350", "neg_2026mosl_qm46_hub_frame00001536",
+               "neg_seed_user_negs_seed_3")),
+        (fld, ("2026alhu_qm51_f000899", "2026hop_match_f01200", "qm8_f011898", "qm11_dense_f000320",
+              "bg_qm11_bin_overflow_fixed_frame001070")),
+    ]
+    for ds, stems in ok:
+        for stem in stems:
+            assert hp._generic_reason(stem, ds) is None, (ds.name, stem)
+    assert hp._generic_reason("neg_2026mantatru_qm8_hub_frame1", bump) == "partner"
+    assert hp._generic_reason("neg_2026newsim_qm1_hub_frame1", bump) == "unlisted_event"
+    assert hp._generic_reason("qm9_f000001", fld) == "unlisted_source"
+    assert hp._generic_reason("seed_user_negs_seed_3", fld) == "unlisted_source"

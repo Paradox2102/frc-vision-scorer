@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Publish Parallax's trained models (and the det_v5 training set) to Hugging Face.
+"""Publish Parallax's trained models (and their training sets) to Hugging Face.
 
 Every model also ships in this repo through Git LFS; Hugging Face is a mirror with model
 cards, under the TeamParadox organisation. Each card is docs/hf/<repo>.md and becomes the
 Hugging Face repo's README.md.
 
-Repos marked ``hold`` were trained partly on renders of team 3128's Manta Sim match
-(data/blender_sim/manta_qm8_drive), which is partner data: they are only published with
-``--include-held`` once that is cleared.
+A repo marked ``hold`` is only published with ``--include-held``. Datasets publish only
+allowlisted real footage (see DATASETS); team 3128's sim renders and frames never go out.
 
     .venv/bin/python scripts/hf_publish.py --list
     .venv/bin/python scripts/hf_publish.py --repo parallax-team-number-reader
     .venv/bin/python scripts/hf_publish.py --all            # every model repo not on hold
-    .venv/bin/python scripts/hf_publish.py --dataset        # package + upload the det_v5 set
+    .venv/bin/python scripts/hf_publish.py --dataset        # package + upload every dataset
+    .venv/bin/python scripts/hf_publish.py --dataset parallax-bumper-detector --private
     .venv/bin/python scripts/hf_publish.py --collection     # (re)build the "Parallax" collection
 
 Needs a write token for the organisation in HF_TOKEN (read from .env when unset).
@@ -91,7 +91,6 @@ MODELS: List[HFRepo] = [
     HFRepo("parallax-fuel-launch", [("models/fuel_launch_net.pt", "fuel_launch_net.pt")]),
 ]
 
-DATASET = "parallax-det-v5"
 # Partner data, never published: Blender renders of team 3128's Manta Sim scene (bl_synth_*) and
 # frames of its simulated match videos, which the pipeline loads as fake events (2026manta*,
 # 2026sonar*). Matched anywhere in a file name, so harvested frames (mv_2026mantatru_...) count too.
@@ -123,8 +122,50 @@ REAL_EVENTS = frozenset({
     "2026paben", "2026txama", "2026utwv",
 })
 RF_EXPORT_RE = re.compile(r"_(?:jpg|jpeg|png)\.rf\.[0-9a-f]{32}$")
-# The only files a dataset upload may contain (plus the README card and HF's .gitattributes).
-DATASET_FILES = ("train.zip", "val.zip", "dataset.yaml", "stats.json")
+# An event key inside a file name: 2026alhu_qm51_..., neg_equipment_2026alhu_..., neg2026cur_qm11_...
+EVENT_IN_NAME_RE = re.compile(r"(?:^|_|neg)(20\d{2}[a-z]+)(?=_)")
+IMG_EXT = {".jpg", ".jpeg", ".png"}
+
+
+@dataclass
+class HFDataset:
+    """A YOLO training set, published as one zip per split. Its card is docs/hf/dataset-<name>.md."""
+    name: str
+    src: str                                   # folder in the main checkout
+    splits: Tuple[Tuple[str, str, str], ...]   # (split, images dir, labels dir), relative to src
+    names: Tuple[str, ...]                     # class names in id order
+    reviewed: Optional[str] = None             # regex: hand-reviewed names that carry no event key
+    det_v5_rules: bool = False                 # SOURCE_RULES + augmentation tracing instead
+
+
+DATASETS: List[HFDataset] = [
+    HFDataset("parallax-det-v5", "data/det_v5",
+              (("train", "train/images", "train/labels"), ("val", "val/images", "val/labels")),
+              ("fuel_ball", "robot", "hub_opening", "blue_bumper", "red_bumper"), det_v5_rules=True),
+    # frc_bumpers_2026cur_v3's set; frc_bumpers_equipment_hardneg's is the same minus neg2026cur_*.
+    # neg_seed_user_negs_seed_N: 4 hard negatives whose images date from 2026-06-10, months before
+    # any partner sim data existed (2026-11-24).
+    HFDataset("parallax-bumper-detector", "data/bumper_hardneg_2026cur",
+              (("train", "train/images", "train/labels"), ("val", "valid/images", "valid/labels"),
+               ("test", "test/images", "test/labels")),
+              ("blue_bumper", "red_bumper"), reviewed=r"^neg_seed_user_negs_seed_\d+$"),
+    # hub_zone_yolo26s_2026cur_v2's set. Names with no event are 2026cur qm8/qm10/qm11, our first
+    # test footage; the whole set dates from 2026-07-06, months before any partner sim data.
+    HFDataset("parallax-field-detector", "data/hub_zone_distill",
+              (("train", "images/train", "labels/train"), ("val", "images/val", "labels/val")),
+              ("fuel_ball", "robot", "hub_opening"),
+              reviewed=r"^(?:bg_)?qm(?:8|10|11)_(?:f\d+|dense_f\d+|bin_overflow_fixed_frame\d+)$"),
+]
+
+
+def _ds_files(ds: HFDataset) -> Tuple[str, ...]:
+    """The only files a dataset upload may contain (plus the README card and HF's .gitattributes)."""
+    return tuple(f"{split}.zip" for split, _, _ in ds.splits) + ("dataset.yaml", "stats.json")
+
+
+def _ds_paths(ds: HFDataset) -> Tuple[Path, Path]:
+    main = _main_checkout()
+    return main / ds.src, main / "data/hf_publish" / ds.name
 
 
 def _token() -> str:
@@ -226,62 +267,99 @@ def _exclude_reason(stem: str, by_prefix: Dict[str, List[str]]) -> Optional[str]
     return None
 
 
-def _aug_source_index(src: Path) -> Dict[str, List[str]]:
-    """Map a 24-character stem prefix to every non-augmented frame that has it, both splits."""
+def _aug_source_index(src: Path, ds: HFDataset) -> Dict[str, List[str]]:
+    """Map a 24-character stem prefix to every non-augmented frame that has it, all splits."""
     by_prefix: Dict[str, List[str]] = {}
-    for split in ("train", "val"):
-        for ip in (src / split / "images").glob("*.jpg"):
+    for _, img_rel, _ in ds.splits:
+        for ip in (src / img_rel).glob("*.jpg"):
             if not AUG_RE.match(ip.stem):
                 by_prefix.setdefault(ip.stem[:AUG_SRC_CHARS], []).append(ip.stem)
     return by_prefix
 
 
-def build_dataset(src: Path, out: Path) -> Dict[str, object]:
-    """Zip data/det_v5 (YOLO layout) without partner frames; return per-source counts."""
+def _generic_reason(stem: str, ds: HFDataset) -> Optional[str]:
+    """None if a frame is allowlisted: a Roboflow export, every event in its name is real, or it
+    matches the dataset's hand-reviewed pattern. Anything else is left out."""
+    if PARTNER_RE.search(stem):
+        return "partner"
+    if RF_EXPORT_RE.search(stem):
+        return None
+    events = EVENT_IN_NAME_RE.findall(stem)
+    if events:
+        return None if all(ev in REAL_EVENTS for ev in events) else "unlisted_event"
+    if ds.reviewed and re.match(ds.reviewed, stem):
+        return None
+    return "unlisted_source"
+
+
+def _reasoner(ds: HFDataset, src: Path):
+    """stem -> why it must not be published (None = publish), for this dataset."""
+    if ds.det_v5_rules:
+        by_prefix = _aug_source_index(src, ds)
+        return lambda stem: _exclude_reason(stem, by_prefix)
+    return lambda stem: _generic_reason(stem, ds)
+
+
+def _kind_of(name: str, ds: HFDataset) -> str:
+    if ds.det_v5_rules:
+        return _source_of(name)
+    if RF_EXPORT_RE.search(Path(name).stem):
+        return "roboflow"
+    events = EVENT_IN_NAME_RE.findall(Path(name).stem)
+    return events[0] if events else "reviewed"
+
+
+def build_dataset(ds: HFDataset) -> Dict[str, object]:
+    """Zip each split (YOLO layout) with only allowlisted frames; return per-source counts."""
+    src, out = _ds_paths(ds)
     out.mkdir(parents=True, exist_ok=True)
-    by_prefix = _aug_source_index(src)
+    why = _reasoner(ds, src)
     stats: Dict[str, object] = {"partner_filter": PARTNER_RE.pattern}
-    for split in ("train", "val"):
-        imgs = sorted((src / split / "images").glob("*.jpg"))
-        reasons = {ip: _exclude_reason(ip.stem, by_prefix) for ip in imgs}
+    for split, img_rel, lbl_rel in ds.splits:
+        imgs = sorted(p for p in (src / img_rel).iterdir() if p.suffix.lower() in IMG_EXT)
+        reasons = {ip: why(ip.stem) for ip in imgs}
         keep = [ip for ip in imgs if reasons[ip] is None]
         excluded = Counter(r for r in reasons.values() if r)
-        counts = Counter()
+        counts, boxes = Counter(), Counter()
         zpath = out / f"{split}.zip"
         with zipfile.ZipFile(zpath, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
             for ip in keep:
-                lp = src / split / "labels" / f"{ip.stem}.txt"
+                lp = src / lbl_rel / f"{ip.stem}.txt"
                 zf.write(ip, f"{split}/images/{ip.name}")
                 if lp.exists():
                     zf.write(lp, f"{split}/labels/{lp.name}")
-                counts[_source_of(ip.name)] += 1
+                    for line in lp.read_text().splitlines():
+                        if line.strip():
+                            boxes[ds.names[int(line.split()[0])]] += 1
+                counts[_kind_of(ip.name, ds)] += 1
         stats[split] = {"images": len(keep), "excluded": dict(excluded),
-                        "by_source": dict(counts.most_common())}
-        print(f"{split}: {len(keep)} images (excluded {dict(excluded)}) -> {zpath}")
-    (out / "dataset.yaml").write_text(
-        "# Unzip train.zip and val.zip here, then: yolo train data=dataset.yaml\n"
-        "path: .\ntrain: train/images\nval: val/images\nnames:\n"
-        "  0: fuel_ball\n  1: robot\n  2: hub_opening\n  3: blue_bumper\n  4: red_bumper\n")
+                        "by_source": dict(counts.most_common()), "boxes": dict(boxes)}
+        print(f"{ds.name} {split}: {len(keep)} images (excluded {dict(excluded)}) -> {zpath}")
+    lines = ["# Unzip the split zips here, then: yolo train data=dataset.yaml", "path: ."]
+    lines += [f"{split}: {split}/images" for split, _, _ in ds.splits]
+    lines += ["names:"] + [f"  {i}: {n}" for i, n in enumerate(ds.names)]
+    (out / "dataset.yaml").write_text("\n".join(lines) + "\n")
     (out / "stats.json").write_text(json.dumps(stats, indent=2) + "\n")
-    verify_dataset(src, out)
+    verify_dataset(ds)
     return stats
 
 
-def verify_dataset(src: Path, out: Path) -> None:
-    """Gate before any upload: re-read the zips and stop if a single entry is partner data."""
-    by_prefix = _aug_source_index(src)
+def verify_dataset(ds: HFDataset) -> None:
+    """Gate before any upload: re-read the zips and stop if a single entry is not allowlisted."""
+    src, out = _ds_paths(ds)
+    why = _reasoner(ds, src)
     bad: List[str] = []
     n = 0
-    for split in ("train", "val"):
+    for split, _, _ in ds.splits:
         with zipfile.ZipFile(out / f"{split}.zip") as zf:
             for name in zf.namelist():
                 n += 1
-                if _exclude_reason(Path(name).stem, by_prefix):
+                if not name.startswith(f"{split}/") or why(Path(name).stem):
                     bad.append(name)
     if bad:
         sys.exit(f"REFUSING: {len(bad)} disallowed entries in {out}, e.g. {bad[:3]}. Rebuild with "
-                 "--build-dataset-only.")
-    print(f"verified: {n} zip entries, all from allowlisted real sources")
+                 f"--build-dataset-only {ds.name}.")
+    print(f"{ds.name}: verified {n} zip entries, all from allowlisted real sources")
 
 
 def _sha256(path: Path) -> str:
@@ -300,35 +378,40 @@ def _source_of(name: str) -> str:
     return name.split("_", 1)[0]
 
 
-def publish_dataset(api, dry_run: bool) -> str:
-    repo_id = f"{ORG}/{DATASET}"
-    src = _main_checkout() / "data/det_v5"
-    out = _main_checkout() / "data/hf_publish" / DATASET
-    if not (out / "train.zip").exists():
-        build_dataset(src, out)
-    verify_dataset(src, out)  # also catches a stale zip built by an older filter
-    card = CARDS / f"dataset-{DATASET}.md"
+def publish_dataset(api, ds: HFDataset, dry_run: bool, private: bool) -> str:
+    repo_id = f"{ORG}/{ds.name}"
+    src, out = _ds_paths(ds)
+    if not (out / "dataset.yaml").exists():
+        build_dataset(ds)
+    verify_dataset(ds)  # also catches a stale zip built by an older filter
+    card = CARDS / f"dataset-{ds.name}.md"
     if not card.exists():
         sys.exit(f"missing dataset card {card}")
+    files = _ds_files(ds)
     if dry_run:
-        print(f"{repo_id}: README.md + {sorted(p.name for p in out.iterdir())}")
+        print(f"{repo_id}: README.md + {list(files)}")
         return repo_id
-    # Upload private; go public only once the hosted zips are byte-identical to the verified ones.
+    # Upload private; go public only once the hosted files are exactly the verified ones.
     api.create_repo(repo_id, repo_type="dataset", private=True, exist_ok=True)
-    api.update_repo_settings(repo_id, repo_type="dataset", private=True)
+    if private:
+        api.update_repo_settings(repo_id, repo_type="dataset", private=True)
     api.upload_file(path_or_fileobj=str(card), path_in_repo="README.md", repo_id=repo_id,
                     repo_type="dataset", commit_message="Dataset card")
-    api.upload_folder(folder_path=str(out), repo_id=repo_id, repo_type="dataset",
-                      allow_patterns=list(DATASET_FILES), commit_message=f"Publish det_v5 training set from {GITHUB} @ {_git_head()}")
+    api.upload_folder(folder_path=str(out), repo_id=repo_id, repo_type="dataset", allow_patterns=list(files),
+                      commit_message=f"Publish {ds.name} training set from {GITHUB} @ {_git_head()}")
     info = api.dataset_info(repo_id, files_metadata=True)
     remote = {f.rfilename: (f.lfs.sha256 if f.lfs else None) for f in info.siblings}
-    expected = {".gitattributes", "README.md", *DATASET_FILES}
+    expected = {".gitattributes", "README.md", *files}
     if set(remote) != expected:
-        sys.exit(f"{repo_id}: hosted files {sorted(remote)} are not exactly {sorted(expected)}; "
-                 "left private")
-    for z in ("train.zip", "val.zip"):
+        api.update_repo_settings(repo_id, repo_type="dataset", private=True)
+        sys.exit(f"{repo_id}: hosted files {sorted(remote)} are not exactly {sorted(expected)}; made private")
+    for z in (f for f in files if f.endswith(".zip")):
         if remote.get(z) != _sha256(out / z):
-            sys.exit(f"{repo_id}: hosted {z} does not match the verified local zip; left private")
+            api.update_repo_settings(repo_id, repo_type="dataset", private=True)
+            sys.exit(f"{repo_id}: hosted {z} does not match the verified local zip; made private")
+    if private:
+        print(f"  -> https://huggingface.co/datasets/{repo_id} (verified, PRIVATE)")
+        return repo_id
     api.update_repo_settings(repo_id, repo_type="dataset", private=False)
     print(f"  -> https://huggingface.co/datasets/{repo_id}")
     return repo_id
@@ -345,9 +428,11 @@ def build_collection(api, include_held: bool) -> None:
             continue
         if api.repo_exists(repo_id):
             api.add_collection_item(coll.slug, repo_id, "model", exists_ok=True)
-    ds = f"{ORG}/{DATASET}"
-    if (ds, "dataset") not in existing and api.repo_exists(ds, repo_type="dataset"):
-        api.add_collection_item(coll.slug, ds, "dataset", exists_ok=True)
+    for d in DATASETS:  # public ones only
+        ds = f"{ORG}/{d.name}"
+        if (ds, "dataset") not in existing and api.repo_exists(ds, repo_type="dataset") \
+                and not api.dataset_info(ds).private:
+            api.add_collection_item(coll.slug, ds, "dataset", exists_ok=True)
     print(f"collection: https://huggingface.co/collections/{coll.slug}")
 
 
@@ -357,8 +442,10 @@ def main() -> None:
     ap.add_argument("--repo", action="append", default=[], help="publish this model repo (repeatable)")
     ap.add_argument("--all", action="store_true", help="publish every model repo not on hold")
     ap.add_argument("--include-held", action="store_true", help="also publish repos on hold")
-    ap.add_argument("--dataset", action="store_true", help="package and publish the det_v5 dataset")
-    ap.add_argument("--build-dataset-only", action="store_true", help="package the dataset, no upload")
+    ap.add_argument("--dataset", nargs="*", metavar="NAME",
+                    help="package and publish these datasets (none named: all of them)")
+    ap.add_argument("--build-dataset-only", nargs="*", metavar="NAME", help="package datasets, no upload")
+    ap.add_argument("--private", action="store_true", help="upload and verify datasets, but leave them private")
     ap.add_argument("--collection", action="store_true", help="(re)build the Parallax collection")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
@@ -367,10 +454,13 @@ def main() -> None:
         for spec in MODELS:
             state = f"HOLD ({spec.hold})" if spec.hold else "ready"
             print(f"{ORG}/{spec.name:34s} {state}")
-        print(f"{ORG}/{DATASET:34s} dataset (excludes partner frames: /{PARTNER_RE.pattern}/)")
+        for d in DATASETS:
+            print(f"{ORG}/{d.name:34s} dataset from {d.src}")
         return
-    if a.build_dataset_only:
-        build_dataset(_main_checkout() / "data/det_v5", _main_checkout() / "data/hf_publish" / DATASET)
+    by_ds = {d.name: d for d in DATASETS}
+    if a.build_dataset_only is not None:
+        for d in ([by_ds[n] for n in a.build_dataset_only] or DATASETS):
+            build_dataset(d)
         return
 
     from huggingface_hub import HfApi
@@ -382,8 +472,9 @@ def main() -> None:
             print(f"skip {spec.name}: on hold, {spec.hold} (use --include-held once cleared)")
             continue
         publish_model(api, spec, a.dry_run)
-    if a.dataset:
-        publish_dataset(api, a.dry_run)
+    if a.dataset is not None:
+        for d in ([by_ds[n] for n in a.dataset] or DATASETS):
+            publish_dataset(api, d, a.dry_run, a.private)
     if a.collection and not a.dry_run:
         build_collection(api, a.include_held)
 

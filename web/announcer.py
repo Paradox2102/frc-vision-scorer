@@ -42,7 +42,7 @@ EVENT_TYPES = ("dead", "stuck", "broken", "tipped", "defense_played", "defended"
 # Default sidecar root; the ANNOUNCER_DATA_DIR env var overrides it (read at call time).
 DATA_DIR = REPO / "data" / "announcer"
 DEFAULT_JUDGE_BASE_URL = "http://127.0.0.1:8105"
-DEFAULT_MAX_NEW_TOKENS = 1500
+DEFAULT_MAX_NEW_TOKENS = 4096  # the server's cap; chatty announcers list 30+ items and 1500 cut 23/345 matches off
 
 # One line per season: what the game is (for the extraction prompt) and the
 # words Whisper should spell right. Unknown years get the generic text.
@@ -288,23 +288,76 @@ def build_extract_prompt(roster: dict, sentences: list, year: Optional[int] = No
 # LLM output -> linked events
 # --------------------------------------------------------------------------
 
-def parse_events(text: str) -> list:
-    """The JSON array in the model's reply (fences and trailing commas tolerated)."""
+def _salvage_span(s: str, i: int) -> Optional[str]:
+    """``s[i:]`` (``s[i] == '['``) cut after its last complete top-level item, closed with ``]``."""
+    depth = 0
+    in_str = esc = False
+    end = -1
+    for k in range(i, len(s)):
+        c = s[k]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+            continue
+        if c == '"':
+            in_str = True
+        elif c in "[{":
+            depth += 1
+        elif c in "]}":
+            depth -= 1
+            if c == "}" and depth == 1:
+                end = k
+            if depth <= 0:
+                break
+    return s[i:end + 1] + "]" if end >= 0 else None
+
+
+def parse_events_ex(text: str) -> tuple:
+    """``(items, truncated)``: the JSON array in the model's reply (fences and trailing
+    commas tolerated). If the reply was cut off mid-array, the complete items before
+    the cut are returned with ``truncated`` True."""
     s = re.sub(r"```[A-Za-z]*", "", str(text or ""))
     i, j = s.find("["), s.rfind("]")
-    if i < 0 or j <= i:
+    if i < 0:
         raise AnnouncerError("no JSON array in model output")
-    span = s[i:j + 1]
-    try:
-        data = json.loads(span)
-    except ValueError:
+
+    def load(span: str):
         try:
-            data = json.loads(re.sub(r",\s*([\]}])", r"\1", span))
+            return json.loads(span)
+        except ValueError:
+            return json.loads(re.sub(r",\s*([\]}])", r"\1", span))
+
+    err = None
+    if j > i:
+        try:
+            data = load(s[i:j + 1])
         except ValueError as e:
-            raise AnnouncerError(f"model output is not a JSON array: {e}") from None
-    if not isinstance(data, list):
-        raise AnnouncerError("model output is not a JSON array")
-    return data
+            err = e
+        else:
+            if not isinstance(data, list):
+                raise AnnouncerError("model output is not a JSON array")
+            return data, False
+    span = _salvage_span(s, i)
+    if span is not None:
+        try:
+            data = load(span)
+        except ValueError:
+            pass
+        else:
+            if isinstance(data, list):
+                return data, True
+    if err is not None:
+        raise AnnouncerError(f"model output is not a JSON array: {err}") from None
+    raise AnnouncerError("no JSON array in model output")
+
+
+def parse_events(text: str) -> list:
+    """The JSON array in the model's reply (see ``parse_events_ex``)."""
+    return parse_events_ex(text)[0]
 
 
 def _norm_tokens(text: str) -> list:
@@ -567,7 +620,7 @@ def run_for_match(media_path, roster: dict, *, event_key: str, match_key: str,
          "duration_s", "time_base": "video_s", "asr_model", "llm_model",
          "roster", "words": [[t0, t1, "word"]], "sentences": [{"t0", "t1", "text"}],
          "events": [{"t0", "t1", "team", "alliance", "type", "quote", "matched"}],
-         "dropped": [{"reason", "raw"}], "timing": {"asr_s", "llm_s"}}
+         "dropped": [{"reason", "raw"}], "llm_truncated": bool, "timing": {"asr_s", "llm_s"}}
     """
     base = (base_url or judge_base_url()).rstrip("/")
     post = post or _http_post
@@ -584,6 +637,7 @@ def run_for_match(media_path, roster: dict, *, event_key: str, match_key: str,
 
     llm_model = None
     llm_s = 0.0
+    truncated = False
     events: list = []
     dropped: list = []
     if words:
@@ -594,7 +648,11 @@ def run_for_match(media_path, roster: dict, *, event_key: str, match_key: str,
                     timeout)
         llm_s = _model_seconds(gen, time.perf_counter() - t)
         llm_model = gen.get("model")
-        events, dropped = link_events(parse_events(gen.get("text") or ""), roster, words)
+        items, truncated = parse_events_ex(gen.get("text") or "")
+        out_tokens = (gen.get("usage") or {}).get("output_tokens")
+        if isinstance(out_tokens, (int, float)) and out_tokens >= DEFAULT_MAX_NEW_TOKENS:
+            truncated = True
+        events, dropped = link_events(items, roster, words)
 
     return {
         "version": SCHEMA_VERSION,
@@ -612,5 +670,6 @@ def run_for_match(media_path, roster: dict, *, event_key: str, match_key: str,
         "sentences": sentences,
         "events": events,
         "dropped": dropped,
+        "llm_truncated": bool(truncated),
         "timing": {"asr_s": asr_s, "llm_s": llm_s},
     }

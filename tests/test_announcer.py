@@ -193,6 +193,40 @@ def test_parse_events_garbage(bad):
         announcer.parse_events(bad)
 
 
+_TRUNC = ('```json\n[\n  {\n    "t": 80,\n    "team": "166",\n    "type": "dead",\n'
+          '    "quote": "166 looks dead"\n  },\n  {\n    "t": 150,\n    "team": "8613",\n'
+          '    "type": "stuck",\n    "quote": "stuck on the bump"\n  },\n  {\n    "t": 164.5,\n'
+          '    "team": "7157",\n    "type": "other",')
+
+
+def test_parse_events_salvages_truncated_array():
+    items, trunc = announcer.parse_events_ex(_TRUNC)
+    assert trunc is True
+    assert [i["team"] for i in items] == ["166", "8613"]
+    assert announcer.parse_events(_TRUNC) == items
+
+
+def test_parse_events_salvage_ignores_brace_in_quote():
+    text = '[{"t": 1, "team": "254", "type": "dead", "quote": "a } b {"}, {"t": 2, "quote": "cut } off'
+    items, trunc = announcer.parse_events_ex(text)
+    assert trunc is True
+    assert items == [{"t": 1, "team": "254", "type": "dead", "quote": "a } b {"}]
+    # escaped quote then brace inside the string
+    text = '[{"t": 1, "quote": "say \\"hi\\" }"}, {"t": 2,'
+    assert announcer.parse_events_ex(text) == ([{"t": 1, "quote": 'say "hi" }'}], True)
+
+
+def test_parse_events_complete_not_truncated():
+    assert announcer.parse_events_ex('[{"t": 1}]') == ([{"t": 1}], False)
+    assert announcer.parse_events_ex("[]") == ([], False)
+
+
+@pytest.mark.parametrize("bad", ['[{"t": 1', '[not json at all', "[", "```json\n[\n  {\n"])
+def test_parse_events_garbage_unsalvageable(bad):
+    with pytest.raises(AnnouncerError):
+        announcer.parse_events_ex(bad)
+
+
 # --------------------------------------------------------------------------
 # link_events
 # --------------------------------------------------------------------------
@@ -447,7 +481,8 @@ def test_run_for_match_both_calls(tmp_path):
     assert tbody["prompt"] == announcer.whisper_prompt(roster, year=2026)
     gbody = post.calls[1][1]
     assert "[ 80.0s] Oh no, 166 looks dead on the field." in gbody["prompt"]
-    assert gbody["max_new_tokens"] == 1500
+    assert gbody["max_new_tokens"] == 4096
+    assert doc["llm_truncated"] is False
     assert all(c[2] == 42.0 for c in post.calls)
 
     assert doc["version"] == announcer.SCHEMA_VERSION
@@ -466,6 +501,32 @@ def test_run_for_match_both_calls(tmp_path):
     assert doc["timing"] == {"asr_s": 31.23, "llm_s": 18.6}
     assert "T" in doc["created_at"] and doc["created_at"].endswith("+00:00")
     json.dumps(doc)  # serialisable
+
+
+def test_run_for_match_llm_truncated_from_salvage(tmp_path):
+    media = tmp_path / "m.mp4"
+    media.write_bytes(b"")
+    doc = announcer.run_for_match(media, _roster(), event_key="2026cur", match_key="m",
+                                  post=FakePost(_words(), _TRUNC))
+    assert doc["llm_truncated"] is True
+    assert [e["team"] for e in doc["events"]] == ["166", "8613"]
+
+
+def test_run_for_match_llm_truncated_from_output_tokens(tmp_path):
+    media = tmp_path / "m.mp4"
+    media.write_bytes(b"")
+
+    class Capped(FakePost):
+        def __call__(self, url, body, timeout):
+            res = super().__call__(url, body, timeout)
+            if url.endswith("/v1/generate"):
+                res["usage"]["output_tokens"] = body["max_new_tokens"]
+            return res
+
+    post = Capped(_words(), "[]")
+    doc = announcer.run_for_match(media, _roster(), event_key="2026cur", match_key="m", post=post)
+    assert post.calls[1][1]["max_new_tokens"] == 4096
+    assert doc["llm_truncated"] is True
 
 
 def test_run_for_match_no_words_skips_generate(tmp_path):

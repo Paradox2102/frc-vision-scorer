@@ -54,7 +54,7 @@ File names start with their source.
 | `mine_main_`, `mine_corner_` | 1,370 | | Hard frames (fast, blurred, near-rail, close-up robots) mined from 2026 Curie matches |
 | `ch_corner_` | 661 | 613 | Corner-view frames harvested across events |
 | `mv_` | 498 | 38 | Main-view frames harvested across 2025 and 2026 events |
-| `bumper_equip_` | 637 | 60 | Bumper set with field-equipment hard negatives |
+| `bumper_equip_` | 637 | 60 | Bumper set with field-equipment hard negatives; its Roboflow-named frames are [frc-bumpers](https://universe.roboflow.com/benjamins-workspace-h5vao/frc-bumpers-h0p1g) on Roboflow Universe (CC BY 4.0) |
 | `bumper_offpal_` | 270 | 28 | Off-palette (teal, dark navy) bumpers |
 | `rf_frc_` | 308 | 30 | [frc](https://universe.roboflow.com/2006-sk-abtcw/frc-1a4zk) on Roboflow Universe (MIT) |
 | `bumper_karthik_` | 117 | 11 | [frc-bumpers-red-blue](https://universe.roboflow.com/2102frcrobots/frc-bumpers-red-blue-e2g7g) on Roboflow Universe (CC BY 4.0) |
@@ -68,7 +68,8 @@ kept authoritative, so expect some label noise outside each source's own classes
 ## License and content
 
 - **Annotations and augmentations** by FRC Team 2102: CC BY 4.0.
-- **Roboflow Universe subsets** (`rf_frc_`, `bumper_karthik_`): their own licenses, linked above.
+- **Roboflow Universe subsets** (`rf_frc_`, `bumper_karthik_`, and the Roboflow-named `bumper_equip_` frames): their
+  own licenses, linked above.
 - **Broadcast frames** come from FIRST Robotics Competition event livestreams; FIRST and the event broadcasters own
   that footage. They are shared here for non-commercial research and scouting.
 - Frames can show drive teams, referees, volunteers and spectators. To have a frame removed, open an issue on the

@@ -97,6 +97,32 @@ PARTNER_RE = re.compile(r"bl_synth|manta|sonar|sim_qm8", re.IGNORECASE)
 # build_det_v5.py names an augmented frame aug_<kind>_<idx>_<first 24 chars of its source's stem>.
 AUG_RE = re.compile(r"^aug_(?:comb|occ)_\d{5}_(.+)$")
 AUG_SRC_CHARS = 24
+# What may be published is an ALLOWLIST; PARTNER_RE above is only a second check. A frame is kept
+# only if its source is listed here and passes that source's rule; anything else is left out.
+#   event:    the first token after the prefix is a real FRC event we hold broadcast video of.
+#   roboflow: a Roboflow Universe export name (rf_frc: roboflow_frc, MIT; bumper_karthik and the
+#             Roboflow half of bumper_equip: CC BY 4.0, see the dataset card).
+#   reviewed: checked by hand, no event in the name. ch_corner = data/corner_det/harvest_cur, 2026cur
+#             corner footage only. bumper_equip_neg_seed_user_negs = 4 hard negatives whose images
+#             date from 2026-06-10, months before any partner sim data existed (2026-11-24).
+SOURCE_RULES: Tuple[Tuple[str, str], ...] = (
+    ("hz_", "event"), ("mv_", "event"), ("mine_main_", "event"),
+    ("mine_corner_left_", "event"), ("mine_corner_right_", "event"),
+    ("bumper_offpal_", "event"), ("bumper_equip_neg_equipment_", "event"),
+    ("bumper_equip_neg_seed_user_negs_", "reviewed"), ("bumper_equip_neg_", "event"),
+    ("bumper_equip_", "roboflow"), ("bumper_karthik_", "roboflow"), ("rf_frc_", "roboflow"),
+    ("ch_corner_left_", "reviewed"), ("ch_corner_right_", "reviewed"),
+)
+# Real events only. The simulated ones (2026manta*, 2026sonar*) have location "Sim" in the events
+# table; add an event here only after checking it is real broadcast footage.
+REAL_EVENTS = frozenset({
+    "2025hop", "2026alhu", "2026bcvi", "2026cabl", "2026cascmp", "2026casgv", "2026casnd",
+    "2026cass", "2026cc", "2026cur", "2026hiho", "2026hop", "2026incmp", "2026mose", "2026mosl",
+    "2026paben", "2026txama", "2026utwv",
+})
+RF_EXPORT_RE = re.compile(r"_(?:jpg|jpeg|png)\.rf\.[0-9a-f]{32}$")
+# The only files a dataset upload may contain (plus the README card and HF's .gitattributes).
+DATASET_FILES = ("train.zip", "val.zip", "dataset.yaml", "stats.json")
 
 
 def _token() -> str:
@@ -166,19 +192,35 @@ def publish_model(api, spec: HFRepo, dry_run: bool) -> str:
     return repo_id
 
 
-def _partner_reason(stem: str, by_prefix: Dict[str, List[str]]) -> Optional[str]:
-    """Why a frame must not be published, or None. Fails closed: an augmented frame whose source
-    can't be traced is treated as partner data."""
+def _source_reason(stem: str) -> Optional[str]:
+    """None if a non-augmented frame's source is on the allowlist and passes its rule."""
+    for prefix, rule in SOURCE_RULES:
+        if stem.startswith(prefix):
+            if rule == "event":
+                return None if stem[len(prefix):].split("_")[0] in REAL_EVENTS else "unlisted_event"
+            if rule == "roboflow":
+                return None if RF_EXPORT_RE.search(stem) else "not_roboflow_export"
+            return None
+    return "unlisted_source"
+
+
+def _exclude_reason(stem: str, by_prefix: Dict[str, List[str]]) -> Optional[str]:
+    """Why a frame must not be published, or None. Fails closed: partner markers anywhere, sources
+    off the allowlist, and augmented frames whose source can't be traced are all left out. An
+    augmented frame is made from exactly one source image (build_det_v5.py), whose stem it keeps
+    to 24 characters; every frame sharing that prefix must pass."""
     if PARTNER_RE.search(stem):
         return "partner"
     m = AUG_RE.match(stem)
     if not m:
-        return None
+        return _source_reason(stem)
     sources = by_prefix.get(m.group(1), [])
     if not sources:
         return "aug_untraced"
-    if any(PARTNER_RE.search(src) for src in sources):
-        return "aug_of_partner"
+    for src in sources:
+        why = _exclude_reason(src, by_prefix)
+        if why:
+            return f"aug_of_{why}"
     return None
 
 
@@ -199,7 +241,7 @@ def build_dataset(src: Path, out: Path) -> Dict[str, object]:
     stats: Dict[str, object] = {"partner_filter": PARTNER_RE.pattern}
     for split in ("train", "val"):
         imgs = sorted((src / split / "images").glob("*.jpg"))
-        reasons = {ip: _partner_reason(ip.stem, by_prefix) for ip in imgs}
+        reasons = {ip: _exclude_reason(ip.stem, by_prefix) for ip in imgs}
         keep = [ip for ip in imgs if reasons[ip] is None]
         excluded = Counter(r for r in reasons.values() if r)
         counts = Counter()
@@ -232,12 +274,12 @@ def verify_dataset(src: Path, out: Path) -> None:
         with zipfile.ZipFile(out / f"{split}.zip") as zf:
             for name in zf.namelist():
                 n += 1
-                if _partner_reason(Path(name).stem, by_prefix):
+                if _exclude_reason(Path(name).stem, by_prefix):
                     bad.append(name)
     if bad:
-        sys.exit(f"REFUSING: {len(bad)} partner entries in {out}, e.g. {bad[:3]}. Rebuild with "
+        sys.exit(f"REFUSING: {len(bad)} disallowed entries in {out}, e.g. {bad[:3]}. Rebuild with "
                  "--build-dataset-only.")
-    print(f"verified: {n} zip entries, none partner data")
+    print(f"verified: {n} zip entries, all from allowlisted real sources")
 
 
 def _sha256(path: Path) -> str:
@@ -275,9 +317,13 @@ def publish_dataset(api, dry_run: bool) -> str:
     api.upload_file(path_or_fileobj=str(card), path_in_repo="README.md", repo_id=repo_id,
                     repo_type="dataset", commit_message="Dataset card")
     api.upload_folder(folder_path=str(out), repo_id=repo_id, repo_type="dataset",
-                      commit_message=f"Publish det_v5 training set from {GITHUB} @ {_git_head()}")
+                      allow_patterns=list(DATASET_FILES), commit_message=f"Publish det_v5 training set from {GITHUB} @ {_git_head()}")
     info = api.dataset_info(repo_id, files_metadata=True)
     remote = {f.rfilename: (f.lfs.sha256 if f.lfs else None) for f in info.siblings}
+    expected = {".gitattributes", "README.md", *DATASET_FILES}
+    if set(remote) != expected:
+        sys.exit(f"{repo_id}: hosted files {sorted(remote)} are not exactly {sorted(expected)}; "
+                 "left private")
     for z in ("train.zip", "val.zip"):
         if remote.get(z) != _sha256(out / z):
             sys.exit(f"{repo_id}: hosted {z} does not match the verified local zip; left private")

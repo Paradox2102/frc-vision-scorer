@@ -730,6 +730,23 @@ def test_window_labels_fill_knob_default_on(monkeypatch):
     assert JobConfig().window_labels_fill is False
 
 
+def test_label_fill_knob_default_bracketed(monkeypatch):
+    for knob in KNOBS:
+        monkeypatch.delenv(knob.env, raising=False)
+    cfg = JobConfig()
+    assert cfg.label_fill == "bracketed"
+    assert "label_fill" not in cfg.non_defaults()
+    assert JobConfig({"label_fill": "persist"}).label_fill == "persist"
+    assert JobConfig({"label_fill": "off"}).non_defaults() == {"label_fill": "off"}
+    knob = next(k for k in KNOBS if k.name == "label_fill")
+    assert knob.choices == ("off", "bracketed", "persist")
+    assert knob.section == "Identity & votes"
+    with pytest.raises(ValueError):
+        JobConfig({"label_fill": "handoff"})
+    monkeypatch.setenv("LABEL_FILL", "off")
+    assert JobConfig().label_fill == "off"
+
+
 def test_window_labels_eliminate_knob_default_on(monkeypatch):
     for knob in KNOBS:
         monkeypatch.delenv(knob.env, raising=False)

@@ -9,3 +9,4 @@ from web.scouting.metrics import shooting_passing  # noqa: F401
 from web.scouting.metrics import fuel_harvest  # noqa: F401
 from web.scouting.metrics import archetype  # noqa: F401
 from web.scouting.metrics import defense_types  # noqa: F401
+from web.scouting.metrics import announcer  # noqa: F401

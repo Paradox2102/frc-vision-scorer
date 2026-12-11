@@ -68,6 +68,7 @@ class Movement(Metric):
     default_params = {**ranking.COMMON_DEFAULTS, "move_speed_mps": 0.5, "sustain_s": 1.5}
     param_bounds = {**ranking.COMMON_BOUNDS, "move_speed_mps": (0.05, 3.0),
                     "sustain_s": (0.2, 10.0)}
+    honors_exclude_dead = True
 
     def compute(self, matches: list, params: dict) -> dict:
         p = {**self.default_params, **params}

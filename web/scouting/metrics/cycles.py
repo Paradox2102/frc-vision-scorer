@@ -100,6 +100,7 @@ class Cycles(Metric):
                       "max_gap_s": 3.0}
     param_bounds = {**ranking.COMMON_BOUNDS, "zone_margin_m": (0.0, 2.0),
                     "min_dwell_s": (0.0, 10.0), "max_gap_s": (0.6, 30.0)}
+    honors_exclude_dead = True
 
     def compute(self, matches: list, params: dict) -> dict:
         p = {**self.default_params, **params}

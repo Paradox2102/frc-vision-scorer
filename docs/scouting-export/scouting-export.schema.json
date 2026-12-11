@@ -744,6 +744,10 @@
             ]
           }
         },
+        "exclude_dead": {
+          "type": "boolean",
+          "description": "True when each team's dead-robot matches (the webcast announcer said its robot was dead) were left out of that team's own numbers (GET .../metric/{key}?exclude_dead=1, metrics that support it only). Always false in the whole-event export. When true, the envelope also has excluded[]: [{team, match_key, comp_level, set_number, match_number, quotes}]."
+        },
         "sources": {
           "type": "array",
           "description": "The replays this metric was computed from (same set as the top-level matches[], ordered by match_key string, NOT play order).",

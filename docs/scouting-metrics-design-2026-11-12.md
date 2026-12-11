@@ -171,6 +171,17 @@ Here (`web/scouting/export.py` `RoboReconSink`, `web/scouting/autopush.py`):
   the matches used.
 - `GET /api/scouting/{event_key}/metric/{key}?team=` returns the envelope
   (all teams, or one team).
+- `?exclude_dead=1` (or `true` / `yes` / `on`) leaves the matches where the
+  announcer said a team's robot was dead (a matched "dead" note on a lineup
+  team) out of THAT team's own rows and averages; the robot stays in the match
+  for its partners and opponents, whose numbers do not change. Only metrics
+  with `honors_exclude_dead` in their info apply it; the envelope's
+  `exclude_dead` says whether it was applied and `excluded` lists the left-out
+  pairs with the quotes. Event totals built from team rows (movement
+  `event_stats`, defense_types `event_summary`) drop them too, and a
+  defense_types blocker's `block_delay_s` uses its target's clean crossings,
+  which then skip the target's dead match. The rankings' "Leave out dead-robot
+  matches" box sets it.
 - `GET /api/scouting/{event_key}/export` returns all applicable metrics as
   a list of envelopes.
 - `GET /api/scouting/field-image/{year}` serves the AdvantageScope field2d jpg

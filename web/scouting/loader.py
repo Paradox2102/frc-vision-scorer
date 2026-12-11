@@ -412,6 +412,7 @@ def load_event(event_key: str, db_path=None) -> tuple:
                     ball_px_at=ball_px_at,
                 )
                 md.robot_height = _load_robot_height(event_key, match_key, year)
+                md.announcer = _load_announcer(event_key, match_key)
                 matches.append(md)
         attach_floor_fuel(event_key, matches)
         return matches, skipped
@@ -570,6 +571,24 @@ def _load_robot_height(event_key: str, match_key: str, year: int) -> Optional[di
     return robot_height.team_heights(doc, rules, rules.field_m)
 
 
+def _load_announcer(event_key: str, match_key: str) -> Optional[dict]:
+    """The announcer sidecar doc (web/announcer.py), or None."""
+    try:
+        from web.announcer import load_doc
+        return load_doc(event_key, match_key)
+    except Exception:
+        return None
+
+
+def _announcer_mtime(event_key: str, match_key: str) -> float:
+    try:
+        from web.announcer import doc_path
+        p = doc_path(event_key, match_key)
+        return p.stat().st_mtime if p.is_file() else 0.0
+    except Exception:       # a key that is not a plain key has no sidecar
+        return 0.0
+
+
 def _load_floor_fuel_sidecar(replay_dir: Path) -> Optional[dict]:
     p = _floor_fuel_path(replay_dir)
     if p is None:
@@ -582,8 +601,8 @@ def _load_floor_fuel_sidecar(replay_dir: Path) -> Optional[dict]:
 
 
 def source_fingerprint(event_key: str, db_path=None) -> tuple:
-    """Cheap cache key: the set of complete replays (+ their meta, floor_fuel, fuel_attribution
-    & robot-height sidecar mtimes) and the floor-fuel back-fill docs."""
+    """Cheap cache key: the set of complete replays (+ their meta, floor_fuel, fuel_attribution,
+    robot-height & announcer sidecar mtimes) and the floor-fuel back-fill docs."""
     from web.scouting import robot_height
     conn = sqlite3.connect(str(db_path or default_db_path()))
     try:
@@ -596,11 +615,12 @@ def source_fingerprint(event_key: str, db_path=None) -> tuple:
                 rh_m = rh.stat().st_mtime if rh.is_file() else 0.0
             except ValueError:      # a key that is not a plain key has no sidecar
                 rh_m = 0.0
+            an_m = _announcer_mtime(event_key, match_key)
             for r in rows:
                 p = _meta_path(r)
                 ff = _floor_fuel_path(p.parent) if p else None
                 out.append((r["id"], p.stat().st_mtime if p else 0.0,
-                            ff.stat().st_mtime if ff else 0.0, fa_m, rh_m))
+                            ff.stat().st_mtime if ff else 0.0, fa_m, rh_m, an_m))
         from web.scouting import floor_fuel_store
         return tuple(out) + floor_fuel_store.backfill_fingerprint(event_key)
     finally:

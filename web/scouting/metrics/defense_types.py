@@ -78,6 +78,7 @@ class DefenseTypes(Metric):
                       "defending_match_s": 10.0}
     param_bounds = {**ranking.COMMON_BOUNDS, **defense_core.BOUNDS,
                     "defending_match_s": (0.0, 140.0)}
+    honors_exclude_dead = True
 
     def compute(self, matches: list, params: dict) -> dict:
         p = {**self.default_params, **params}

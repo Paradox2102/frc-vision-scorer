@@ -46,9 +46,13 @@ def expected_seconds(year: int) -> dict:
 
 def team_tracks(matches: list, params: dict):
     """Yield (md, team, alliance, station, Track | None) for every lineup team of
-    every match (None = in the lineup but never labelled)."""
+    every match (None = in the lineup but never labelled). Builds each team's OWN
+    rows only, so a team in ``md.excluded_teams`` (registry exclude_dead) is
+    skipped; the match keeps it for everything else."""
     for md in matches:
         for team in lineup_teams(md):
+            if team in md.excluded_teams:
+                continue
             tm = md.teams.get(team)
             la, ls = md.station_of(team)
             alliance = (tm.alliance if tm else None) or la

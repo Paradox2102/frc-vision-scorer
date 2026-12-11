@@ -11,6 +11,14 @@ then the checkpoint's decision rule (``posterior`` / ``decide``):
   * "mass": P(team) = sequence probability, "other" = 1 - sum over the roster.
 Optional bumper-colour prior multiplies off-alliance teams by ``colour_eps``.
 
+Number-prior correction (checkpoint key ``prior``, added Dec 11 2026): the decoder learned a prior
+over the team numbers it trained on (a training number scores ~2 nats above an untrained real team's
+on a crop with no digits at all), which tilts near-misses toward trained teams. ``NumberPrior``
+measures log P(number | crop) on a bank of digit-free bumper crops shipped in the checkpoint and the
+reader subtracts ``lam`` x that from every roster number's score before the decision rule; the
+``prior`` block carries its own rules, tuned on val with the correction on. Checkpoints without the
+block, or ``use_prior=False``, read exactly as before. Results: docs/hf/parallax-team-number-reader.md.
+
 Checkpoints (``torch.save`` dicts of plain tensors / config, loaded with ``weights_only=True``)
 pickle no class paths, so moving this code does not affect loading.
 """
@@ -31,6 +39,16 @@ def preprocess(crop_bgr: np.ndarray, trim: float = 0.0) -> np.ndarray:
     """BGR crop -> float32 [3, 32, 128], RGB, normalised to [-1, 1] (upstream PARSeq).
     ``trim`` cuts that fraction of the padded crop off every side first (the bumper box itself
     spans 1/6..5/6 of the harvester's 25%-padded crop)."""
+    return normalise_u8(preprocess_u8(crop_bgr, trim))
+
+
+def normalise_u8(x: np.ndarray) -> np.ndarray:
+    """uint8 RGB [32, 128, 3] (``preprocess_u8``) -> the model's float32 [3, 32, 128] input."""
+    return ((x.astype(np.float32) / 255.0 - 0.5) / 0.5).transpose(2, 0, 1)
+
+
+def preprocess_u8(crop_bgr: np.ndarray, trim: float = 0.0) -> np.ndarray:
+    """``preprocess`` before normalisation: trimmed, resized uint8 RGB [32, 128, 3]."""
     h, w = crop_bgr.shape[:2]
     if trim > 0:
         dy, dx = int(h * trim), int(w * trim)
@@ -38,8 +56,7 @@ def preprocess(crop_bgr: np.ndarray, trim: float = 0.0) -> np.ndarray:
             crop_bgr = crop_bgr[dy:h - dy, dx:w - dx]
             h, w = crop_bgr.shape[:2]
     interp = cv2.INTER_AREA if (w > IMG_W and h > IMG_H) else cv2.INTER_CUBIC
-    x = cv2.resize(cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB), (IMG_W, IMG_H), interpolation=interp)
-    return ((x.astype(np.float32) / 255.0 - 0.5) / 0.5).transpose(2, 0, 1)
+    return cv2.resize(cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB), (IMG_W, IMG_H), interpolation=interp)
 
 
 # ----------------------------------------------------------------------------- decoding
@@ -113,6 +130,54 @@ def apply_rule(LP, teams, rosters, colours, rule: dict) -> np.ndarray:
     return decide(P, rule["t_p"], rule["t_m"], LP.max(1), rule.get("floor", -1e9)), P
 
 
+# ----------------------------------------------------------------------------- number prior
+def _amp(model):
+    """bf16 autocast for an fp32 model on CUDA (how digits.py evaluates); a no-op for fp16 / CPU."""
+    import contextlib
+    import torch
+    p = next(model.parameters())
+    if p.device.type == "cuda" and p.dtype == torch.float32:
+        return torch.autocast("cuda", dtype=torch.bfloat16)
+    return contextlib.nullcontext()
+
+
+class NumberPrior:
+    """The reader's own prior over team numbers: mean log P(number | crop) over a bank of
+    digit-free bumper crops (uint8 RGB [N, 32, 128, 3], ``preprocess_u8`` output), measured once
+    per number and cached. ``correct(LP, teams)`` returns LP - lam x prior per roster slot.
+
+    ``chunk`` numbers are scored per decoder pass (bank x chunk sequences; 256 x 8 keeps the pass
+    near 0.2 GB in fp16 next to the live pipeline)."""
+
+    def __init__(self, model, bank_u8, lam: float, chunk: int = 8):
+        import torch
+        self.model, self.lam, self.chunk = model, float(lam), int(chunk)
+        p = next(model.parameters())
+        bank = bank_u8.numpy() if hasattr(bank_u8, "numpy") else np.asarray(bank_u8)
+        X = torch.from_numpy(np.stack([normalise_u8(b) for b in bank])).to(p.device, p.dtype)
+        with torch.no_grad(), _amp(model):
+            self.mem = model.encode(X)
+        self.cache: dict = {}
+
+    def logp(self, numbers) -> dict:
+        import torch
+        todo = sorted({str(n) for n in numbers} - self.cache.keys())
+        for s in range(0, len(todo), self.chunk):
+            ch = todo[s:s + self.chunk]
+            with torch.no_grad(), _amp(self.model):
+                lp = self.model.score_strings(self.mem, [ch] * len(self.mem)).float().mean(0)
+            self.cache.update(zip(ch, lp.cpu().tolist()))
+        return {str(n): self.cache[str(n)] for n in numbers}
+
+    def correct(self, LP: np.ndarray, teams: Sequence[List[str]]) -> np.ndarray:
+        """LP [N, K] (padding slots beyond len(teams[i]) untouched) -> LP - lam x prior."""
+        self.logp({t for ts in teams for t in ts})
+        out = np.array(LP, dtype=np.float64, copy=True)
+        for i, ts in enumerate(teams):
+            out[i, :len(ts)] -= self.lam * np.array([self.cache[str(t)] for t in ts])
+        return out
+
+
 # ----------------------------------------------------------------------------- model io
 def build_model(cfg: dict):
     from web.students.parseq import PARSeq
@@ -136,9 +201,12 @@ class DigitReader:
 
     ``rosters``: per crop {"red": [...], "blue": [...]} (or a flat team list, which disables the colour
     prior for that crop). ``colours``: per crop "red"/"blue"/None (bumper class). ``use_colour``
-    defaults to the checkpoint's choice."""
+    defaults to the checkpoint's choice. ``use_prior`` (default: whenever the checkpoint carries a
+    ``prior`` block) subtracts the number prior and uses the block's rules; "roster_mass" stays the
+    raw sequence mass."""
 
-    def __init__(self, ckpt=None, device: Optional[str] = None, batch: int = 256):
+    def __init__(self, ckpt=None, device: Optional[str] = None, batch: int = 256,
+                 use_prior: Optional[bool] = None):
         import torch
         if ckpt is None:
             from web.students.paths import MODELS
@@ -152,6 +220,13 @@ class DigitReader:
         self.rules = self.ck["rules"]
         self.trim = float(self.ck.get("trim", 0.0))
         self.use_colour = bool(self.ck.get("use_colour", True))
+        self.prior: Optional[NumberPrior] = None
+        block = self.ck.get("prior")
+        if use_prior and block is None:
+            raise ValueError("use_prior=True but the checkpoint has no 'prior' block")
+        if block is not None and use_prior is not False:
+            self.prior = NumberPrior(self.model, block["bank"], block["lam"])
+            self.rules = block["rules"]
 
     def scores(self, crops_bgr, rosters, with_read=False):
         import torch
@@ -175,7 +250,10 @@ class DigitReader:
         teams, LPs, reads = self.scores(list(crops_bgr), rosters, with_read=True)
         out = []
         for t, lp, r, c, rd in zip(teams, LPs, rosters, colours, reads):
-            k_, P = apply_rule(lp[None, :len(t)], [t], [r], [c], rule)
+            lp_d = lp[None, :len(t)]
+            if self.prior is not None:
+                lp_d = self.prior.correct(lp_d, [t])
+            k_, P = apply_rule(lp_d, [t], [r], [c], rule)
             k, p = int(k_[0]), P[0]
             probs = {team: float(p[i]) for i, team in enumerate(t)}
             probs[OTHER] = float(p[-1])

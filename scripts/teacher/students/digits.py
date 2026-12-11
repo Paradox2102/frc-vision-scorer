@@ -24,7 +24,18 @@ Jev never read (propagated labels are ~99% pure; evaluation only, never training
   python -m scripts.teacher.students.digits train --out s1_digits.pt          # train + val tune (v1: trim 0.1, synth 0.3)
   python -m scripts.teacher.students.digits train --synth 0 --out s1_nosynth.pt     # ablation
   python -m scripts.teacher.students.digits retune --ckpt s1_digits.pt         # re-pick rule on val
+  python -m scripts.teacher.students.digits prior --ckpt s1_digits.pt          # number-prior block (val only)
   python -m scripts.teacher.students.digits test --ckpt s1_digits.pt          # TEST, run once
+  python -m scripts.teacher.students.digits test --prior --ckpt s1_digits.pt  # TEST with the prior block
+
+Number prior (``prior``, Dec 11 2026): the decoder learns a prior over the training team numbers
+(a training number scores ~2 nats above an untrained real team's on a digit-free crop; results in
+docs/hf/parallax-team-number-reader.md). ``prior`` stores in the checkpoint a bank of digit-free
+crops (Jev not_robot, TRAIN split), the strength ``lam`` - picked on val as the value at which a
+crop's one-digit-off neighbours that are training teams stop out-scoring its other neighbours
+(mean within-crop AUC closest to 0.5) - and rules re-tuned on val with the correction on, each no
+looser than the rule it replaces (val and propagated-val wrong rates capped at that rule's). Re-run it
+after ``train``: a fresh checkpoint has no prior block.
 """
 from __future__ import annotations
 
@@ -46,9 +57,9 @@ if str(REPO) not in sys.path:
 from scripts.teacher.events import split_of  # noqa: E402
 from scripts.teacher.gold import _answers, gold_team, size_bucket  # noqa: E402
 # runtime inference (web/students/digit_reader.py), re-exported for the CLI, scripts and tests
-from web.students.digit_reader import (IMG_H, IMG_W, OTHER, DigitReader, apply_rule,  # noqa: E402,F401
-                                       build_model, colour_logprior, decide, load_ckpt, posterior,
-                                       preprocess, roster_teams, score_batch)
+from web.students.digit_reader import (IMG_H, IMG_W, OTHER, DigitReader, NumberPrior,  # noqa: E402,F401
+                                       apply_rule, build_model, colour_logprior, decide, load_ckpt,
+                                       posterior, preprocess, preprocess_u8, roster_teams, score_batch)
 
 JEV_MIN_P = 0.5
 MAX_WRONG = 0.005  # wrong / named on val
@@ -267,7 +278,7 @@ PROP_MAX_WRONG = 0.01  # propagated tracklet labels are ~99% pure (gold §9/§10
 
 
 def tune_rule(ev: dict, colour_eps: Optional[float], max_wrong: float = MAX_WRONG,
-              modes: Sequence[str] = ("mass", "softmax")) -> dict:
+              modes: Sequence[str] = ("mass", "softmax"), prop_max_wrong: float = PROP_MAX_WRONG) -> dict:
     """Most val-right rule with wrong <= max_wrong of named on Jev-read val crops and, when
     ``ev['prop']`` is given, <= PROP_MAX_WRONG of named on val crops Jev never read (tracklet label).
     ``ev``: {"val": (LP, teams, rosters, colours, truth), "prop": (...) or None}."""
@@ -292,7 +303,7 @@ def tune_rule(ev: dict, colour_eps: Optional[float], max_wrong: float = MAX_WRON
                     continue
                 if "prop" in res:
                     pn = res["prop"]["right"] + res["prop"]["wrong"]
-                    if pn and res["prop"]["wrong"] / pn > PROP_MAX_WRONG:
+                    if pn and res["prop"]["wrong"] / pn > prop_max_wrong:
                         continue
                 if best is None or r["right"] > best[1]["val"]["right"]:
                     best = ({"mode": mode, "T": T, "floor": floor, "t_p": tp, "t_m": tm, "colour_eps": colour_eps}, res)
@@ -303,8 +314,8 @@ def tune_rule(ev: dict, colour_eps: Optional[float], max_wrong: float = MAX_WRON
 
 
 # ----------------------------------------------------------------------------- evaluation
-def eval_rows(model, rows, blobs, device, batch=256, with_read=False):
-    """-> (LP [N, K], teams, rosters, colours, truth, reads)."""
+def eval_rows(model, rows, blobs, device, batch=256, with_read=False, prior: Optional[NumberPrior] = None):
+    """-> (LP [N, K], teams, rosters, colours, truth, reads). ``prior``: LP minus the number prior."""
     import torch
     teams_all, LP_all, reads_all = [], [], []
     for s in range(0, len(rows), batch):
@@ -316,6 +327,8 @@ def eval_rows(model, rows, blobs, device, batch=256, with_read=False):
         LP_all.append(LP)
         reads_all += rd or [None] * len(t)
     LP = np.concatenate(LP_all) if LP_all else np.zeros((0, 6))
+    if prior is not None and len(LP):
+        LP = prior.correct(LP, teams_all)
     return (LP, teams_all, [r["roster"] for r in rows], [r["colour"] for r in rows],
             [r.get("team") for r in rows], reads_all)
 
@@ -345,18 +358,25 @@ def named_rate(pred) -> dict:
 VARIANTS = (("plain", None), ("colour", "eps"), ("colour_hard", 0.0))
 
 
-def val_report(model, dev, colour_eps: float, seen: set, cache: dict) -> tuple:
-    """Tune one rule per colour variant on val (+ propagated val crops) and report val metrics."""
+def val_report(model, dev, colour_eps: float, seen: set, cache: dict,
+               prior: Optional[NumberPrior] = None, caps: Optional[dict] = None) -> tuple:
+    """Tune one rule per colour variant on val (+ propagated val crops) and report val metrics.
+    ``prior``: scores corrected by the number prior; softmax rules only (corrected scores are not
+    sequence probabilities, so the "mass" rule does not apply). ``caps``: variant -> (max wrong of
+    named on val, on propagated val), default MAX_WRONG / PROP_MAX_WRONG."""
     for k, fn in (("val", lambda: jev_rows(("val",))), ("prop", lambda: propagated_rows(("val",))),
                   ("unr", lambda: jev_rows(("val",), unreadable=True))):
         if k not in cache:
             rows = fn()
             cache[k] = (rows, load_bytes(rows))
-    ev = {k: eval_rows(model, cache[k][0], cache[k][1], dev) for k in ("val", "prop", "unr")}
+    ev = {k: eval_rows(model, cache[k][0], cache[k][1], dev, prior=prior) for k in ("val", "prop", "unr")}
+    modes = ("softmax",) if prior is not None else ("mass", "softmax")
     rules, res = {}, {}
     for name, eps in VARIANTS:
         eps = colour_eps if eps == "eps" else eps
-        tuned = tune_rule({"val": ev["val"][:5], "prop": ev["prop"][:5]}, eps)
+        mw, pmw = (caps or {}).get(name, (MAX_WRONG, PROP_MAX_WRONG))
+        tuned = tune_rule({"val": ev["val"][:5], "prop": ev["prop"][:5]}, eps, max_wrong=mw, modes=modes,
+                          prop_max_wrong=pmw)
         rule = tuned["rule"]
         rules[name] = rule
         out = {"rule": rule}
@@ -368,11 +388,11 @@ def val_report(model, dev, colour_eps: float, seen: set, cache: dict) -> tuple:
                       "by_year": by_key(pred, teams, rows, lambda r: r["year"])}
             if k == "val":
                 out[k]["team_seen_in_train"] = by_key(pred, teams, rows, lambda r: r["team"] in seen)
-        # the earlier, stricter "mass" rule on the same val set, for comparison
-        mass = tune_rule({"val": ev["val"][:5], "prop": ev["prop"][:5]}, eps, modes=("mass",))
-        LP, teams, rosters, colours, truth, _ = ev["val"]
-        out["val_mass_rule"] = {"rule": mass["rule"],
-                                "all": tally(apply_rule(LP, teams, rosters, colours, mass["rule"])[0], teams, truth)}
+        if prior is None:  # the earlier, stricter "mass" rule on the same val set, for comparison
+            mass = tune_rule({"val": ev["val"][:5], "prop": ev["prop"][:5]}, eps, modes=("mass",))
+            LP, teams, rosters, colours, truth, _ = ev["val"]
+            out["val_mass_rule"] = {"rule": mass["rule"],
+                                    "all": tally(apply_rule(LP, teams, rosters, colours, mass["rule"])[0], teams, truth)}
         LP, teams, rosters, colours, _, _ = ev["unr"]
         pred, _ = apply_rule(LP, teams, rosters, colours, rule)
         urows = cache["unr"][0]
@@ -488,6 +508,101 @@ def cmd_retune(a) -> None:
     print(f"re-tuned {a.ckpt}")
 
 
+# ----------------------------------------------------------------------------- number prior
+PRIOR_LAMS = tuple(round(0.125 * i, 3) for i in range(9))   # 0 .. 1
+PRIOR_BANK = 256
+
+
+def prior_bank(trim: float, n: int = PRIOR_BANK, seed: int = 0):
+    """Digit-free bumper-detector crops (Jev top = not_robot, TRAIN split; the synthetic renderer's
+    background pool) -> (uint8 [n, 32, 128, 3] ``preprocess_u8`` images, source paths)."""
+    neg = [r for r in jev_rows(("train",), unreadable=True) if r["jev_top"] == "not_robot"]
+    rng = np.random.default_rng(seed)
+    neg = [neg[i] for i in rng.permutation(len(neg))[:n]]
+    return np.stack([preprocess_u8(decode_jpeg(b), trim) for b in load_bytes(neg)]), [r["path"] for r in neg]
+
+
+def one_digit_neighbours(t: str) -> List[str]:
+    """Every one-digit substitution of ``t`` that is a valid team number (no leading zero)."""
+    return [t[:i] + d + t[i + 1:] for i, ch in enumerate(t) for d in "0123456789"
+            if d != ch and not (i == 0 and d == "0")]
+
+
+def neighbour_lp(model, rows, blobs, device, batch=128) -> List[tuple]:
+    """Per crop: ([truth] + its one-digit neighbours, teacher-forced log P of each)."""
+    import torch
+    out = []
+    for s in range(0, len(rows), batch):
+        X = torch.from_numpy(np.stack([preprocess(decode_jpeg(b), getattr(model, "trim", 0.0))
+                                       for b in blobs[s:s + batch]])).to(device)
+        nb = [[r["team"]] + one_digit_neighbours(r["team"]) for r in rows[s:s + batch]]
+        M = max(len(c) for c in nb)
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.startswith("cuda")):
+            lp = model.score_strings(model.encode(X), [c + [c[0]] * (M - len(c)) for c in nb]).float().cpu().numpy()
+        out += [(c, lp[i, :len(c)]) for i, c in enumerate(nb)]
+    return out
+
+
+def neighbour_auc(nb: Sequence[tuple], prior: dict, lam: float, seen: set, truths=None) -> dict:
+    """Mean within-crop P(a training-team neighbour out-scores a non-training neighbour) after
+    subtracting lam x prior; 0.5 = the reader no longer favours numbers it trained on."""
+    groups = defaultdict(list)
+    for k, (c, lp) in enumerate(nb):
+        lpc = lp - lam * np.array([prior[x] for x in c])
+        S = np.array([lpc[j] for j in range(1, len(c)) if c[j] in seen])
+        X = np.array([lpc[j] for j in range(1, len(c)) if c[j] not in seen])
+        if not len(S) or not len(X):
+            continue
+        d = S[:, None] - X[None, :]
+        a = float(((d > 0).sum() + 0.5 * (d == 0).sum()) / d.size)
+        groups["all"].append(a)
+        groups["seen" if c[0] in seen else "unseen"].append(a)
+    return {g: round(float(np.mean(v)), 4) for g, v in groups.items()} | {"crops": len(groups["all"])}
+
+
+def cmd_prior(a) -> None:
+    """Add / replace the checkpoint's number-prior block (val data only; TEST untouched)."""
+    import os
+    import torch
+    _, _, MODELS = _paths()
+    path = MODELS / a.ckpt
+    model, ck = load_ckpt(path, a.device)
+    seen = set(ck.get("train_teams", []))
+    if not seen:
+        raise SystemExit("checkpoint has no train_teams")
+    bank, bank_paths = prior_bank(model.trim, a.n_bank, a.seed)
+    prior = NumberPrior(model, bank, 1.0)
+    val = jev_rows(("val",))
+    nb = neighbour_lp(model, val, load_bytes(val), a.device)
+    prior.logp({x for c, _ in nb for x in c})
+    sweep = {lam: neighbour_auc(nb, prior.cache, lam, seen) for lam in PRIOR_LAMS}
+    for lam, v in sweep.items():
+        print(f"lam {lam}: val neighbour AUC {json.dumps(v)}", flush=True)
+    lam = a.lam if a.lam is not None else min(PRIOR_LAMS, key=lambda x: abs(sweep[x]["all"] - 0.5))
+    prior.lam = lam
+    print(f"lam = {lam}", flush=True)
+    # no looser than the rule each variant replaces: its own val / propagated-val wrong rates
+    caps = {}
+    for name, _ in VARIANTS:
+        base = ck.get("report", {}).get(f"val_{name}")
+        if base and not a.free_caps:
+            caps[name] = (min(MAX_WRONG, base["val"]["all"]["wrong_pct_of_named"] / 100),
+                          min(PROP_MAX_WRONG, base["prop"]["all"]["wrong_pct_of_named"] / 100))
+    print("caps (val, prop wrong of named):", json.dumps(caps), flush=True)
+    rules, vres = val_report(model, a.device, ck.get("colour_eps", 0.05), seen, {}, prior=prior, caps=caps)
+    ck["prior"] = {"lam": float(lam), "bank": torch.from_numpy(bank), "n_bank": int(len(bank)),
+                   "bank_source": f"jev not_robot crops, train split, seed {a.seed}", "caps": caps,
+                   "lam_sweep_val_auc": {str(k): v for k, v in sweep.items()}, "rules": rules,
+                   "report": json.loads(json.dumps({f"val_{k}": v for k, v in vres.items()}, default=float))}
+    tmp = path.with_suffix(".tmp")
+    torch.save(ck, tmp)
+    os.replace(tmp, path)
+    (MODELS / (Path(a.ckpt).stem + "_prior_val.json")).write_text(json.dumps(
+        {"lam": lam, "lam_sweep_val_auc": {str(k): v for k, v in sweep.items()}, "bank_paths": bank_paths,
+         **{f"val_{k}": v for k, v in vres.items()}}, indent=1, default=float))
+    print(f"added prior block (lam {lam}, {len(bank)} bank crops) to {path}")
+
+
 # ----------------------------------------------------------------------------- TEST (once)
 def latency(model, device, n: int = 1024, batch: int = 128) -> dict:
     import torch
@@ -518,15 +633,22 @@ def latency(model, device, n: int = 1024, batch: int = 128) -> dict:
 def cmd_test(a) -> None:
     _, _, MODELS = _paths()
     model, ck = load_ckpt(MODELS / a.ckpt, a.device)
-    rules = ck["rules"]
+    rules, prior, val_rep = ck["rules"], None, ck["report"]
+    if a.prior:
+        blk = ck["prior"]
+        prior = NumberPrior(model, blk["bank"], blk["lam"])
+        rules, val_rep = blk["rules"], blk["report"]
+        if a.report == "s1_report.json":
+            a.report = "s1_prior_report.json"
     rep = {"ckpt": a.ckpt, "synth": ck["report"].get("synth"), "rules": rules,
-           "val": {k: v for k, v in ck["report"].items() if k.startswith("val_")}}
+           "prior_lam": prior.lam if prior is not None else None,
+           "val": {k: v for k, v in val_rep.items() if k.startswith("val_")}}
     test = jev_rows(("test",))
-    ev_t = eval_rows(model, test, load_bytes(test), a.device)
+    ev_t = eval_rows(model, test, load_bytes(test), a.device, prior=prior)
     prop = propagated_rows(("test",))
-    ev_p = eval_rows(model, prop, load_bytes(prop), a.device)
+    ev_p = eval_rows(model, prop, load_bytes(prop), a.device, prior=prior)
     gold = gold_rows("b2")
-    ev_g = eval_rows(model, gold, load_bytes(gold), a.device, with_read=True)
+    ev_g = eval_rows(model, gold, load_bytes(gold), a.device, with_read=True, prior=prior)
     for name, _ in VARIANTS:
         rule = rules[name]
         LP, teams, rosters, colours, truth, _ = ev_t
@@ -607,10 +729,20 @@ def main() -> None:
     r.add_argument("--ckpt", default="s1_digits.pt")
     r.add_argument("--device", default="cuda")
     r.set_defaults(fn=cmd_retune)
+    pr = sub.add_parser("prior", help="add the number-prior block to a checkpoint (val only)")
+    pr.add_argument("--ckpt", default="s1_digits.pt")
+    pr.add_argument("--lam", type=float, default=None, help="fixed strength (default: picked on val)")
+    pr.add_argument("--n-bank", type=int, default=PRIOR_BANK)
+    pr.add_argument("--free-caps", action="store_true",
+                    help="tune to MAX_WRONG / PROP_MAX_WRONG instead of the replaced rules' own wrong rates")
+    pr.add_argument("--seed", type=int, default=0)
+    pr.add_argument("--device", default="cuda")
+    pr.set_defaults(fn=cmd_prior)
     e = sub.add_parser("test", help="held-out TEST events + gold b2 (run once)")
     e.add_argument("--ckpt", default="s1_digits.pt")
     e.add_argument("--report", default="s1_report.json")
     e.add_argument("--ablation", default="", help="comma list of other ckpt names whose _val.json to include")
+    e.add_argument("--prior", action="store_true", help="score with the checkpoint's number-prior block")
     e.add_argument("--device", default="cuda")
     e.set_defaults(fn=cmd_test)
     a = ap.parse_args()

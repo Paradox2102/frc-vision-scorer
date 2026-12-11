@@ -149,3 +149,82 @@ def test_synthetic_render(seed):
     assert label.isdigit() and 1 <= len(label) <= 5 and label[0] != "0"
     comb = synth.interlace_comb(np.tile(np.arange(20, dtype=np.uint8), (4, 1))[..., None], rng, shift=1)
     assert (comb[0] == np.arange(20)[:, None]).all() and not (comb[1] == np.arange(20)[:, None]).all()
+
+
+# ----------------------------------------------------------------------------- number prior (Dec 11 2026)
+def _bank(n=4, seed=0):
+    return np.random.default_rng(seed).integers(0, 255, (n, 32, 128, 3), dtype=np.uint8)
+
+
+def test_preprocess_u8_then_normalise_equals_preprocess():
+    crop = np.random.default_rng(3).integers(0, 255, (40, 100, 3), dtype=np.uint8)
+    u8 = D.preprocess_u8(crop, 0.1)
+    assert u8.dtype == np.uint8 and u8.shape == (32, 128, 3)
+    from web.students.digit_reader import normalise_u8
+    assert np.array_equal(normalise_u8(u8), D.preprocess(crop, 0.1))
+
+
+def test_number_prior_is_bank_mean_and_correct_subtracts_lam_times_it():
+    m = PARSeq(**TINY).eval()
+    bank = _bank()
+    pr = D.NumberPrior(m, bank, 0.5, chunk=2)
+    got = pr.logp(["254", "1678", "118"])
+    X = torch.from_numpy(np.stack([D.preprocess(b[..., ::-1].copy()) for b in bank]))  # u8 is RGB, preprocess takes BGR
+    with torch.no_grad():
+        ref = m.score_strings(m.encode(X), [["254", "1678", "118"]] * len(bank)).mean(0)
+    assert np.allclose([got["254"], got["1678"], got["118"]], ref.numpy(), atol=1e-5)
+    LP = np.array([[-1.0, -2.0, -3.0, -1e9], [-4.0, -5.0, -6.0, -7.0]])
+    out = pr.correct(LP, [["254", "1678", "118"], ["254", "1678", "118", "254"]])
+    assert np.allclose(out[0, :3], LP[0, :3] - 0.5 * np.array([got["254"], got["1678"], got["118"]]))
+    assert out[0, 3] == -1e9                              # padding slot untouched
+    assert np.allclose(out[1, 3], LP[1, 3] - 0.5 * got["254"])
+    assert LP[0, 0] == -1.0                               # input not modified in place
+
+
+def test_reader_switches_to_prior_block(tmp_path):
+    ck = _ckpt()
+    hard = dict(SOFT, t_p=0.99, t_m=0.9)                  # distinguishable from the base rules
+    ck["prior"] = {"lam": 0.0, "bank": torch.from_numpy(_bank()),
+                   "rules": {"plain": dict(hard, colour_eps=None), "colour": dict(hard, colour_eps=0.05),
+                             "colour_hard": dict(hard, colour_eps=0.0)}}
+    torch.save(ck, tmp_path / "s1p.pt")
+    rng = np.random.default_rng(2)
+    crops = [rng.integers(0, 255, (40, 90, 3), dtype=np.uint8) for _ in range(3)]
+    on = D.DigitReader(tmp_path / "s1p.pt", device="cpu")
+    off = D.DigitReader(tmp_path / "s1p.pt", device="cpu", use_prior=False)
+    assert on.prior is not None and on.rules["colour"]["t_p"] == 0.99
+    assert off.prior is None and off.rules["colour"]["t_p"] == 0.0
+    a = on.read(crops, [ROSTER] * 3, ["red"] * 3)
+    b = off.read(crops, [ROSTER] * 3, ["red"] * 3)
+    for x, y in zip(a, b):                                # lam 0: same probabilities, only the rule differs
+        assert all(np.isclose(x["probs"][k], y["probs"][k]) for k in y["probs"])
+        assert x["roster_mass"] == pytest.approx(y["roster_mass"])
+    torch.save(_ckpt(), tmp_path / "s1.pt")
+    with pytest.raises(ValueError):
+        D.DigitReader(tmp_path / "s1.pt", device="cpu", use_prior=True)
+    assert D.DigitReader(tmp_path / "s1.pt", device="cpu").prior is None   # no block: unchanged reader
+
+
+def test_reader_prior_shifts_toward_low_prior_number(tmp_path):
+    ck = _ckpt()
+    ck["prior"] = {"lam": 1.0, "bank": torch.from_numpy(_bank()), "rules": ck["rules"]}
+    torch.save(ck, tmp_path / "s1p.pt")
+    rd = D.DigitReader(tmp_path / "s1p.pt", device="cpu")
+    crop = np.random.default_rng(5).integers(0, 255, (40, 90, 3), dtype=np.uint8)
+    roster = ["254", "1678"]
+    raw = D.DigitReader(tmp_path / "s1p.pt", device="cpu", use_prior=False).read([crop], [roster])[0]
+    cor = rd.read([crop], [roster])[0]
+    pri = rd.prior.logp(roster)
+    hi, lo = sorted(roster, key=lambda t: -pri[t])          # the number the prior favours, and the other
+    assert cor["probs"][hi] / cor["probs"][lo] < raw["probs"][hi] / raw["probs"][lo]
+
+
+def test_one_digit_neighbours_and_auc():
+    nb = D.one_digit_neighbours("254")
+    assert len(nb) == 26 and len(set(nb)) == 26 and "054" not in nb and all(len(x) == 3 for x in nb)
+    c = ["254", "264", "354"]                             # truth, a training neighbour, an untrained one
+    seen = {"264"}
+    lp = np.array([-1.0, -2.0, -5.0])
+    assert D.neighbour_auc([(c, lp)], {x: 0.0 for x in c}, 0.0, seen)["all"] == 1.0
+    prior = {"254": 0.0, "264": -1.0, "354": -10.0}        # the training number is the a-priori likely one
+    assert D.neighbour_auc([(c, lp)], prior, 1.0, seen)["all"] == 0.0

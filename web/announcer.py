@@ -11,7 +11,9 @@ For one match video this module
    (``POST /v1/generate``) to list every statement about a specific team;
 3. links each item back to a roster team and to the words it quotes, so every
    event carries source-video times; items naming no roster team or quoting
-   words that were never said are dropped.
+   words that were never said are dropped;
+4. demotes stuck/tipped notes that are really near misses ("almost getting
+   stuck") to "other" with a deterministic regex (``demote_near_misses``).
 
 The result is a per-match JSON sidecar, ``data/announcer/{event}/{match}.json``
 (see ``run_for_match`` for the shape). Times are source-video seconds
@@ -615,6 +617,43 @@ def collapse_repeats(words: list, min_repeats: int = 3, max_ngram: int = 8) -> t
     return out, dropped
 
 
+# Near misses: the model follows "almost/nearly means it did not happen" only
+# partly (a hand-graded run left ~11/361 near misses as stuck/tipped), so a
+# deterministic, no-GPU backstop demotes them to "other".
+NEAR_MISS_TYPES = ("stuck", "tipped")
+_ISSUE_WORDS = (r"stuck|beach\w*|high[\s-]?cent\w*|hung|hang\w*|wedg\w*|tip\w*|spill\w*"
+                r"|topple\w*|flip\w*|fall\w*|heels")
+_NEAR_MISS_RE = re.compile(
+    r"\b(?:almost|nearly|close to|avoid(?:s|ed|ing)?)\b"
+    r"(?:[\s,]+(?!(?:but|still|yet|though|however|then|and|now)\b)[\w'’-]+){0,3}?"
+    r"[\s,]+(?:" + _ISSUE_WORDS + r")\b", re.I)
+_ISSUE_RE = re.compile(r"\b(?:" + _ISSUE_WORDS + r")\b", re.I)
+
+
+def is_near_miss(quote: str) -> bool:
+    """True when ``quote`` hedges its stuck/tipped word ("almost getting stuck")
+    and no other issue word is left once the hedged phrases are removed."""
+    quote = quote or ""
+    if not _NEAR_MISS_RE.search(quote):
+        return False
+    return not _ISSUE_RE.search(_NEAR_MISS_RE.sub(" ", quote))
+
+
+def demote_near_misses(events: list) -> int:
+    """Turn near-miss stuck/tipped events into "other", in place; returns how many.
+
+    Records the old type in ``demoted_from``. Idempotent; other types and
+    non-dict items are left alone.
+    """
+    n = 0
+    for e in events:
+        if isinstance(e, dict) and e.get("type") in NEAR_MISS_TYPES and is_near_miss(e.get("quote") or ""):
+            e["demoted_from"] = e["type"]
+            e["type"] = "other"
+            n += 1
+    return n
+
+
 def _model_seconds(res: dict, wall: float) -> float:
     t = (res.get("timing") or {}).get("model_s")
     return round(float(t), 2) if isinstance(t, (int, float)) else round(wall, 2)
@@ -625,7 +664,8 @@ def extract_events(roster: dict, sentences: list, words: list, *, year: Optional
     """The Gemma step: ``/v1/generate`` on the transcript, linked to words.
 
     Returns ``{"events", "dropped", "llm_model", "llm_truncated", "llm_s"}``;
-    with no words nothing is posted and the result is empty. Raises
+    with no words nothing is posted and the result is empty. Near-miss
+    stuck/tipped notes come back as "other" (``demote_near_misses``). Raises
     ``AnnouncerError`` on transport/parse failure.
     """
     out = {"events": [], "dropped": [], "llm_model": None, "llm_truncated": False, "llm_s": 0.0}
@@ -644,6 +684,7 @@ def extract_events(roster: dict, sentences: list, words: list, *, year: Optional
         truncated = True
     out["llm_truncated"] = bool(truncated)
     out["events"], out["dropped"] = link_events(items, roster, words)
+    demote_near_misses(out["events"])
     return out
 
 
@@ -659,10 +700,13 @@ def run_for_match(media_path, roster: dict, *, event_key: str, match_key: str,
         {"version": 1, "extract_version": EXTRACT_VERSION, "event_key", "match_key", "created_at", "media_path",
          "duration_s", "time_base": "video_s", "asr_model", "llm_model",
          "roster", "words": [[t0, t1, "word"]], "sentences": [{"t0", "t1", "text"}],
-         "events": [{"t0", "t1", "team", "alliance", "type", "quote", "matched"}],
+         "events": [{"t0", "t1", "team", "alliance", "type", "quote", "matched",
+                     "demoted_from"?}],
          "dropped": [{"reason", "raw"}], "llm_truncated": bool, "timing": {"asr_s", "llm_s"}}
 
     ``extract_version`` is the EXTRACT_VERSION of the prompt that made ``events``.
+    ``demoted_from`` (optional) is the model's original type on a stuck/tipped
+    note that ``demote_near_misses`` turned into "other".
     """
     base = (base_url or judge_base_url()).rstrip("/")
     post = post or _http_post

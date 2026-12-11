@@ -17,6 +17,13 @@ skipped unless --force; --matches and --limit still apply; TBA is not needed.
 
     .venv/bin/python scripts/announcer_backfill.py --event 2026cur --reextract
 
+--refilter applies the near-miss backstop (web.announcer.demote_near_misses:
+"almost getting stuck" stuck/tipped notes become "other") to the EXISTING docs
+of --event and saves only docs that changed. Offline: no judge, no :8004 check,
+no TBA, no media. --matches and --limit apply; not combinable with --reextract.
+
+    .venv/bin/python scripts/announcer_backfill.py --event 2026cur --refilter
+
 Matches with a doc are skipped unless --force. A pipeline job on :8004 stops
 the judge before tracking, so the script checks /api/job/active before every
 match and stops cleanly if a job is running (--allow-busy skips the check).
@@ -181,6 +188,43 @@ def _resume_hint(args, remaining: list) -> str:
     return " ".join(parts)
 
 
+def _refilter(event: str, args) -> int:
+    """--refilter: demote near-miss stuck/tipped notes in the stored docs. Offline."""
+    have = existing_doc_keys(event)
+    if args.matches.strip():
+        keys = list(dict.fromkeys(full_match_key(event, n) for n in args.matches.split(",") if n.strip()))
+    else:
+        keys = have
+    if not keys:
+        print(f"error: no announcer docs for {event} in {announcer.data_dir() / event}", file=sys.stderr)
+        return 2
+    print(f"{event}: {len(keys)} match(es); refilter near misses; docs in {announcer.data_dir() / event}", flush=True)
+    n_docs = n_changed = n_demoted = 0
+    for key in keys:
+        if args.limit and n_docs >= args.limit:
+            print(f"--limit {args.limit} reached", flush=True)
+            break
+        doc = announcer.load_doc(event, key)
+        if doc is None:
+            print(f"{key:<18} skip: no doc to refilter", flush=True)
+            continue
+        n_docs += 1
+        events = doc.get("events") or []
+        before = [e.get("type") if isinstance(e, dict) else None for e in events]
+        n = announcer.demote_near_misses(events)
+        if not n:
+            continue
+        announcer.save_doc(doc)
+        n_changed += 1
+        n_demoted += n
+        print(f"{key:18s} demoted={n}", flush=True)
+        for e, b in zip(events, before):
+            if isinstance(e, dict) and e.get("demoted_from") and b != e.get("type"):
+                print(f"    {e.get('team')} {e['demoted_from']}->other: {(e.get('quote') or '')[:100]}", flush=True)
+    print(f"done: {n_docs} docs, {n_changed} changed, {n_demoted} notes demoted", flush=True)
+    return 0
+
+
 def main(argv=None) -> int:
     global DB_PATH, VIDEOS_DIR
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -191,6 +235,8 @@ def main(argv=None) -> int:
     ap.add_argument("--reextract", action="store_true",
                     help="redo only the Gemma step on the existing docs from their stored transcripts "
                          "(no media, no Whisper, no TBA)")
+    ap.add_argument("--refilter", action="store_true",
+                    help="apply the near-miss demotion to the existing docs (offline: no judge, no TBA, no media)")
     ap.add_argument("--judge-url", default=None, help="judge base URL (default: from JEV_URL, else http://127.0.0.1:8105)")
     ap.add_argument("--keep-judge", action="store_true", help="leave a judge this script started running")
     ap.add_argument("--allow-busy", action="store_true", help="skip the :8004 running-job check")
@@ -198,6 +244,8 @@ def main(argv=None) -> int:
     ap.add_argument("--db", default=None, help=f"app DB for replay source videos (default {DB_PATH})")
     ap.add_argument("--videos-dir", default=None, help=f"fallback match videos (default {VIDEOS_DIR})")
     args = ap.parse_args(argv)
+    if args.refilter and args.reextract:
+        ap.error("--refilter and --reextract cannot be combined")
     if args.db:
         DB_PATH = Path(args.db)
     if args.videos_dir:
@@ -212,6 +260,8 @@ def main(argv=None) -> int:
     event = tba.parse_event_key(args.event)
     args.event = event
     args.judge_url_given = args.judge_url is not None
+    if args.refilter:
+        return _refilter(event, args)
     base_url = (args.judge_url or announcer.judge_base_url()).rstrip("/")
     args.judge_url = base_url
 

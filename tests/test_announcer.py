@@ -718,3 +718,72 @@ def test_reextract_doc_transport_error_and_no_words(tmp_path):
     post = FakePost(None, "[]")
     new = announcer.reextract_doc(empty, base_url="http://h:1", post=post)
     assert post.calls == [] and new["events"] == [] and new["extract_version"] == 2
+
+
+# --------------------------------------------------------------------------
+# near-miss backstop
+# --------------------------------------------------------------------------
+
+NEAR_MISSES = [
+    "Almost getting stuck on the trench, luckily for them able to keep out of there.",
+    "7421 nearly taking a spill, but going back down on all fours.",
+    "The Dragons, high capacity on that robot, almost tipping over as they make their way back to that Red Alliance side of the field",
+    "Team Titan in that Red Alliance zone, going over the depot, almost getting stuck.",
+    "Their partners, it looks like, also in that Red Alliance zone, almost getting stuck on the tower, able to make their way out.",
+    "Pantheon nearly going, head over heels over the bump, but land back on all fours, ready to go to shoot up high into an active hub",
+    "Big collision in the middle of the field, RoboWarriors almost tip over but they're back on the ground.",
+    "Nearly have a tip over there from 599.",
+    "9408 looks like they got nearly beached, but they were able to get clear of the fuel there.",
+    "Unearthed able to avoid getting stuck on the bump.",
+]
+REAL_PROBLEMS = [
+    "They are stuck on the tip top.",
+    "Now they're getting stuck in the trench.",
+    "stuck for almost the entire shift",
+    "nearly free but still stuck on the bump",
+    "almost tipping over, now stuck on the bump",
+    "CC Shambots up on its back bumper almost at this time.",
+    "Rewind getting stuck under the trench, but they get through.",
+    "They almost make it over the bump but get beached on fuel.",
+    "Red Alliance with nearly a 100 point lead",
+]
+
+
+@pytest.mark.parametrize("quote", NEAR_MISSES)
+def test_is_near_miss_true(quote):
+    assert announcer.is_near_miss(quote) is True
+
+
+@pytest.mark.parametrize("quote", REAL_PROBLEMS)
+def test_is_near_miss_false(quote):
+    assert announcer.is_near_miss(quote) is False
+
+
+def test_demote_near_misses_only_stuck_tipped_and_idempotent():
+    events = [
+        {"team": "1", "type": "stuck", "quote": "almost getting stuck on the bump"},
+        {"team": "2", "type": "tipped", "quote": "nearly taking a spill, but back on all fours"},
+        {"team": "3", "type": "dead", "quote": "almost getting stuck on the bump"},
+        {"team": "4", "type": "other", "quote": "almost getting stuck on the bump"},
+        {"team": "5", "type": "stuck", "quote": "they are stuck on the bump"},
+        "not a dict",
+    ]
+    assert announcer.demote_near_misses(events) == 2
+    assert [e["type"] for e in events[:5]] == ["other", "other", "dead", "other", "stuck"]
+    assert events[0]["demoted_from"] == "stuck" and events[1]["demoted_from"] == "tipped"
+    assert "demoted_from" not in events[2] and "demoted_from" not in events[3]
+    assert announcer.demote_near_misses(events) == 0
+    assert events[0]["demoted_from"] == "stuck"
+
+
+def test_extract_events_demotes_near_miss():
+    words = _say("The Greybacks are almost getting stuck on the bump.", 10.0)
+    sentences = announcer.sentences_from_words(words)
+    items = [{"t": 10, "team": "8613", "type": "stuck",
+              "quote": "the Greybacks are almost getting stuck on the bump"}]
+    post = FakePost(None, json.dumps(items))
+    out = announcer.extract_events(_roster(), sentences, words, year=2026, base="http://h:1",
+                                   post=post, timeout=5.0)
+    assert len(out["events"]) == 1
+    e = out["events"][0]
+    assert e["type"] == "other" and e["demoted_from"] == "stuck" and e["team"] == "8613"

@@ -284,3 +284,72 @@ def test_resume_hint_carries_reextract():
     assert "--reextract" in bf._resume_hint(a, ["2026tst_qm1"])
     a.reextract = False
     assert "--reextract" not in bf._resume_hint(a, ["2026tst_qm1"])
+
+
+# --------------------------------------------------------------------------
+# --refilter (offline: no judge, no TBA, no network)
+# --------------------------------------------------------------------------
+
+def _no_network(monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("--refilter must not touch the network")
+    monkeypatch.setattr(announcer, "_http_post", boom)
+    monkeypatch.setattr(bf.urllib.request, "urlopen", boom)
+    monkeypatch.setattr(bf, "active_job", boom)
+    monkeypatch.setattr(bf, "ensure_judge", boom)
+    monkeypatch.setattr(bf.tba, "load_event_data", boom)
+
+
+def _stored_with(match_key, events):
+    doc = _stored(match_key)
+    doc["events"] = events
+    announcer.save_doc(doc)
+    return announcer.doc_path("2026tst", match_key)
+
+
+def test_refilter_rewrites_only_changed_docs(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("ANNOUNCER_DATA_DIR", str(tmp_path / "ann"))
+    _no_network(monkeypatch)
+    near = {"t0": 1.0, "t1": 2.0, "team": "166", "alliance": "blue", "type": "stuck",
+            "quote": "Almost getting stuck on the trench, luckily able to keep out", "matched": True}
+    real = {"t0": 1.0, "t1": 2.0, "team": "166", "alliance": "blue", "type": "stuck",
+            "quote": "they are stuck on the bump", "matched": True}
+    p1 = _stored_with("2026tst_qm1", [near])
+    p2 = _stored_with("2026tst_qm2", [real])
+    before2 = p2.read_bytes()
+    mtime2 = p2.stat().st_mtime_ns
+
+    assert bf.main(["--event", "2026tst", "--refilter"]) == 0
+    out = capsys.readouterr().out
+    assert "2026tst_qm1" in out and "demoted=1" in out
+    assert "166 stuck->other: Almost getting stuck on the trench" in out
+    assert "done: 2 docs, 1 changed, 1 notes demoted" in out
+    d1 = announcer.load_doc("2026tst", "2026tst_qm1")
+    assert d1["events"][0]["type"] == "other" and d1["events"][0]["demoted_from"] == "stuck"
+    assert p2.read_bytes() == before2 and p2.stat().st_mtime_ns == mtime2
+
+    assert bf.main(["--event", "2026tst", "--refilter"]) == 0
+    assert "done: 2 docs, 0 changed, 0 notes demoted" in capsys.readouterr().out
+    assert p1.exists()
+
+
+def test_refilter_honours_matches_and_limit(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("ANNOUNCER_DATA_DIR", str(tmp_path / "ann"))
+    _no_network(monkeypatch)
+    near = {"t0": 1.0, "t1": 2.0, "team": "166", "alliance": "blue", "type": "tipped",
+            "quote": "nearly taking a spill, but going back down on all fours", "matched": True}
+    for k in ("2026tst_qm1", "2026tst_qm2", "2026tst_qm3"):
+        _stored_with(k, [dict(near)])
+    assert bf.main(["--event", "2026tst", "--refilter", "--matches", "qm2"]) == 0
+    assert "done: 1 docs, 1 changed" in capsys.readouterr().out
+    assert announcer.load_doc("2026tst", "2026tst_qm1")["events"][0]["type"] == "tipped"
+    assert bf.main(["--event", "2026tst", "--refilter", "--limit", "1"]) == 0
+    assert "done: 1 docs, 1 changed" in capsys.readouterr().out
+    assert announcer.load_doc("2026tst", "2026tst_qm1")["events"][0]["type"] == "other"
+    assert announcer.load_doc("2026tst", "2026tst_qm3")["events"][0]["type"] == "tipped"
+
+
+def test_refilter_and_reextract_is_usage_error(capsys):
+    with pytest.raises(SystemExit) as ei:
+        bf.main(["--event", "2026tst", "--refilter", "--reextract"])
+    assert ei.value.code == 2

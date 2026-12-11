@@ -80,3 +80,13 @@ def test_event_keys_are_checked_everywhere_in_a_name():
     assert reason("hz_2026cur_qm1_x2026newsim_f000100") == "unlisted_event"
     # hex in a Roboflow hash is not an event
     assert hp._generic_reason("0001_jpg.rf.2021cbbd5cc40b9f05417549e464c8af", bump) is None
+
+
+def test_event_keys_any_case_and_glued_digits():
+    bump = _ds("parallax-bumper-detector")
+    for stem in ("neg_2026cur_qm1_2026NEWSIM_f1", "neg_2026cur2_qm1_f1", "neg_2026cur_qm1_x12026newsim",
+                 "neg_2026cur2026newsim_qm1_f1", "2026NEWSIM_qm1_f1_jpg.rf.01acd5cc40b9f05417549e464c8afc01"):
+        assert hp._generic_reason(stem, bump) == "unlisted_event", stem
+    assert hp._generic_reason("neg_2026CUR_qm5_hub_frame1", bump) is None  # a real key, in capitals
+    assert reason("hz_2026CUR_qm5_f000100") == "unlisted_event"  # det_v5 rules: exact keys only
+    assert reason("hz_2026cur9_qm5_f000100") == "unlisted_event"

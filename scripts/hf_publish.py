@@ -122,9 +122,11 @@ REAL_EVENTS = frozenset({
     "2026paben", "2026txama", "2026utwv",
 })
 RF_EXPORT_RE = re.compile(r"_(?:jpg|jpeg|png)\.rf\.[0-9a-f]{32}$")
-# Anything that looks like an event key, anywhere in a name (no delimiters needed, so x2026newsim
-# counts too). Every one must be in REAL_EVENTS. A Roboflow export's hash is not searched.
-EVENT_TOKEN_RE = re.compile(r"20\d{2}[a-z]+")
+# Anything that looks like an event key, anywhere in a name and in any case: a year then a letter,
+# extended through every following letter and digit. No delimiter is needed (neg2026cur_, x2026newsim),
+# and a real key with more glued on (2026cur2, 2026cur2026newsim) becomes a token that is not a real
+# event. Every token, lowercased, must be in REAL_EVENTS. A Roboflow export's hash is not searched.
+EVENT_TOKEN_RE = re.compile(r"20\d{2}[a-z][a-z0-9]*", re.IGNORECASE)
 IMG_EXT = {".jpg", ".jpeg", ".png"}
 
 
@@ -239,7 +241,7 @@ def publish_model(api, spec: HFRepo, dry_run: bool) -> str:
 def _name_events(stem: str) -> List[str]:
     """Every event-like token in a name (for a Roboflow export, only in the part before .rf.<hash>)."""
     m = RF_EXPORT_RE.search(stem)
-    return EVENT_TOKEN_RE.findall(stem[:m.start()] if m else stem)
+    return [t.lower() for t in EVENT_TOKEN_RE.findall(stem[:m.start()] if m else stem)]
 
 
 def _source_reason(stem: str) -> Optional[str]:

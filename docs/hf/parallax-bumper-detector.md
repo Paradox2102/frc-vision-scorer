@@ -42,7 +42,7 @@ Each model is fine-tuned from the one before it:
 3. `frc_bumpers_equipment_hardneg`: plus field equipment that used to fire as bumpers.
 4. `frc_bumpers_2026cur_v3`: plus hard negatives from the 2026 Curie division.
 
-Script: `scripts/train_bumper_model.py`.
+Script: `scripts/train_bumper_model.py`. Training data: [datasets/TeamParadox/parallax-bumper-detector](https://huggingface.co/datasets/TeamParadox/parallax-bumper-detector).
 
 ## Limitations
 

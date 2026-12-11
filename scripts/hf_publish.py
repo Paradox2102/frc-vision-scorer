@@ -122,8 +122,9 @@ REAL_EVENTS = frozenset({
     "2026paben", "2026txama", "2026utwv",
 })
 RF_EXPORT_RE = re.compile(r"_(?:jpg|jpeg|png)\.rf\.[0-9a-f]{32}$")
-# An event key inside a file name: 2026alhu_qm51_..., neg_equipment_2026alhu_..., neg2026cur_qm11_...
-EVENT_IN_NAME_RE = re.compile(r"(?:^|_|neg)(20\d{2}[a-z]+)(?=_)")
+# Anything that looks like an event key, anywhere in a name (no delimiters needed, so x2026newsim
+# counts too). Every one must be in REAL_EVENTS. A Roboflow export's hash is not searched.
+EVENT_TOKEN_RE = re.compile(r"20\d{2}[a-z]+")
 IMG_EXT = {".jpg", ".jpeg", ".png"}
 
 
@@ -235,8 +236,16 @@ def publish_model(api, spec: HFRepo, dry_run: bool) -> str:
     return repo_id
 
 
+def _name_events(stem: str) -> List[str]:
+    """Every event-like token in a name (for a Roboflow export, only in the part before .rf.<hash>)."""
+    m = RF_EXPORT_RE.search(stem)
+    return EVENT_TOKEN_RE.findall(stem[:m.start()] if m else stem)
+
+
 def _source_reason(stem: str) -> Optional[str]:
     """None if a non-augmented frame's source is on the allowlist and passes its rule."""
+    if any(ev not in REAL_EVENTS for ev in _name_events(stem)):
+        return "unlisted_event"
     for prefix, rule in SOURCE_RULES:
         if stem.startswith(prefix):
             if rule == "event":
@@ -282,11 +291,11 @@ def _generic_reason(stem: str, ds: HFDataset) -> Optional[str]:
     matches the dataset's hand-reviewed pattern. Anything else is left out."""
     if PARTNER_RE.search(stem):
         return "partner"
-    if RF_EXPORT_RE.search(stem):
+    events = _name_events(stem)
+    if any(ev not in REAL_EVENTS for ev in events):
+        return "unlisted_event"
+    if RF_EXPORT_RE.search(stem) or events:
         return None
-    events = EVENT_IN_NAME_RE.findall(stem)
-    if events:
-        return None if all(ev in REAL_EVENTS for ev in events) else "unlisted_event"
     if ds.reviewed and re.match(ds.reviewed, stem):
         return None
     return "unlisted_source"
@@ -305,7 +314,7 @@ def _kind_of(name: str, ds: HFDataset) -> str:
         return _source_of(name)
     if RF_EXPORT_RE.search(Path(name).stem):
         return "roboflow"
-    events = EVENT_IN_NAME_RE.findall(Path(name).stem)
+    events = _name_events(Path(name).stem)
     return events[0] if events else "reviewed"
 
 
@@ -335,13 +344,19 @@ def build_dataset(ds: HFDataset) -> Dict[str, object]:
         stats[split] = {"images": len(keep), "excluded": dict(excluded),
                         "by_source": dict(counts.most_common()), "boxes": dict(boxes)}
         print(f"{ds.name} {split}: {len(keep)} images (excluded {dict(excluded)}) -> {zpath}")
-    lines = ["# Unzip the split zips here, then: yolo train data=dataset.yaml", "path: ."]
-    lines += [f"{split}: {split}/images" for split, _, _ in ds.splits]
-    lines += ["names:"] + [f"  {i}: {n}" for i, n in enumerate(ds.names)]
-    (out / "dataset.yaml").write_text("\n".join(lines) + "\n")
+    _write_dataset_yaml(ds, out)
     (out / "stats.json").write_text(json.dumps(stats, indent=2) + "\n")
     verify_dataset(ds)
     return stats
+
+
+def _write_dataset_yaml(ds: HFDataset, out: Path) -> None:
+    # No "path:" line: Ultralytics then resolves the splits against this file's folder, from any
+    # working directory ("path: ." would resolve against the current directory instead).
+    lines = ["# Unzip the split zips next to this file, then: yolo train data=dataset.yaml"]
+    lines += [f"{split}: {split}/images" for split, _, _ in ds.splits]
+    lines += ["names:"] + [f"  {i}: {n}" for i, n in enumerate(ds.names)]
+    (out / "dataset.yaml").write_text("\n".join(lines) + "\n")
 
 
 def verify_dataset(ds: HFDataset) -> None:
@@ -384,6 +399,7 @@ def publish_dataset(api, ds: HFDataset, dry_run: bool, private: bool) -> str:
     if not (out / "dataset.yaml").exists():
         build_dataset(ds)
     verify_dataset(ds)  # also catches a stale zip built by an older filter
+    _write_dataset_yaml(ds, out)
     card = CARDS / f"dataset-{ds.name}.md"
     if not card.exists():
         sys.exit(f"missing dataset card {card}")
@@ -392,9 +408,10 @@ def publish_dataset(api, ds: HFDataset, dry_run: bool, private: bool) -> str:
         print(f"{repo_id}: README.md + {list(files)}")
         return repo_id
     # Upload private; go public only once the hosted files are exactly the verified ones.
+    # A repo that is already public goes private for the upload too, so no unverified state is
+    # ever public (it is briefly unavailable during a re-publish).
     api.create_repo(repo_id, repo_type="dataset", private=True, exist_ok=True)
-    if private:
-        api.update_repo_settings(repo_id, repo_type="dataset", private=True)
+    api.update_repo_settings(repo_id, repo_type="dataset", private=True)
     api.upload_file(path_or_fileobj=str(card), path_in_repo="README.md", repo_id=repo_id,
                     repo_type="dataset", commit_message="Dataset card")
     api.upload_folder(folder_path=str(out), repo_id=repo_id, repo_type="dataset", allow_patterns=list(files),

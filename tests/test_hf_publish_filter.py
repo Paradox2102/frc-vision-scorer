@@ -69,3 +69,14 @@ def test_bumper_and_field_sets_allowlist():
     assert hp._generic_reason("neg_2026newsim_qm1_hub_frame1", bump) == "unlisted_event"
     assert hp._generic_reason("qm9_f000001", fld) == "unlisted_source"
     assert hp._generic_reason("seed_user_negs_seed_3", fld) == "unlisted_source"
+
+
+def test_event_keys_are_checked_everywhere_in_a_name():
+    bump = _ds("parallax-bumper-detector")
+    # a Roboflow-style name is no pass for an unlisted event before .rf.<hash>
+    assert hp._generic_reason("2026newsim_qm1_f1_jpg.rf.01acd5cc40b9f05417549e464c8afc01", bump) == "unlisted_event"
+    # an event key with no delimiter in front still counts, next to a real one
+    assert hp._generic_reason("neg_2026cur_qm1_x2026newsim_f1", bump) == "unlisted_event"
+    assert reason("hz_2026cur_qm1_x2026newsim_f000100") == "unlisted_event"
+    # hex in a Roboflow hash is not an event
+    assert hp._generic_reason("0001_jpg.rf.2021cbbd5cc40b9f05417549e464c8af", bump) is None

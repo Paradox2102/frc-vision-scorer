@@ -4,6 +4,7 @@ import pytest
 
 from web.scouting import defense_core, field_rules, registry
 from web.scouting.geometry import field_dims
+from web.scouting.metrics import defense_types
 from web.scouting.metrics.defense_types import DefenseTypes
 from web.scouting.model import MatchData, Sample, TeamMatch
 
@@ -308,9 +309,46 @@ def test_where_grids_land_in_the_targets_frame_and_only_count_counted_defenders(
                for cells in g.values() for _, _, s in cells)
     assert es["zones"] == {"alliance_zone_x": pytest.approx(AZ), "barrier_far_x": pytest.approx(BF)}
     assert es["clock"] == {"auto_s": 20.0, "teleop_s": 140.0}
-    assert m.version == 2
+    assert m.version == 3
 
     # an uncounted defender (too little tracking) adds nothing to the grids
     out2 = m.compute([blue_t], {**m.default_params, "min_tracked_s": 100.0})
     assert all(not cells for g in ("defender", "target")
                for cells in out2["event_summary"]["where"][g].values())
+
+
+def test_an_excluded_team_is_never_a_defender_but_still_stands_on_that_side():
+    n = 300
+    md = _match(1, {4: _still(n, 2.0, 4.0), 1: _still(n, 3.0, 4.0)})
+    assert _gave(defense_core.analyze_match(md), 1)
+    res = defense_core.analyze_match(md, exclude={1})
+    assert not _gave(res, 1) and res.hold_given[1] == 0.0
+    assert res.where[1] == {"defender": {}, "target": {}}
+    assert res.side_s[1] == pytest.approx(n * DT, abs=1.0)      # it is still an opponent on that side
+
+
+def test_metric_leaves_out_a_hand_excluded_robot_match(tmp_path, monkeypatch):
+    f = tmp_path / "excl.json"
+    f.write_text('{"_about": "note", "2026tst_qm11": {"1": "died on the field"}, "bad": 3}')
+    monkeypatch.setattr(defense_types, "EXCLUSIONS_PATH", f)
+    assert defense_types.exclusions() == {"2026tst_qm11": {1: "died on the field"}}
+    m = DefenseTypes()
+    out = m.compute(_event(), {**m.default_params})
+    d = out["teams"]["1"]
+    assert d["n_counted"] == 2 and d["matches_defending"] == 2
+    assert d["def_s_per_match"] == pytest.approx(60.0, abs=1.5)   # the two matches that still count
+    row = next(r_ for r_ in d["matches"] if r_["match_key"] == "2026tst_qm11")
+    assert row["counted"] is False and row["excluded"] == "died on the field" and not row["episodes"]
+    assert all("excluded" not in r_ for r_ in d["matches"] if r_["match_key"] != "2026tst_qm11")
+    # the robot it seemed to defend received nothing in that match
+    t4 = out["teams"]["4"]
+    row4 = next(r_ for r_ in t4["matches"] if r_["match_key"] == "2026tst_qm11")
+    assert row4["defended_s"] == 0 and not row4["defended_by"]
+    assert t4["defended_zone_s_per_match"] == pytest.approx(40.0, abs=1.5)
+    es = out["event_summary"]
+    assert es["excluded"] == [{"match_key": "2026tst_qm11", "team": 1, "reason": "died on the field"}]
+    assert es["defending_robot_matches"] == 2 and "left out by hand" in out["legend"]
+    # no file: nothing is left out
+    monkeypatch.setattr(defense_types, "EXCLUSIONS_PATH", tmp_path / "missing.json")
+    out = m.compute(_event(), {**m.default_params})
+    assert out["event_summary"]["excluded"] == [] and out["teams"]["1"]["n_counted"] == 3

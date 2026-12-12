@@ -2809,7 +2809,7 @@ function dtChartsHTML() {
           <span class="sc-dot-leg"><i class="line" style="background:${DT_FAINT}"></i>opponent nearby</span>
         </div>
       </div>
-      <p class="dt-desc" style="margin:0">Teleop only. Upper lane: defense this team played; lower lane: defense it received; thin line below: its own trips home across its barrier. Dimmed rows are matches not counted (too little tracking).</p>
+      <p class="dt-desc" style="margin:0">Teleop only. Upper lane: defense this team played; lower lane: defense it received; thin line below: its own trips home across its barrier. Dimmed rows are matches not counted (too little tracking, or left out by hand because the robot was not playing).</p>
       <div class="sc-chart-wrap" id="dtTimeWrap">
         <canvas id="dtTimeCanvas" role="img" aria-label="Timeline of defense played and received per match"></canvas>
         <div class="sc-tip" id="dtTimeTip"></div>
@@ -2907,7 +2907,7 @@ function drawDtTimeline(tm, env) {
     ctx.globalAlpha = 1;
   });
   dtBindTip(cv, wrap, tip, (cx, cy) => dtHitRect(hits, cx, cy, 3), h => {
-    const head = `<b>${esc(matchLabel(h.m))}</b>${h.m.counted === false ? ' (not counted)' : ''}<br>`;
+    const head = `<b>${esc(matchLabel(h.m))}</b>${h.m.excluded ? ` (left out: ${esc(h.m.excluded)})` : h.m.counted === false ? ' (not counted)' : ''}<br>`;
     if (h.kind === 'ep') {
       const e = h.e;
       return head + `${esc(DT_NAME[e.type] || e.type)} defense ${e.role === 'gave' ? 'on' : 'by'} ${esc(e.team)}<br>` +

@@ -254,8 +254,11 @@ def add_cells(into: dict, cells: dict) -> None:
         into[c] = into.get(c, 0.0) + v
 
 
-def analyze_match(md, params: Optional[dict] = None, rules=None) -> MatchDefense:
-    """Label one match (see the module docstring)."""
+def analyze_match(md, params: Optional[dict] = None, rules=None, exclude=None) -> MatchDefense:
+    """Label one match (see the module docstring). ``exclude``: teams that are
+    never a defender in this match (a robot that died on the field looks like a
+    zone defender to the position rules); they still count as an opponent
+    standing on that side, so a crossing next to one is not "clean"."""
     p = {**ranking.COMMON_DEFAULTS, **DEFAULTS, **(params or {})}
     if rules is None:
         from web.scouting import field_rules
@@ -281,6 +284,7 @@ def analyze_match(md, params: Optional[dict] = None, rules=None) -> MatchDefense
         inatt[t] = k
     present = {"red": np.zeros(n, bool), "blue": np.zeros(n, bool)}
     eps_by_def = {}
+    excluded = {int(t) for t in (exclude or ())}
     for d in teams:
         gd = g[d]
         opp = "blue" if gd["alliance"] == "red" else "red"
@@ -290,6 +294,12 @@ def analyze_match(md, params: Optional[dict] = None, rules=None) -> MatchDefense
         reach = live & (hx <= L / 2 + 0.5)
         present[opp] |= side
         res.side_s[d] = float(side.sum() * G)
+        if d in excluded:
+            eps_by_def[d] = []
+            res.where[d] = {"defender": {}, "target": {}}
+            res.episodes[d] = []
+            res.hold_given[d] = 0.0
+            continue
         lab = np.zeros(n, np.int8)
         tgt = np.zeros(n, np.int64)
         hidm = np.zeros(n, bool)

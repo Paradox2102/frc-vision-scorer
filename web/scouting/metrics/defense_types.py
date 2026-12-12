@@ -18,6 +18,10 @@ the auto -> teleop pause removed (``web/scouting/clock.py``).
 """
 from __future__ import annotations
 
+import json
+from pathlib import Path
+from typing import Optional
+
 import numpy as np
 
 from web.scouting import defense_core, field_rules, ranking
@@ -28,6 +32,40 @@ from web.scouting.registry import Metric, register
 
 MAIN_TYPE_MIN_S = 3.0       # below this many s/match a team has no main type
 MAIN_TYPE_SHARE = 0.6       # a type with this share of the labelled seconds is the main type
+# Robot-matches a person has checked and ruled out as defense, by match key and
+# team: {"2026cur_qm98": {"11304": "why"}}. The position rules cannot tell a
+# robot that died beside the opponent's hub from one playing zone defense there.
+EXCLUSIONS_PATH = Path(__file__).resolve().parents[1] / "defense_exclusions.json"
+_EXCLUSIONS: dict = {}
+
+
+def exclusions(path: Optional[Path] = None) -> dict:
+    """{match_key: {team: reason}} from defense_exclusions.json (re-read when the
+    file changes); {} when it is missing or not valid. Keys starting with "_" are notes."""
+    p = Path(path or EXCLUSIONS_PATH)
+    try:
+        mt = p.stat().st_mtime
+    except OSError:
+        return {}
+    hit = _EXCLUSIONS.get(str(p))
+    if hit is None or hit[0] != mt:
+        out: dict = {}
+        try:
+            raw = json.loads(p.read_text())
+        except (OSError, ValueError):
+            raw = {}
+        for mk, teams in (raw.items() if isinstance(raw, dict) else ()):
+            if str(mk).startswith("_") or not isinstance(teams, dict):
+                continue
+            for t, why in teams.items():
+                try:
+                    out.setdefault(str(mk), {})[int(t)] = str(why)
+                except (TypeError, ValueError):
+                    continue
+        hit = _EXCLUSIONS[str(p)] = (mt, out)
+    return hit[1]
+
+
 STUCK_S = 1.0               # an attempt with >= this many slow seconds in the barrier band stalled
 MIN_BLOCKED, MIN_CLEAN = 3, 5
 
@@ -70,7 +108,7 @@ def _crossing(a) -> dict:
 class DefenseTypes(Metric):
     key = "defense_types"
     title = "Defense: type and impact"
-    version = 2
+    version = 3
     years = (2026,)
     description = ("Labelled defense seconds by type (crossing / zone / neutral) played and "
                    "received per match, blocked crossings home and the time they cost.")
@@ -90,13 +128,21 @@ class DefenseTypes(Metric):
         acc: dict = {}
         counted_of: dict = {}          # (match_key, team) -> counted
         where = {w: {k: {} for k in TYPES} for w in ("defender", "target")}
+        excl = exclusions()
+        left_out: list = []
         for md, team, alliance, station, tr in ranking.team_tracks(matches, p):
             res = res_of.get(md.match_key)
             if res is None:
-                res = res_of[md.match_key] = defense_core.analyze_match(md, p, rules)
+                res = res_of[md.match_key] = defense_core.analyze_match(
+                    md, p, rules, exclude=set(excl.get(md.match_key, ())))
             row = ranking.match_head(md, alliance, station)
             tele_s = ranking.valid_seconds(tr, tr.teleop) if tr is not None else 0.0
-            counted = tr is not None and tele_s >= min_tr
+            why = excl.get(md.match_key, {}).get(team)
+            # a hand-excluded robot-match counts for nothing: neither the defense
+            # it seemed to play nor what it received or its own crossings
+            counted = tr is not None and tele_s >= min_tr and why is None
+            if why is not None:
+                left_out.append({"match_key": md.match_key, "team": team, "reason": why})
             counted_of[(md.match_key, team)] = counted
             gave = res.episodes.get(team, [])
             got = [(d, e) for d, eps in res.episodes.items() for e in eps if e["target"] == team]
@@ -123,6 +169,8 @@ class DefenseTypes(Metric):
                         "episodes": eps,
                         "crossings": [_crossing(a) for a in
                                       sorted(res.attempts.get(team, []), key=lambda a: a["t0"])]})
+            if why is not None:
+                row["excluded"] = why
             rows.setdefault(team, []).append(row)
             a = acc.setdefault(team, {"tele": 0.0, "by": dict.fromkeys(TYPES, 0.0), "hold": 0.0,
                                       "rby": dict.fromkeys(TYPES, 0.0), "held": 0.0,
@@ -209,8 +257,9 @@ class DefenseTypes(Metric):
             if t["def_s_per_match"] is not None else None)
         return {"teams": teams, "ranking": order, "score_key": "def_s_per_match",
                 "event_summary": {**self._summary(acc, rows, dm_s),
-                                  **self._where(where, rules, year, exp)},
-                "legend": self._legend(p)}
+                                  **self._where(where, rules, year, exp),
+                                  "excluded": sorted(left_out, key=lambda x: (x["match_key"], x["team"]))},
+                "legend": self._legend(p, len(left_out))}
 
     @staticmethod
     def _summary(acc, rows, dm_s) -> dict:
@@ -251,7 +300,7 @@ class DefenseTypes(Metric):
                 "clock": {"auto_s": exp["auto"], "teleop_s": exp["teleop"]}}
 
     @staticmethod
-    def _legend(p) -> str:
+    def _legend(p, n_excluded: int = 0) -> str:
         return (
             "Defense is read from where both robots are, every teleop moment both are tracked. "
             "CROSSING: blocking a robot on its way home across its own barrier (bump or trench), "
@@ -270,4 +319,7 @@ class DefenseTypes(Metric):
             "CLEAN when no opponent was on that side of the field at all; delay = median time "
             "home blocked minus clean (needs 3 blocked and 5 clean crossings). "
             f"A defending match has >= {p['defending_match_s']:g} s of labelled defense. "
+            + (f"{n_excluded} robot-match{'es are' if n_excluded != 1 else ' is'} left out by hand "
+               "(the robot was not playing, for example it died on the field) and shown dimmed. "
+               if n_excluded else "")
             + ranking.motion_legend(p))

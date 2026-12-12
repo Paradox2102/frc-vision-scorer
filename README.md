@@ -569,11 +569,32 @@ local vLLM reader; one test path stops the reader server.
 
 ## Acknowledgements
 
-Inspired by
+Parallax was built on the work of other FRC teams. This is a record of who
+helped and how.
+
+### Contributed directly
+
+Teams whose work is part of this repository or its training data.
+
+| Team | Contribution |
+|------|--------------|
+| 3128 | Simulation for training. Their simulator's rendered frames trained our models, and their Manta scouting data from Curie made it possible to check the rankings against human scouts. |
+| 4481 | AMD support (ROCm) and staggering of overlapping jobs on one GPU. |
+| 1241 | RunPod CLI update. |
+
+### Learned from
+
+Teams whose public projects we studied and learned from.
+
+- 1148, including [Project Vector](https://www.chiefdelphi.com/t/1148-project-vector-ai-scouting-for-rebuilt/519559)
+- 334, [Building AI-assisted FRC scouting: what worked, what failed and what we learned](https://www.chiefdelphi.com/t/building-ai-assisted-frc-scouting-what-worked-what-failed-and-what-we-learned/522442)
+- 2481, [AI Match Scouting](https://www.chiefdelphi.com/t/ai-match-scouting/525258)
+- 1306, [AI Scouting Retrospective](https://www.chiefdelphi.com/t/ai-scouting-retrospective/517438)
+
+### Inspiration
+
 [Roboflow's basketball player detection, tracking and identification](https://www.youtube.com/watch?v=yGQb9KkvQ1Q)
-and [Team 1148's Project Vector](https://www.chiefdelphi.com/t/1148-project-vector-ai-scouting-for-rebuilt/519559).
-Thanks to 3128 for sharing their Manta scouting data from Curie, which made
-checking the rankings against human scouts possible.
+and Team 1148's Project Vector, which showed this kind of scouting was possible.
 
 ## License
 

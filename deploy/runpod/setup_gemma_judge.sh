@@ -1,7 +1,8 @@
 #!/bin/bash
 # Pod-side: isolated Gemma 4 E4B FRC Judge venv (/workspace/frc/.venv-gemma4),
-# ungated base model weights (google/gemma-4-E4B-it -> $HF_HOME), and packed
-# v3 LoRA adapter extraction (data/teacher/models/frc_judge_e4b_v3.tar).
+# ungated base model weights (google/gemma-4-E4B-it -> $HF_HOME), the Whisper
+# weights the judge's /v1/transcribe loads (openai/whisper-large-v3-turbo), and
+# packed v3 LoRA adapter extraction (data/teacher/models/frc_judge_e4b_v3.tar).
 #
 # Idempotent: hash-caches pip installs and skips already-downloaded HF snapshots.
 set -euo pipefail
@@ -13,6 +14,7 @@ source "$HERE/pod_env.sh"
 VENV="$FRC_APP/.venv-gemma4"
 REQ="$HERE/requirements-gemma-judge.txt"
 MODEL="${FRC_JUDGE_MODEL:-google/gemma-4-E4B-it}"
+ASR_MODEL="${FRC_JUDGE_ASR_MODEL:-openai/whisper-large-v3-turbo}"
 
 want_hash="$(sha256sum "$REQ" | cut -c1-16)"
 have_hash="$(cat "$VENV/.frc-req-hash" 2>/dev/null || true)"
@@ -38,6 +40,9 @@ print(f"gemma4 runtime: torch {torch.__version__} transformers {transformers.__v
 repo = ${MODEL@Q}
 path = snapshot_download(repo)
 print(f"  ok   base model {repo} -> {path}")
+asr = ${ASR_MODEL@Q}
+asr_path = snapshot_download(asr)
+print(f"  ok   ASR model {asr} -> {asr_path}")
 ad = resolve_adapter_dir(os.environ.get("FRC_JUDGE_ADAPTER") or None)
 print(f"  ok   LoRA adapter -> {ad}")
 PYEOF

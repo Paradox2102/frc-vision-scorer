@@ -94,6 +94,7 @@ class FloorFuelMetric(Metric):
     )
     default_params = {"min_matches": 1, "min_feed_zone_s": 2.0}
     param_bounds = {"min_matches": (1, 20), "min_feed_zone_s": (0.0, 30.0)}
+    honors_exclude_dead = True
 
     def compute(self, matches: list, params: dict) -> dict:
         min_matches = int(params.get("min_matches", self.default_params["min_matches"]))
@@ -241,6 +242,8 @@ class FloorFuelMetric(Metric):
                 pass_sum = sum(pass_s_by_team.get(t, 0.0) for t in roster_teams)
                 elig_feed_s = sum(v for v in feed_s_by_team.values() if v >= min_feed_s)
                 for t in roster_teams:
+                    if t in md.excluded_teams:
+                        continue    # own row only: its share above still counts for its partners
                     _a, station = md.station_of(t)
                     fs = feed_s_by_team[t]
                     ps = pass_s_by_team.get(t, 0.0)

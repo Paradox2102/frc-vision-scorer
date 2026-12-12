@@ -25,6 +25,7 @@ class Defense(Metric):
     default_params = {**ranking.COMMON_DEFAULTS, "near_m": 1.0, "long_visit_s": 15.0}
     param_bounds = {**ranking.COMMON_BOUNDS, "near_m": (-2.0, 6.0),
                     "long_visit_s": (1.0, 140.0)}
+    honors_exclude_dead = True
 
     def compute(self, matches: list, params: dict) -> dict:
         p = {**self.default_params, **params}

@@ -51,7 +51,10 @@ MATCH_SCHEMA = "frc-vision-scorer.scouting-match"
 
 
 def envelope(metric, event_key: str, year: int, matches: list, skipped: list,
-             result: dict, params: dict) -> dict:
+             result: dict, params: dict, exclude_dead: bool = False,
+             excluded: Optional[list] = None) -> dict:
+    """``exclude_dead``: whether each team's dead-robot matches were left out of its
+    own numbers (registry.run_metric); then ``excluded`` lists the pairs."""
     teams = result.get("teams") or {}
     for k, v in teams.items():
         if isinstance(v, dict):
@@ -62,7 +65,10 @@ def envelope(metric, event_key: str, year: int, matches: list, skipped: list,
            "event_key": event_key, "year": int(year),
            "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
            "frame": frame_info(year), "params": dict(params),
+           "exclude_dead": bool(exclude_dead),
            "sources": [m.source_ref() for m in matches], "skipped": list(skipped)}
+    if exclude_dead:
+        env["excluded"] = list(excluded or [])
     for k, v in result.items():
         if k not in env:
             env[k] = v

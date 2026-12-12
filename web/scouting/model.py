@@ -100,6 +100,14 @@ class MatchData:
     # (data/robot_height/{event}/{match}.json, robot_height.team_heights with
     # default filters): {team:int -> [height_m, ...]}, or None without a sidecar.
     robot_height: Optional[dict] = None
+    # The announcer sidecar doc (web/announcer.py, data/announcer/{event}/{match}.json:
+    # roster, transcript words, per-team events in source-video seconds), or None.
+    announcer: Optional[dict] = None
+    # Teams whose OWN rows a metric must skip for this match (the robot still played:
+    # it stays in alliances / teams for its partners' and opponents' numbers). Set
+    # only by registry.run_metric(exclude_dead=True), on a shallow copy of the cached
+    # MatchData; the loader never sets it.
+    excluded_teams: frozenset = frozenset()
 
     def source_ref(self) -> dict:
         return {"match_key": self.match_key, "comp_level": self.comp_level,

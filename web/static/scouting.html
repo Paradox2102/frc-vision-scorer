@@ -234,6 +234,21 @@
     background:repeating-linear-gradient(135deg, #d97706 0 2px, rgba(217,119,6,0.22) 2px 4px); }
   .sc-dot-leg i.dt-hollow { background:transparent; border:1.5px solid #dce3f0; border-radius:50%; width:8px; height:8px; }
   .dt-split { white-space:nowrap; }
+  /* ---- announcer notes (rankings box, Announcer tab only) ---- */
+  .an-notes { display:flex; flex-direction:column; max-height:420px; overflow:auto; }
+  .an-note { display:flex; flex-wrap:wrap; align-items:baseline; gap:0.2rem 0.5rem; font-size:0.8rem;
+             padding:0.3rem 0; border-bottom:1px solid var(--border); line-height:1.4; }
+  .an-note:last-child { border-bottom:none; }
+  .an-when { color:var(--text-secondary); font-variant-numeric:tabular-nums; white-space:nowrap; min-width:9.5rem; }
+  .an-when b { color:var(--foreground); font-weight:600; margin-right:0.3rem; }
+  .an-team { font:inherit; font-weight:600; color:var(--primary); background:none; border:none; padding:0; cursor:pointer; }
+  .an-team:hover { text-decoration:underline; }
+  .an-quote { color:var(--foreground); flex:1 1 16rem; min-width:0; }
+  .an-note a { color:var(--primary); font-size:0.76rem; text-decoration:none; white-space:nowrap; }
+  .an-note a:hover { text-decoration:underline; }
+  .an-note.weak .an-quote, .an-note.weak .an-when b { color:var(--text-secondary); }
+  .an-note.weak .an-quote::after { content:' (loose match)'; font-size:0.7rem; }
+  .an-note.routine.weak .an-quote::after { content:none; }
   .sc-kpi-grid.dt-kpis { grid-template-columns:repeat(4, minmax(0, 1fr)); }
   .dt-team-grid { display:grid; grid-template-columns:minmax(0, 1.15fr) minmax(0, 1fr); gap:0.75rem; margin-top:0.75rem; }
   @container (max-width: 620px) {
@@ -288,9 +303,11 @@
           <span class="sc-sub" id="rankSub"></span>
           <div class="sc-controls">
             <span class="sc-chips" id="rankTabs" role="tablist" aria-label="Ranking"></span>
+            <label id="optExcludeDeadWrap" style="display:none" title="Leave out matches where the webcast announcer said this team's robot was dead (from the Announcer tab). Only that team's own numbers change. A brief stall the robot recovered from also counts."><input type="checkbox" id="optExcludeDead"> Leave out dead-robot matches</label>
           </div>
         </div>
         <div class="sc-table-wrap" id="rankBody"></div>
+        <p class="sc-note" id="rankExcluded" style="display:none"></p>
         <div class="sc-scatter-box" id="spScatterBox" style="display:none">
           <div class="sc-scatter-head">
             <h3>Event shooting &amp; passing landscape</h3>
@@ -359,6 +376,13 @@
               <div class="sc-tip" id="dtCostTip"></div>
             </div>
           </div>
+        </div>
+        <div class="sc-scatter-box" id="anNotesBox" style="display:none">
+          <div class="sc-scatter-head">
+            <h3 id="anNotesTitle">What the announcer said</h3>
+            <span class="sc-chips" id="anNotesScope" role="tablist" aria-label="Announcer notes shown"></span>
+          </div>
+          <div class="an-notes" id="anNotesList"></div>
         </div>
         <p class="sc-note" id="rankNote"></p>
       </section>
@@ -1470,11 +1494,44 @@ const RANK_TABS = [
     {id: 'pf', label: 'Peak fire', title: 'Peak fire rate: most balls launched in a 1 s window, reached at least 5 times in the event (balls/sec). A confident drum call needs this to be at least the event\'s typical value.',
      get: t => t.shooter?.peak_fire_rate_bps, show: t => t.shooter?.peak_fire_rate_bps != null ? `${num(t.shooter.peak_fire_rate_bps, 0)}/s` : '—'},
   ]},
+  // Announcer notes (web/scouting/metrics/announcer.py): mentions in the webcast
+  // commentary, matches with a transcript only. A hint, not ground truth.
+  {key: 'announcer', label: 'Announcer', noCoverage: true, defaultSort: {id: 'score', dir: -1},
+   matchesTitle: 'Matches heard (a transcript of the announcer exists) / matches played', cols: [
+    {id: 'score', label: 'Issues', title: 'Times the announcer said this robot was dead, stuck, broken or tipped (one incident can be mentioned more than once)',
+     get: t => t.issues, show: t => t.issues ?? '—', score: true},
+    {id: 'and', label: 'Dead', title: 'Dead, disabled, lost power or rebooting', get: t => t.dead, show: t => t.dead ?? '—'},
+    {id: 'ans', label: 'Stuck', title: 'Stuck: beached, high-centered or pinned', get: t => t.stuck, show: t => t.stuck ?? '—'},
+    {id: 'anb', label: 'Broken', title: 'A part broken, falling off or hanging', get: t => t.broken, show: t => t.broken ?? '—'},
+    {id: 'ant', label: 'Tipped', title: 'Tipped over', get: t => t.tipped, show: t => t.tipped ?? '—'},
+    {id: 'anm', label: 'Issue matches', title: 'Matches with at least one dead / stuck / broken / tipped mention',
+     get: t => t.matches_with_issue, show: t => t.matches_with_issue ?? '—'},
+    {id: 'anp', label: 'Defending', title: 'Mentioned playing defense', get: t => t.defense_played, show: t => t.defense_played ?? '—'},
+    {id: 'anx', label: 'Defended', title: 'Mentioned being defended', get: t => t.defended, show: t => t.defended ?? '—'},
+    {id: 'anf', label: 'Penalties', title: 'Mentioned drawing a penalty', get: t => t.penalty, show: t => t.penalty ?? '—'},
+    {id: 'ann', label: 'Notes', title: 'Every note about this team, any type (other notable comments included)',
+     get: t => t.n_mentions, show: t => t.n_mentions ?? '—'},
+  ]},
 ];
 try { S.rankTab = localStorage.getItem('scouting.rankTab') || 'shooting_passing'; } catch (_) { S.rankTab = 'shooting_passing'; }
 if (S.rankTab === 'defense') S.rankTab = 'defense_types';   // the two defense tabs are one now
 S.rank = {}; S.rankSort = {};
 S.spPreset = 'pts_rate'; S.spScatterHits = [];
+
+// "Leave out dead-robot matches": metrics that honor it (metric info
+// honors_exclude_dead) fetch ?exclude_dead=1, which drops the matches the announcer
+// said a team's robot was dead from that team's own numbers only.
+try { S.excludeDead = localStorage.getItem('scouting.excludeDead') === '1'; } catch (_) { S.excludeDead = false; }
+$('optExcludeDead').checked = S.excludeDead;
+S.deadToken = 0;
+const honorsDead = k => !!S.metricInfo?.[k]?.honors_exclude_dead;
+const rankURL = (ek, k) => `/api/scouting/${ek}/metric/${k}${S.excludeDead && honorsDead(k) ? '?exclude_dead=1' : ''}`;
+// a response is stale once the event changed or, for an honoring metric, the toggle did
+const rankStale = (k, tok, dtok) => tok !== S.evToken || (honorsDead(k) && dtok !== S.deadToken);
+function deadAvailable() {
+  const an = S.rank.announcer;
+  return !!an && !an.error && (an.event_summary?.n_matches_heard ?? 0) > 0;
+}
 
 async function loadRankings(eventKey, tok) {
   const tabs = RANK_TABS.filter(t => S.metrics.includes(t.key));
@@ -1486,19 +1543,21 @@ async function loadRankings(eventKey, tok) {
   renderShootingPassing();
   renderDefenseTypes();
   const ek = encodeURIComponent(eventKey);
+  const dtok = S.deadToken;
   await Promise.all(tabs.map(async t => {
-    const env = await getJSON(`/api/scouting/${ek}/metric/${t.key}`).catch(e => ({error: e.message}));
-    if (tok !== S.evToken) return;
+    const env = await getJSON(rankURL(ek, t.key)).catch(e => ({error: e.message}));
+    if (rankStale(t.key, tok, dtok)) return;
     S.rank[t.key] = env;
-    if (t.key === S.rankTab) renderRankings();
+    // the announcer env decides whether the dead-robot toggle shows on the current tab
+    if (t.key === S.rankTab || t.key === 'announcer') renderRankings();
     if (t.key === 'shooting_passing') renderShootingPassing();
     if (t.key === 'defense_types') renderDefenseTypes();
   }).concat(
     [...new Set(tabs.flatMap(t => t.also || []))]
       .filter(k => S.metrics.includes(k) && !tabs.some(t => t.key === k))
       .map(async k => {
-        const env = await getJSON(`/api/scouting/${ek}/metric/${k}`).catch(e => ({error: e.message}));
-        if (tok !== S.evToken) return;
+        const env = await getJSON(rankURL(ek, k)).catch(e => ({error: e.message}));
+        if (rankStale(k, tok, dtok)) return;
         S.rank[k] = env;
         if (tabs.find(t => t.key === S.rankTab)?.also?.includes(k)) renderRankings();
       })));
@@ -1516,6 +1575,10 @@ function renderRankings() {
   const tab = tabs.find(t => t.key === S.rankTab) || tabs[0];
   const env = S.rank[tab.key], body = $('rankBody');
   const scatterBox = $('spScatterBox'), dtBox = $('dtEventBox');
+  $('anNotesBox').style.display = env && !env.error && tab.key === 'announcer' ? '' : 'none';
+  const deadOK = honorsDead(tab.key) && deadAvailable();
+  $('optExcludeDeadWrap').style.display = deadOK ? '' : 'none';
+  renderExcluded(deadOK && S.excludeDead && env && !env.error && env.exclude_dead ? env.excluded : null);
   if (!env) {
     body.innerHTML = '<div class="sc-empty" style="padding:1rem">Computing…</div>';
     $('rankSub').textContent = ''; $('rankNote').textContent = '';
@@ -1529,7 +1592,8 @@ function renderRankings() {
     dtBox.style.display = 'none';
     return;
   }
-  const tailCols = tab.noCoverage ? [COMMON_COLS[0]] : COMMON_COLS;
+  const tailCols = (tab.noCoverage ? [COMMON_COLS[0]] : COMMON_COLS)
+    .map(c => c.id === 'n' && tab.matchesTitle ? {...c, title: tab.matchesTitle} : c);
   const cols = [{id: 'rank', label: '#', title: "The metric's rank (teams with no counted match are unranked)", get: t => t.rank, show: t => t.rank ?? '—', cls: 'rk'},
                 {id: 'team', label: 'Team', get: t => t.team_number, show: t => t.team_number, cls: 'team left'},
                 ...tab.cols, ...tailCols];
@@ -1566,6 +1630,8 @@ function renderRankings() {
     ? `${rows.length} teams · ${env.n_matches_with_data ?? 0} matches attributed · event avg ${num(env.event_summary?.mean_total_points, 1)} pts/m`
     : tab.key === 'archetype'
     ? `${rows.length} teams · height: ${hcs.trench ?? 0} trench, ${hcs.bump ?? 0} bump, ${hcs.unknown ?? 0} unknown · shooter: ${env.event_summary?.shooter_confidence?.confident ?? 0} called from tracking, ${env.event_summary?.shooter_confidence?.verify ?? 0} to verify`
+    : tab.key === 'announcer'
+    ? `${rows.length} teams · ${env.event_summary?.n_matches_heard ?? 0} of ${env.event_summary?.n_matches ?? 0} matches transcribed · ${env.event_summary?.n_events ?? 0} notes`
     : `${rows.length} teams · ${ranked} ranked · ${low} with < ${minM} counted matches (greyed)`;
   const extra = tab.key === 'movement' && env.event_stats?.held_frac != null
     ? ` At this event ${pct(env.event_stats.held_frac)} of labelled robot time was held (frozen) positions that ended somewhere else and is excluded as unknown; frozen stretches where the robot was still in the same place afterwards (${fmtS(env.event_stats.held_kept_s)}) count as stationary.` : '';
@@ -1583,7 +1649,35 @@ function renderRankings() {
   } else {
     dtBox.style.display = 'none';
   }
+  if (tab.key === 'announcer') renderAnNotes(env);
 }
+
+// One muted line under the table: the team-matches left out, quotes on hover.
+function renderExcluded(list) {
+  const el = $('rankExcluded');
+  el.style.display = list?.length ? '' : 'none';
+  el.innerHTML = !list?.length ? '' : `Left out ${list.length} dead-robot match${list.length === 1 ? '' : 'es'}: ` +
+    list.map(x => `<span title="${esc((x.quotes || []).map(q => `“${q}”`).join('\n'))}">${esc(x.team)} ${esc(matchLabel(x))}</span>`).join(', ');
+}
+
+$('optExcludeDead').addEventListener('change', async e => {
+  S.excludeDead = e.target.checked;
+  try { localStorage.setItem('scouting.excludeDead', S.excludeDead ? '1' : '0'); } catch (_) {}
+  if (!S.event) return;
+  const tok = S.evToken, dtok = ++S.deadToken, ek = encodeURIComponent(S.event);
+  const keys = [...new Set(RANK_TABS.filter(t => S.metrics.includes(t.key)).flatMap(t => [t.key, ...(t.also || [])]))]
+    .filter(k => S.metrics.includes(k) && honorsDead(k));
+  keys.forEach(k => delete S.rank[k]);
+  renderRankings(); renderShootingPassing(); renderDefenseTypes();
+  await Promise.all(keys.map(async k => {
+    const env = await getJSON(rankURL(ek, k)).catch(err => ({error: err.message}));
+    if (rankStale(k, tok, dtok)) return;
+    S.rank[k] = env;
+    renderRankings();
+    if (k === 'shooting_passing') renderShootingPassing();
+    if (k === 'defense_types') renderDefenseTypes();
+  }));
+});
 
 $('rankTabs').addEventListener('click', e => {
   const b = e.target.closest('.sc-chip');
@@ -1602,6 +1696,63 @@ $('rankBody').addEventListener('click', e => {
   }
   const row = e.target.closest('tr.sc-rrow');
   if (row) selectTeam(+row.dataset.team);
+});
+
+// ------------------------------------------------------------------ announcer notes
+// Box under the rankings table, Announcer tab only: the selected team's notes, or every
+// dead / stuck / broken / tipped note at the event (match order, newest last).
+const AN_ISSUES = ['dead', 'stuck', 'broken', 'tipped'];
+const AN_TYPE = {dead: ['Dead', 'serious'], stuck: ['Stuck', 'warn'], broken: ['Broken', 'warn'],
+                 tipped: ['Tipped', 'serious'], defense_played: ['Defending', ''], defended: ['Defended', ''],
+                 penalty: ['Penalty', ''], other: ['Other', '']};
+const AN_PERIOD = {pre: 'before the match', between: 'auto–teleop pause', post: 'after the match'};
+const AN_LEVEL = {qm: 0, ef: 1, qf: 2, sf: 3, f: 4};
+S.anScope = 'team'; S.anScopeTeam = null;
+
+function anWhen(n) {
+  if (n.t_match != null) return `T+${clock(n.t_match)} ${n.period || ''}`;
+  return `video ${clock(n.t_video)}${AN_PERIOD[n.period] ? ` (${AN_PERIOD[n.period]})` : ''}`;
+}
+function anNoteHTML(n, showTeam) {
+  const [name, cls] = AN_TYPE[n.type] || AN_TYPE.other;
+  return `<div class="an-note${n.matched && n.type !== 'other' ? '' : ' weak'}${n.matched && n.type === 'other' ? ' routine' : ''}">
+    <span class="an-when"><b>${esc(matchLabel(n))}</b>${esc(anWhen(n))}</span>
+    ${showTeam ? `<button type="button" class="an-team" data-team="${n.team}" title="Show ${n.team}">${n.team}</button>` : ''}
+    <span class="sc-badge ${cls}">${esc(name)}</span>
+    <span class="an-quote">“${esc(n.quote)}”</span>
+    ${n.youtube_url ? `<a href="${esc(n.youtube_url)}" target="_blank" rel="noopener noreferrer" title="Open the match video at this moment (approximate if the YouTube upload is cut differently)">video</a>` : ''}
+  </div>`;
+}
+function renderAnNotes(env) {
+  if (S.anScopeTeam !== S.team) { S.anScope = 'team'; S.anScopeTeam = S.team; }
+  const tm = S.team != null ? env.teams?.[S.team] : null;
+  const teamView = S.team != null && S.anScope === 'team';
+  $('anNotesScope').innerHTML = S.team == null ? '' : [['team', `Team ${S.team}`], ['event', 'Event issues']]
+    .map(([k, l]) => `<button type="button" class="sc-chip${S.anScope === k ? ' on' : ''}" role="tab" aria-selected="${S.anScope === k}" data-an-scope="${k}">${esc(l)}</button>`).join('');
+  let notes, empty;
+  if (teamView) {
+    // routine "other" notes go last; each group keeps its match/time order
+    notes = (tm?.notes || []).filter(n => n.type !== 'other').concat((tm?.notes || []).filter(n => n.type === 'other'));
+    $('anNotesTitle').textContent = `What the announcer said about ${S.team}` +
+      (tm ? ` (${tm.n_counted ?? 0} of ${tm.n_matches ?? 0} matches heard)` : '');
+    empty = tm ? `No notes about ${S.team} in its transcribed matches.` : `No transcribed match with ${S.team} yet.`;
+  } else {
+    const lv = n => AN_LEVEL[(n.comp_level || '').toLowerCase()] ?? 9;
+    notes = Object.values(env.teams || {})
+      .flatMap(t => (t.notes || []).filter(n => AN_ISSUES.includes(n.type)).map(n => ({...n, team: t.team_number})))
+      .sort((a, b) => lv(a) - lv(b) || a.set_number - b.set_number || a.match_number - b.match_number
+                      || a.t_video - b.t_video);
+    $('anNotesTitle').textContent = 'Dead, stuck, broken and tipped robots the announcer called out';
+    empty = 'No dead, stuck, broken or tipped robot mentioned in the transcribed matches.';
+  }
+  $('anNotesList').innerHTML = notes.length ? notes.map(n => anNoteHTML(n, !teamView)).join('')
+    : `<div class="sc-empty">${esc(empty)}</div>`;
+}
+$('anNotesBox').addEventListener('click', e => {
+  const sc = e.target.closest('[data-an-scope]');
+  if (sc) { S.anScope = sc.dataset.anScope; const env = S.rank.announcer; if (env && !env.error) renderAnNotes(env); return; }
+  const tb = e.target.closest('.an-team');
+  if (tb) selectTeam(+tb.dataset.team);
 });
 
 // ------------------------------------------------------------------ shooting & passing visuals

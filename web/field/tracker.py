@@ -174,7 +174,7 @@ class FieldTracker:
                  colourless_stationary_span_m=1.0, blind_zone_hold=False,
                  blind_zone=None, blind_zone_max_coast=0,
                  gate_widen_per_miss=GATE_WIDEN_PER_MISS, kf_q=KF_PROCESS_Q,
-                 colorless_pigeonhole_seed=False):
+                 colorless_pigeonhole_seed=False, color_slot_recovery=False):
         self.gate = gate_m
         # Per-missed-update gate widening (see GATE_WIDEN_PER_MISS) and the
         # slots' KF process noise; both per-update rates the pipeline
@@ -314,6 +314,8 @@ class FieldTracker:
         self.blind_zone = blind_zone
         self.blind_zone_max_coast = int(blind_zone_max_coast or 0)
         self.colorless_pigeonhole_seed = bool(colorless_pigeonhole_seed)
+        self.color_slot_recovery = bool(color_slot_recovery)
+        self._color_claims = {}
         self._elapsed_s = 0.0
         self.last_gated_det_indices: list[int] = []
         self.gated_det_total = 0
@@ -390,6 +392,7 @@ class FieldTracker:
             **({"kf_q": self.kf_q} if self.kf_q != KF_PROCESS_Q else {}),
             **({"colorless_pigeonhole_seed": True}
                if self.colorless_pigeonhole_seed else {}),
+            **({"color_slot_recovery": True} if self.color_slot_recovery else {}),
         }
 
     def _gate_mult(self, missed) -> float:
@@ -664,6 +667,8 @@ class FieldTracker:
             self._assign(self._slots(alliance),
                          [(i, d) for i, d in known if d.color == alliance],
                          alliance, dt, count_miss=False, context=unknown)
+        if self.color_slot_recovery:
+            self._recover_color_slot(known, unknown, dt)
         claimed = set(self.last_det_to_slot.values())
         eligible = {sid for sid in pre_active if sid not in claimed}
         if unknown and eligible:
@@ -676,6 +681,48 @@ class FieldTracker:
         for t in self.tracks:
             if t.slot_id in pre_active and t.active and t.slot_id not in claimed:
                 t.missed += 1
+
+    def _recover_color_slot(self, known, unknown, dt):
+        """Give a persistent third observation a stale slot before matching unknowns.
+
+        The territory-free pass can strand a visible robot outside its gate while
+        an occluded slot coasts for many seconds. Require two independent matches
+        and one isolated main-camera observation of the same alliance. Start a
+        new segment so the old filter does not interpolate across the gap.
+        """
+        pending = {}
+        bound = self.last_det_to_slot
+        for color in ALLIANCES:
+            observed = [(i, d) for i, d in known if d.color == color]
+            if len(observed) != 3:
+                continue
+            matched = [bound[i] for i, _ in observed if i in bound]
+            if len(matched) != 2 or len(set(matched)) != 2:
+                continue
+            idx, det = next((i, d) for i, d in observed if i not in bound)
+            tid = det.track_id
+            if tid is None or det.box is None or point_in_zones(det.pos, self.zones):
+                continue
+            if any(d.track_id == tid or np.hypot(d.pos[0] - det.pos[0],
+                                                  d.pos[1] - det.pos[1]) < 1.0
+                   for i, d in known + unknown if i != idx):
+                continue
+            stale = [s for s in self._slots(color) if s.active and s.slot_id not in matched]
+            if len(stale) != 1 or stale[0].missed == 0:
+                continue
+            slot = stale[0]
+            key = (slot.slot_id, tid)
+            prev, duration = self._color_claims.get(key, (det.pos, 0.0))
+            # Allow 0.5 m of projection noise on top of 7 m/s of travel.
+            if np.hypot(det.pos[0] - prev[0], det.pos[1] - prev[1]) > 0.5 + 7 * dt:
+                duration = 0.0
+            duration += dt
+            if duration < 0.3 or slot.missed * dt < 0.6:
+                pending[key] = (det.pos, duration)
+                continue
+            self._expire(slot, event="color_recovery")
+            self._seed_slot(slot, det, idx, set())
+        self._color_claims = pending
 
     def _seed_unknown_pigeonhole(self, unknown, known, dt):
         """Re-seed a free slot from an unmatched colourless detection when

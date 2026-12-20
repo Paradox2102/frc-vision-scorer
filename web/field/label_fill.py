@@ -15,6 +15,8 @@ Modes (the label_fill knob):
 
   bracketed  an unnamed stretch of a run is named only when the labels just
              before AND just after it in the same run are the same team.
+  consistent bracketed with frame-wide team uniqueness, then up to one
+             second at either visible end of a single-team run.
   persist    forward over the match, an unnamed row takes its run's top team
              so far, only when that team holds >= TOP_SHARE of the run's
              labels so far (no fallback to a second team); then the same pass
@@ -22,8 +24,8 @@ Modes (the label_fill knob):
              run's unnamed start is named too.
   off        nothing.
 
-Both keep one team per alliance per frame: a team shown on one row is never
-given to another row of the same alliance in that frame.
+Bracketed and persist enforce uniqueness within each alliance. Consistent
+also blocks a fill if the opposite alliance already shows the same team.
 
 Offline (Dec 11, 26 replays: 4 hand-GT real matches x 2 run sets + 9 sim
 matches; data/sonar/manta_vision_compare_dec11/naming_fill): bracketed adds
@@ -49,8 +51,8 @@ GAP_S = 1.0                       # a run ends when its slot is gone longer than
 TELEPORT_MIN_M = 1.0              # ... or steps further than this
 TELEPORT_M_S = 8.0                #     and faster than this
 TOP_SHARE = 0.8                   # persist: the run's top team needs this share of its labels
-MODES = ("off", "bracketed", "persist")
-SOURCE = {"bracketed": "label_fill_bracketed", "persist": "label_fill_persist"}
+MODES = ("off", "bracketed", "persist", "consistent")
+SOURCE = {mode: "label_fill_" + mode for mode in MODES if mode != "off"}
 _UNNAMED = frozenset({"", "none", "unknown", "?", "ambiguous"})
 
 
@@ -102,23 +104,31 @@ def _fill(row: dict, team: str) -> None:
     row["confirmed"] = False
 
 
-def fill_bracketed(frames: list, run_of: dict) -> tuple:
+def fill_bracketed(frames: list, run_of: dict, *, consistent=False) -> tuple:
     """Bracketed mode, in place. Returns (fills, stats): fills are
     (frame index, robot index, team) in the order written."""
     seq: dict = defaultdict(list)                 # run id -> [(fi, ri)] in time order
     for (fi, ri), rid in sorted(run_of.items()):
         seq[rid].append((fi, ri))
-    shown: dict = defaultdict(set)                # (fi, alliance) -> teams on screen
+    def scope(fi, row):
+        return fi if consistent else (fi, row.get("alliance"))
+
+    shown: dict = defaultdict(set)
     for fi, f in enumerate(frames):
         for r in f.get("robots") or []:
             team = team_or_none(r.get("team_number"))
             if team:
-                shown[(fi, r.get("alliance"))].add(team)
+                shown[scope(fi, r)].add(team)
     fills: list = []
+    edges = []
     stretches = blocked = 0
     for rid in sorted(seq):                       # = order of each run's first row
         pts = seq[rid]
         labs = [team_or_none(frames[fi]["robots"][ri].get("team_number")) for fi, ri in pts]
+        if consistent:
+            # Only original labels can support extension. Bracketed fills
+            # take priority and cannot become anchors for more fills.
+            edges.extend(_edge_candidates(frames, pts, labs))
         i = 0
         while i < len(pts):
             if labs[i] is not None:
@@ -133,7 +143,7 @@ def fill_bracketed(frames: list, run_of: dict) -> tuple:
                 stretches += 1
                 for fi, ri in pts[i:j]:
                     row = frames[fi]["robots"][ri]
-                    on_screen = shown[(fi, row.get("alliance"))]
+                    on_screen = shown[scope(fi, row)]
                     if before in on_screen:
                         blocked += 1
                         continue
@@ -141,7 +151,40 @@ def fill_bracketed(frames: list, run_of: dict) -> tuple:
                     on_screen.add(before)
                     fills.append((fi, ri, before))
             i = j
-    return fills, {"stretches": stretches, "blocked_by_alliance": blocked}
+    if not consistent:
+        return fills, {"stretches": stretches, "blocked_by_alliance": blocked}
+    extended = 0
+    for _, fi, ri, team in sorted(edges):  # nearest anchor wins a contested frame
+        if team in shown[fi]:
+            blocked += 1
+            continue
+        _fill(frames[fi]["robots"][ri], team)
+        shown[fi].add(team)
+        fills.append((fi, ri, team))
+        extended += 1
+    return fills, {"stretches": stretches, "blocked_by_frame": blocked,
+                   "extended_robot_frames": extended}
+
+
+def _edge_candidates(frames, pts, labs):
+    """Only extend a run with at least four named rows agreeing on team and side."""
+    named = [j for j, team in enumerate(labs) if team]
+    if len(named) < 4:
+        return
+    evidence = {(labs[j], frames[pts[j][0]]["robots"][pts[j][1]].get("alliance"))
+                for j in named}
+    if len(evidence) != 1:
+        return
+    team, side = evidence.pop()
+    if side not in ("blue", "red"):
+        return
+    for anchor, edge in ((named[0], pts[:named[0]]), (named[-1], pts[named[-1] + 1:])):
+        start = frames[pts[anchor][0]]["t"]
+        for fi, ri in edge:
+            row = frames[fi]["robots"][ri]
+            gap = abs(frames[fi]["t"] - start)
+            if gap <= 1.0 and row.get("state") == "visible" and row.get("alliance") == side:
+                yield gap, fi, ri, team
 
 
 def _persist_pass(frames: list, order, run_of: dict, top_share: float) -> list:
@@ -209,8 +252,8 @@ def apply_label_fill(frames: list, mode: str) -> tuple:
     run_of = build_runs(frames)
     unnamed = sum(1 for fi, ri in run_of
                   if team_or_none(frames[fi]["robots"][ri].get("team_number")) is None)
-    if mode == "bracketed":
-        raw, extra = fill_bracketed(frames, run_of)
+    if mode in ("bracketed", "consistent"):
+        raw, extra = fill_bracketed(frames, run_of, consistent=mode == "consistent")
     else:
         raw, extra = fill_persist(frames, run_of)
     fills = [(fi, frames[fi]["robots"][ri].get("slot"), team) for fi, ri, team in raw]

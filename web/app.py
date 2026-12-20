@@ -9159,6 +9159,7 @@ class InferenceJob:
                 corner_dup_radius_m=self.config.corner_dup_radius_m,
                 alliance_by_territory=self.config.alliance_by_territory,
                 colorless_pigeonhole_seed=bool(getattr(self.config, "colorless_pigeonhole_seed", False)),
+                color_slot_recovery=bool(getattr(self.config, "color_slot_recovery", False)),
                 dup_seed_guard_m=self.config.dup_seed_guard_m,
                 dup_reap_m=self.config.dup_reap_m,
                 colourless_stationary_gate=self.config.colourless_stationary_gate,

@@ -351,4 +351,34 @@ def test_patch_with_no_fills_or_no_rows():
 
 
 def test_fill_source_names():
-    assert lf.SOURCE == {"bracketed": "label_fill_bracketed", "persist": "label_fill_persist"}
+    assert lf.SOURCE == {"bracketed": "label_fill_bracketed", "persist": "label_fill_persist",
+                         "consistent": "label_fill_consistent"}
+
+
+def test_consistent_blocks_team_already_present_on_other_side():
+    frames = _track(["238", None, "238"])
+    frames[1]["robots"].append(_row("R1", "238"))
+    fills, stats = lf.apply_label_fill(frames, "consistent")
+    assert not fills and stats["blocked_by_frame"] == 1
+    assert _teams(frames) == ["238", None, "238"]
+
+
+def test_consistent_only_extends_visible_edges_for_one_second():
+    frames = _track([None] * 11 + ["2102"] * 4 + [None] * 11)
+    for f in frames:
+        f["robots"][0]["state"] = "visible"
+    frames[3]["robots"][0]["state"] = "coasting"
+    frames[17]["robots"][0]["alliance"] = "red"
+    fills, stats = lf.apply_label_fill(frames, "consistent")
+    assert stats["extended_robot_frames"] == len(fills) == 18
+    assert [i for i, t in enumerate(_teams(frames)) if not t] == [0, 3, 17, 25]
+    assert not frames[1]["robots"][0]["confirmed"]
+
+
+@pytest.mark.parametrize("labels", [["1", "1", "1"], ["1", "1", "2", "1"], ["1", None, "1", "1"]])
+def test_consistent_requires_four_agreeing_original_labels(labels):
+    frames = _track([None, *labels, None])
+    for f in frames:
+        f["robots"][0]["state"] = "visible"
+    lf.apply_label_fill(frames, "consistent")
+    assert _teams(frames)[0] is None and _teams(frames)[-1] is None

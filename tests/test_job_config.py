@@ -739,7 +739,8 @@ def test_label_fill_knob_default_bracketed(monkeypatch):
     assert JobConfig({"label_fill": "persist"}).label_fill == "persist"
     assert JobConfig({"label_fill": "off"}).non_defaults() == {"label_fill": "off"}
     knob = next(k for k in KNOBS if k.name == "label_fill")
-    assert knob.choices == ("off", "bracketed", "persist")
+    assert knob.choices == ("off", "bracketed", "persist", "consistent")
+    assert JobConfig({"label_fill": "consistent"}).label_fill == "consistent"
     assert knob.section == "Identity & votes"
     with pytest.raises(ValueError):
         JobConfig({"label_fill": "handoff"})

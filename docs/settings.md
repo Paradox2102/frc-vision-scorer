@@ -131,7 +131,7 @@ Status describes the control, independent of whether it starts enabled. Supporte
 | `window_labels_alliance_rows` | `WINDOW_LABELS_ALLIANCE_ROWS` | bool | `false` | — | Experimental | — |
 | `window_labels_deinterlace` | `WINDOW_LABELS_DEINTERLACE` | bool | `true` | — | Supported | — |
 | `window_labels_fill` | `WINDOW_LABELS_FILL` | bool | `true` | — | Supported | — |
-| `label_fill` | `LABEL_FILL` | str | `bracketed` | off, bracketed, persist | Supported | — |
+| `label_fill` | `LABEL_FILL` | str | `bracketed` | off, bracketed, persist, consistent | Supported | — |
 | `window_labels_eliminate` | `WINDOW_LABELS_ELIMINATE` | bool | `true` | — | Supported | — |
 | `window_labels_reader` | `WINDOW_LABELS_READER` | str | `student_only` | jev, student, student_only | Supported | — |
 | `event_lineup` | `EVENT_LINEUP` | bool | `false` | — | Experimental | — |
@@ -209,6 +209,7 @@ Status describes the control, independent of whether it starts enabled. Supporte
 | `corner_dup_radius_m` | `CORNER_DUP_RADIUS_M` | float | `2.0` | ≥ 0.5, ≤ 4.0 | Supported | — |
 | `alliance_by_territory` | `ALLIANCE_BY_TERRITORY` | bool | `false` | — | Supported | — |
 | `colorless_pigeonhole_seed` | `COLORLESS_PIGEONHOLE_SEED` | bool | `true` | — | Supported | — |
+| `color_slot_recovery` | `COLOR_SLOT_RECOVERY` | bool | `false` | — | Experimental | — |
 | `dup_seed_guard_m` | `DUP_SEED_GUARD_M` | float | `1.0` | ≥ 0.0, ≤ 3.0 | Supported | — |
 | `dup_reap_m` | `DUP_REAP_M` | float | `0.7` | ≥ 0.0, ≤ 3.0 | Supported | — |
 | `dup_reap_updates` | `DUP_REAP_UPDATES` | int | `8` | ≥ 1, ≤ 60 | Supported | — |

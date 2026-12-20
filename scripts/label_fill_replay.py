@@ -130,7 +130,7 @@ def render(replay_id: str) -> tuple:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--replay", required=True, help="replay id or unique prefix")
-    ap.add_argument("--mode", choices=("bracketed", "persist"), default="bracketed")
+    ap.add_argument("--mode", choices=tuple(lf.SOURCE), default="bracketed")
     ap.add_argument("--dry-run", action="store_true", help="report the fill, write nothing")
     ap.add_argument("--render", action="store_true", help="re-render hud.mp4 afterwards")
     ap.add_argument("--force", action="store_true",

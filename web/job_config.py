@@ -1048,8 +1048,10 @@ KNOBS = [
     # already-bad matches). Handing a team to a nearby unnamed robot after
     # its run lost it was tested and rejected (+6 to +10 right for +1.3 to
     # +3.7 wrong). DEFAULT "bracketed" (Dec 11). LABEL_FILL=off to disable.
+    # Experimental "consistent" enforces frame-wide uniqueness and extends
+    # visible ends of single-team runs by at most one second.
     Knob("label_fill", "LABEL_FILL", str, "bracketed",
-         choices=("off", "bracketed", "persist"), section="Identity & votes"),
+         choices=("off", "bracketed", "persist", "consistent"), section="Identity & votes"),
     # Window-label chain roster elimination (window_labels.eliminate_chains),
     # EXPERIMENTAL: after the fill, an unlabelled frame of a track chain takes
     # the third team of its slot's alliance when the alliance's other two
@@ -1435,6 +1437,10 @@ KNOBS = [
     # recently-expired slot uniquely explains it within physical reach).
     Knob("colorless_pigeonhole_seed", "COLORLESS_PIGEONHOLE_SEED", bool, True,
          section="Fusion & field position"),
+    # In territory-free assignment, let a persistent third main-camera robot
+    # of a known alliance reclaim its last coasting slot before unknowns match.
+    Knob("color_slot_recovery", "COLOR_SLOT_RECOVERY", bool, False,
+         status="Experimental", section="Fusion & field position"),
     # Duplicate-slot guards (FieldTracker). Hand GT on qm8: most slot "swaps"
     # are duplicates — two slots on one robot (a second main-view SAM object
     # seeds a free slot next to the robot's existing slot, then the two take

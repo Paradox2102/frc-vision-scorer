@@ -13255,6 +13255,9 @@ class InferenceJob:
                             "raw": {cam: [{
                                 "pos": [round(float(d.pos[0]), 4), round(float(d.pos[1]), 4)],
                                 "color": d.color, "has_box": d.box is not None,
+                                # Offline S4 voting needs main-view crop coordinates.
+                                **({"box": list(map(float, d.box))}
+                                   if cam == "main" and d.box is not None else {}),
                                 "tid": d.track_id, "score": round(float(d.score or 1.0), 2),
                             } for (d, _crop) in dets] for cam, dets in per_camera.items()},
                         }

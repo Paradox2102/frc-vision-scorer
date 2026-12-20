@@ -557,3 +557,32 @@ def test_replay_examples_include_cpu_quotas_and_admitted_cameras(tmp_path):
     (tmp_path / "benchmarks").mkdir()
     (tmp_path / "benchmarks/concurrency.csv").write_text("gpu,cpus\nA40,8\n")
     assert replay_references(tmp_path) == []
+
+
+def test_apple_report_without_peak_memory_renders_a_dash(runtime, tmp_path):
+    from benchmarks.__main__ import render
+    from launcher.reports import medians, report
+
+    mac = Hardware("Darwin", "arm64", "Apple M3 Max", 0, 12, 64)
+    plan = Runtime(Store(tmp_path, tmp_path / "prefs"), mac).plan({})
+    tracking = {
+        "loaders": 4,
+        "torch": "2.10.0",
+        "samples": {
+            mode: [
+                {"seconds": start + offset, "peak_mib": None}
+                for offset in range(3)
+            ]
+            for mode, start in (("speed", 10), ("balanced", 20), ("detail", 30))
+        },
+    }
+
+    row = report(plan, "local", SAMPLE.copy(), tracking=tracking)
+    assert medians(row["tracking"]) == {"speed": 11, "balanced": 21, "detail": 31}
+    line = next(
+        line for line in render([("mac.json", row)]).splitlines() if line.startswith("| [Apple M3 Max]")
+    )
+    assert "| — |" in line and "11.00 s" in line and "21.00 s" in line and "31.00 s" in line
+
+    with pytest.raises(ValueError):
+        report(runtime.plan({}), "local", SAMPLE.copy(), tracking=tracking)

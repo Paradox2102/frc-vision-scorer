@@ -181,6 +181,7 @@ function compareHardware() {
     columns.forEach((label, i) => {
       const th = element("th", label, i === selected ? "selected" : "");
       th.scope = "col";
+      if (i === selected) th.setAttribute("aria-sort", "ascending");
       head.append(th);
     });
     for (const values of rows) {

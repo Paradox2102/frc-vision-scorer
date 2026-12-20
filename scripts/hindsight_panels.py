@@ -8,9 +8,12 @@ from pathlib import Path
 from scripts import hindsight as h
 from web.field import window_student as ws
 from web.field.hindsight import capture
+from web.field.hindsight.panels import same_fps
 
 VIEWS = ("main", "corner_left", "corner_right")
 CORNER_SEARCH = {"conf_floor": 0.01, "min_side": 9}
+COVERAGE_SEARCH = {**CORNER_SEARCH, "imgsz": 960}
+BODY_CONF = 0.08
 
 
 def layout(folder, match):
@@ -22,7 +25,14 @@ def layout(folder, match):
 
 
 def scan(
-    reader, frames, roster, views, *, conf_floor=ws.BUMPER_CONF, min_side=ws.MIN_SIDE_PX
+    reader,
+    frames,
+    roster,
+    views,
+    *,
+    conf_floor=ws.BUMPER_CONF,
+    min_side=ws.MIN_SIDE_PX,
+    imgsz=ws.DET_IMGSZ,
 ):
     """Detect each panel at native aspect ratio. Read a crop once, keeping abstentions."""
     from web.bumper_register import deinterlace_crop
@@ -32,7 +42,9 @@ def scan(
         panels = [f[y : y + height, x : x + w] for _, f in frames]
         if any(p.shape[:2] != (height, w) for p in panels):
             raise ValueError("invalid panel")
-        detected = reader.detect([ws.field_frame(p) for p in panels], conf=conf_floor)
+        detected = reader.detect(
+            [ws.field_frame(p) for p in panels], conf=conf_floor, imgsz=imgsz
+        )
         for (fn, _), image, detections in zip(frames, panels, detected, strict=True):
             for box, conf, color in detections:
                 a, b, c, d = box
@@ -68,9 +80,10 @@ def add_corner_reads(packet, extra):
         or extra["version"] != 2
         or extra.get("corner_search") != CORNER_SEARCH
         or extra["views"] != {k: packet["views"][k] for k in VIEWS if k != "main"}
+        or not same_fps(extra["fps"], packet["fps"])
         or any(
             extra[k] != packet[k]
-            for k in ("video", "weights", "fps", "step", "frames", "roster")
+            for k in ("video", "weights", "step", "frames", "roster")
         )
     ):
         raise ValueError("Different corner inputs")
@@ -90,7 +103,85 @@ def add_corner_reads(packet, extra):
     return dict(packet, reads=reads)
 
 
-def extract(video, roster, views, out, *, step=6, device="cuda", corner_search=False):
+def coverage_packet(packet, extra, frames):
+    """Validate supplemental evidence before projecting it separately from native reads."""
+    if (
+        packet["version"] != 1
+        or extra["version"] != 3
+        or extra.get("coverage_search") != COVERAGE_SEARCH
+        or extra.get("sampled_frames") != frames
+        or not same_fps(extra["fps"], packet["fps"])
+        or any(
+            extra[k] != packet[k]
+            for k in ("video", "weights", "views", "step", "frames", "roster")
+        )
+    ):
+        raise ValueError("Different coverage inputs")
+    target = set(frames)
+    for row in extra["reads"]:
+        if row["view"] not in packet["views"] or row["frame"] not in target:
+            raise ValueError("Invalid coverage view or source frame")
+        if row.get("body"):
+            if (
+                not extra.get("robot_weights")
+                or row["team"]
+                or row["color"] != "unknown"
+                or not BODY_CONF <= row["confidence"] <= 1
+            ):
+                raise ValueError("Expected anonymous robot boxes")
+        else:
+            x, y, right, bottom = row["box"]
+            if (
+                min(right - x, bottom - y) < COVERAGE_SEARCH["min_side"]
+                or not COVERAGE_SEARCH["conf_floor"] <= row["confidence"] <= 1
+            ):
+                raise ValueError("Outside coverage search limits")
+    return dict(extra, version=1)
+
+
+def scan_bodies(detector, frames, views, device):
+    """Keep body boxes anonymous. A bumper may be hidden or clipped by a rail."""
+    for view, (x, y, w, hgt) in views.items():
+        panels = [ws.field_frame(im[y : y + hgt, x : x + w]) for _, im in frames]
+        results = detector(
+            panels,
+            device=device,
+            imgsz=min((w + 31) // 32 * 32, 1280),
+            classes=[1],
+            conf=BODY_CONF,
+            verbose=False,
+            **({"quantize": 16} if device == "cuda" else {}),
+        )
+        for (t, _), result in zip(frames, results, strict=True):
+            for box in result.boxes.data.cpu().tolist():
+                l, top, right, bottom, confidence, cls = box
+                if cls != 1 or not (l < right and top < bottom):
+                    continue
+                yield {
+                    "frame": t,
+                    "view": view,
+                    "body": True,
+                    "box": [l, top, right, bottom],
+                    "confidence": confidence,
+                    "color": "unknown",
+                    "text": None,
+                    "team": None,
+                    "p": 0,
+                }
+
+
+def extract(
+    video,
+    roster,
+    views,
+    out,
+    *,
+    step=6,
+    device="cuda",
+    corner_search=False,
+    coverage_frames=None,
+    robot_weights=None,
+):
     import cv2
 
     from web.students.paths import BUMPER_WEIGHTS, MODELS
@@ -108,32 +199,68 @@ def extract(video, roster, views, out, *, step=6, device="cuda", corner_search=F
         "step": step,
     }
     options = {}
+    target = None
+    if coverage_frames is not None:
+        # The tracker may restart its stride at a nonzero offset in each period.
+        target = set(coverage_frames)
+        if (
+            corner_search
+            or not target
+            or any(type(t) is not int or t < 0 for t in target)
+            or sorted(target) != coverage_frames
+        ):
+            raise ValueError("Expected the ordered source frames for the coverage pass")
+        options = COVERAGE_SEARCH
+        info.update(version=3, sampled_frames=coverage_frames, coverage_search=options)
     if corner_search:
         # A supplemental packet must never be consumed as ordinary panel reads.
         options = CORNER_SEARCH
         views = {k: views[k] for k in VIEWS if k != "main"}
         info.update(version=2, views=views, corner_search=options)
+    detector = None
+    if robot_weights is not None:
+        from ultralytics import YOLO
+
+        if target is None or not robot_weights.is_file():
+            raise ValueError("Use a local robot checkpoint with a coverage scan")
+        info["robot_weights"] = h.file_hash(robot_weights)
+        detector = YOLO(str(robot_weights))
+        if detector.names.get(1) != "robot":
+            raise ValueError("Expected det_v5 with robot at class 1")
     cv2.setNumThreads(1)
     reader = ws.StudentReader(device=device, require_gpu=device != "cpu")
     cap = cv2.VideoCapture(str(video), cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, 2])
     info["fps"] = cap.get(cv2.CAP_PROP_FPS)
     rows, frames = [], []
+    bodies = []
+
+    def flush():
+        for i in range(0, len(frames), 8):
+            rows.extend(scan(reader, frames[i : i + 8], roster, views, **options))
+        if detector is not None:
+            for i in range(0, len(frames), 12):
+                bodies.extend(scan_bodies(detector, frames[i : i + 12], views, device))
+        frames.clear()
+
     n = 0
     try:
         while cap.grab():
-            if n % step == 0:
+            selected = n in target if target is not None else n % step == 0
+            if selected:
                 ok, image = cap.retrieve()
                 if not ok:
                     raise ValueError("decode failure")
                 frames.append((n, image))
-                if len(frames) == 8:
-                    rows.extend(scan(reader, frames, roster, views, **options))
-                    frames.clear()
+                if len(frames) == (24 if detector is not None else 8):
+                    flush()
             n += 1
+        if target and max(target) >= n:
+            raise ValueError("Tracker frames extend beyond the recording")
         if not n or n != int(cap.get(cv2.CAP_PROP_FRAME_COUNT)):
             raise ValueError("short recording")
         if frames:
-            rows.extend(scan(reader, frames, roster, views, **options))
+            flush()
+        rows.extend(bodies)
     finally:
         cap.release()
         reader.close()

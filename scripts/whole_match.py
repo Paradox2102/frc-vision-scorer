@@ -13,11 +13,12 @@ from scripts import hindsight as h
 from scripts.det_v5.appearance_replay import extract
 from scripts.hindsight_panel_archive import camera_version, endgame_frame, load_camera
 from scripts.hindsight_panel_study import cameras, check
-from scripts.hindsight_panels import add_corner_reads, layout
+from scripts.hindsight_panels import add_corner_reads, coverage_packet, layout
 from scripts.hindsight_panels import extract as read_panels
 from scripts.showcase_accuracy import gt_run_metrics
 from web.field.gt_scoring import replay_from_meta, score_match
 from web.field.hindsight import capture, panels
+from web.field.hindsight.coverage import recover_coverage
 from web.field.hindsight.whole_match import recover_corners, solve
 
 
@@ -223,6 +224,22 @@ def main():
         type=Path,
         help="Reuse corner-reads.json from a previous recovery pass",
     )
+    coverage = p.add_mutually_exclusive_group()
+    coverage.add_argument(
+        "--recover-coverage",
+        action="store_true",
+        help="Add a 960-pixel scan of all views on the exact tracker frames. Includes corner recovery.",
+    )
+    coverage.add_argument(
+        "--coverage-reads",
+        type=Path,
+        help="Reuse coverage-reads.json for this recording and tracker grid. Includes corner recovery.",
+    )
+    p.add_argument(
+        "--robot-weights",
+        type=Path,
+        help="Optional local det_v5 checkpoint for anonymous body detections during --recover-coverage",
+    )
     p.add_argument("--gt-dir", type=Path, help="Optionally score after solving")
     p.add_argument(
         "--ablate",
@@ -230,6 +247,10 @@ def main():
         help="Also solve without S4 or without panel reads",
     )
     a = p.parse_args()
+    if a.robot_weights and not a.recover_coverage:
+        p.error("--robot-weights requires --recover-coverage")
+    if (a.recover_coverage or a.coverage_reads) and not a.corner_reads:
+        a.recover_corners = True
 
     def load(key):
         return json.loads((a.run / (key + ".json")).read_bytes())
@@ -281,6 +302,8 @@ def main():
             step=round(fps / summary["fps"]),
         )
     packet = json.loads(a.reads.read_bytes())
+    if packet["version"] != 1 or "sampled_frames" in packet:
+        raise ValueError("Expected a standard panel packet for --reads")
     roster = {t: side for side, teams in packet["roster"].items() for t in teams}
     if bundle_dir.is_dir() and manifest["roster"] != roster:
         raise ValueError("Capture and panel rosters differ")
@@ -303,14 +326,44 @@ def main():
             or endgame_frame(match.split("_")[0], summary) is not None
         ):
             raise ValueError("Bundle mode requires a single fixed panel layout")
-        projected = panels.projection(
-            manifest, bundle, packet, cameras(a.uploads, match)
-        )
+        fixed = cameras(a.uploads, match)
+
+        def project_packet(data):
+            return panels.projection(manifest, bundle, data, fixed)
     else:
-        projected = project(match, meta, packet, roster, a.video, a.uploads, fps)
+
+        def project_packet(data):
+            return project(match, meta, data, roster, a.video, a.uploads, fps)
+
+    projected = project_packet(packet)
     if a.corner_reads:
         projected = recover_corners(
             projected, standard_count, fps, summary["processing_ranges"]
+        )
+    frames = [f["frame_num"] for f in meta["frames"]]
+    if a.recover_coverage:
+        a.coverage_reads = a.out / "coverage-reads.json"
+        read_panels(
+            a.video,
+            packet["roster"],
+            views,
+            a.coverage_reads,
+            step=round(fps / summary["fps"]),
+            coverage_frames=frames,
+            robot_weights=a.robot_weights,
+        )
+    if a.coverage_reads:
+        extra = coverage_packet(
+            packet, json.loads(a.coverage_reads.read_bytes()), frames
+        )
+        projected = recover_coverage(
+            meta,
+            trace,
+            roster,
+            fps,
+            projected,
+            project_packet(extra),
+            len(packet["reads"]),
         )
     packed = extract(trace, a.video, by_detection=True, main_crop=views["main"])
     ready = time.monotonic()
@@ -329,6 +382,9 @@ def main():
             "hashes": hashes,
             "reads": h.file_hash(a.reads),
             "corner_reads": h.file_hash(a.corner_reads) if a.corner_reads else None,
+            "coverage_reads": h.file_hash(a.coverage_reads)
+            if a.coverage_reads
+            else None,
             "embeddings": len(packed["keys"]),
             "prepare_s": ready - start,
             "solve_s": solved - ready,

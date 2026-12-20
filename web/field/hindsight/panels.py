@@ -3,7 +3,7 @@
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from itertools import combinations, pairwise
-from math import dist, isfinite
+from math import dist, isfinite, ulp
 
 from . import capture
 from .recovery import boundaries
@@ -21,6 +21,19 @@ class Policy:
     suppress: bool = False
 
 
+def same_fps(a, b):
+    """Reconstructing source fps from tracker fps × stride can round by one ULP."""
+    return (
+        type(a) in (float, int)
+        and type(b) in (float, int)
+        and isfinite(a)
+        and isfinite(b)
+        and a > 0
+        and b > 0
+        and abs(a - b) <= max(ulp(a), ulp(b))
+    )
+
+
 def projection(meta, bundle, packet, cameras):
     """Verify fixed-camera captures. Each bumper box is local to its camera panel."""
     epochs = {v: capture.sha(capture.encode(c.to_json())) for v, c in cameras.items()}
@@ -36,7 +49,7 @@ def project_frames(meta, delivered, packet, cameras):
     if (
         packet["video"] != meta["video_sha256"]
         or set(cameras) != set(packet["views"])
-        or packet["fps"] != meta["fps"]
+        or not same_fps(packet["fps"], meta["fps"])
         or packet["step"] != meta["skip"]
         or packet["version"] != 1
         or {
@@ -47,6 +60,9 @@ def project_frames(meta, delivered, packet, cameras):
     ):
         raise ValueError("panel inputs differ")
     frames = {f["frame_num"] for f in delivered}
+    grid = packet.get("sampled_frames")
+    if grid is not None and grid != sorted(frames):
+        raise ValueError("panel scan does not match the tracker frames")
     if not frames or max(frames) >= packet["frames"]:
         raise ValueError("incomplete video")
     out = defaultdict(list)
@@ -55,7 +71,7 @@ def project_frames(meta, delivered, packet, cameras):
         if (
             type(t) is not int
             or not 0 <= t < packet["frames"]
-            or t % packet["step"]
+            or (t not in frames if grid is not None else t % packet["step"])
             or r["view"] not in cameras
             or not 0 <= r["confidence"] <= 1
             or not 0 <= r["p"] <= 1
@@ -67,9 +83,12 @@ def project_frames(meta, delivered, packet, cameras):
         _, _, width, height = packet["views"][r["view"]]
         if not (0 <= x < X <= width and 0 <= y < Y <= height):
             raise ValueError("invalid panel bounds")
-        # Pixel coordinates refer to a detected bumper, not the entire robot.
-        # The mid-height plane needs no adjustment for a robot mask's near edge.
-        xy = cameras[r["view"]].image_to_field(((x + X) * 0.5, (y + Y) * 0.5), z=0.10)
+        # Use the bumper midpoint, or a point near the base of a full robot.
+        body = r.get("body", False)
+        if body and (grid is None or r["team"] or r["color"] != "unknown"):
+            raise ValueError("Expected anonymous body from a coverage scan")
+        py = y + 0.9 * (Y - y) if body else (y + Y) * 0.5
+        xy = cameras[r["view"]].image_to_field(((x + X) * 0.5, py), z=0.10)
         if (
             xy is None
             or not all(map(isfinite, xy))
@@ -92,6 +111,7 @@ def project_frames(meta, delivered, packet, cameras):
                 "ref": i,
                 "exact": bool(team and r["text"] == team),
                 "confidence": r["confidence"],
+                **({"body": r["box"]} if body else {}),
             }
         )
     return out

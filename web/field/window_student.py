@@ -114,11 +114,12 @@ class StudentReader:
         self.s1 = DigitReader(ckpt, device=device)
         self.model_key = f"s1:{ckpt.name}@{int(ckpt.stat().st_mtime)}"
 
-    def detect(self, images: Sequence[np.ndarray], *, conf: float = BUMPER_CONF) -> list:
+    def detect(self, images: Sequence[np.ndarray], *, conf: float = BUMPER_CONF,
+               imgsz: int = DET_IMGSZ) -> list:
         if not len(images):
             return []
         dev = 0 if str(self.device).startswith("cuda") else self.device
-        res = self.detector(list(images), conf=conf, imgsz=DET_IMGSZ, device=dev,
+        res = self.detector(list(images), conf=conf, imgsz=imgsz, device=dev,
                             verbose=False)
         out = []
         for r in res:

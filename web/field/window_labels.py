@@ -837,6 +837,7 @@ class Params:
     # window_labels_eliminate knob (experimental): eliminate_chains after the
     # fill (colour-gated roster elimination, RANK_ELIM).
     eliminate: bool = False
+    capture: object = None
     cancelled: bool = False                    # a user stop: aborts at the next check, never partial
 
 
@@ -1168,7 +1169,9 @@ class _StudentPass:
     of the bumpers near each sample's target are kept, with the detector's
     colour of each sample's nearest bumper (None: no bumper near it)."""
 
-    def __init__(self, stu, deinterlace: bool, st: dict):
+    def __init__(self, stu, deinterlace: bool, st: dict, capture=None):
+        self.capture = capture
+        self.boxes = []
         self.stu, self.deinterlace, self.st = stu, deinterlace, st
         self.pending: list = []                # (main-view image, [(wid, k, u, v, side)])
         self.crops: list = []
@@ -1208,6 +1211,8 @@ class _StudentPass:
                         from web.bumper_register import deinterlace_crop
                         crop = deinterlace_crop(crop)
                     self.by_sample.setdefault((wid, k), []).append(len(self.crops))
+                    if self.capture:
+                        self.boxes.append((x0, y0, x1, y1))
                     self.crops.append(crop)
                     self.colours.append(colour)
         self.pending = []
@@ -1232,6 +1237,8 @@ class _StudentPass:
                               self.colours) if self.crops else []
         if len(reads) != len(self.crops):
             raise StageAbort(f"S1 returned {len(reads)} reads for {len(self.crops)} crops")
+        if self.capture:
+            self.capture.student(self.by_sample, self.crops, self.boxes, reads)
         self.st["crops"] = len(self.crops)
         self.st["read_s"] = round(time.perf_counter() - t0, 3)
         out = {}
@@ -1330,7 +1337,7 @@ def _run_stage(frames, video_path, cal, session, params, frame_source, clock, st
 
     # 2. one sequential video pass; keep only the tiles
     tiles: dict = {}                                 # wid -> {k: tile}
-    spass = _StudentPass(stu, params.deinterlace, stats["student"]) if reader != "jev" else None
+    spass = _StudentPass(stu, params.deinterlace, stats["student"], params.capture) if reader != "jev" else None
     source = (frame_source or crops.iter_view_frames)(video_path, list(want), params.view)
     try:
         for n, (frame_num, img) in enumerate(source, 1):
@@ -1367,6 +1374,8 @@ def _run_stage(frames, video_path, cal, session, params, frame_source, clock, st
         _check(params, clock, "after the student pass")
         dc = _student_digit_calls(frames, windows, tiles, params, session, digit_item, clock,
                                   stats, reader, s1, spass.tile_colours(tiles))
+    if params.capture:
+        params.capture.digits(frames, windows, tiles, want, params, dc)
     calls, wide_p = dc["calls"], dc["wide_p"]
     digit = {}
     for wid, c in calls.items():
@@ -1422,11 +1431,15 @@ def _run_stage(frames, video_path, cal, session, params, frame_source, clock, st
             answered = _ask_batched(session, todo, lineup_item, "who", params, clock, stats,
                                     "in the lineup pass", partial_ok=True)
         except StageAbort as e:
+            if params.capture:
+                params.capture.lineup(name, letters, card_jpeg, row_sources, todo, [], rows, failed=True)
             if params.cancelled:
                 raise
             lineup_failed = str(e)
             stats["lineup_failed"] = lineup_failed
             continue
+        if params.capture:
+            params.capture.lineup(name, letters, card_jpeg, row_sources, todo, answered, rows)
         if len(answered) < len(todo):            # deadline mid-pass: keep what we have
             stats["deadline_partial"] = "lineup"
             stats["lineup_skipped"] = stats.get("lineup_skipped", 0) + len(todo) - len(answered)

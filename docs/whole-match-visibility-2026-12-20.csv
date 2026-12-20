@@ -1,0 +1,9 @@
+match,arm,visibility,samples,correct_n,wrong_n,unlabelled_n,missed_n,correct
+2026woven103_qm103,delivered,corner_only,792,154,38,133,467,0.1944444
+2026woven103_qm103,delivered,main,2979,2219,43,209,508,0.7448808
+2026woven103_qm103,whole,corner_only,792,577,11,0,204,0.7285354
+2026woven103_qm103,whole,main,2979,2880,23,0,76,0.9667674
+2026woven106_qm106,delivered,corner_only,907,187,44,84,592,0.2061742
+2026woven106_qm106,delivered,main,2882,2064,21,117,680,0.7161693
+2026woven106_qm106,whole,corner_only,907,562,17,0,328,0.6196251
+2026woven106_qm106,whole,main,2882,2754,10,0,118,0.9555864

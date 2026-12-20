@@ -1170,6 +1170,8 @@ KNOBS = [
     # Falls back to the re-solve chain when the fit / tags / pose do not hold.
     Knob("camera_segments_transfer", "CAMERA_SEGMENTS_TRANSFER", bool, True,
          status="Experimental", section="Fusion & field position"),
+    # Record immutable evidence for offline evaluation only. No extra inference.
+    Knob("hindsight_capture", "HINDSIGHT_CAPTURE", bool, False, status="Experimental", section="Identity & votes"),
     # Event lineup store (docs/code-map.md):
     # window_labels' lineup card borrows rows, for teams this match did not
     # read at p >= 0.85 twice, from the anchors earlier matches of the event

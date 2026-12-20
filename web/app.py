@@ -10298,6 +10298,7 @@ class InferenceJob:
                     pass
                 await judge_lifecycle.ensure_started(should_stop=lambda: getattr(self, "_stopped", False))
             params = wl.Params(
+                capture=getattr(self, "_hindsight", None),
                 fps=float(getattr(self, "video_fps", 0) or 0),
                 red=red,
                 blue=blue,
@@ -12654,6 +12655,10 @@ class InferenceJob:
             await self._setup_bumper_colour_read(background_task)
             background_task = None
 
+            capture = None
+            if getattr(self.config, "hindsight_capture", False):
+                from web.field.hindsight.capture import start
+                capture = self._hindsight = start(self)
             # Early vision OCR pass at the autonomous start when timer gating succeeds.
             # Seeds the field tracker's slots from this frame so VLM reads bind to
             # slot ids (the same identity the main loop uses).
@@ -12774,7 +12779,11 @@ class InferenceJob:
                 self._apply_bumper_colour_read(
                     early_field_dets, early_ocr_frame, early=True,
                     frame_num=early_ocr_source_frame)
+                if capture:
+                    capture.before(early_ocr_source_frame, early_field_dets, {}, early_dt, None, early=True)
                 early_outs = self.field_tracker.update(early_field_dets, {}, early_dt, frame_num=early_ocr_source_frame)
+                if capture:
+                    capture.after(early_outs)
                 if TRACKER_TRACE:
                     # Replay input (scripts/replay_field_tracker.py): this
                     # update seeds slots before the first traced loop frame.
@@ -13135,6 +13144,8 @@ class InferenceJob:
                             for prism in self.hub_prisms
                         )
 
+                    if capture:
+                        capture.raw(frame_num, per_camera, camera_centers)
                     fused = fuse_detections(
                         per_camera,
                         weights=weights,
@@ -13157,9 +13168,13 @@ class InferenceJob:
                               f"{_multi} cross-view, "
                               f"{sum(len(d) for d in per_camera.values())} raw dets")
                 
+                    if capture:
+                        capture.fusion(fused)
                     ev_list = []
                     if self.use_mask_tracker:
                         ev_list = self.fused_registry.assign(fused)
+                        if capture:
+                            capture.registry(fused)
                         # A fused track_id is one physical robot; collapse any same-id
                         # split (e.g. a duplicate corner-camera mask whose projection
                         # slid away) into one observation so it can't seed a phantom
@@ -13206,9 +13221,13 @@ class InferenceJob:
                         _trace_portals = ({int(sid): [float(x) for x in p]
                                            for sid, p in portals.items()}
                                           if portals else None)
+                    if capture:
+                        capture.before(frame_num, fused, self._view_flags, dt, portals)
                     track_outs = self.field_tracker.update(
                         field_dets, self._view_flags, dt, portals=portals,
                         frame_num=frame_num)
+                    if capture:
+                        capture.after(track_outs)
                     if TRACKER_TRACE:
                         ft = self.field_tracker
                         self._tracker_trace = getattr(self, "_tracker_trace", [])
@@ -13993,6 +14012,8 @@ class InferenceJob:
                         **self._replay_row_render_fields(),
                     })
                     print(f"[replay] saved replay {self.job_id}: {artifacts['frame_count']} frames, status={status}")
+                    if getattr(self, "_hindsight", None):
+                        await asyncio.to_thread(self._hindsight.finish, rec.frames, summary, status)
                     # robot_height_sidecar: needs the closed draw log (rec.finalize);
                     # off the event loop, swallows its own errors.
                     try:

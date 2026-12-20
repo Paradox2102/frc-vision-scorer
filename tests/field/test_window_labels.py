@@ -1182,3 +1182,17 @@ def test_stage_eliminate_knob_off_is_unchanged_and_jev_runs_have_no_colours():
     assert on["labels"] == off["labels"]
     assert {k: on["stats"][k] for k in ("elim_frames", "elim_chains")} == {
         "elim_frames": 0, "elim_chains": 0}
+
+
+def test_capture_never_asks_or_changes_a_reader_decision():
+    from unittest.mock import Mock
+
+    frames = _frames({"B1": _still(range(60))}, 60)
+    plain, watched = _three_window_session(frames), _three_window_session(frames)
+    observer = Mock()
+    baseline = _run(frames, plain, fill_runs=True)
+    captured = _run(frames, watched, fill_runs=True, capture=observer)
+    observer.digits.assert_called_once()
+    assert plain.asked == watched.asked
+    for key in ("labels", "segments", "digit_calls", "anchors_out"):
+        assert baseline.get(key) == captured.get(key)

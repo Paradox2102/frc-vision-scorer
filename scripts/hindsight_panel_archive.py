@@ -59,7 +59,10 @@ def endgame_frame(event, summary):
     return frame
 
 
-def camera_version(corner, frame, *, cutoff=None):
+def camera_version(corner, frame, *, cutoff=None, include_refits=True):
+    """Resolve the recorded pose. The top-level outcome describes the last segment."""
+    if corner.get("status") == "rejected":
+        return None
     if cutoff is not None and frame >= cutoff:
         return None
     if any(lo <= frame <= hi for lo, hi in corner.get("gaps", [])):
@@ -73,7 +76,10 @@ def camera_version(corner, frame, *, cutoff=None):
         if len(segments) != 1:
             return None
         corner = segments[0]
-    return corner.get("version_id") if corner.get("status") == "kept" else None
+    status = corner.get("status")
+    if status == "kept" or (include_refits and status == "adopted"):
+        return corner.get("version_id")
+    return None
 
 
 def load_camera(event, view, version, crop, *, uploads=UPLOADS):
@@ -142,7 +148,8 @@ def archived(manifest: Path, entry, reads):
         t = f["frame_num"]
         active = {"main"}
         for view, corner in summary["corner_calibration"].items():
-            version = camera_version(corner, t, cutoff=cutoff)
+            # Reproduce the original kept-only archive experiment.
+            version = camera_version(corner, t, cutoff=cutoff, include_refits=False)
             if version:
                 if versions.setdefault(view, version) != version:
                     raise ValueError("multiple distinct poses for one panel")

@@ -25,6 +25,43 @@ class Observation:
     reads: list = field(default_factory=list)
 
 
+def recover_corners(projected, standard_count, fps, ranges):
+    """Keep native reads first. A weak box needs exact digits or a local consensus."""
+
+    def repeated(r, t, start, end):
+        # Count distinct source frames, never two boxes in the same image.
+        radius = int(0.4 * fps)
+        votes = 0
+        for u in range(max(start, t - radius), min(end, t + radius) + 1):
+            if u != t and any(
+                q["view"] == r["view"]
+                and q.get("epoch") == r.get("epoch")
+                and q["team"] == r["team"]
+                and dist(q["xy"], r["xy"]) < 0.5 + 3.5 * abs(u - t) / fps
+                for q in projected.get(u, ())
+            ):
+                votes += 1
+                if votes == 2:
+                    return True
+        return False
+
+    out = {}
+    for t, rows in projected.items():
+        start, end = next((a, b) for a, b in ranges if a <= t <= b)
+        keep = [r for r in rows if r["ref"] < standard_count]
+        extra = [r for r in rows if r["ref"] >= standard_count and r["team"]]
+        for r in sorted(extra, key=lambda r: (not r["exact"], -r["confidence"])):
+            if not r["exact"] and not repeated(r, t, start, end):
+                continue
+            if any(
+                q["view"] == r["view"] and dist(q["xy"], r["xy"]) < 0.67 for q in keep
+            ):
+                continue
+            keep.append(r)
+        out[t] = keep
+    return out
+
+
 def observations(frame, update, push, reads):
     """Only borrow a slot label if the correspondence is unambiguous."""
     fn = frame["frame_num"]
@@ -285,10 +322,37 @@ def solve(meta, trace, roster, fps, packed=None, panels=None, *, gap=2):
         for k, team in enumerate(teams):
             path = np.flatnonzero(chosen[:, k]) + sl.start
             append_path(result, fn, team, roster[team], nodes, ix, xy, times, path, gap)
+    if panels:
+        for frame in result:
+            remove_overlapping_estimates(frame, panels.get(frame["frame_num"], ()))
     return {
         "frames": result,
         "summary": {k: summary[k] for k in ("periods", "processing_ranges", "fps")},
     }
+
+
+def remove_overlapping_estimates(frame, reads):
+    """An interpolated point cannot occupy a measured robot with matching digits."""
+    rows = frame["robots"]
+    if not any(r["state"] == "estimated" for r in rows):
+        return
+    verified = [
+        r["field_pos"]
+        for r in rows
+        if r["state"] == "visible"
+        and any(
+            q["exact"]
+            and q["team"] == r["team_number"]
+            and dist(q["xy"], r["field_pos"]) < 0.5
+            for q in reads
+        )
+    ]
+    frame["robots"] = [
+        r
+        for r in rows
+        if r["state"] != "estimated"
+        or all(dist(r["field_pos"], xy) > 0.45 for xy in verified)
+    ]
 
 
 def append_path(result, fn, team, side, nodes, ix, xy, times, path, gap):

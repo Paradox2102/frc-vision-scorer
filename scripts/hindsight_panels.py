@@ -10,6 +10,7 @@ from web.field import window_student as ws
 from web.field.hindsight import capture
 
 VIEWS = ("main", "corner_left", "corner_right")
+CORNER_SEARCH = {"conf_floor": 0.01, "min_side": 9}
 
 
 def layout(folder, match):
@@ -20,7 +21,9 @@ def layout(folder, match):
     return {k: panels["cameras"][k]["crop"] for k in VIEWS}
 
 
-def scan(reader, frames, roster, views):
+def scan(
+    reader, frames, roster, views, *, conf_floor=ws.BUMPER_CONF, min_side=ws.MIN_SIDE_PX
+):
     """Detect each panel at native aspect ratio. Read a crop once, keeping abstentions."""
     from web.bumper_register import deinterlace_crop
 
@@ -29,11 +32,11 @@ def scan(reader, frames, roster, views):
         panels = [f[y : y + height, x : x + w] for _, f in frames]
         if any(p.shape[:2] != (height, w) for p in panels):
             raise ValueError("invalid panel")
-        detected = reader.detect([ws.field_frame(p) for p in panels])
+        detected = reader.detect([ws.field_frame(p) for p in panels], conf=conf_floor)
         for (fn, _), image, detections in zip(frames, panels, detected, strict=True):
             for box, conf, color in detections:
                 a, b, c, d = box
-                if conf < ws.BUMPER_CONF or min(c - a, d - b) < ws.MIN_SIDE_PX:
+                if conf < conf_floor or min(c - a, d - b) < min_side:
                     continue
                 l, t, r, bottom = ws.pad_box(box, ws.PAD_BUMPER, w, height)
                 if l >= r or t >= bottom:
@@ -58,7 +61,36 @@ def scan(reader, frames, roster, views):
         }
 
 
-def extract(video, roster, views, out, *, step=6, device="cuda"):
+def add_corner_reads(packet, extra):
+    """Append only candidates that fell outside the standard detector gates."""
+    if (
+        packet["version"] != 1
+        or extra["version"] != 2
+        or extra.get("corner_search") != CORNER_SEARCH
+        or extra["views"] != {k: packet["views"][k] for k in VIEWS if k != "main"}
+        or any(
+            extra[k] != packet[k]
+            for k in ("video", "weights", "fps", "step", "frames", "roster")
+        )
+    ):
+        raise ValueError("Different corner inputs")
+    reads = packet["reads"].copy()
+    for r in extra["reads"]:
+        x, y, right, bottom = r["box"]
+        if r["view"] not in extra["views"]:
+            raise ValueError("Expected a corner panel")
+        size = min(right - x, bottom - y)
+        if (
+            size < CORNER_SEARCH["min_side"]
+            or not CORNER_SEARCH["conf_floor"] <= r["confidence"] <= 1
+        ):
+            raise ValueError("Outside corner search limits")
+        if r["confidence"] < ws.BUMPER_CONF or size < ws.MIN_SIDE_PX:
+            reads.append(r)
+    return dict(packet, reads=reads)
+
+
+def extract(video, roster, views, out, *, step=6, device="cuda", corner_search=False):
     import cv2
 
     from web.students.paths import BUMPER_WEIGHTS, MODELS
@@ -75,6 +107,12 @@ def extract(video, roster, views, out, *, step=6, device="cuda"):
         "device": device,
         "step": step,
     }
+    options = {}
+    if corner_search:
+        # A supplemental packet must never be consumed as ordinary panel reads.
+        options = CORNER_SEARCH
+        views = {k: views[k] for k in VIEWS if k != "main"}
+        info.update(version=2, views=views, corner_search=options)
     cv2.setNumThreads(1)
     reader = ws.StudentReader(device=device, require_gpu=device != "cpu")
     cap = cv2.VideoCapture(str(video), cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, 2])
@@ -89,13 +127,13 @@ def extract(video, roster, views, out, *, step=6, device="cuda"):
                     raise ValueError("decode failure")
                 frames.append((n, image))
                 if len(frames) == 8:
-                    rows.extend(scan(reader, frames, roster, views))
+                    rows.extend(scan(reader, frames, roster, views, **options))
                     frames.clear()
             n += 1
         if not n or n != int(cap.get(cv2.CAP_PROP_FRAME_COUNT)):
             raise ValueError("short recording")
         if frames:
-            rows.extend(scan(reader, frames, roster, views))
+            rows.extend(scan(reader, frames, roster, views, **options))
     finally:
         cap.release()
         reader.close()

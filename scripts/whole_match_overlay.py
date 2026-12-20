@@ -136,8 +136,6 @@ def draw_labels(img, points, size, lift):
 
 def display_version(corner, t, cutoff=None):
     """Use the job's active calibration for drawing, even after a camera refit."""
-    if corner.get("status") == "adopted" and not corner.get("segments"):
-        corner = dict(corner, status="kept")
     return camera_version(corner, t, cutoff=cutoff)
 
 

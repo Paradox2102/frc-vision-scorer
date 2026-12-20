@@ -5,6 +5,7 @@ import itertools
 import json
 import os
 import time
+from collections import defaultdict
 from pathlib import Path
 
 from launcher.dev import replay_issues
@@ -12,12 +13,12 @@ from scripts import hindsight as h
 from scripts.det_v5.appearance_replay import extract
 from scripts.hindsight_panel_archive import camera_version, endgame_frame, load_camera
 from scripts.hindsight_panel_study import cameras, check
+from scripts.hindsight_panels import add_corner_reads, layout
 from scripts.hindsight_panels import extract as read_panels
-from scripts.hindsight_panels import layout
 from scripts.showcase_accuracy import gt_run_metrics
 from web.field.gt_scoring import replay_from_meta, score_match
 from web.field.hindsight import capture, panels
-from web.field.hindsight.whole_match import solve
+from web.field.hindsight.whole_match import recover_corners, solve
 
 
 def project(match, meta, packet, roster, video, uploads, fps):
@@ -27,36 +28,39 @@ def project(match, meta, packet, roster, video, uploads, fps):
         raise ValueError("Panel layout changed")
     event = match.split("_")[0]
     cutoff = endgame_frame(event, summary)
-    versions = {"main": summary["calibration_version"]}
-    keep = []
-    refs = []
+    # Resolve per read. One corner can move independently of the other.
+    main = summary["calibration_version"]
+    groups = {("main", main): []}
     for index, r in enumerate(packet["reads"]):
         view = r["view"]
+        version = main
         if view != "main":
             version = camera_version(
                 summary["corner_calibration"][view], r["frame"], cutoff=cutoff
             )
             if not version:
                 continue
-            if versions.setdefault(view, version) != version:
-                raise ValueError("Multiple epochs for one panel are unsupported")
-        keep.append(r)
-        refs.append(index)
-    cams = {
-        k: load_camera(event, k, v, views[k], uploads=uploads)
-        for k, v in versions.items()
-    }
+        groups.setdefault((view, version), []).append(index)
     grid = {
         "roster": roster,
         "skip": round(fps / summary["fps"]),
         "video_sha256": h.file_hash(video),
         "fps": fps,
     }
-    subset = dict(packet, reads=keep, views={v: views[v] for v in cams})
-    projected = panels.project_frames(grid, meta["frames"], subset, cams)
+    projected = defaultdict(list)
+    for (view, version), refs in groups.items():
+        cam = load_camera(event, view, version, views[view], uploads=uploads)
+        subset = dict(
+            packet, reads=[packet["reads"][i] for i in refs], views={view: views[view]}
+        )
+        rows = panels.project_frames(grid, meta["frames"], subset, {view: cam})
+        for t, group in rows.items():
+            for r in group:
+                r["ref"] = refs[r["ref"]]
+                r["epoch"] = version
+                projected[t].append(r)
     for group in projected.values():
-        for r in group:
-            r["ref"] = refs[r["ref"]]
+        group.sort(key=lambda r: r["ref"])
     return projected
 
 
@@ -208,6 +212,17 @@ def main():
         type=Path,
         help="JSON map from red and blue to lists of team strings",
     )
+    corners = p.add_mutually_exclusive_group()
+    corners.add_argument(
+        "--recover-corners",
+        action="store_true",
+        help="Rescan both corners for smaller or weaker numbered bumpers",
+    )
+    corners.add_argument(
+        "--corner-reads",
+        type=Path,
+        help="Reuse corner-reads.json from a previous recovery pass",
+    )
     p.add_argument("--gt-dir", type=Path, help="Optionally score after solving")
     p.add_argument(
         "--ablate",
@@ -269,6 +284,19 @@ def main():
     roster = {t: side for side, teams in packet["roster"].items() for t in teams}
     if bundle_dir.is_dir() and manifest["roster"] != roster:
         raise ValueError("Capture and panel rosters differ")
+    standard_count = len(packet["reads"])
+    if a.recover_corners:
+        a.corner_reads = a.out / "corner-reads.json"
+        read_panels(
+            a.video,
+            packet["roster"],
+            views,
+            a.corner_reads,
+            step=round(fps / summary["fps"]),
+            corner_search=True,
+        )
+    if a.corner_reads:
+        packet = add_corner_reads(packet, json.loads(a.corner_reads.read_bytes()))
     if bundle_dir.is_dir() and not summary.get("corner_calibration"):
         if (
             views != packet["views"]
@@ -280,6 +308,10 @@ def main():
         )
     else:
         projected = project(match, meta, packet, roster, a.video, a.uploads, fps)
+    if a.corner_reads:
+        projected = recover_corners(
+            projected, standard_count, fps, summary["processing_ranges"]
+        )
     packed = extract(trace, a.video, by_detection=True, main_crop=views["main"])
     ready = time.monotonic()
     paths = solve(meta, trace, roster, fps, packed, projected)
@@ -296,6 +328,7 @@ def main():
             "roster": roster,
             "hashes": hashes,
             "reads": h.file_hash(a.reads),
+            "corner_reads": h.file_hash(a.corner_reads) if a.corner_reads else None,
             "embeddings": len(packed["keys"]),
             "prepare_s": ready - start,
             "solve_s": solved - ready,

@@ -27,12 +27,13 @@ version, the per-match log entry and the preview.
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Optional
 
 import cv2
 import numpy as np
 
+from web.field.camera_orientation import open_capture
 from web.field import auto_calibrate as ac
 from web.field import camera_motion
 from web.field import view_registration as vreg
@@ -96,7 +97,7 @@ def check_epoch(cal, video, crop, frame_range, fm, detect_fn, cfg: CornerStepCon
     ``frame_range`` (lo, hi) of this match. The pass/fail value is the best error on
     frames with >= min_tags tags; only if no frame has that many, on frames with >=
     fallback_min_tags (reported as ``min_tags_used``)."""
-    cap = cv2.VideoCapture(str(video))
+    cap = open_capture(video)
     lo, hi = int(frame_range[0]), int(frame_range[1])
     n = max(1, cfg.check_frames)
     idxs = [int(lo + (hi - lo) * (i + 0.5) / n) for i in range(n)]
@@ -192,6 +193,34 @@ def reference_view(epoch: dict, crop, *, video_for: Optional[Callable] = None,
         except Exception:
             pass                      # the cache is an optimisation only
     return out
+
+
+def other_panel_reference(name, epoch, ref_view_fn, crop):
+    """Try a trusted view from the other panel when feeds trade places.
+
+    Gutters can leave slightly different tile sizes. Pad/trim only at the
+    bottom and right to preserve pixel coordinates for the lens and ORB.
+    Registration, physical plausibility and tag checks still run in _try_transfer.
+    """
+    cal = epoch["calibration"]
+    if cal.camera_center is None:
+        return None
+    w, h = crop[2:]
+    rw, rh = cal.image_size
+    if abs(rw - w) > 0.05 * w or abs(rh - h) > 0.05 * h:
+        return None
+
+    def reference():
+        img = ref_view_fn().get("image")
+        if img is None or img.shape[:2] != (rh, rw):
+            return None
+        out = np.zeros((h, w, 3), dtype=img.dtype)
+        out[:rh, :rw] = img[:h, :w]
+        return out
+
+    return {"label": f"{name} epoch {epoch['version_id']} (panel swap)",
+            "calibration": replace(cal, image_size=(w, h), crop_region=tuple(crop)),
+            "image_fn": reference}
 
 
 def _same_view_check(ref_view_fn, med, cfg: CornerStepConfig) -> dict:

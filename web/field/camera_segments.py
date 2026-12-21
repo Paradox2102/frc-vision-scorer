@@ -62,6 +62,7 @@ from typing import Callable, Optional
 import cv2
 import numpy as np
 
+from web.field.camera_orientation import OrientedVideo, open_capture
 from web.field.view_registration import RegistrationConfig
 
 
@@ -286,7 +287,7 @@ class _Reader:
     """Random-access frame reader: grabs forward for short hops, seeks otherwise."""
 
     def __init__(self, video, max_hop: int = 240):
-        self.video = str(video)
+        self.video = video
         self.cap = None
         self.pos = None          # index of the next frame read() would return
         self.max_hop = int(max_hop)
@@ -294,7 +295,7 @@ class _Reader:
 
     def read(self, f: int):
         if self.cap is None:
-            self.cap = cv2.VideoCapture(self.video)
+            self.cap = open_capture(self.video)
         f = int(f)
         if self.pos is None or f < self.pos or f - self.pos > self.max_hop:
             self.cap.set(cv2.CAP_PROP_POS_FRAMES, f)
@@ -609,7 +610,8 @@ def _coarse_frames_av(video, targets, hi):
                 break
             if idx < targets[i]:
                 continue
-            yield idx, fr.to_ndarray(format="bgr24")
+            frame = fr.to_ndarray(format="bgr24")
+            yield idx, video.apply(frame) if isinstance(video, OrientedVideo) else frame
             while i < len(targets) and targets[i] <= idx:
                 i += 1
             if i >= len(targets):
@@ -617,7 +619,7 @@ def _coarse_frames_av(video, targets, hi):
 
 
 def _coarse_frames_cv(video, targets):
-    cap = cv2.VideoCapture(str(video))
+    cap = open_capture(video)
     try:
         cap.set(cv2.CAP_PROP_POS_FRAMES, targets[0])
         pos = targets[0]
@@ -638,7 +640,7 @@ def _coarse_frames_cv(video, targets):
 
 
 def _video_frame_count(video) -> int:
-    cap = cv2.VideoCapture(str(video))
+    cap = open_capture(video)
     try:
         return int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     finally:

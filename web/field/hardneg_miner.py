@@ -12,6 +12,7 @@ from __future__ import annotations
 import cv2
 
 from .hard_negatives import HardNegativeLogger
+from .camera_orientation import open_capture
 
 MINE_REASONS = {
     "size_prior_violation",
@@ -56,7 +57,7 @@ def mine_hard_negatives(events, video_path, view_infos, out_dir,
     if not wanted:
         return 0
     written = 0
-    cap = cv2.VideoCapture(str(video_path))
+    cap = open_capture(video_path)
     try:
         for (view, source_frame), rejected in sorted(wanted.items(),
                                                      key=lambda t: t[0][1]):

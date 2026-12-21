@@ -33,6 +33,7 @@ from typing import Callable, Optional
 import cv2
 import numpy as np
 
+from web.field.camera_orientation import open_capture
 from web.field.calibration import (CameraCalibration, Calibrator, CalibrationError,
                                    check_solve_plausible, tag_alignment_error)
 from web.field.match_order import match_sort_key, select_epoch
@@ -445,7 +446,7 @@ def aggregate_with_best_frame(video, crop, fm, cfg: AutoCalibConfig, detect_fn):
             best.update(frame=sub.copy(), t=float(t), n=n)
 
     corners, diag, fps, n_frames = aggregate_tag_corners(
-        str(video), tuple(crop), cfg.window[0], cfg.window[1], cfg.stride_sec,
+        video, tuple(crop), cfg.window[0], cfg.window[1], cfg.stride_sec,
         cfg.mad_px, detect_fn=detect_fn, on_frame=on_frame)
     return {"corners": corners, "diag": diag, "fps": fps, "n_frames": n_frames,
             "best_frame": best["frame"], "best_t": best["t"], "best_n": max(0, best["n"])}
@@ -475,7 +476,7 @@ def median_frame(video, crop, t_lo: float, t_hi: float, n: int = 31,
     [t_lo, t_hi] seconds (clamped to the video). None if nothing could be read.
     ``return_stack``: return (median, frames) — the frames let the tag locator test
     that a candidate is STATIC (bolted to the field) rather than a spectator."""
-    cap = cv2.VideoCapture(str(video))
+    cap = open_capture(video)
     n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     if n_frames <= 0 or n <= 0:
@@ -512,7 +513,7 @@ def validate_across_window(cal, video, crop, fm, cfg: AutoCalibConfig, detect_fn
     >= check_min_tags tags, the gate (verify / pose-resolve decision) uses frames
     with >= min_tags tags, and the verify gate (existing-epoch verification only,
     when no frame reaches min_tags) frames with >= ``verify_min_tags(cfg)`` tags."""
-    cap = cv2.VideoCapture(str(video))
+    cap = open_capture(video)
     n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     x, y, w, h = crop
@@ -1541,6 +1542,8 @@ def adopt_joint(own: dict, joint: dict) -> dict:
     failed one stays failed (the joint candidate is summarised in joint_attempt)."""
     if joint.get("status") == "ready":
         out = dict(joint)
+        if "orientation" in own:
+            out["orientation"] = own["orientation"]
         out["own_lens_reason"] = own.get("reason", "")
         out["own_status"] = own.get("status")
         out["own_fold_ratio"] = (own.get("metrics") or {}).get("fold_ratio")
@@ -1630,17 +1633,32 @@ def render_layout_preview(composite_bgr, cams: dict, other: Optional[dict] = Non
     return img
 
 
-def detect_with_preview(video):
+def detect_with_preview(video, *, event_key=None):
     """(detect_layout()-shaped dict, composite median frame) from one sampling pass
     (topped up with more frames when cutaways fill much of the window). The
     preview median uses only the frames the detection used (the composite),
     not the cutaways."""
     from web.field import layout_detect as ld
+    from web.field.season import season_for_event
+
     try:
         out, used = ld.detect_layout_video(str(video), (20, None), 40)
     except ValueError as e:
         raise AutoCalibError(f"could not read frames from {Path(str(video)).name} "
                              f"for layout detection") from e
+    # A late retile can split one normal corner into two leaves, only one
+    # of which _name_views keeps. Retry before endgame in affected seasons.
+    season = season_for_event(event_key)
+    if season.endgame_layout_switch and len(out["diag"]["leaves"]) > len(out["cameras"]):
+        cutoff = endgame_cutoff(season, AutoCalibConfig().window)["cutoff_s"]
+        try:
+            early, early_frames = ld.detect_layout_video(str(video), (20, cutoff), 40)
+        except ValueError:
+            pass  # The earlier window can be unreadable even if the full one worked.
+        else:
+            if (early["cameras"].keys() >= out["cameras"].keys()
+                    and len(early["diag"]["leaves"]) < len(out["diag"]["leaves"])):
+                out, used = early, early_frames
     return out, median_of_frames(used)
 
 
@@ -1686,8 +1704,8 @@ def ensure_event_layout(event_key: str, video, *, detector: Optional[Callable] =
     rec = cl.load_event_layout_record(event_key)
     if rec is not None and not force:
         return rec
-    detector = detector or detect_with_preview
-    detected, composite = detector(video)
+    detected, composite = (detector(video) if detector is not None
+                           else detect_with_preview(video, event_key=event_key))
     det_cams = cl.layout_to_cameras(detected)
     default = cl.load_layout()
     current = cl.load_layout(event_key=event_key)      # in effect before this detection

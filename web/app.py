@@ -126,8 +126,10 @@ from web.field.occlusion import (
 )
 from web.field.occlusion_portal import predict_exit, path_crosses_footprint
 from web.field.blind_zone import compute_blind_zone
+from web.field import camera_orientation
 from web.field.overlay_geometry import (
     bump_wireframe_edges,
+    hub_center,
     hub_wireframe_edges,
     structure_footprints,
     tower_wireframe_edges,
@@ -137,6 +139,7 @@ from web.field.detect_bridge import (
     to_field_detections,
     field_adjacent_persons,
     box_exceeds_frac,
+    corner_blue_end,
     corner_detection_weight,
     filter_field_robot_boxes,
 )
@@ -1946,6 +1949,12 @@ _PROVENANCE_KNOBS = ("window_labels", "window_labels_reader", "auto_period_only"
 
 
 
+def _camera_video(job):
+    """Use the same recording for every field pixel consumer. Clock OCR and
+    file provenance continue to refer to the unmodified source."""
+    return camera_orientation.oriented(job.video_path, getattr(job, "camera_orientation", None))
+
+
 def _main_tag_alignment(video_path, main_view, frame_range, calib, field_model,
                         n: int):
     """The start-of-job drift check's measurement: ``tag_alignment_error`` of ``calib``
@@ -1955,7 +1964,7 @@ def _main_tag_alignment(video_path, main_view, frame_range, calib, field_model,
     lo, hi = frame_range
     frame_idxs = [int(lo + (hi - lo) * i / (n - 1)) for i in range(n)] if n > 1 else [lo]
     best_err, best_n = float("inf"), 0
-    cap = cv2.VideoCapture(str(video_path))
+    cap = camera_orientation.open_capture(video_path)
     try:
         for fidx in frame_idxs:
             cap.set(cv2.CAP_PROP_POS_FRAMES, fidx)
@@ -2056,6 +2065,9 @@ class InferenceJob:
         self._radar_reference_paths: list = []
         self.calib = None
         self.field_model = None
+        self.camera_orientation = {}
+        self._main_crop = None
+        self._corner_blue = {}
         self.hub_prisms = []
         self.hub_no_robot_zones = []
         self.static_seed_zones = []
@@ -3472,13 +3484,13 @@ class InferenceJob:
             return None
 
         frames = sorted(analysis_frames)
-        video_path = str(self.video_path)
+        video_path = _camera_video(self)
 
         def read_frames():
             # Seek once. Unused frames can skip BGR conversion here. The
             # analysis loop itself still needs intervening frames for fuel.
             want = set(frames)
-            cap_pf = cv2.VideoCapture(video_path)
+            cap_pf = camera_orientation.open_capture(video_path)
             try:
                 cap_pf.set(cv2.CAP_PROP_POS_FRAMES, frames[0])
                 fpos = frames[0]
@@ -3663,7 +3675,8 @@ class InferenceJob:
         # keep corner coverage; only the far half (weight 0) is discarded.
         weighted = []
         for det in field_dets:
-            w = corner_detection_weight(_cam_of(view), det.pos, self.field_dims)
+            w = corner_detection_weight(_cam_of(view), det.pos, self.field_dims,
+                                        blue_end=self._corner_blue.get(view.name))
             if w <= 0.0:
                 continue
             det.score = w
@@ -3964,7 +3977,7 @@ class InferenceJob:
         idxs = sorted({int(round(v)) for v in np.linspace(lo, hi, n_frames)})
         x, y, w, h = view.crop
         frames = []
-        cap_bg = cv2.VideoCapture(str(self.video_path))
+        cap_bg = camera_orientation.open_capture(_camera_video(self))
         try:
             for f in idxs:
                 cap_bg.set(cv2.CAP_PROP_POS_FRAMES, f)
@@ -6454,7 +6467,7 @@ class InferenceJob:
     def update_hub_positions(self, detections: sv.Detections) -> None:
         """Update hub positions and bounding boxes from hub_opening detections.
         If event_hub_positions are set, use them for alliance assignment (static).
-        Otherwise fall back to midpoint-based initial assignment."""
+        Otherwise use the main camera calibration when available."""
         # Hub detections intentionally come from the existing 3-class model.
         hub_mask = detections.class_id == 2
         if not np.any(hub_mask):
@@ -6481,7 +6494,6 @@ class InferenceJob:
                     break
             
             if not found and len(self.hubs) < 2:
-                # Determine alliance from saved hub positions or fallback to midpoint
                 alliance = self._assign_hub_alliance(x_center, y_center)
                 self.hubs.append(DetectedHub(
                     x=x_center, y=y_center, alliance=alliance,
@@ -6493,7 +6505,7 @@ class InferenceJob:
             self.hubs.sort(key=lambda h: h.x)
 
     def _assign_hub_alliance(self, x: float, y: float) -> str:
-        """Assign alliance to a detected hub based on saved positions or midpoint."""
+        """Use saved positions, then the camera's actual view of the two hubs."""
         if event_hub_positions:
             # Use saved hub positions — assign to closest saved position
             sx = self.video_width / 1920.0
@@ -6506,7 +6518,18 @@ class InferenceJob:
                 dist_blue = abs(x - blue_x)
                 dist_red = abs(x - red_x)
                 return "blue" if dist_blue < dist_red else "red"
-        # Fallback: left = red, right = blue
+        cal = self._main_calib_at(getattr(self, "_current_frame", None))
+        projected = {}
+        for prism in self.hub_prisms:
+            if cal is not None and prism.kind == "hub":
+                hx, hy = hub_center(prism)
+                uv = cal.field_to_image_visible((hx, hy, prism.z_top))
+                if uv is not None:
+                    side = "blue" if hx < self.field_dims[0] / 2 else "red"
+                    projected[side] = uv[0] + (self._main_crop or (0,))[0]
+        if len(projected) == 2:
+            return min(projected, key=lambda side: abs(x - projected[side]))
+        # Legacy fallback when there is no usable field projection.
         midpoint = self.video_width / 2
         return "red" if x < midpoint else "blue"
 
@@ -6773,10 +6796,11 @@ class InferenceJob:
         pool = getattr(self, "_analysis_pool", None)
         radar_task = pool.submit(render_radar) if pool is not None else None
         annotated_frame = overhead_frame.copy()
+        main = hud_draw.main_surface(annotated_frame, getattr(self, "_main_crop", None))
         # Optional verification pass: lay the reprojected field wireframe down
         # first so robot/ball/hub HUD draws on top of it (and it's baked into
         # both the live stream and the recorded replay).
-        self._maybe_draw_field_wireframe(annotated_frame, frame_num)
+        self._maybe_draw_field_wireframe(main, frame_num)
         if self._camera_in_gap("main", frame_num):
             hud_draw.draw_note(annotated_frame, CAMERA_MOVING_NOTE)
         main_cal = self._main_calib_at(frame_num)
@@ -6807,10 +6831,10 @@ class InferenceJob:
                 continue
             label, _confirmed = self._team_hud_label(robot, self._slot_label(slot_id))
             track = track_by_slot.get(slot_id)
-            mask = (self._live_main_mask(slot_id, frame_num, fused, overhead_frame.shape)
+            mask = (self._live_main_mask(slot_id, frame_num, fused, main.shape)
                     if self.use_mask_tracker else None)
             hud_draw.draw_robot(
-                annotated_frame, box, robot.alliance, label, flags, slot_id=slot_id,
+                main, box, robot.alliance, label, flags, slot_id=slot_id,
                 cal=main_cal, field_pos=(track.pos if track else robot.field_position),
                 vel=track.vel if track else None, mask=mask)
             if rec is not None:
@@ -6832,7 +6856,7 @@ class InferenceJob:
                 if robot is None:
                     continue
                 label, _ = self._team_hud_label(robot, self._slot_label(slot_id))
-                hud_draw.draw_ghost(annotated_frame, gbox, robot.alliance, label)
+                hud_draw.draw_ghost(main, gbox, robot.alliance, label)
                 if rec is not None:
                     rec["main"].append({
                         "slot": self._slot_label(slot_id), "slot_id": int(slot_id),
@@ -9209,6 +9233,7 @@ class InferenceJob:
                     selection[_name] = _pick["version_id"]
             self.views = load_views(self.event_key, selection=selection)  # main first; corners if calibrated
             self._view_selection = dict(selection)
+            self._main_crop = next((v.crop for v in self.views if _is_main_cam(v)), None)
             print(f"  Cameras active: {[v.name for v in self.views]}")
             # Per-camera ground position, for the vote ray-consistency gate
             # (identity_confidence.vote_ray_cross_m): a bumper crop's own
@@ -9309,10 +9334,13 @@ class InferenceJob:
 
     def _refresh_camera_centers(self) -> None:
         self._camera_centers_xy = {}
+        self._corner_blue = {}
         for v in self.views:
             cc = v.calibration.camera_center if v.calibration else None
             if cc is not None:
                 self._camera_centers_xy[v.name] = (float(cc[0]), float(cc[1]))
+            if not _is_main_cam(v) and getattr(self, "field_dims", None):
+                self._corner_blue[v.name] = corner_blue_end(v.calibration, self.field_dims)
 
     def _compute_endgame_cutoff(self) -> Optional[dict]:
         """Where the corner cameras' teleop framing ends, for a season whose
@@ -9490,9 +9518,14 @@ class InferenceJob:
         # of its source match), cached per version so later jobs need no
         # source video.
         def ref_view_fn(ep=epoch, cam=camera, crop=crop, ev=self.event_key):
+            def video_for(mk):
+                path = auto_calibrate.local_video_for(mk)
+                report = camera_orientation.inspect_video(path, _auto_calib_layout(ev), _event_layout(ev))
+                return camera_orientation.oriented(path, report)
+
             evid = ep["version_id"]
             return cpm.reference_view(
-                ep, crop,
+                ep, crop, video_for=video_for,
                 load_cached=lambda: field_store.load_refview(ev, cam, evid),
                 save_cached=lambda b: field_store.save_refview(ev, cam, evid, b))
         return SimpleNamespace(epoch=epoch, prior=prior, rejected=rejected, alts=alts,
@@ -9505,7 +9538,7 @@ class InferenceJob:
         from web.field import corner_per_match as cpm
         fps = float(self.video_fps or 30.0)
         try:
-            return cpm.corner_step(self.video_path, self.match_key, _cam_of(v), v.crop,
+            return cpm.corner_step(_camera_video(self), self.match_key, _cam_of(v), v.crop,
                                    v.masks, self.field_model, setup.epoch, frange, fps, ccfg,
                                    judge=judge, rejected=setup.rejected, drop_on_fail=drop,
                                    alt_epochs=setup.alts, ref_view_fn=setup.ref_view_fn,
@@ -9549,13 +9582,23 @@ class InferenceJob:
         drop = bool(cfg.corner_drop_on_fail)
         judge = _auto_calib_judge()
         sel = getattr(self, "_view_selection", None) or {}
+        # Snapshot both before adopting either. After a panel swap each
+        # calibration may belong to the other view in this recording.
+        setups = {v.name: self._corner_epoch_setup(v.name, sel) for v in corners}
         for v in corners:
-            setup = self._corner_epoch_setup(v.name, sel)
+            setup = setups[v.name]
             if setup is None:
                 continue
             epoch, prior, rejected = setup.epoch, setup.prior, setup.rejected
             ccfg = self._corner_step_config(detect_motion=v.name not in answered)
-            out = self._run_corner_step(v, setup, frange, ccfg, judge, drop)
+            ref = None
+            if ccfg.auto_full_solve and ccfg.same_view_fallback and len(setups) == 2:
+                other = next(name for name in setups if name != v.name)
+                source = setups[other]
+                if source and not source.rejected:
+                    ref = cpm.other_panel_reference(other, source.epoch, source.ref_view_fn, v.crop)
+                    ccfg.transfer = ref is not None
+            out = self._run_corner_step(v, setup, frange, ccfg, judge, drop, transfer_ref=ref)
             if eg_log is not None:
                 out.metrics = {**(out.metrics or {}),
                                "endgame_cutoff_s": eg_log["cutoff_s"],
@@ -9569,6 +9612,7 @@ class InferenceJob:
                         "method": "auto_per_match", "crop": [int(c) for c in v.crop],
                         "auto_tags": out.auto_tags, "manual_tags": out.manual_tags,
                         "metrics": out.metrics, "match_key": self.match_key,
+                        "timestamp": frange[1] / float(self.video_fps or 30.0),
                         "base_epoch": epoch["version_id"]}))
                 v.calibration = out.calibration
                 sel[v.name] = new_vid
@@ -9653,7 +9697,7 @@ class InferenceJob:
         found, errors = {}, []
         for rng, cams in groups.items():
             try:
-                found.update(csg.find_camera_segments(self.video_path, cams, rng, fps,
+                found.update(csg.find_camera_segments(_camera_video(self), cams, rng, fps,
                                                       cfg=seg_cfg) or {})
             except Exception as e:
                 import traceback
@@ -9920,7 +9964,7 @@ class InferenceJob:
         calibration and (lazily) its temporal median, both from THIS match."""
         from web.field import auto_calibrate as _ac
         fps = float(self.video_fps or 30.0)
-        video, crop, n = self.video_path, v.crop, ccfg.median_frames
+        video, crop, n = _camera_video(self), v.crop, ccfg.median_frames
         return {"calibration": cal, "label": f"segment {k} ({seg[0]}-{seg[1]})",
                 "image_fn": lambda: _ac.median_frame(video, crop, seg[0] / fps,
                                                      seg[1] / fps, n)}
@@ -9960,7 +10004,7 @@ class InferenceJob:
             else:
                 nchk = max(1, CALIB_CHECK_SAMPLE_FRAMES)
                 try:
-                    err, ntags = _main_tag_alignment(self.video_path, v, seg, prev_cal,
+                    err, ntags = _main_tag_alignment(_camera_video(self), v, seg, prev_cal,
                                                      self.field_model, nchk)
                 except Exception as e:
                     err, ntags = float("inf"), 0
@@ -10051,7 +10095,7 @@ class InferenceJob:
         res, err = None, None
         try:
             res = auto_calibrate.resolve_moved_camera(
-                self.video_path, self.match_key, cam, v.crop, self.field_model,
+                _camera_video(self), self.match_key, cam, v.crop, self.field_model,
                 field_store.load_versions(self.event_key, cam), acfg,
                 masks=list(v.masks or ()), judge=_auto_calib_judge())
         except Exception as e:
@@ -10158,6 +10202,8 @@ class InferenceJob:
                "calibration_version": getattr(self, "_calib_version_id", None)}
         if hasattr(self, "use_mask_tracker"):
             out["tracking_backend_used"] = self.tracking_backend if self.use_mask_tracker else "kalman"
+        if getattr(self, "camera_orientation", None):
+            out["camera_orientation"] = self.camera_orientation
         corners = getattr(self, "_corner_calib_outcomes", None)
         if corners:          # per-match corner step outcome (kept / adopted / dropped)
             out["corner_calibration"] = corners
@@ -10189,6 +10235,7 @@ class InferenceJob:
                                             and self.calib is not None
                                             and self.field_model is not None),
             "overhead_height": int(self.overhead_height),
+            "main_crop": getattr(self, "_main_crop", None),
             # One entry per physical corner camera (camera_segments slices share
             # their camera's crop/masks): the first slice of each.
             "views": [{"name": _cam_of(v), "crop": [int(c) for c in v.crop],
@@ -10323,7 +10370,7 @@ class InferenceJob:
                 stage_cal = (self._main_calib_at if getattr(self, "_main_sliced", False)
                              else cal)
                 result = await asyncio.to_thread(
-                    wl.run_window_labels, rec.frames, str(self.video_path), stage_cal,
+                    wl.run_window_labels, rec.frames, _camera_video(self), stage_cal,
                     self._window_label_session(), params)
             except asyncio.CancelledError:
                 # The worker thread outlives the cancelled await; it checks
@@ -10817,7 +10864,7 @@ class InferenceJob:
         if main_view is None or not self.processing_ranges:
             return True
         n = max(1, CALIB_CHECK_SAMPLE_FRAMES)
-        best_err, best_n = _main_tag_alignment(self.video_path, main_view,
+        best_err, best_n = _main_tag_alignment(_camera_video(self), main_view,
                                                self.processing_ranges[0], self.calib,
                                                self.field_model, n)
         if best_n < CALIB_CHECK_MIN_TAGS:
@@ -10916,7 +10963,7 @@ class InferenceJob:
         res, err = None, None
         try:
             res = auto_calibrate.resolve_moved_camera(
-                self.video_path, mk, cam, main_view.crop, self.field_model, versions, acfg,
+                _camera_video(self), mk, cam, main_view.crop, self.field_model, versions, acfg,
                 masks=list(main_view.masks or ()), judge=_auto_calib_judge())
         except Exception as e:
             import traceback
@@ -11006,7 +11053,7 @@ class InferenceJob:
                             drift_max_m=CALIB_DRIFT_MAX_M)
         try:
             result = resolve_pose_from_video(
-                str(self.video_path), main_view.crop, self.calib, self.field_model, cfg)
+                _camera_video(self), main_view.crop, self.calib, self.field_model, cfg)
         except Exception as e:
             print(f"  [autofix] pose re-solve errored, falling back to manual: {e}")
             return None
@@ -11149,8 +11196,23 @@ class InferenceJob:
             self._loop_stage_s = defaultdict(float)
             self._proc_t0 = time.perf_counter()
 
+            # Decide once per recording, before the drift check and SAM export.
+            self.camera_orientation = await asyncio.to_thread(
+                camera_orientation.inspect_video, self.video_path,
+                load_layout(event_key=self.event_key), self.field_model.season)
+            for name, decision in self.camera_orientation.items():
+                state = decision["status"]
+                print(f"  [orientation] {name}: {state} ({decision})")
+                if state == "mirrored":
+                    await self._send_ws({"type": "status", "status": "processing",
+                                         "message": f"Correcting mirrored {name} camera…"})
+                elif state == "conflict":
+                    await self._warn_degraded(
+                        "orientation", f"Conflicting orientation evidence for {name}. "
+                        "Using original pixels. Check the camera layout and calibration.")
+
             # Open video
-            cap = cv2.VideoCapture(str(self.video_path))
+            cap = camera_orientation.open_capture(_camera_video(self))
             self.video_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
             self.video_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
             self.video_fps = cap.get(cv2.CAP_PROP_FPS)
@@ -11688,7 +11750,7 @@ class InferenceJob:
                 EXPORT_PCT = 25.0  # share of the progress bar spent exporting frames
                 export_t0 = time.perf_counter()
                 exported = 0
-                cap_pre = cv2.VideoCapture(str(self.video_path))
+                cap_pre = camera_orientation.open_capture(_camera_video(self))
                 writer = None
                 try:
                     if io_workers:
@@ -12006,7 +12068,7 @@ class InferenceJob:
                                         return None
                                     source_frame = view_plan.source_frames[local_idx]
                                     if state["cap"] is None:
-                                        state["cap"] = cv2.VideoCapture(str(self.video_path))
+                                        state["cap"] = camera_orientation.open_capture(_camera_video(self))
                                     cap_l = state["cap"]
                                     if state["pos"] != source_frame:
                                         cap_l.set(cv2.CAP_PROP_POS_FRAMES, source_frame)
@@ -12565,7 +12627,7 @@ class InferenceJob:
                     try:
                         events = self.identity_diagnostics._events
                         n = await asyncio.to_thread(
-                            mine_hard_negatives, events, str(self.video_path),
+                            mine_hard_negatives, events, _camera_video(self),
                             self._view_mine_info,
                             str(UPLOAD_DIR / f"hard_negatives_{self.job_id}"))
                         print(f"  [hardneg] mined {n} frames")
@@ -12672,7 +12734,7 @@ class InferenceJob:
             ret, early_ocr_frame = cap.read()
             if ret and self.match_teams:
                 print(f"  Early vision OCR on frame {early_ocr_source_frame}...")
-                early_overhead = early_ocr_frame[:self.overhead_height, :]
+                early_overhead = hud_draw.main_surface(early_ocr_frame, self._main_crop)
                 u_model, u_schema, u_imgsz = self._select_unified_detector("main")
                 if u_model is not None:
                     results = _predict_det(
@@ -13024,7 +13086,8 @@ class InferenceJob:
                                     cal, cal.image_to_field(uv),
                                     self.config.ground_center_offset_m)
                                 corner_weight = corner_detection_weight(
-                                    _cam_of(view), xy, self.field_dims
+                                    _cam_of(view), xy, self.field_dims,
+                                    blue_end=self._corner_blue.get(view.name)
                                 )
                                 if corner_weight <= 0.0:
                                     continue
@@ -13116,8 +13179,10 @@ class InferenceJob:
                             person_evidence_boxes_by_cam[view.name] = person_boxes_all
                     else:
                         for view in frame_views:
-                            # overhead YOLO = main-camera pixels (any main slice)
-                            pre = detections if _is_main_cam(view) else None
+                            # Reuse overhead detections only in identical pixel coordinates.
+                            pre = (detections if _is_main_cam(view) and
+                                   view.crop == (0, 0, self.video_width, self.overhead_height)
+                                   else None)
                             paired, pboxes, raw_pboxes = self._detect_view(
                                 view,
                                 frame,
@@ -15187,6 +15252,19 @@ def _read_composite_frame(body: dict, info: Optional[dict] = None):
     match_key = body.get("match_key")
     # An explicitly picked video wins over the match's footage: the user chose it to
     # check the calibration against (the epoch's start match is independent of it).
+    def read_local(path):
+        frame, err = _read_local_video_frame(path, ts, aggregate, info)
+        if frame is None:
+            return frame, err
+        event = body.get("event")
+        report = camera_orientation.inspect_video(path, _auto_calib_layout(event), _event_layout(event))
+        if info is not None:
+            info["orientation"] = report.get(body.get("camera", "main"))
+        source = camera_orientation.oriented(path, report)
+        if isinstance(source, camera_orientation.OrientedVideo):
+            frame = source.apply(frame.copy())  # cached median belongs to the raw recording
+        return frame, err
+
     raw = body.get("video_path")
     if raw:
         path, err = _resolve_calib_video_path(raw)
@@ -15194,12 +15272,12 @@ def _read_composite_frame(body: dict, info: Optional[dict] = None):
             return None, err
         if not path.is_file():
             return None, "video not found"
-        return _read_local_video_frame(path, ts, aggregate, info)
+        return read_local(path)
     # Local footage for the match (data/test_footage/<key>.mp4 or data/videos/<key>.mp4)
     # wins over resolving a YouTube stream: same timestamps, no yt-dlp (which 403s).
     local = auto_calibrate.local_video_for(match_key) if match_key else None
     if local is not None:
-        return _read_local_video_frame(local, ts, aggregate, info)
+        return read_local(local)
     if match_key:
         stream_url, err = _match_stream_url(match_key)
         if err:
@@ -15220,7 +15298,7 @@ def _read_composite_frame(body: dict, info: Optional[dict] = None):
     path = CALIB_TEST_VIDEO
     if not path.exists():
         return None, "video not found"
-    return _read_local_video_frame(path, ts, aggregate, info)
+    return read_local(path)
 
 
 _calib_median_cache: dict = {}
@@ -15631,7 +15709,9 @@ def _auto_calib_pick_steady(event: str, camera: str, match_key: str, video, cl, 
             eg = _auto_calib_endgame_window(event, camera, mk, path, cl, cfg, season, detect)
             window = (cfg.window[0], eg["cutoff_s"])
         try:
-            mot = camera_motion.detect_camera_move(path, cl.crop, window, detect)
+            report = camera_orientation.inspect_video(path, _auto_calib_layout(event), cfg.field_season)
+            mot = camera_motion.detect_camera_move(
+                camera_orientation.oriented(path, report), cl.crop, window, detect)
         except Exception as e:
             print(f"[auto-calib] {event}/{camera}: motion check on {mk} failed: {e}")
             return mk, path, notes, eg
@@ -15682,6 +15762,9 @@ def _auto_calib_joint(event: str, cams: list, run_records: dict, layout: dict, f
         if rec.get("frame") and fp.is_file():
             median = cv2.imread(str(fp))
         cl = layout.get(cam)
+        if rec.get("orientation") and video:
+            report = camera_orientation.inspect_video(video, layout, cfg.field_season)
+            video = camera_orientation.oriented(video, report)
         inputs[cam] = {"record": rec, "video": video, "median": median,
                        "masks": cl.masks if cl is not None else ()}
         cfgs[cam] = cfg
@@ -15722,10 +15805,14 @@ def _auto_calibrate_camera(event: str, camera: str, match_key: str, video,
     epoch = select_epoch(versions, match_key) if versions else None
     masks = (epoch["calibration"].masks if epoch is not None and epoch["calibration"].masks
              else cl.masks)
+    report = camera_orientation.inspect_video(video, _auto_calib_layout(event), cfg.field_season)
+    video = camera_orientation.oriented(video, report)
     res = auto_calibrate.run_camera(video, match_key, camera, cl.crop, fm, versions,
                                     cfg=cfg, masks=masks, judge=_auto_calib_judge(),
                                     lenders=list(lenders))
     rec = res.record
+    if camera in report:
+        rec["orientation"] = report[camera]
     if endgame is not None:
         how = {"match_clock": "match clock", "match_clock_auto": "auto clock + match length",
                "camera_move": "detected layout switch", "estimate": "match-length estimate"
@@ -15925,8 +16012,9 @@ def _auto_calib_main_crossview(event: str, run_records: dict, layout: dict, fm,
     eg = own.get("endgame_cutoff")
     window = (cfg.window[0], float(eg["cutoff_s"])) if (eg and eg.get("cutoff_s") is not None) else cfg.window
     try:
+        report = camera_orientation.inspect_video(run_video, layout, cfg.field_season)
         res = crossview_calib.calibrate_main_from_corners(
-            run_video, main_cl.crop, corners, fm,
+            camera_orientation.oriented(run_video, report), main_cl.crop, corners, fm,
             main_masks=main_cl.masks, window=window, match_key=run_match,
         )
     except CalibrationError as e:
@@ -15937,6 +16025,8 @@ def _auto_calib_main_crossview(event: str, run_records: dict, layout: dict, fm,
         print(f"[auto-calib] {event}/main: cross-view fallback failed — {e}")
         return
     new_rec = res.record
+    if "main" in report:
+        new_rec["orientation"] = report["main"]
     if new_rec.get("status") == "ready":
         new_rec["own_status"] = own.get("status")
         new_rec["own_reason"] = own.get("reason", "")
@@ -16530,7 +16620,8 @@ async def calibration_frame(request: Request):
         return JSONResponse(status_code=500, content={"error": "jpeg encode failed"})
     b64 = base64.b64encode(buf.tobytes()).decode()
     return {"frame": b64, "width": int(main.shape[1]), "height": int(main.shape[0]),
-            "detected_tags": detected, "aggregated": bool(info.get("aggregated"))}
+            "detected_tags": detected, "aggregated": bool(info.get("aggregated")),
+            "orientation": info.get("orientation")}
 
 
 @app.post("/api/calibration/refine-tag")

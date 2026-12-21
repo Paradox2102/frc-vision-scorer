@@ -19,6 +19,8 @@ from typing import Callable, Optional
 import cv2
 import numpy as np
 
+from web.field.camera_orientation import open_capture
+
 
 @dataclass
 class MotionConfig:
@@ -109,7 +111,7 @@ def detect_camera_move(video, crop, t_range, detect_fn: Callable,
     (lo, hi); hi None = end), detect tags in the camera ``crop`` and run
     ``analyze_tracks``. Adds ``samples`` (frames read) to the result."""
     cfg = cfg or MotionConfig()
-    cap = cv2.VideoCapture(str(video))
+    cap = open_capture(video)
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     lo = max(0, int(float(t_range[0]) * fps))

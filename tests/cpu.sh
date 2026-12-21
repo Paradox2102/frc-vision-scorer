@@ -7,5 +7,6 @@ python -m pytest -q --deselect=tests/field/test_tracker_colourless_stationary.py
   tests/test_{launcher*,ab_window_labels,sam3_rocm,cpu_budget,gt_scoring}.py \
   tests/test_runpod_{rest_v2,no_judge,fresh}.py \
   tests/field/test_hindsight_*.py \
+  tests/field/test_camera_orientation.py \
   tests/field/test_{fusion,mask_tracker,tracker_*,identity_confidence,number_lock,view_stride,window_labels}.py \
   tests/field/test_{radar,season,reef_geometry,algae_geometry,overlay_geometry,sam3_checkpoint}.py

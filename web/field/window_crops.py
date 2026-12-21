@@ -12,6 +12,7 @@ from typing import Iterable, Iterator, Optional
 import cv2
 import numpy as np
 
+from web.field.camera_orientation import open_capture
 from web.bumper_register import deinterlace_crop
 from web.field.calibration import push_from_camera, visible_point
 
@@ -169,7 +170,7 @@ def iter_view_frames(video_path, frame_nums: Iterable, view: tuple) -> Iterator[
     if not wanted:
         return
     x, y, w, h = view
-    cap = cv2.VideoCapture(str(video_path))
+    cap = open_capture(video_path)
     try:
         if not cap.isOpened():
             raise OSError(f"cannot open video {video_path}")

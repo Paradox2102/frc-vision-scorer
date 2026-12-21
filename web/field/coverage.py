@@ -13,11 +13,13 @@ import numpy as np
 
 from web.field.detect_bridge import (
     DET_MAX_BOX_FRAC,
+    corner_blue_end,
     corner_detection_weight,
     expected_robot_pixel_width,
 )
 from web.field.calibration import visible_point
 from web.field.occlusion import occluded_by_hub
+from web.field.view_names import camera_of
 
 
 def _in_frustum(calibration, x: float, y: float) -> bool:
@@ -88,8 +90,9 @@ def cell_coverage(x: float, y: float, views: list, field_model, prisms: list) ->
                     weight = 0.0
                     break
 
-        if weight > 0.0:
-            weight *= corner_detection_weight(view.name, (x, y), field_dims)
+        if weight > 0.0 and camera_of(view).startswith("corner_"):
+            weight *= corner_detection_weight(camera_of(view), (x, y), field_dims,
+                                               blue_end=corner_blue_end(cal, field_dims))
 
         if weight > 0.0 and cam_center is not None:
             expected_px = expected_robot_pixel_width((x, y), cal, 1.1)

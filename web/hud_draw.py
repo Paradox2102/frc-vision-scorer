@@ -447,6 +447,15 @@ def wireframe_legend(fm) -> list:
                   for g in known + rest]
 
 
+def main_surface(frame, crop):
+    """Writable subimage for pose/track coordinates. A scoreboard may be
+    above the main camera in the overhead image. Old draw lists start at 0,0."""
+    if not crop:
+        return frame
+    x, y, w, h = crop
+    return frame[y:y + h, x:x + w]
+
+
 def extract_view(composite_frame: np.ndarray, crop, masks=()) -> np.ndarray:
     """A camera's working frame: its crop of the composite (a copy) with the
     overlay masks blacked out (= web.field.camera_view.CameraView.extract)."""

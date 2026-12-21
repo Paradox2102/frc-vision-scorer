@@ -65,6 +65,27 @@ def _on_field(xy, dims, margin):
     return -margin <= xy[0] <= L + margin and -margin <= xy[1] <= W + margin
 
 
+def corner_blue_end(calibration, field_dims):
+    """Which end a calibrated corner watches, independent of panel placement.
+
+    End-mounted cameras look across the carpet. A camera mounted near
+    midfield (e.g. 2025 Hopper) can point toward either alliance wall.
+    """
+    center = getattr(calibration, "camera_center", None)
+    length, width = field_dims
+    if center is not None and abs(center[0] - length / 2) >= length / 6:
+        return bool(center[0] < length / 2)
+    # A homography also gives a ground footprint, even without a 3D pose.
+    if getattr(calibration, "image_size", None) and hasattr(calibration, "image_to_field"):
+        w, h = calibration.image_size
+        for v in (0.55, 0.75, 0.9):
+            target = calibration.image_to_field((w / 2, h * v))
+            if (target is not None and 0 <= target[0] <= length and 0 <= target[1] <= width
+                    and abs(target[0] - length / 2) > 1.0):
+                return bool(target[0] < length / 2)
+    return None
+
+
 def corner_detection_weight(
     view_name,
     xy,
@@ -72,6 +93,7 @@ def corner_detection_weight(
     zone_depth=CORNER_ALLIANCE_ZONE_DEPTH_M,
     falloff_m=CORNER_ZONE_FALLOFF_M,
     midline_margin_m=CORNER_MIDLINE_MARGIN_M,
+    *, blue_end=None,
 ):
     """Confidence weight (0..1) of a corner camera's evidence at field point xy.
 
@@ -88,7 +110,11 @@ def corner_detection_weight(
         return 0.0
     field_length = float(field_dims[0])
     x = float(xy[0])
-    dist_from_end = x if view_name == "corner_left" else field_length - x
+    # Panel position has no alliance meaning. Keep the legacy convention only
+    # for pose-free callers that have no camera position.
+    if blue_end is None:
+        blue_end = view_name == "corner_left"
+    dist_from_end = x if blue_end else field_length - x
     if dist_from_end > field_length / 2.0 + float(midline_margin_m):
         return 0.0
     if dist_from_end <= float(zone_depth):
@@ -101,13 +127,15 @@ def corner_detection_in_alliance_zone(
     xy,
     field_dims,
     zone_depth=CORNER_ALLIANCE_ZONE_DEPTH_M,
+    *, blue_end=None,
 ):
     """Return whether a camera may contribute this projected field position.
 
     Thin wrapper over :func:`corner_detection_weight` — true wherever the
     weight is nonzero (anywhere up to the midline + margin for corner views).
     """
-    return corner_detection_weight(view_name, xy, field_dims, zone_depth) > 0.0
+    return corner_detection_weight(view_name, xy, field_dims, zone_depth,
+                                   blue_end=blue_end) > 0.0
 
 
 def _field_footprint_width(box, calibration):

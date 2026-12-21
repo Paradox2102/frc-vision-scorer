@@ -28,7 +28,7 @@ DETECTED_HIHO = {                  # main only at the top, scoreboard below
 
 
 def _detector(layout):
-    return lambda video: (layout, np.full((1080, 1920, 3), 90, np.uint8))
+    return lambda video, **kwargs: (layout, np.full((1080, 1920, 3), 90, np.uint8))
 
 
 def _version(event, cam, crop=None):
@@ -43,6 +43,31 @@ def tmp_store(tmp_path, monkeypatch):
 
 
 # ------------------------------------------------------------- layout step
+
+@pytest.mark.parametrize("event,retry", [
+    ("2025gal", "full"), ("2025gal", "missing"), ("2025gal", "unreadable"), ("2026cur", None)
+])
+def test_layout_retry_before_endgame_never_loses_a_camera(tmp_store, monkeypatch, event, retry):
+    from web.field import layout_detect as ld
+    calls = []
+
+    def detect(video, window, count):
+        calls.append(window)
+        early = window[1] is not None
+        if early and retry == "unreadable":
+            raise ValueError("no frames")
+        cams = dict(DETECTED_SHIFTED["cameras"])
+        if early and retry == "missing":
+            cams.pop("corner_right")
+        out = {"cameras": cams, "diag": {"leaves": [None] * (3 if early else 4)}}
+        return out, [np.full((8, 8, 3), int(early), np.uint8)]
+
+    monkeypatch.setattr(ld, "detect_layout_video", detect)
+    result, preview = ac.detect_with_preview("recording.mp4", event_key=event)
+    assert calls == ([(20, None), (20, 127)] if retry else [(20, None)])
+    assert set(result["cameras"]) == set(DETECTED_SHIFTED["cameras"])
+    assert preview.mean() == int(retry == "full")
+
 
 def test_layout_step_adopts_detection_when_no_calibrations(tmp_store):
     rec = ac.ensure_event_layout("evtH", "v.mp4", detector=_detector(DETECTED_HIHO),

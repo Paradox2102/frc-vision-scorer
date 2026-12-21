@@ -71,6 +71,20 @@ def test_hubs_are_recorded_per_frame():
     assert second["hubs"][0] == {"alliance": "blue", "x": 210.0, "y": 118.0}
 
 
+@pytest.mark.parametrize("direction", [1, -1])
+def test_hub_labels_follow_main_pose_and_crop(monkeypatch, direction):
+    monkeypatch.setattr(app_mod, "event_hub_positions", None)
+    job, _ = scene()
+    model = app_mod.FieldModel.load("2026-rebuilt-welded")
+    job.hub_prisms = app_mod.hub_prisms(model)
+    job.field_dims = (model.length_m, model.width_m)
+    job._main_crop = (500, 100, 800, 300)
+    job.calib = SimpleNamespace(field_to_image_visible=lambda p:
+                                (400 + direction * (p[0] - model.length_m / 2) * 40, 100))
+    assert job._assign_hub_alliance(900 - direction * 130, 200) == "blue"
+    assert job._assign_hub_alliance(900 + direction * 130, 200) == "red"
+
+
 def test_ball_boxes_only_with_the_flag(monkeypatch):
     monkeypatch.setattr(app_mod, "HUD_DRAW_BALL_BOXES", True)
     _, line = _line()

@@ -429,6 +429,7 @@ class Capture:
             "fps",
             "frame_count",
             "calibration_version",
+            "camera_orientation",
             "tracking_backend_used",
             "output_center_push",
             "timer_gate_fallback",

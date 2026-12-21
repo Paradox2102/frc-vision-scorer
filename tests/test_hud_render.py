@@ -174,6 +174,41 @@ def test_one_output_frame_per_meta_frame(db, tmp_path):
     assert not (d / "hud.render.mp4").exists()
 
 
+def test_mirrored_replay_matches_live_thumbnails_and_local_boxes(db, tmp_path, monkeypatch):
+    rid, d, _ = make_replay(tmp_path)
+    meta = json.loads((d / "meta.json").read_text())
+    crop = [0, 20, W, 130]  # scoreboard above the main view
+    meta["summary"]["camera_orientation"] = {"main": {"crop": crop, "status": "mirrored"}}
+    meta["summary"]["hud_static"]["main_crop"] = crop
+    (d / "meta.json").write_text(json.dumps(meta))
+
+    def live_thumb(img):
+        corrected = img.copy()
+        corrected[20:150] = img[20:150, ::-1]
+        return hud_draw.main_thumb(corrected)
+
+    path = d / "draw.jsonl.gz"
+    with gzip.open(path, "rt") as src:
+        entries = [json.loads(line) for line in src]
+    frames = [line["frame_num"] for line in entries]
+    thumbs = decoded_thumbs(tmp_path / f"{rid}_src.mp4", frames[0], frames, live_thumb)
+    with gzip.open(path, "wt") as dst:
+        for line in entries:
+            line["main_thumb"] = thumbs[line["frame_num"]]
+            dst.write(json.dumps(line) + "\n")
+    shapes = []
+    draw_robot = hud_draw.draw_robot
+
+    def record_shape(img, *args, **kwargs):
+        shapes.append(img.shape[:2])
+        return draw_robot(img, *args, **kwargs)
+
+    monkeypatch.setattr(hud_draw, "draw_robot", record_shape)
+    stats = hud_render.render_replay(rid)
+    assert stats["decode_checked"] == len(frames) and stats["decode_mismatches"] == 0
+    assert (130, W) in shapes and (OVERHEAD, W) not in shapes
+
+
 def test_final_labels_are_drawn_not_the_live_ones(db, tmp_path, monkeypatch):
     rid, d, _ = make_replay(tmp_path)
     texts = []

@@ -67,9 +67,20 @@ Named runs reject incomplete replays, tracker fallback and failed final reads. F
 | GPU or import failure | Use `./parallax doctor --models --json` in the chosen runtime. Check the failing backend, available memory and wheel source. For Compose check [device access](../deploy/docker/README.md#gpu-access). |
 | Cannot load the event or recording | Check the TBA read key, event key, Deno and FFmpeg. Try a local MP4. The event still supplies the roster. |
 | Calibration never finishes | Check `/api/calibration/auto/status?event=2026cur`, then review the solve at `/calibrate`. Verify the camera crop and field season before adjusting tracking. |
+| Reversed numbers or corners that changed ends | Check [camera orientation](#camera-orientation) and the per-match calibration previews. |
 | Job completed unusually fast | Look for Kalman fallback, selective fallback or propagation errors in `web/logs/`. Check `summary.tracking_backend_used` and `summary.timings` in `web/replays/<id>/meta.json`. Confirm base SAM 3 access in the actual runtime. |
 | Missing or stale team numbers | Check the roster and `summary.window_labels` for `aborted`, `request_errors` and `lineup_failed`. PARSeq reads digits locally. Lineup matching uses the configured judge. Check the [first-match guide](scouting.md#check-the-first-match). |
 | No score | Verify the match has hand labels, a complete replay in `frc_scorer.db`, the matching source video and a usable time alignment. QM11 has no hand labels. |
 | Job is slower than the benchmark | The [preset test](../benchmarks/README.md) covers a single synthetic view. Compare `wall_final_s` across real jobs. Check actual camera workers, CPU budget and reader scheduling. |
 
 Launcher logs default to `~/.config/parallax/launcher.log`. Review only the needed portion and remove secrets before sharing. If the terminal disconnects, inspect `/api/job/active` and the job ID before starting another job.
+
+## Camera orientation
+
+At `/calibrate`, check the layout first. Draw one rectangle per camera and keep the scoreboard and sponsor graphics outside the views or mask them. The automatic layout names the lower panels by screen position. Manual crops can be in either order. Each camera has its own pixel origin, masks and calibration. Exclusion zones drawn on the field map apply to every camera in metres.
+
+Parallax samples each local recording in both directions, independently per panel. It looks for known AprilTags. For a blurry 2026 main view it can also compare the patterns on both hubs. Two agreeing frames with no contrary reading are required. The correction affects decoded camera pixels and leaves the source file intact. A far-side camera can legitimately show Red on the left.
+
+Check `summary.camera_orientation` in the replay metadata for the decision, method and vote counts. `unknown` and `conflict` keep the original view. A single remote preview cannot establish orientation. Use the local recording for calibration. If the feed changes within a recording or the layout includes two cameras in one crop, review the footage before trusting the solve.
+
+When the two corners trade places, per-match calibration can transfer a previously calibrated view from the other panel if enough image features agree. It still checks the resulting pose and available tags. Check any older calibration made on reversed pixels and any later camera moves separately. A mirror correction alone cannot fix a changed lens or position.

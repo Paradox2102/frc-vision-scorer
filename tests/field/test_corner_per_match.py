@@ -557,6 +557,45 @@ def test_transfer_from_previous_segment_reference(tmp_path, monkeypatch):
     np.testing.assert_allclose(out.calibration.camera_center, prev.camera_center, atol=1e-6)
 
 
+def test_swapped_panel_preserves_lens_coordinates_and_checks_tags(tmp_path, monkeypatch):
+    from dataclasses import replace
+    cal = replace(BASE, image_size=(1916, 1080))
+    img = np.full((1080, 1916, 3), 50, np.uint8)
+    ref = cpm.other_panel_reference("corner_right", _epoch(cal), _ref_fn(img), CROP)
+    normalized = ref["image_fn"]()
+    np.testing.assert_array_equal(normalized[:, :1916], img)
+    assert not normalized[:, 1916:].any()
+    assert ref["calibration"].image_size == CROP[2:]
+    np.testing.assert_array_equal(ref["calibration"].K, cal.K)
+    assert cal.image_size == (1916, 1080)
+    assert cpm.other_panel_reference("corner_right", _epoch(cal), _ref_fn(img),
+                                     (0, 0, 800, 450)) is None
+    out, runs, _ = _tr_step(tmp_path, monkeypatch, checks=[None, 0.04], ref=ref)
+    assert out.status == "adopted" and runs == 0
+    assert "corner_right epoch v0 (panel swap)" in out.reason
+    out, runs, _ = _tr_step(tmp_path, monkeypatch, checks=[None, 0.6], ref=ref)
+    assert out.status == "dropped" and runs == 1
+    assert "tags disagree" in out.metrics["transfer_reason"]
+
+
+def test_swap_uses_the_original_two_epochs(app_mod, tmp_path, monkeypatch):
+    job, left = _job(app_mod, tmp_path, {"calib_auto_on_move": True})
+    right = field_store.save_version("evt", "corner_right", MOVED)
+    job._view_selection["corner_right"] = right
+    job.views.append(CameraView("corner_right", CROP, (), MOVED))
+    refs = {}
+
+    def fake(video, mk, cam, crop, masks, fm, epoch, frange, fps, cfg, **kwargs):
+        assert cfg.transfer
+        refs[cam] = kwargs["transfer_ref"]["label"]
+        return _fake_outcome("adopted", kwargs["transfer_ref"]["calibration"])()
+
+    monkeypatch.setattr(cpm, "corner_step", fake)
+    job._corner_per_match_step()
+    assert refs == {"corner_left": f"corner_right epoch {right} (panel swap)",
+                    "corner_right": f"corner_left epoch {left} (panel swap)"}
+
+
 def test_transfer_rejected_by_tags_falls_back_to_resolve(tmp_path, monkeypatch):
     out, runs, _ = _tr_step(tmp_path, monkeypatch, checks=[0.6, 0.6])
     assert out.status == "dropped" and runs == 1

@@ -1,11 +1,26 @@
 import numpy as np
 from web.field.field_model import FieldModel
 from web.field.detect_bridge import (
+    corner_blue_end,
     corner_detection_in_alliance_zone,
+    corner_detection_weight,
     field_adjacent_persons,
     to_field_detections,
 )
 from tests._field_synth import truth_pinhole_camera
+
+
+def test_corner_weight_follows_calibration_when_feeds_trade_places():
+    from types import SimpleNamespace
+
+    dims = (16, 8)
+    for mount, aim, blue in [(15, 4, False), (1, 12, True), (8, 12, False), (8, 4, True)]:
+        cal = SimpleNamespace(camera_center=(mount, -2, 3), image_size=(640, 360),
+                              image_to_field=lambda uv: (aim, 4))
+        assert corner_blue_end(cal, dims) is blue
+        for camera in ("corner_left", "corner_right"):
+            assert corner_detection_weight(camera, (1, 4), dims, blue_end=blue) == float(blue)
+            assert corner_detection_weight(camera, (15, 4), dims, blue_end=blue) == float(not blue)
 
 
 def test_box_maps_to_field_point():

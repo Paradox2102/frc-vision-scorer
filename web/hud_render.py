@@ -39,6 +39,7 @@ from typing import Optional
 import cv2
 import numpy as np
 
+from web.field import camera_orientation
 from web import hud_draw, hud_labels
 from web.field.season import DEFAULT_LAYOUT
 
@@ -329,10 +330,11 @@ def draw_frame(img: np.ndarray, line: Optional[dict], rows_by_slot: dict,
     flags = ctx.flags
     roster_al = getattr(ctx, "roster_alliance", None)
     annotated = img[:ctx.overhead_height, :].copy()
+    main = hud_draw.main_surface(annotated, getattr(ctx, "main_crop", None))
     wire_cal = _wire_cal_at(ctx, frame_num)
     if wire_cal is not None:
         try:
-            hud_draw.draw_field_wireframe(annotated, wire_cal, ctx.field_model)
+            hud_draw.draw_field_wireframe(main, wire_cal, ctx.field_model)
         except Exception:
             pass
     for b in line.get("hub_boxes") or []:
@@ -345,16 +347,16 @@ def draw_frame(img: np.ndarray, line: Optional[dict], rows_by_slot: dict,
         al = hud_labels.resolved_alliance(e, rows_by_slot, corr_by_label, roster_al)
         if kind == "phantom":
             ctx.phantoms += 1
-            hud_draw.draw_phantom(annotated, e["box"], text)
+            hud_draw.draw_phantom(main, e["box"], text)
         elif kind == "ghost":
             if flags.coasting_ghost:
-                hud_draw.draw_ghost(annotated, e["box"], al, text)
+                hud_draw.draw_ghost(main, e["box"], al, text)
         else:
             sid = e.get("slot_id")
             sid = hud_draw.slot_id_from_label(e.get("slot")) if sid is None else int(sid)
-            hud_draw.draw_robot(annotated, e["box"], al, text, flags,
+            hud_draw.draw_robot(main, e["box"], al, text, flags,
                                 slot_id=_effective_slot_id(sid, al),
-                                mask=hud_draw.poly_mask(e.get("mask_poly"), annotated.shape))
+                                mask=hud_draw.poly_mask(e.get("mask_poly"), main.shape))
     for hb in line.get("hubs") or []:
         hud_draw.draw_hub(annotated, hb["x"], hb["y"], hb.get("alliance"))
     if ctx.ocr_regions:
@@ -673,7 +675,8 @@ def render_replay(replay_id: str, db_path=None) -> dict:
     corrections = hud_labels.effective_corrections(corr_rows)
     corr_by_label = {hud_draw.slot_label(s): c for s, c in corrections.items()}
 
-    cap = cv2.VideoCapture(str(src))
+    cap = camera_orientation.open_capture(
+        camera_orientation.oriented(src, summary.get("camera_orientation")))
     if not cap.isOpened():
         raise RenderError(f"cannot open source video: {src}")
     vw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -737,6 +740,7 @@ def render_replay(replay_id: str, db_path=None) -> dict:
     roster_alliance = hud_labels.roster_alliance_map(
         row.get("blue_teams"), row.get("red_teams"))
     ctx = SimpleNamespace(flags=flags, overhead_height=overhead_height, views=views,
+                          main_crop=(static or {}).get("main_crop"),
                           ocr_regions=ocr_regions, wire_cal=wire_cal, field_model=field_model,
                           radar=radar, approx=approx, phantoms=0,
                           floor_fuel_lookup=fuel_lookup,

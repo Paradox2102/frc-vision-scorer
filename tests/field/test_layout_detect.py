@@ -69,6 +69,16 @@ def _close(got, exp, tol=4):
         [exp[0], exp[1], exp[0] + exp[2], exp[1] + exp[3]]))
 
 
+def test_four_pixel_black_gutter_above_moving_sponsor_and_corners():
+    rng = np.random.default_rng(62)
+    views = {"main": (0, 0, W, 338), "corner_left": (0, 342, 345, H-342),
+             "sponsor": (349, 342, 262, H-342), "corner_right": (615, 342, 345, H-342)}
+    frames = _render(rng, views, [], [])
+    cameras = ld.detect_layout_from_frames(frames)["cameras"]
+    for name in ("main", "corner_left", "corner_right"):
+        assert _close(cameras[name]["crop"], views[name])
+
+
 def test_three_view_composite_with_separator_pillar_and_overlays():
     rng = np.random.default_rng(1)
     sep_y0, sep_y1 = 352, 374           # separator strip

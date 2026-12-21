@@ -11,10 +11,9 @@ Pipeline:
 2. Detect red/blue robot bumpers in every view (filtering out overlay ``masks``),
    and project corner bumper bottoms ``(cx, y2)`` onto the field carpet
    ``z = z_bumper_m`` using the corner cameras' calibrations.
-3. Pass 1 (bootstrap): collect unambiguous 1-to-1 same-alliance detections between
-   each corner view and the matching horizontal half of ``main``. Auto-detect
-   whether ``main`` sits on the scoring-table side (``y < 0``) or far side
-   (``y > W``) from ``corr(X, u)``, then fit an initial 1-parameter fisheye pose.
+3. Pass 1 (bootstrap): try both sideline orders, matching each projected
+   robot's field X to a main image half. Use unambiguous same-alliance pairs
+   and keep the better supported initial fisheye pose.
 4. Pass 2 (all-frame refinement): project every corner robot into ``main`` using
    the Pass-1 pose, match the closest same-alliance detection within 25 px, and
    refine the 1-parameter fisheye model (``k1 in [0.0, 0.18]``, centered ``pp_x``,
@@ -32,8 +31,10 @@ from typing import Callable, Optional, Sequence
 
 import cv2
 import numpy as np
+
 from scipy.optimize import least_squares
 
+from web.field.camera_orientation import open_capture
 from web.field import auto_calibrate as ac
 from web.field.calibration import CameraCalibration, CalibrationError, pose_plausibility
 from web.field.field_model import FieldModel
@@ -394,41 +395,45 @@ def solve_main_from_detections(
             c_dict[cam] = pts
         per_frame_corner.append(c_dict)
 
-    # Pass 1: unambiguous 1-to-1 same-alliance pairs in the matching horizontal half.
-    def _half_range(cam: str) -> tuple[float, float]:
-        if cam == "corner_left":
-            return (0.0, wm * 0.56)
-        if cam == "corner_right":
-            return (wm * 0.44, float(wm))
-        return (0.0, float(wm))
-
-    p1_xy: list[list[float]] = []
-    p1_uv: list[list[float]] = []
-    for dm, c_dict in zip(per_frame_main, per_frame_corner):
-        for cam in cam_names:
-            u_lo, u_hi = _half_range(cam)
-            side_pts = c_dict[cam]
-            for alliance in ("blue", "red"):
-                c_al = [p for p in side_pts if p[0] == alliance]
-                m_al = [d for d in dm if d.alliance == alliance and u_lo <= d.cx <= u_hi]
-                if len(c_al) == 1 and len(m_al) == 1:
-                    p1_xy.append([c_al[0][1], c_al[0][2]])
-                    p1_uv.append([m_al[0].cx, m_al[0].by])
-
-    if len(p1_xy) < 12:
-        raise CalibrationError(
-            f"cross-view bootstrap found only {len(p1_xy)} unambiguous robot pairs (need >= 12)"
+    # Pass 1: the broadcast may put either corner anywhere. Try each main
+    # camera sideline, assigning the image half from each robot's field X.
+    # Select by geometric support, independent of panel names and ordering.
+    best = None
+    most_pairs = 0
+    for blue_left in (True, False):
+        xy, uv = [], []
+        for dm, c_dict in zip(per_frame_main, per_frame_corner):
+            for points in c_dict.values():
+                for alliance in ("blue", "red"):
+                    same = [p for p in points if p[0] == alliance]
+                    if len(same) != 1:
+                        continue
+                    _, x, y = same[0]
+                    left = (x < L / 2) == blue_left
+                    candidates = [d for d in dm if d.alliance == alliance and
+                                  (d.cx <= wm * 0.56 if left else d.cx >= wm * 0.44)]
+                    if len(candidates) == 1:
+                        xy.append((x, y))
+                        uv.append((candidates[0].cx, candidates[0].by))
+        most_pairs = max(most_pairs, len(xy))
+        if len(xy) < 12:
+            continue
+        fit = fit_main_fisheye_from_ground(
+            np.array(xy, float), np.array(uv, float), (wm, hm), fm,
+            z_plane=z_bumper_m, strict_bounds=False, inlier_thresh_px=22.0, min_inliers=12,
         )
-
-    fit1 = fit_main_fisheye_from_ground(
-        np.array(p1_xy, float), np.array(p1_uv, float), (wm, hm), fm,
-        z_plane=z_bumper_m, strict_bounds=False, inlier_thresh_px=22.0, min_inliers=12,
-    )
-    if fit1 is None:
+        if fit is not None:
+            cal, inliers, errors, _ = fit
+            score = (int(inliers.sum()), -float(np.median(errors[inliers])))
+            if best is None or score > best[0]:
+                best = score, cal, len(xy)
+    if most_pairs < 12:
         raise CalibrationError(
-            f"cross-view Pass-1 pose failed on {len(p1_xy)} robot pairs"
+            f"cross-view bootstrap found only {most_pairs} unambiguous robot pairs (need >= 12)"
         )
-    cal1 = fit1[0]
+    if best is None:
+        raise CalibrationError(f"cross-view Pass-1 pose failed on up to {most_pairs} robot pairs")
+    _, cal1, n_pass1 = best
 
     # Pass 2: associate ALL frames' corner robots with main detections within pass2_match_px.
     p2_xy: list[list[float]] = []
@@ -485,7 +490,7 @@ def solve_main_from_detections(
 
     return CrossViewFit(
         calibration=cal2,
-        n_pass1=len(p1_xy),
+        n_pass1=n_pass1,
         n_matched=len(p2_xy),
         n_inliers=int(inl2.sum()),
         median_px=float(np.median(inl_errs)),
@@ -507,7 +512,7 @@ def sample_synced_crops(
     """Sample ``n_frames`` synchronized crops across ``window`` from ``video``.
     Also returns a middle-of-window ``main`` frame (if ``"main"`` in ``crops``)
     for rendering a wireframe preview."""
-    cap = cv2.VideoCapture(str(video))
+    cap = open_capture(video)
     if not cap.isOpened():
         raise CalibrationError(f"cannot open video: {video}")
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)

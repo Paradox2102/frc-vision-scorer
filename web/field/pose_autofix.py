@@ -25,6 +25,7 @@ from typing import Optional
 import cv2
 import numpy as np
 
+from web.field.camera_orientation import open_capture
 from web.field.apriltag_detect import detect_tags
 from web.field.calibration import (CameraCalibration, Calibrator, CalibrationError,
                                     tag_alignment_error)
@@ -147,7 +148,7 @@ def aggregate_tag_corners(video: str, crop: tuple, t_min: float, t_max: float,
     ``on_frame(t, crop_bgr, detections)`` is called for every sampled frame (e.g. to
     keep the frame with the most tags)."""
     detect_fn = detect_fn or detect_tags
-    cap = cv2.VideoCapture(video)
+    cap = open_capture(video)
     n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     x, y, w, h = crop
@@ -193,7 +194,7 @@ def _validate_across_match(cal: CameraCalibration, video: str, crop: tuple, fm,
     """Best (lowest) per-frame median tag-alignment error, in meters, over evenly
     sampled frames — mirrors the pipeline's drift check so the gate is apples-to-apples.
     Returns (best_err_m, n_tags_at_best)."""
-    cap = cv2.VideoCapture(video)
+    cap = open_capture(video)
     x, y, w, h = crop
     best_err, best_n = float("inf"), 0
     try:

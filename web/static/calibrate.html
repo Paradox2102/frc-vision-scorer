@@ -984,7 +984,10 @@ async function grabFrame(opts){
     autoTags = j.detected_tags || {}; manualTags = []; pendingPixel = null; predictedTags = {}; pairPending = null;
     currentFrameSource = {match_key: mk, video_path: vp, timestamp: ts};
     document.getElementById('frameSource').textContent = `${srcLabel} @ ${ts} s`
-      + (j.aggregated ? ' (median)' : '');
+      + (j.aggregated ? ' (median)' : '')
+      + (j.orientation?.status === 'mirrored' ? ' · Horizontal mirror corrected'
+         : j.orientation?.status === 'conflict' ? ' · Orientation changed or unclear, check this view'
+         : j.orientation?.status === 'unknown' ? ' · Orientation unverified' : '');
     return await new Promise(resolve => {
       const img = new Image();
       img.onload = async function(){
@@ -2831,6 +2834,11 @@ function renderAutoCard(cam, rec){
     }
     const metrics = autoMetricsText(rec.metrics);
     if (metrics) card.appendChild(_el('div', 'auto-metrics', metrics));
+    if (rec.orientation?.status === 'mirrored') {
+      card.appendChild(_el('div', 'auto-line', 'Mirrored camera corrected before calibration'));
+    } else if (rec.orientation?.status === 'conflict') {
+      card.appendChild(_el('div', 'auto-warn', 'Conflicting orientation readings. Check the camera preview.'));
+    }
     if (rec.reason) card.appendChild(_el('div', 'auto-reason', rec.reason));
     const unused = (rec.metrics && rec.metrics.unused_visible_tags) || [];
     if (unused.length){

@@ -58,11 +58,12 @@ def _synth_detections(fm, cal_main, cal_l, cal_r, seed=7, n_frames=50, noise_px=
     return main_dets, {"corner_left": l_dets, "corner_right": r_dets}
 
 
+@pytest.mark.parametrize("swap", [False, True])
 @pytest.mark.parametrize("season,eye_main,expected_side", [
     ("2024-crescendo", [8.2, -9.5, 3.8], "near"),
     ("2023-chargedup", [8.2, 13.5, 2.6], "far"),
 ])
-def test_solve_main_from_synthetic_detections(season, eye_main, expected_side):
+def test_solve_main_from_synthetic_detections(season, eye_main, expected_side, swap):
     fm = FieldModel.load(season)
     L, W = fm.length_m, fm.width_m
     main_size = (1920, 520)
@@ -86,13 +87,19 @@ def test_solve_main_from_synthetic_detections(season, eye_main, expected_side):
     for dl in corner_dets["corner_left"]:
         dl.append(cvc.BumperDet(alliance="blue", cx=140.0, by=490.0, conf=0.95))
 
+    masks = {"corner_left": fake_mask, "corner_right": ()}
+    if swap:
+        cal_l, cal_r = cal_r, cal_l
+        for data in (masks, corner_dets):
+            data["corner_left"], data["corner_right"] = data["corner_right"], data["corner_left"]
+
     fit = cvc.solve_main_from_detections(
         main_dets,
         corner_dets,
         {"corner_left": cal_l, "corner_right": cal_r},
         main_size,
         fm,
-        corner_masks={"corner_left": fake_mask, "corner_right": ()},
+        corner_masks=masks,
     )
     assert fit.y_side == expected_side
     assert fit.n_inliers >= 60

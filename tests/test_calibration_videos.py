@@ -178,6 +178,34 @@ def test_resolve_follows_symlinked_footage_dir(env, monkeypatch):
 
 # ------------------------------------------------------- frame grabs by video_path
 
+def test_panel_correction_is_stable_across_calibration_and_cached_medians(env):
+    from web.field.composite_layout import save_event_layout
+    family = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
+    save_event_layout("2026test", {"cameras": {
+        "main": {"crop": [0, 0, 240, 120]},
+        "corner_left": {"crop": [0, 120, 240, 120]},
+    }})
+    path = env["videos"] / "2026test_qm1.mp4"
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 1, (240, 240))
+    assert writer.isOpened()
+    frame = np.full((240, 240, 3), 255, np.uint8)
+    frame[20:100, 140:220] = cv2.aruco.generateImageMarker(family, 8, 80)[:, ::-1, None]
+    frame[140:220, 140:220] = cv2.aruco.generateImageMarker(family, 27, 80)[:, :, None]
+    for _ in range(8):
+        writer.write(frame)
+    writer.release()
+    for camera, status, tag in (("main", "mirrored", "8"), ("corner_left", "normal", "27"),
+                                ("main", "mirrored", "8")):
+        response = env["client"].post("/api/calibration/frame", json={
+            "event": "2026test", "match_key": path.stem, "camera": camera,
+            "timestamp": 3, "aggregate": True})
+        assert response.status_code == 200
+        data = response.json()
+        assert data["aggregated"] and data["orientation"]["status"] == status
+        x = np.mean(np.array(data["detected_tags"][tag])[:, 0])
+        assert x == pytest.approx(60 if camera == "main" else 180, abs=2)
+
+
 def test_frame_route_reads_picked_video_over_match(env):
     _video(env["footage"] / "evt_qm2.mp4", value=10)        # the match's footage
     _video(env["videos"] / "picked.mp4", value=200)

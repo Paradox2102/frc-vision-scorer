@@ -608,6 +608,17 @@ def _split_axis(e, A, G, lo, hi, c0, c1, full, full_cross=True, Mean=None, trust
                     eb = t + BLEED
         if eb - ea >= 3:
             statics.append((max(lo, ea), min(hi, eb), ca, cb))
+    # Activity blur can swallow a narrow black divider entirely. A dark
+    # median band with two abrupt, long edges is still a separator, even
+    # with a caption over part of it or an animated sponsor between panels.
+    dark = Mspan.max(axis=1) < 14
+    for a, b in _runs(dark, lo, 3):
+        if b - a > 2 * BLEED or a - ilo < MIN_VIEW_FRAC * full or ihi - b < MIN_VIEW_FRAC * full:
+            continue
+        if min(prof[a], prof[b]) < SEAM_WEAK or max(prof[a], prof[b]) < SEAM_SEP:
+            continue
+        if min(Mspan[a-lo-1].mean(), Mspan[b-lo].mean()) >= 32:
+            statics.append((a, b, float(prof[a]), float(prof[b])))
     statics.sort()
     merged: list[list] = []
     for a, b, ca, cb in statics:

@@ -373,7 +373,9 @@ def test_preset_export_uses_fixed_workload_and_no_credentials(
     [(filename, row)] = records(runtime.store.root)
     assert filename == "test.json" and row["provider"] == "vast"
     assert medians(row["tracking"]) == {"speed": 10, "balanced": 20, "detail": 30}
-    assert references(runtime.store.root)[0]["seconds"] == medians(row["tracking"])
+    ref = references(runtime.store.root)[0]
+    assert ref["seconds"] == medians(row["tracking"])
+    assert ref["peak_mib"] == 5400
     assert cli.main(args) == 1  # no clobber
     assert calls == ["launcher.presets", "launcher.benchmark"]
     (folder / "copy.json").write_text(out.read_text())
@@ -569,7 +571,7 @@ def test_replay_examples_include_cpu_quotas_and_admitted_cameras(tmp_path):
 
 def test_apple_report_without_peak_memory_renders_a_dash(runtime, tmp_path):
     from benchmarks.__main__ import render
-    from launcher.reports import medians, report
+    from launcher.reports import medians, peak_mib, report
 
     mac = Hardware("Darwin", "arm64", "Apple M3 Max", 0, 12, 64)
     plan = Runtime(Store(tmp_path, tmp_path / "prefs"), mac).plan({})
@@ -586,6 +588,7 @@ def test_apple_report_without_peak_memory_renders_a_dash(runtime, tmp_path):
     }
 
     row = report(plan, "local", SAMPLE.copy(), tracking=tracking)
+    assert peak_mib(row["tracking"]) is None
     assert medians(row["tracking"]) == {"speed": 11, "balanced": 21, "detail": 31}
     line = next(
         line for line in render([("mac.json", row)]).splitlines() if line.startswith("| [Apple M3 Max]")
@@ -594,3 +597,7 @@ def test_apple_report_without_peak_memory_renders_a_dash(runtime, tmp_path):
 
     with pytest.raises(ValueError):
         report(runtime.plan({}), "local", SAMPLE.copy(), tracking=tracking)
+
+    tracking["samples"]["balanced"][1]["peak_mib"] = 6200
+    tracking["samples"]["detail"][2]["peak_mib"] = 5400
+    assert peak_mib(tracking) == 6200

@@ -75,6 +75,16 @@ For a real match, use the [development commands](../docs/development.md) from th
 
 ### Benchmark and tuning
 
+Open **Compare hardware benchmarks** to see the published measurements offline.
+The preset table opens with the fastest times for your selected preset first.
+Choose any heading to sort, or choose it again to reverse the order. Filter by
+Native or Docker to compare the same runtime. These controls affect only the
+preset table and reset when you reopen it.
+
+**Peak MiB** shows the largest PyTorch allocation across all nine tracking runs.
+The benchmark uses Metal on Apple Silicon and leaves this reading blank in the
+report. The table shows a dash and keeps those rows last when sorting by memory.
+
 `./parallax benchmark` measures the local bumper detector, loads 16 generated JPEGs through SAM 3's frame loader and draws 12 radar and camera frames. It runs inside the selected native environment or Docker image. It needs the tracking environment and local bumper detector weights. No match video, paid reader, event database or gated model download is required.
 
 After warm-up, the launcher compares median timings and verifies that parallel output matches the serial tensors and pixels. It chooses the smallest loader pool within 5% of the fastest tested time. It recommends parallel analysis if at least four CPUs per job are available and parallel HUD drawing saves at least 5%. The benchmark leaves camera count, match concurrency, quality, reader and tracking rate unchanged. HUD timing measures only part of analysis. Check full-match performance before using a new setup at an event.

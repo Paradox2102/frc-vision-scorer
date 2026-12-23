@@ -165,11 +165,66 @@ function provider(value) {
   return { vast: "Vast.ai", runpod: "RunPod", local: "Local", colab: "Colab", other: "Other" }[value];
 }
 
+function presetControls({ heading, head, body }, rows, selected) {
+  const toolbar = element("div", "", "presetHeader");
+  const filter = element("select", "");
+  filter.setAttribute("aria-label", "Filter presets by runtime");
+  filter.add(new Option("All runtimes", ""));
+  for (const runtime of new Set(rows.map((r) => r.runtime))) {
+    filter.add(new Option(runtime === "docker" ? "Docker" : "Native", runtime));
+  }
+  heading.replaceWith(toolbar);
+  toolbar.append(heading, filter);
+
+  // Keep the headings in place so sorting preserves keyboard focus.
+  const items = rows.map((r, i) => ({ ...r, tr: body.rows[i] }));
+  const collator = new Intl.Collator(undefined, { numeric: true });
+  let ascending = true;
+  function refresh() {
+    for (const th of head.cells) {
+      const active = th.cellIndex === selected;
+      th.classList.toggle("selected", active);
+      if (active) th.setAttribute("aria-sort", ascending ? "ascending" : "descending");
+      else th.removeAttribute("aria-sort");
+    }
+    items.sort((a, b) => {
+      const x = a.values[selected];
+      const y = b.values[selected];
+      // Missing readings stay below measured values in either direction.
+      if (x == null || y == null) return Number(x == null) - Number(y == null);
+      const order = typeof x === "number" ? x - y : collator.compare(x, y);
+      return ascending ? order : -order;
+    });
+    for (const { tr, runtime } of items) {
+      tr.hidden = Boolean(filter.value && runtime !== filter.value);
+      for (const cell of tr.cells) cell.classList.toggle("selected", cell.cellIndex === selected);
+      body.append(tr);
+    }
+  }
+
+  for (const th of head.cells) {
+    const button = element("button", th.textContent);
+    button.type = "button";
+    // Tab can otherwise leave a partially visible button behind the sticky GPU column.
+    button.onfocus = () => {
+      if (button.matches(":focus-visible")) button.scrollIntoView({ block: "nearest", inline: "nearest" });
+    };
+    button.onclick = () => {
+      ascending = selected !== th.cellIndex || !ascending;
+      selected = th.cellIndex;
+      refresh();
+    };
+    th.replaceChildren(button);
+  }
+  filter.onchange = refresh;
+  refresh();
+}
+
 function compareHardware() {
   const tables = $("tables");
   tables.replaceChildren();
 
-  function table(title, description, columns, rows, selected = -1) {
+  function table(title, description, columns, rows) {
     if (!rows.length) return;
     const scroll = element("div", "", "tableScroll");
     scroll.tabIndex = 0;
@@ -178,40 +233,47 @@ function compareHardware() {
     scroll.append(grid);
     const head = grid.createTHead().insertRow();
     const body = grid.createTBody();
-    columns.forEach((label, i) => {
-      const th = element("th", label, i === selected ? "selected" : "");
+    columns.forEach((label) => {
+      const th = element("th", label);
       th.scope = "col";
-      if (i === selected) th.setAttribute("aria-sort", "ascending");
       head.append(th);
     });
     for (const values of rows) {
       const tr = body.insertRow();
       values.forEach((value, i) => {
-        const cell = element(i ? "td" : "th", value, i === selected ? "selected" : "");
+        const cell = element(i ? "td" : "th", value);
         if (!i) cell.scope = "row";
         tr.append(cell);
       });
     }
-    tables.append(element("h3", title), element("p", description), scroll);
+    const heading = element("h3", title);
+    tables.append(heading, element("p", description), scroll);
+    return { heading, head, body };
   }
 
   const modes = buttons.map((button) => button.dataset.mode);
-  const presets = [...data.references].sort((a, b) => a.seconds[mode] - b.seconds[mode]);
-  table(
-    "SAM 3 tracking presets",
-    "Median of three runs on a 20 s synthetic clip with one camera at 5, 10 and 15 fps. Sorted by your selected preset, fastest first. Full matches also need decoding, identification and analysis.",
-    ["GPU", "Speed", "Balanced", "Detail", "Runtime", "Host", "CPUs", "Version"],
-    presets.map((r) => [
+  const presets = data.references.map((r) => ({
+    runtime: r.runtime,
+    values: [
       r.gpu.replace(/^NVIDIA (GeForce )?/, ""),
-      ...modes.map((m) => seconds(r.seconds[m])),
+      ...modes.map((m) => r.seconds[m]),
+      r.peak_mib,
       r.runtime,
       provider(r.provider),
       r.cpus,
       r.version,
-    ]),
-    1 + modes.indexOf(mode),
+    ],
+  }));
+  const grid = table(
+    "SAM 3 tracking presets",
+    "Median tracking time for three runs on a 20 s single-camera clip at 5, 10 and 15 fps. Select a heading to sort. Peak MiB shows the largest PyTorch allocation. Apple Silicon reports omit this reading (—).",
+    ["GPU", "Speed", "Balanced", "Detail", "Peak MiB", "Runtime", "Host", "CPUs", "Version"],
+    presets.map(({ values }) =>
+      values.map((v, i) => (i > 0 && i <= modes.length ? seconds(v) : v ?? "—")),
+    ),
   );
-  if (!presets.length) tables.append(element("p", "No valid preset reports in this checkout."));
+  if (grid) presetControls(grid, presets, 1 + modes.indexOf(mode));
+  else tables.append(element("p", "No valid preset reports in this checkout."));
 
   const replays = data.replays;
   table(

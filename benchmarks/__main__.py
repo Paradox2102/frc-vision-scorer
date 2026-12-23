@@ -4,7 +4,7 @@ import argparse
 from pathlib import Path
 
 from launcher.config import MODES
-from launcher.reports import medians, records
+from launcher.reports import medians, peak_mib, records
 
 from . import concurrency
 
@@ -15,7 +15,9 @@ def render(rows):
     lines = [
         "# Hardware results",
         "",
-        "Each time is the median of three warm runs tracking three moving targets in a 20-second synthetic clip on one camera. Lower is faster. Peak memory is the largest PyTorch allocation across the nine runs. These measurements exclude the reader, detection, video decoding and match analysis.",
+        "Each time is the median of three warm runs tracking three moving targets in a 20-second synthetic clip on one camera. Lower is faster. These measurements exclude the reader, detection, video decoding and match analysis.",
+        "",
+        "Peak MiB is the largest PyTorch allocation across the nine runs. The Apple Silicon benchmark uses Metal and does not collect this reading. A dash (—) means the measurement is unavailable.",
         "",
         "See the [protocol and contribution guide](README.md). Click a GPU for its raw measurements and driver details.",
         "",
@@ -36,11 +38,7 @@ def render(rows):
         gpu = f"[{hw['gpu']}](results/{name})"
         if row["tracking"]:
             times = medians(row["tracking"])
-            peak = max(
-                s["peak_mib"] or 0
-                for samples in row["tracking"]["samples"].values()
-                for s in samples
-            )
+            peak = peak_mib(row["tracking"])
             cells = [
                 gpu,
                 row["provider"],
@@ -48,7 +46,7 @@ def render(rows):
                 row["runtime"],
                 str(hw["cpus"]),
                 *(f"{times[k]:.2f} s" for k in MODES),
-                str(peak or "—"),
+                str(peak) if peak is not None else "—",
                 row["version"],
             ]
             lines.append("| " + " | ".join(cells) + " |")

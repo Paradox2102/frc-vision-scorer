@@ -34,6 +34,24 @@ The [browser test](../tests/test_launcher_browser.py) starts a loopback launcher
 
 The [test selection](../tests/cpu.sh) excludes one constructor integration test that imports the full ML server. Use the full development environment for `.venv/bin/python -m pytest`. Stop the local vLLM reader first because a lifecycle test can stop it. The SAM 2 streaming precomputation test has a known failure in the full suite.
 
+## Launcher checks on Windows
+
+For changes to the hardware table or launcher UI, run these commands in
+PowerShell from the repository root with Python 3.12 installed. The tests
+simulate the scorer host and use a temporary checkout. They need no GPU,
+Docker, administrator privileges or symlinks.
+
+```powershell
+py -3.12 -m venv .venv-ci
+.\.venv-ci\Scripts\python.exe -m pip install pytest==8.4.2 python-dotenv==1.2.2 playwright==1.57.0
+.\.venv-ci\Scripts\python.exe -m playwright install --only-shell chromium
+.\.venv-ci\Scripts\python.exe -m pytest -q --noconftest tests/test_launcher_tools.py tests/test_launcher_browser.py
+.\.venv-ci\Scripts\python.exe -m benchmarks --check
+```
+
+`--noconftest` leaves out the shared image fixtures that import OpenCV and
+NumPy. The full CPU suite above still runs on Linux.
+
 ## Server startup
 
 The native `./parallax install` includes pytest. For an older or manually created

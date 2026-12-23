@@ -77,10 +77,10 @@ def main():
         target.with_name("concurrency.csv")
     )
     if args.check:
-        if target.read_text() != table:
+        if target.read_text(encoding="utf-8") != table:
             raise SystemExit("Benchmark table is stale. Run python -m benchmarks")
     else:
-        target.write_text(table)
+        target.write_text(table, encoding="utf-8", newline="\n")
 
 
 if __name__ == "__main__":

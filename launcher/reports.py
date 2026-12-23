@@ -178,7 +178,7 @@ def records(root):
                 and path.stat().st_size <= 16384,
                 "file",
             )
-            row = json.loads(path.read_text())
+            row = json.loads(path.read_text(encoding="utf-8"))
             validate(row)
             key = json.dumps(row, sort_keys=True)
             require(key not in seen, "duplicate")

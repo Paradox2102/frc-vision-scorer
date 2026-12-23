@@ -1,6 +1,8 @@
 """Offline launcher tool contracts, including hosts without the ML environment."""
 
 import json
+import os
+import shutil
 import subprocess
 from dataclasses import replace
 from pathlib import Path
@@ -41,7 +43,7 @@ def test_detect_quota_and_memory(monkeypatch):
     monkeypatch.delenv("COLAB_RELEASE_TAG", raising=False)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1,0")
     monkeypatch.setattr(
-        config.os, "sysconf", lambda key: 2**26 if key == "SC_PHYS_PAGES" else 4096
+        os, "sysconf", lambda key: 2**26 if key == "SC_PHYS_PAGES" else 4096, raising=False
     )
     monkeypatch.setattr(
         config,
@@ -111,7 +113,9 @@ def test_install_preview_does_not_change_checkout(runtime, monkeypatch, capsys):
 
 def test_install_stamps_and_repairs_only_on_request(runtime, monkeypatch):
     root = runtime.store.root
-    (root / "deploy").symlink_to(config.ROOT / "deploy")
+    for path in installer.requirements(installer.APP, "CUDA"):
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(config.ROOT / path, root / path)
     directory = root / ".venv"
     (directory / "bin").mkdir(parents=True)
     (directory / "bin/python").touch()
@@ -147,7 +151,7 @@ def test_only_selected_weights_are_fetched(runtime, monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr("launcher.runtime.check_weights", lambda *_: None)
-    monkeypatch.setenv("HOME", str(runtime.store.root))
+    monkeypatch.setenv("PARALLAX_HOME", str(runtime.store.root / "cache"))
     runtime.install({"runtime": "docker", "reader": "hosted"})
     assert calls[0] == ["git", "lfs", "pull", "--include=models/check.pt", "--exclude="]
 
@@ -187,6 +191,9 @@ def test_no_credentials_still_exercises_local_models(runtime, monkeypatch, hw, b
 
 def test_doctor_reports_failures_without_child_secrets(runtime, monkeypatch, capsys):
     monkeypatch.setattr(cli, "Runtime", lambda: runtime)
+    # The simulated Linux Docker host supplies both IDs even on Windows.
+    monkeypatch.setattr(os, "getuid", lambda: 1000, raising=False)
+    monkeypatch.setattr(os, "getgid", lambda: 1000, raising=False)
 
     def run(cmd, **kwargs):
         kwargs["stdout"].write(
@@ -256,7 +263,8 @@ def test_tuning_scope_overrides_and_clear(runtime, monkeypatch):
         assert plan["tuning"]["active"] == SAMPLE
         assert plan["env"]["SAM3_FRAME_LOAD_WORKERS"] == "4"
         assert plan["env"]["PARALLEL_ANALYSIS"] == "1"
-        assert runtime.store.tuning.stat().st_mode & 0o777 == 0o600
+        if os.name == "posix":
+            assert runtime.store.tuning.stat().st_mode & 0o777 == 0o600
         assert not runtime.store.preferences.exists()
         manual = runtime.plan({"parallel_analysis": "off", "frame_workers": 1})
         assert manual["env"]["PARALLEL_ANALYSIS"] == "0"
@@ -435,7 +443,7 @@ def test_concurrency_table_rejects_incomplete_or_degraded_results(tmp_path):
 
     csv_path = tmp_path / "replays.csv"
     original = config.ROOT / "benchmarks" / "concurrency.csv"
-    with original.open() as stream:
+    with original.open(encoding="utf-8", newline="") as stream:
         rows = list(csv.DictReader(stream))
     assert rows
     pristine = rows[0].copy()
@@ -446,7 +454,7 @@ def test_concurrency_table_rejects_incomplete_or_degraded_results(tmp_path):
         ("views", "4"),
     ):
         rows[0] = pristine | {field: value}
-        with csv_path.open("w", newline="") as stream:
+        with csv_path.open("w", encoding="utf-8", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=list(pristine))
             writer.writeheader()
             writer.writerows(rows)

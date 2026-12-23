@@ -1,5 +1,6 @@
 """Run the real launcher and frontend with simulated hardware and releases."""
 
+import shutil
 import threading
 
 import pytest
@@ -13,8 +14,16 @@ playwright = pytest.importorskip("playwright.sync_api")
 
 
 def test_compare_presets_and_update_from_the_launcher(tmp_path, monkeypatch):
-    for name in ("benchmarks", "web", "docs"):
-        (tmp_path / name).symlink_to(ROOT / name)
+    # A Windows checkout may lack permission to create directory symlinks.
+    shutil.copytree(ROOT / "benchmarks/results", tmp_path / "benchmarks/results")
+    for path in (
+        "benchmarks/concurrency.csv",
+        "web/static/brand/wordmark-header.svg",
+        "web/static/brand/favicon.ico",
+        "docs/blog/img/hud_casnd_qm14.jpg",
+    ):
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / path, tmp_path / path)
     store = Store(tmp_path, tmp_path / "private")
     hw = Hardware("Linux", "x86_64", "NVIDIA GeForce RTX 4090", 24564, 8, 42)
     monkeypatch.setattr(reports, "VERSION", "2026.1.0.0")

@@ -10,6 +10,7 @@ file.
 | `scouting-export.schema.json` | JSON Schema (draft 2020-12) for the whole file. Every property has a `description`. |
 | `example-match.json` | A small, schema-valid sample built from real data: match `2026cur_qm8` plus team 3128 in each metric envelope. Lists are cut down, so counts such as `n_matches` do not match the list lengths. |
 | [`list-teams.cjs`](list-teams.cjs) | Offline Node.js example that lists the teams in each match. |
+| [`path-distance.cjs`](path-distance.cjs) | Offline Node.js example that measures distance along recorded paths. |
 
 ## What the file is
 
@@ -1218,9 +1219,43 @@ Blue 2 | Team 6773 | Path recorded
 Blue 3 | Team 9066 | No path recorded
 ```
 
-Read the lineup from `robots`, not just the robots with timestamps. Team
-9066 played even though its `path.t` is empty. Check the timestamps rather
-than `n_points`: the sample keeps the original counts but shortens the arrays.
+Read the lineup from `robots`. Team 9066 played even though its `path.t` is
+empty. The sample keeps the original counts but shortens the arrays, so check
+the timestamps directly. A missing alliance prints as `Unknown` and a missing
+station as `?`.
+
+### JavaScript: measure recorded distance
+
+This example adds up the straight-line distances between consecutive
+positions within each [path segment](#robot-paths). It skips gaps longer
+than one second, including the gap from 2.33 to 4.57 seconds for team 6773
+in the shortened sample.
+
+```sh
+node docs/scouting-export/path-distance.cjs
+```
+
+```text
+2026cur_qm8
+Team 6497 | 0.64 m
+Team 2724 | 2.87 m
+Team 2637 | 1.90 m
+Team 3128 | 0.36 m
+Team 6773 | 2.63 m
+Team 9066 | No path recorded
+```
+
+These distances cover only the recorded portions of each path. A stationary
+robot can show `0.00 m`. Isolated points give `No connected points` because
+they provide no usable pair of positions.
+
+Both Node.js examples accept a whole-event JSON file as an optional argument.
+Include paths when exporting so the file contains `robots`.
+
+```sh
+node docs/scouting-export/list-teams.cjs data/exports/2026cur_scouting_export.json
+node docs/scouting-export/path-distance.cjs data/exports/2026cur_scouting_export.json
+```
 
 ### Python: load the file and print each match's phase starts
 

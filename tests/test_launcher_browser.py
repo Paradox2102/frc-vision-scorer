@@ -1,5 +1,6 @@
 """Run the real launcher and frontend with simulated hardware and releases."""
 
+import shutil
 import threading
 
 import pytest
@@ -12,9 +13,43 @@ from launcher.server import LauncherServer
 playwright = pytest.importorskip("playwright.sync_api")
 
 
+def check_preset_controls(page):
+    expect = playwright.expect
+    presets = page.get_by_role("table", name="SAM 3 tracking presets")
+    rows = presets.locator("tbody tr:visible")
+    speed = presets.get_by_role("button", name="Speed")
+    speed.click()
+    expect(rows.first).to_contain_text("7.17 s")
+    expect(page.locator("#tables th[aria-sort]")).to_have_text("Speed")
+    speed.press("Enter")
+    expect(speed).to_be_focused()
+    expect(rows.first).to_contain_text("37.64 s")
+    expect(page.locator('#tables th[aria-sort="descending"]')).to_have_text("Speed")
+
+    peak = presets.get_by_role("button", name="Peak MiB")
+    for first in ("6018", "6166"):
+        peak.click()
+        expect(rows.first.locator(".selected")).to_have_text(first)
+        expect(rows.last).to_contain_text("Apple M3 Max")
+        expect(rows.last.locator(".selected")).to_have_text("—")
+
+    page.get_by_role("combobox", name="Filter presets by runtime").select_option("docker")
+    expect(rows.locator("th")).to_have_text(["AMD Instinct MI350 OAM", "RTX 3090"])
+    expect(page.locator("#tables th[aria-sort]")).to_have_count(1)
+    expect(page.locator("#tables")).to_contain_text("L40S")
+
+
 def test_compare_presets_and_update_from_the_launcher(tmp_path, monkeypatch):
-    for name in ("benchmarks", "web", "docs"):
-        (tmp_path / name).symlink_to(ROOT / name)
+    # A Windows checkout may lack permission to create directory symlinks.
+    shutil.copytree(ROOT / "benchmarks/results", tmp_path / "benchmarks/results")
+    for path in (
+        "benchmarks/concurrency.csv",
+        "web/static/brand/wordmark-header.svg",
+        "web/static/brand/favicon.ico",
+        "docs/blog/img/hud_casnd_qm14.jpg",
+    ):
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / path, tmp_path / path)
     store = Store(tmp_path, tmp_path / "private")
     hw = Hardware("Linux", "x86_64", "NVIDIA GeForce RTX 4090", 24564, 8, 42)
     monkeypatch.setattr(reports, "VERSION", "2026.1.0.0")
@@ -31,6 +66,16 @@ def test_compare_presets_and_update_from_the_launcher(tmp_path, monkeypatch):
     runtime = Runtime(store, hw)
     # Future community submissions may add a different Docker match.
     runtime.references = [r for r in runtime.references if r["date"] == "2026-12-18"]
+    runtime.references.append(
+        {
+            **runtime.references[0],
+            "gpu": "Apple M3 Max",
+            "profile": "apple-silicon",
+            "runtime": "native",
+            "provider": "local",
+            "peak_mib": None,
+        }
+    )
     with LauncherServer(runtime) as server, playwright.sync_playwright() as pw:
         server.browser = True
         server.startup()
@@ -55,9 +100,13 @@ def test_compare_presets_and_update_from_the_launcher(tmp_path, monkeypatch):
                 expect(el("#tables")).to_contain_text("RunPod")
                 expect(el("#tables")).to_contain_text("L40S")
                 expect(el("#tables")).to_contain_text("RTX PRO 6000")
+                check_preset_controls(page)
                 page.keyboard.press("Escape")
+                expect(el("#runtime")).to_have_value("native")
+                expect(el("[data-mode=detail]")).to_have_attribute("aria-pressed", "true")
                 el("[data-mode=balanced]").click()
                 el("#database").click()
+                expect(el("#tables select")).to_have_value("")
                 expect(el('#tables th[aria-sort="ascending"]')).to_have_count(1)
                 expect(el('#tables th[aria-sort="ascending"]')).to_have_text("Balanced")
                 page.keyboard.press("Escape")

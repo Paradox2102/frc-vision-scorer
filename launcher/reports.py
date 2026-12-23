@@ -178,7 +178,7 @@ def records(root):
                 and path.stat().st_size <= 16384,
                 "file",
             )
-            row = json.loads(path.read_text())
+            row = json.loads(path.read_text(encoding="utf-8"))
             validate(row)
             key = json.dumps(row, sort_keys=True)
             require(key not in seen, "duplicate")
@@ -195,6 +195,17 @@ def medians(tracking):
     }
 
 
+def peak_mib(tracking):
+    """Largest reported allocation across presets. Metal can omit all readings."""
+    readings = (
+        sample["peak_mib"]
+        for runs in tracking["samples"].values()
+        for sample in runs
+        if sample["peak_mib"] is not None
+    )
+    return max(readings, default=None)
+
+
 def references(root):
     """Examples only. A bad local submission must never block launching."""
     try:
@@ -208,6 +219,7 @@ def references(root):
                 "profile": r["profile"],
                 "runtime": r["runtime"],
                 "seconds": medians(r["tracking"]),
+                "peak_mib": peak_mib(r["tracking"]),
             }
             for _, r in records(root)
             if r["tracking"]

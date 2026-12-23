@@ -21,7 +21,7 @@ PROVIDERS = {
 def trials(path):
     """Keep different CPU quotas and different job counts separate."""
     groups = defaultdict(list)
-    with path.open(newline="") as data:
+    with path.open(encoding="utf-8", newline="") as data:
         for line, row in enumerate(csv.DictReader(data), 2):
             if not (
                 re.fullmatch(r"[A-Za-z0-9 ]+", row["gpu"])

@@ -631,6 +631,23 @@ input::placeholder {
   font-size: 16px;
   margin: 22px 0 0;
 }
+.presetHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 16px;
+}
+#tables .presetHeader h3,
+.presetHeader select {
+  margin: 0;
+}
+.presetHeader select {
+  width: auto;
+  padding: 6px 10px;
+  font-size: 13px;
+}
 #tables p {
   font-size: 14px;
   max-width: 80ch;
@@ -638,6 +655,7 @@ input::placeholder {
 .tableScroll {
   overflow: auto;
   margin-top: 10px;
+  scroll-padding-inline-start: min(38vw, 150px);
 }
 #tables table {
   width: 100%;
@@ -665,7 +683,38 @@ input::placeholder {
 #tables thead {
   color: #adbad5;
 }
-#tables .selected {
+#tables thead th:has(button) {
+  padding: 0;
+}
+#tables th button {
+  float: none;
+  width: 100%;
+  padding: 10px 6px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  text-align: inherit;
+  color: #b8d5ff;
+  font-size: inherit;
+  outline-offset: -3px;
+}
+#tables th button:hover {
+  background: #274675;
+  color: white;
+}
+#tables [aria-sort] button::after {
+  content: "";
+  display: inline-block;
+  vertical-align: middle;
+  margin-left: 5px;
+  border-inline: 4px solid transparent;
+  border-bottom: 6px solid currentColor;
+}
+#tables [aria-sort="descending"] button::after {
+  transform: rotate(180deg);
+}
+#tables .selected,
+#tables th.selected:first-child {
   background: #20375c;
   color: #dbebff;
 }
@@ -762,7 +811,7 @@ dialog form {
     min-width: 84px;
     max-width: 23vw;
   }
-  #tables h3 + p::after {
+  #tables :is(h3, .presetHeader) + p::after {
     content: " Scroll sideways for more columns.";
     color: #9dc3ff;
   }

@@ -1,6 +1,8 @@
 """Offline launcher tool contracts, including hosts without the ML environment."""
 
 import json
+import os
+import shutil
 import subprocess
 from dataclasses import replace
 from pathlib import Path
@@ -41,7 +43,7 @@ def test_detect_quota_and_memory(monkeypatch):
     monkeypatch.delenv("COLAB_RELEASE_TAG", raising=False)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1,0")
     monkeypatch.setattr(
-        config.os, "sysconf", lambda key: 2**26 if key == "SC_PHYS_PAGES" else 4096
+        os, "sysconf", lambda key: 2**26 if key == "SC_PHYS_PAGES" else 4096, raising=False
     )
     monkeypatch.setattr(
         config,
@@ -111,7 +113,9 @@ def test_install_preview_does_not_change_checkout(runtime, monkeypatch, capsys):
 
 def test_install_stamps_and_repairs_only_on_request(runtime, monkeypatch):
     root = runtime.store.root
-    (root / "deploy").symlink_to(config.ROOT / "deploy")
+    for path in installer.requirements(installer.APP, "CUDA"):
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(config.ROOT / path, root / path)
     directory = root / ".venv"
     (directory / "bin").mkdir(parents=True)
     (directory / "bin/python").touch()
@@ -147,7 +151,7 @@ def test_only_selected_weights_are_fetched(runtime, monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr("launcher.runtime.check_weights", lambda *_: None)
-    monkeypatch.setenv("HOME", str(runtime.store.root))
+    monkeypatch.setenv("PARALLAX_HOME", str(runtime.store.root / "cache"))
     runtime.install({"runtime": "docker", "reader": "hosted"})
     assert calls[0] == ["git", "lfs", "pull", "--include=models/check.pt", "--exclude="]
 
@@ -187,6 +191,9 @@ def test_no_credentials_still_exercises_local_models(runtime, monkeypatch, hw, b
 
 def test_doctor_reports_failures_without_child_secrets(runtime, monkeypatch, capsys):
     monkeypatch.setattr(cli, "Runtime", lambda: runtime)
+    # The simulated Linux Docker host supplies both IDs even on Windows.
+    monkeypatch.setattr(os, "getuid", lambda: 1000, raising=False)
+    monkeypatch.setattr(os, "getgid", lambda: 1000, raising=False)
 
     def run(cmd, **kwargs):
         kwargs["stdout"].write(
@@ -256,7 +263,8 @@ def test_tuning_scope_overrides_and_clear(runtime, monkeypatch):
         assert plan["tuning"]["active"] == SAMPLE
         assert plan["env"]["SAM3_FRAME_LOAD_WORKERS"] == "4"
         assert plan["env"]["PARALLEL_ANALYSIS"] == "1"
-        assert runtime.store.tuning.stat().st_mode & 0o777 == 0o600
+        if os.name == "posix":
+            assert runtime.store.tuning.stat().st_mode & 0o777 == 0o600
         assert not runtime.store.preferences.exists()
         manual = runtime.plan({"parallel_analysis": "off", "frame_workers": 1})
         assert manual["env"]["PARALLEL_ANALYSIS"] == "0"
@@ -365,7 +373,9 @@ def test_preset_export_uses_fixed_workload_and_no_credentials(
     [(filename, row)] = records(runtime.store.root)
     assert filename == "test.json" and row["provider"] == "vast"
     assert medians(row["tracking"]) == {"speed": 10, "balanced": 20, "detail": 30}
-    assert references(runtime.store.root)[0]["seconds"] == medians(row["tracking"])
+    ref = references(runtime.store.root)[0]
+    assert ref["seconds"] == medians(row["tracking"])
+    assert ref["peak_mib"] == 5400
     assert cli.main(args) == 1  # no clobber
     assert calls == ["launcher.presets", "launcher.benchmark"]
     (folder / "copy.json").write_text(out.read_text())
@@ -435,7 +445,7 @@ def test_concurrency_table_rejects_incomplete_or_degraded_results(tmp_path):
 
     csv_path = tmp_path / "replays.csv"
     original = config.ROOT / "benchmarks" / "concurrency.csv"
-    with original.open() as stream:
+    with original.open(encoding="utf-8", newline="") as stream:
         rows = list(csv.DictReader(stream))
     assert rows
     pristine = rows[0].copy()
@@ -446,7 +456,7 @@ def test_concurrency_table_rejects_incomplete_or_degraded_results(tmp_path):
         ("views", "4"),
     ):
         rows[0] = pristine | {field: value}
-        with csv_path.open("w", newline="") as stream:
+        with csv_path.open("w", encoding="utf-8", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=list(pristine))
             writer.writeheader()
             writer.writerows(rows)
@@ -561,7 +571,7 @@ def test_replay_examples_include_cpu_quotas_and_admitted_cameras(tmp_path):
 
 def test_apple_report_without_peak_memory_renders_a_dash(runtime, tmp_path):
     from benchmarks.__main__ import render
-    from launcher.reports import medians, report
+    from launcher.reports import medians, peak_mib, report
 
     mac = Hardware("Darwin", "arm64", "Apple M3 Max", 0, 12, 64)
     plan = Runtime(Store(tmp_path, tmp_path / "prefs"), mac).plan({})
@@ -578,6 +588,7 @@ def test_apple_report_without_peak_memory_renders_a_dash(runtime, tmp_path):
     }
 
     row = report(plan, "local", SAMPLE.copy(), tracking=tracking)
+    assert peak_mib(row["tracking"]) is None
     assert medians(row["tracking"]) == {"speed": 11, "balanced": 21, "detail": 31}
     line = next(
         line for line in render([("mac.json", row)]).splitlines() if line.startswith("| [Apple M3 Max]")
@@ -586,3 +597,7 @@ def test_apple_report_without_peak_memory_renders_a_dash(runtime, tmp_path):
 
     with pytest.raises(ValueError):
         report(runtime.plan({}), "local", SAMPLE.copy(), tracking=tracking)
+
+    tracking["samples"]["balanced"][1]["peak_mib"] = 6200
+    tracking["samples"]["detail"][2]["peak_mib"] = 5400
+    assert peak_mib(tracking) == 6200

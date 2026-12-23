@@ -1,6 +1,8 @@
 # Hardware results
 
-Each time is the median of three warm runs tracking three moving targets in a 20-second synthetic clip on one camera. Lower is faster. Peak memory is the largest PyTorch allocation across the nine runs. These measurements exclude the reader, detection, video decoding and match analysis.
+Each time is the median of three warm runs tracking three moving targets in a 20-second synthetic clip on one camera. Lower is faster. These measurements exclude the reader, detection, video decoding and match analysis.
+
+Peak MiB is the largest PyTorch allocation across the nine runs. The Apple Silicon benchmark uses Metal and does not collect this reading. A dash (—) means the measurement is unavailable.
 
 See the [protocol and contribution guide](README.md). Click a GPU for its raw measurements and driver details.
 

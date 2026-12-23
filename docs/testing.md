@@ -11,6 +11,7 @@
 | Contributor workflow | A stale skill copy, incorrect settings reference, identical A/B arms or a failed reader counted as a successful comparison |
 | Launcher and deployment | Unsafe concurrency, keys in process arguments, inconsistent CLI and browser settings, or overwriting a modified checkout |
 | Desktop and web UI in headless Chromium | Incorrect preset timings, missing comparison data, a broken issue link or installing after canceling |
+| [Scouting import examples](scouting-export/README.md) | Missing teams, distance counted across tracking gaps or outdated example output |
 | Release and community data | A malformed version, invalid timing, unexpected report field, or stale comparison table |
 
 Run the same tests from the repository root. Use a Python 3.12 virtual environment with Git, Git LFS, Node and Docker Compose available.
@@ -24,6 +25,7 @@ bash tests/cpu.sh
 python -m benchmarks --check
 python -m scripts.contributor_docs --check
 node --check launcher/launcher.js
+node --test tests/scouting_examples.test.mjs
 PARALLAX_GPU_ACCESS=toolkit docker compose config --quiet
 PARALLAX_GPU_ACCESS=host docker compose config --quiet
 PARALLAX_GPU_ACCESS=rocm docker compose config --quiet

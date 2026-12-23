@@ -49,6 +49,8 @@ jobs:
           ./parallax --version
       - name: Check agent skills and settings reference
         run: python -S -m scripts.contributor_docs --check
+      - name: Check scouting examples against the import guide
+        run: node --test tests/scouting_examples.test.mjs
       - name: Test tracking, identity, scoring and launcher contracts
         run: bash tests/cpu.sh
       - name: Validate hardware reports and comparison table

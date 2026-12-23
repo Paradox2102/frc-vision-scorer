@@ -9,6 +9,7 @@ file.
 | `README.md` | This guide. |
 | `scouting-export.schema.json` | JSON Schema (draft 2020-12) for the whole file. Every property has a `description`. |
 | `example-match.json` | A small, schema-valid sample built from real data: match `2026cur_qm8` plus team 3128 in each metric envelope. Lists are cut down, so counts such as `n_matches` do not match the list lengths. |
+| [`list-teams.cjs`](list-teams.cjs) | Offline Node.js example that lists the teams in each match. |
 
 ## What the file is
 
@@ -1197,6 +1198,29 @@ interface Envelope {
 For the metric payloads, generate types from `scouting-export.schema.json`
 (e.g. with `json-schema-to-typescript`), or hand-write the few fields you need
 from the tables above.
+
+### JavaScript: list every team, even without a recorded path
+
+From the repository root, run this example with Node.js. It reads
+`example-match.json` and needs no extra packages.
+
+```sh
+node docs/scouting-export/list-teams.cjs
+```
+
+```text
+2026cur_qm8
+Red 1 | Team 6497 | Path recorded
+Red 2 | Team 2724 | Path recorded
+Red 3 | Team 2637 | Path recorded
+Blue 1 | Team 3128 | Path recorded
+Blue 2 | Team 6773 | Path recorded
+Blue 3 | Team 9066 | No path recorded
+```
+
+Read the lineup from `robots`, not just the robots with timestamps. Team
+9066 played even though its `path.t` is empty. Check the timestamps rather
+than `n_points`: the sample keeps the original counts but shortens the arrays.
 
 ### Python: load the file and print each match's phase starts
 

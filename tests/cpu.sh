@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export CUDA_VISIBLE_DEVICES=-1 HF_HUB_OFFLINE=1 YOLO_OFFLINE=true
 python -m pytest -q --deselect=tests/field/test_tracker_colourless_stationary.py::test_app_tracker_constructor_passes_knobs "$@" \
-  tests/test_{launcher*,ab_window_labels,sam3_rocm,cpu_budget,gt_scoring}.py \
+  tests/test_{jarvis,launcher*,ab_window_labels,sam3_rocm,cpu_budget,gt_scoring}.py \
   tests/test_runpod_{rest_v2,no_judge,fresh}.py \
   tests/field/test_hindsight_*.py \
   tests/field/test_camera_orientation.py \

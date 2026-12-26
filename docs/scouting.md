@@ -141,6 +141,9 @@ FRC_HOST=127.0.0.1 SAM3_VIEW_PROCESSES=1 PARALLEL_ANALYSIS=1 .venv/bin/python we
 
 ## Running in the Cloud
 
+For a single reference match on a dedicated Jarvis Labs container, see
+[Jarvis Labs setup, run and import](../deploy/runpod/JARVIS.md).
+
 Start with [the checkout and keys](installation.md#get-the-code) on your own machine.
 For a single rented GPU you need Python 3.12, SSH with a key pair and the
 Git LFS weights locally. The remote bootstrap installs the GPU environments.

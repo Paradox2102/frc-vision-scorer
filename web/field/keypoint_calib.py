@@ -21,6 +21,7 @@ from web.field.calibration import (
     distortion_fold_radius,
 )
 from web.field.keypoints_2026 import SEASON_2026, keypoints_3d_array, keypoints_for_season
+from web.field.field_model import FieldModel
 from web.field.tag_locator import MODEL_FLAGS
 
 
@@ -113,8 +114,8 @@ def solve_calibration_from_keypoints(
     """Solve full pinhole+radial CameraCalibration from predicted keypoints (+ optional tags).
 
     Args:
-      uv: (55, 2) predicted pixel coordinates.
-      vis_prob: (55,) predicted visibility probabilities in [0, 1].
+      uv: (K, 2) predicted pixel coordinates in the season's keypoint order.
+      vis_prob: (K,) predicted visibility probabilities in [0, 1].
       image_size: (width, height) of the camera crop.
       decoded_tags: optional {tag_id: (4, 2) corners} from AprilTag detector (high-precision anchors).
     """
@@ -131,7 +132,6 @@ def solve_calibration_from_keypoints(
     # Add exact decoded AprilTag corners first (if available)
     decoded_ids = set()
     if decoded_tags:
-        from web.field.field_model import FieldModel
         fm = FieldModel.load(field_season)
         for tid, corners_2d in decoded_tags.items():
             tid = int(tid)
@@ -149,6 +149,8 @@ def solve_calibration_from_keypoints(
     # Add predicted neural keypoints above threshold (skip tag centers already decoded)
     uv = np.asarray(uv, dtype=np.float64).reshape(-1, 2)
     vis_prob = np.asarray(vis_prob, dtype=np.float64).reshape(-1)
+    if len(uv) != len(kps) or len(vis_prob) != len(kps):
+        raise ValueError(f"{field_season} requires {len(kps)} keypoints and visibility scores")
     for i, kp in enumerate(kps):
         if kp.tag_id is not None and kp.tag_id in decoded_ids:
             continue
@@ -297,13 +299,14 @@ def evaluate_calibration_ground_error(
 ) -> dict:
     """Measure 3D ground-plane localization error (metres) between pred_cal and gt_cal.
 
-    Samples a grid across the 2026 REBUILT carpet (z=0), keeps points visible in gt_cal,
+    Samples a grid across the selected carpet (z=0), keeps points visible in gt_cal,
     projects them through gt_cal to pixel (u, v), then unprojects (u, v) back to z=0
     through pred_cal and measures Euclidean error in metres. Mirrors how robot tracking
     accuracy depends on camera calibration.
     """
-    xs = np.linspace(0.5, 16.0, grid_nx)
-    ys = np.linspace(0.5, 7.5, grid_ny)
+    field = FieldModel.load(gt_cal.field_season or SEASON_2026)
+    xs = np.linspace(0.5, field.length_m - 0.5, grid_nx)
+    ys = np.linspace(0.5, field.width_m - 0.5, grid_ny)
     gx, gy = np.meshgrid(xs, ys)
     pts3d = np.stack([gx.ravel(), gy.ravel(), np.zeros(gx.size)], axis=1)
 

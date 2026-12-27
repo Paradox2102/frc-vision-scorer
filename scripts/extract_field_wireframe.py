@@ -3,7 +3,7 @@
 
 Turns AdvantageScope's field model (github.com/Mechanical-Advantage/
 AdvantageScopeAssets, release archive-v1, e.g. Field3d_2025FRCFieldWeldedV3.zip)
-into line segments in the WPILib field frame (meters: origin at the blue-alliance
+into line segments in the Parallax field frame (meters: origin at the blue-alliance
 corner, +x toward red, +y across, +z up), for the HUD wireframe overlay and
 calibration checks of seasons that have no hand-coded geometry in
 web/field/overlay_geometry.py.
@@ -52,6 +52,9 @@ from pathlib import Path
 import numpy as np
 import trimesh
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from web.field.field_model import FieldModel  # noqa: E402
+
 EXCLUDE_NAME = re.compile(
     r"coral|algae|ge-2550|carpet|washer|eyebolt|eyenut|carabiner|^hex\b|^hex[_\d.-]*$"
     r"|game ?piece|fuel"
@@ -85,11 +88,6 @@ def load_nodes(glb: Path, M: np.ndarray):
         A = M @ T
         v = np.asarray(geom.vertices, float) @ A[:3, :3].T + A[:3, 3]
         yield f"{node}|{gname}", v, np.asarray(geom.faces, np.int64)
-
-
-def tag_points(tags: dict) -> dict[int, np.ndarray]:
-    return {int(t["ID"]): np.array([t["pose"]["translation"][k] for k in "xyz"], float)
-            for t in tags["tags"]}
 
 
 # ---------------------------------------------------------------- edges
@@ -297,14 +295,14 @@ def extract(glb, config, tags_path, angle, dp, min_len, min_extent=0.0, dedupe=0
             season=None, extra_z_rot=0.0):
     t0 = time.time()
     cfg = json.loads(Path(config).read_text())
-    tags = json.loads(Path(tags_path).read_text())
-    L, W = float(tags["field"]["length"]), float(tags["field"]["width"])
+    field = FieldModel.from_path(tags_path)
+    L, W = field.length_m, field.width_m
     M = config_rotation(cfg)
     if extra_z_rot:
         M = trimesh.transformations.rotation_matrix(math.radians(extra_z_rot), [0, 0, 1]) @ M
     M[:3, 3] += [L / 2, W / 2, 0.0]
     season = season or Path(tags_path).stem
-    tp = tag_points(tags)
+    tp = {tid: field.tag_translation(tid) for tid in field.tags}
 
     nodes = list(load_nodes(Path(glb), M))
     t_load = time.time() - t0

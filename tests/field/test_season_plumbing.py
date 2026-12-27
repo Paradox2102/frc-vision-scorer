@@ -2,6 +2,7 @@
 scoring (web.app + web.field.gt_scoring). No network, no real footage."""
 import asyncio
 import importlib
+import json
 
 import numpy as np
 import pytest
@@ -150,9 +151,31 @@ def test_tag_map_follows_the_event(app_mod):
     assert d["season"] == "2026-rebuilt-welded" and len(d["tags"]) == 32
     assert d["season_info"]["source"] == "default"
     s = c.get("/api/calibration/tag-map", params={"season": "2024-crescendo"}).json()
-    assert len(s["tags"]) == 16 and s["marker_groups"] == []
+    assert len(s["tags"]) == 16
+    assert s["marker_groups"] == [["3", "4"], ["7", "8"], ["11", "12", "13"], ["14", "15", "16"]]
     r = c.get("/api/calibration/tag-map", params={"event": "2019txho"})
     assert r.status_code == 400 and "2019" in r.json()["error"]
+
+
+def test_tag_map_normalizes_centered_event_layout(app_mod, tmp_path, monkeypatch):
+    from web.field import field_model, season
+
+    stem = "2027-example"
+    monkeypatch.setitem(season.SEASONS, 2027, season.Season(
+        2027, "Example", stem, None, None, 15, 135, 20, None, field_m=(18, 10)))
+    monkeypatch.setattr(field_model, "DATA_DIR", tmp_path)
+    layout = {
+        "program": "frc", "field-dimensions": {"length": 18, "width": 10},
+        "field-tags": [
+            {"ID": tid, "pose": {"translation": {"x": x, "y": y, "z": 1},
+                                 "rotation": {"quaternion": {"W": w, "X": 0, "Y": 0, "Z": z}}}}
+            for tid, x, y, w, z in [(5, 9, 2, 0, 1), (8, -9, -2, 1, 0)]
+        ],
+    }
+    (tmp_path / f"{stem}.json").write_text(json.dumps(layout))
+    result = _client(app_mod).get("/api/calibration/tag-map", params={"event": "2027example"}).json()
+    assert result["season"] == stem
+    assert result["tags"] == {"5": {"x": 0, "y": 3, "z": 1}, "8": {"x": 18, "y": 7, "z": 1}}
 
 
 def test_tag_map_carries_the_advantagescope_drawing(app_mod):

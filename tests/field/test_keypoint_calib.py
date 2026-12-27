@@ -102,3 +102,69 @@ def test_keypoints_for_other_season_generalizes():
     assert len(kps_2025) == 29
     assert kps_2025[0].tag_id == 1
     assert kps_2025[-1].name == "field_center"
+
+
+def test_synthetic_shards_require_matching_season_and_order(tmp_path):
+    import json
+    from scripts.calib_kp.train_keypoints import load_synth_records
+
+    path = tmp_path / "manifest_shard0.jsonl"
+    names = ["tag_13", "tag_29"]
+    record = dict(image="example.jpg", uv=[[1, 2], [3, 4]], visible=[1, 1],
+                  season="2027-example", keypoint_names=names)
+    path.write_text(json.dumps(record))
+    assert load_synth_records(tmp_path, "2027-example", names) == [record]
+    with pytest.raises(ValueError, match="keypoint order"):
+        load_synth_records(tmp_path, "2027-example", names[::-1])
+    with pytest.raises(ValueError, match="keypoint order"):
+        load_synth_records(tmp_path, "2026-rebuilt-welded", names)
+    del record["season"], record["keypoint_names"]
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="keypoint order"):
+        load_synth_records(tmp_path, "2027-example", names)
+
+
+def test_wrong_checkpoint_order_stops_before_prediction(monkeypatch):
+    from types import SimpleNamespace
+    from web.field import auto_calibrate
+
+    detector = SimpleNamespace(season="2026-rebuilt-welded", num_keypoints=55,
+                               keypoint_names=[k.name for k in reversed(keypoints_2026())])
+    monkeypatch.setattr(auto_calibrate, "_get_keypoint_detector", lambda *args: detector)
+    extra = {"notes": []}
+    result = auto_calibrate._keypoint_full_solve(
+        np.zeros((8, 8, 3)), {}, (8, 8), auto_calibrate.AutoCalibConfig(), extra, None, None)
+    assert result is None
+    assert "does not match" in extra["notes"][0]
+
+
+def test_real_benchmark_uses_selected_layout(tmp_path, monkeypatch):
+    from scripts.calib_kp import train_keypoints as train
+    from web.field.keypoint_calib import KeypointCalibResult
+    from web.field.keypoints_2026 import keypoints_for_season
+
+    season = "2025-reefscape-welded"
+    n = len(keypoints_for_season(season))
+    camera = _synthetic_main_camera()
+    rec = dict(camera.to_json(), image="val.png", width=100, height=50, camera="main",
+               split="val", event="2025example", match_key="2025example_qm1", is_median=True,
+               uv=np.zeros((n, 2)), visible=np.ones(n))
+    cv2.imwrite(str(tmp_path / rec["image"]), np.zeros((50, 100, 3), dtype=np.uint8))
+
+    class Predictor(torch.nn.Module):
+        def forward(self, x):
+            return dict(coords_norm=torch.zeros((1, n, 2)), vis_logits=torch.ones((1, n)))
+
+    def solve(uv, vis, size, *, field_season):
+        assert field_season == season and len(uv) == n
+        return KeypointCalibResult(camera)
+
+    def compare(pred, truth):
+        assert truth.field_season == season
+        return dict(median_m=0., p90_m=0., cam_err_m=0.)
+
+    monkeypatch.setattr(train, "solve_calibration_from_keypoints", solve)
+    monkeypatch.setattr(train, "evaluate_calibration_ground_error", compare)
+    result = train.evaluate_real_benchmark(Predictor(), [rec], tmp_path, torch.device("cpu"),
+                                           (64, 128), season=season)
+    assert result["pnp_solved"] == 1

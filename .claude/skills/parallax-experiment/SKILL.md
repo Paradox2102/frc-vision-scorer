@@ -1,7 +1,9 @@
 ---
 name: parallax-experiment
-description: Design a reproducible Parallax tracking, calibration, identity or performance experiment, check prior results and validate a proposed change.
+description: Plan GPU compute for training or design a reproducible Parallax tracking, calibration, identity or performance experiment, check prior results and validate a proposed change.
 ---
+
+Before selecting compute, automatically run `./parallax dev gpu inference --json` for development, `./parallax dev gpu evaluation --json` for evaluation or `./parallax dev gpu training --json` for training. Follow GPU selection in AGENTS.md. Set `--min-vram` for the model and batch, and use comparable training timings with `--seconds DEVICE=SECONDS`. Keep hardware fixed across arms unless hardware is the variable.
 
 Read the relevant row of docs/experiments.md and docs/code-map.md. Find the setting in docs/settings.md. Check the running scorer's /api/settings for effective values and their source.
 

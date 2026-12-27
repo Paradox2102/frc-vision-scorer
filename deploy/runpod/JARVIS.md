@@ -1,3 +1,53 @@
+# GPU planning for Jarvis Labs and Lambda Cloud
+
+## Provider setup
+
+Use the authenticated Jarvis Labs CLI (`jl setup`) on the scorer's PATH.
+For [Lambda Cloud](https://cloud.lambda.com/), set `LAMBDA_API_KEY` in the
+scorer process environment or the private root `.env` with permissions 600.
+Keep credentials out of source control, shell history, logs and browser code.
+Check each account with `./parallax dev gpu inference --provider jarvis`
+or `./parallax dev gpu inference --provider lambda`. These checks read live
+rates and capacity without creating an instance.
+
+## Compare providers before renting
+
+Run from the configured scorer checkout. These commands only check inventory
+and read local measurements. They never submit a job or change a machine.
+
+```bash
+./parallax dev gpu inference
+./parallax dev gpu evaluation --match 2026cur_qm8 --goal speed
+./parallax dev gpu training --min-vram 48 --max-hourly 2
+./parallax dev gpu inference --provider lambda --json
+```
+
+Auto checks both accounts independently. Use `--provider jarvis` or
+`--provider lambda` to check only that account. The star marks the recommendation.
+Only available USD offers qualify. On-demand is the default. Add `--allow-spot`
+for interruptible work with a restart plan. The single-GPU memory floor is
+24 GB for inference and replay generation for evaluation. Training defaults
+to 48 GB as a planning assumption. Set `--min-vram` to the model and batch
+requirement (at least 24 GB). Scoring an existing replay with
+`./parallax dev evaluate` needs no rental.
+
+By default the planner minimizes estimated compute cost when every eligible
+device has a timing. Otherwise it compares hourly rates and flags missing data.
+`--goal speed` compares measured devices only. With no eligible recommendation
+the command exits 1. `--match` uses median rental seconds for completed standard
+full runs of that match with default options. Check for software or input
+changes before relying on old samples. Timings pool regions and spot modes
+within a provider, GPU or SKU and memory size. For training or other workloads
+supply comparable measured seconds per device using the printed identifier,
+for example `--seconds jarvis/L4/24=1800` (illustrative only). Repeat for each
+device. These measurements override local history for this invocation.
+Include setup and transfers. Estimates exclude storage and interruption costs.
+
+Use the recommended provider, GPU and region when arranging compute. Training uses your own training command on the selected
+hardware. The planner does not provision training machines or change queued
+jobs. If a worktree lacks credentials, run in the configured checkout to
+reuse its private environment and local history.
+
 # One reference match on Jarvis Labs
 
 Use a dedicated Linux PyTorch container with direct SSH, a local Parallax

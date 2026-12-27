@@ -57,6 +57,13 @@ def endpoint(instance, machine):
     return f"root@{ipaddress.IPv4Address(target[5:])}"
 
 
+def remote_cmd(ssh, command):
+    """Lambda Ubuntu VMs use sudo for the same /home layout as root containers."""
+    if ssh and str(ssh[-1]).startswith("ubuntu@"):
+        command = "sudo -n -H bash -c " + shlex.quote(command)
+    return [*ssh, command]
+
+
 def pause(machine):
     for attempt in range(12):
         try:
@@ -92,7 +99,7 @@ def pull(ssh, match, name):
     run = f".parallax-dev/runs/{name}"
     prefix = "cd /home/frc && "
     job = json.loads(
-        subprocess.check_output([*ssh, prefix + f"cat {run}/job.json"], timeout=30)
+        subprocess.check_output(remote_cmd(ssh, prefix + f"cat {run}/job.json"), timeout=30)
     )
     rid = job["job_id"]
     if (
@@ -118,7 +125,7 @@ def pull(ssh, match, name):
     )
     archive = folder / "result.tar"
     with archive.open("xb") as out:
-        subprocess.run([*ssh, remote], stdout=out, timeout=900, check=True)
+        subprocess.run(remote_cmd(ssh, remote), stdout=out, timeout=900, check=True)
     archive.rename(folder / "complete.tar")
     print(f"Saved {rid} under {folder}", flush=True)
 

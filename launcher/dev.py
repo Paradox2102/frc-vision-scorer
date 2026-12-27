@@ -29,6 +29,28 @@ MATCHES = {
 def add_commands(parser):
     cmds = parser.add_subparsers(dest="task", required=True)
     cmds.add_parser("list", help="List reference matches and hand labels")
+    plan = cmds.add_parser("gpu", help="Compare live GPU offers without renting")
+    plan.add_argument("workload", choices=("inference", "evaluation", "training"))
+    plan.add_argument(
+        "--provider", choices=("auto", "jarvis", "lambda"), default="auto"
+    )
+    plan.add_argument(
+        "--min-vram", type=int, help="Minimum GB (default 24, training 48)"
+    )
+    plan.add_argument("--max-hourly", type=float, help="Maximum USD per hour")
+    plan.add_argument(
+        "--allow-spot", action="store_true", help="Include interruptible GPUs"
+    )
+    plan.add_argument("--match", help="Use standard full-match history for this match")
+    plan.add_argument(
+        "--seconds",
+        action="append",
+        default=[],
+        metavar="DEVICE=SECONDS",
+        help="Measured rental time for this workload, repeat per device",
+    )
+    plan.add_argument("--goal", choices=("cost", "speed"), default="cost")
+    plan.add_argument("--json", action="store_true")
     prep = cmds.add_parser(
         "prepare", help="Find, copy or download footage by match key"
     )
@@ -416,6 +438,8 @@ def dispatch(args, argv):
         raise ValueError("Expected a TBA match key such as 2026cur_qm8.")
     # Docker-only checkouts have no inference Python on the host.
     packages = ["cv2", "scipy", "pupil_apriltags"]
+    if args.task == "gpu":
+        packages = ["httpx"]
     if args.task == "prepare" and not args.video:
         packages.extend(("httpx", "yt_dlp"))
     if args.task == "run" and not args.dry_run:
@@ -445,6 +469,10 @@ def dispatch(args, argv):
             ],
             env={**os.environ, "PARALLAX_DEV_CLIENT": "1"},
         )
+    if args.task == "gpu":
+        from deploy.runpod.gpu_plan import display
+
+        return display(args)
     if args.task == "prepare":
         prepare(args.match, args.video)
     elif args.task == "run":

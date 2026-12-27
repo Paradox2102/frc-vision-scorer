@@ -1,0 +1,192 @@
+"""A single dedicated machine per match. Provider code never selects by GPU alone."""
+
+import subprocess
+import time
+
+from . import lambda_cloud
+from .jarvis import endpoint, jl, offers, remote_cmd
+
+
+def quote(offer):
+    """Inventory can fluctuate independently of a quote."""
+    return {k: v for k, v in offer.items() if k != "available"}
+
+
+class Dedicated:
+    def __init__(self, job, directory):
+        self.name = job["id"]
+        self.offer = job["offer"]
+        self.directory = directory
+        self.key = directory / "identity"
+
+    def generate_key(self, update):
+        subprocess.run(
+            [
+                "ssh-keygen",
+                "-q",
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-C",
+                self.name,
+                "-f",
+                self.key,
+            ],
+            check=True,
+            timeout=10,
+        )
+        update(key_pending=True)
+
+    def connect(self, host):
+        ssh = [
+            "ssh",
+            "-i",
+            str(self.key),
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            f"UserKnownHostsFile={self.directory}/hosts",
+            "-o",
+            "ConnectTimeout=15",
+            "-o",
+            "ServerAliveInterval=30",
+            host,
+        ]
+        for _ in range(20):
+            if (
+                subprocess.run(
+                    remote_cmd(ssh, "true"), check=False, timeout=25
+                ).returncode
+                == 0
+            ):
+                return ssh
+            time.sleep(4)
+        raise RuntimeError("SSH not ready")
+
+
+class Jarvis(Dedicated):
+    @staticmethod
+    def rates():
+        currency = jl("status")["currency"]
+        rows = jl("gpus")
+        choices = []
+        for spot in (True, False):
+            for price, row in offers(rows, spot):
+                choices.append(
+                    {
+                        "provider": "Jarvis Labs",
+                        "currency": currency,
+                        "gpu": row["gpu_type"],
+                        "region": row["region"],
+                        "vram": int(row["vram"]),
+                        "spot": spot,
+                        "rate": price,
+                        "available": int(
+                            row[
+                                "spot_num_free_devices"
+                                if spot
+                                else "effective_num_free_devices"
+                            ]
+                        ),
+                    }
+                )
+        return sorted(choices, key=lambda x: (x["rate"], x["gpu"] != "L4"))
+
+    def create(self, update):
+        self.generate_key(update)
+        jl("ssh-key", "add", self.key.with_suffix(".pub"), "--name", self.name)
+        o = self.offer
+        if quote(o) not in [quote(rate) for rate in self.rates()]:
+            raise ValueError("Offer expired")
+        update(stage="Provisioning GPU", rental_start=time.time())
+        # Never retry a create, even if the response is lost. Cleanup looks up
+        # the unique job name independently of whether we received a machine id.
+        instance = jl(
+            "create",
+            "--gpu",
+            o["gpu"],
+            "--region",
+            o["region"],
+            "--storage",
+            100,
+            "--name",
+            self.name,
+            "--yes",
+            *(["--spot"] if o["spot"] else []),
+        )
+        machine = int(instance["machine_id"])
+        update(machine=machine)
+        instance = jl("get", machine)
+        if (
+            instance["name"] != self.name
+            or instance["gpu_type"] != o["gpu"]
+            or bool(instance["is_spot"]) != o["spot"]
+        ):
+            raise RuntimeError("Instance mismatch")
+        host = endpoint(instance, machine)
+        return self.connect(host)
+
+    def release(self, job, update):
+        if job.get("rental_start") and not job.get("released"):
+            # Do not trust an id alone, or a successful destroy response alone.
+            empty = 0
+            for _ in range(18):
+                try:
+                    rows = jl("list")
+                    if not isinstance(rows, list):
+                        raise TypeError()
+                    matches = [m for m in rows if m["name"] == self.name]
+                    if not matches:
+                        if any(m["machine_id"] == job.get("machine") for m in rows):
+                            raise ValueError()
+                        empty += 1
+                        if empty >= (2 if job.get("machine") else 6):
+                            update(released=time.time())
+                            break
+                    elif len(matches) == 1:
+                        empty = 0
+                        row = matches[0]
+                        mid = int(row["machine_id"])
+                        if mid == job.get("machine", mid):
+                            if row.get("cost") and row["status"] == "Running":
+                                update(session_cost=row["cost"])
+                            update(machine=mid)
+                            jl("destroy", mid, "--yes")
+                except (
+                    subprocess.SubprocessError,
+                    TypeError,
+                    KeyError,
+                    ValueError,
+                    OSError,
+                ):
+                    empty = 0
+                time.sleep(5)
+            else:
+                raise RuntimeError("Rental cleanup needs attention")
+        if job.get("key_pending"):
+            for k in jl("ssh-key", "list"):
+                if k["key_name"] == self.name:
+                    jl("ssh-key", "remove", k["key_id"], "--yes")
+            self.key.unlink(missing_ok=True)
+            self.key.with_suffix(".pub").unlink(missing_ok=True)
+            update(key_pending=False)
+
+
+class Lambda(Dedicated):
+    rates = staticmethod(lambda_cloud.rates)
+
+    def create(self, update):
+        self.generate_key(update)
+        host = lambda_cloud.launch(self.name, self.key, self.offer, update)
+        return self.connect(host)
+
+    def release(self, job, update):
+        lambda_cloud.release(job, self.key, update)
+
+
+PROVIDERS = {"Jarvis Labs": Jarvis, "Lambda Cloud": Lambda}

@@ -3,6 +3,8 @@ name: parallax-debug
 description: Diagnose Parallax startup, calibration, GPU memory, tracking fallback, missing team identities or incomplete replays.
 ---
 
+Inspect existing evidence first. Before choosing GPU compute for a reproduction, automatically run `./parallax dev gpu inference --json` under the GPU selection rules in AGENTS.md. Use the original workload for evaluation or training failures and preserve hardware relevant to the bug.
+
 Start with the observed symptom in docs/development.md under Troubleshooting. Follow only the relevant stage in docs/code-map.md.
 
 - Startup issues: compare `./parallax config`, `./parallax doctor --models --json` and the first failed check for the selected runtime. Inspect the launcher log locally. Confirm gate access and cache location inside the runtime.

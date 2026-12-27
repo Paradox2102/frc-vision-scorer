@@ -9,7 +9,19 @@ Run from the checkout root on the scorer host. Start with the matching skill and
 | Measure hardware | parallax-benchmark | [Protocol](benchmarks/README.md) |
 | Check accuracy | parallax-evaluate | `./parallax dev evaluate --latest` |
 | Diagnose a run | parallax-debug | [Troubleshooting](docs/development.md#troubleshooting) |
+| Plan training compute | parallax-experiment | `./parallax dev gpu training --json` |
 | Test a change | parallax-experiment | [Past experiments](docs/experiments.md) |
+
+## GPU selection
+
+Automatically run the [GPU planner](deploy/runpod/JARVIS.md#compare-providers-before-renting) from the configured scorer checkout before choosing GPU compute for each development workload or batch. Do this without waiting for a reminder. CPU-only tests, log inspection and scoring saved replays need no GPU.
+
+- Use `./parallax dev gpu inference --json` for development runs, `./parallax dev gpu evaluation --json` for evaluation runs that generate predictions, and `./parallax dev gpu training --json` for training.
+- Compare both providers by default. Honor requested hardware, `--provider jarvis` or `--provider lambda`, memory needs (`--min-vram`) and hourly limits (`--max-hourly`). Include `--allow-spot` only for approved interruptible work.
+- Use `--match KEY` for comparable standard match runs or `--seconds DEVICE=SECONDS` for measured workload times. Use `--goal speed` when latency takes priority. With incomplete timings the default ranks hourly rates, which cannot establish total cost or speed.
+- Reuse suitable idle compute when available. For new capacity, use the best eligible recommendation within existing authorization. Refresh before renting or when requirements change. If no offer qualifies, report the constraint and keep the limits intact. The planner is read-only and grants no spending permission. Leave active jobs untouched.
+
+## Scorer workflow
 
 - [Code map](docs/code-map.md) connects each stage to its inputs, settings and tests. [First match](docs/development.md#first-match) uses `2026cur_qm8`.
 - The launcher selects the runtime and GPU dependencies. Base SAM 3 tracks, PARSeq reads digits and the default NVIDIA judge is local Gemma. Hosted Jev is opt-in and may cost money.

@@ -29,14 +29,14 @@ Tiered attribution cascade for every actual-score increment:
 """
 from __future__ import annotations
 
-from web import native
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 from typing import Any, Mapping, Optional, Sequence
 
 import numpy as np
 
-from web import match13
+from web import domain_api, match13, native
 from web.scouting.games import rebuilt2026
 
 
@@ -199,6 +199,57 @@ def _choose_multi_robot_weights(
     return dict(zip(active_robots, weights)), names[int(tier)]
 
 
+def _claim(samples, alliance, wb, cfg, *, roster=(), explicit=False, telemetry=False,
+           shooting=None, inc=None):
+    """Marshal one latency window. Blood chooses both the evidence and candidates."""
+    robots = {}
+    def robot(key):
+        if key not in robots:
+            robots[key] = {
+                "id": key, "roster": key in roster, "clean": float(wb["clean_by_r"].get(key, 0)),
+                "shooting": (shooting or {}).get(key, 0), "samples": [],
+            }
+        return robots[key]
+
+    for key in roster:
+        robot(key)
+    for _, rk, al, action, score, dt, boxed, dist, ax in samples:
+        if al == alliance:
+            robot(rk)["samples"].append([int(action == "shooting"), score, dt, int(boxed), dist, ax])
+    for key in wb["clean_by_r"]:
+        robot(key)
+    return domain_api.call("claim", {
+        "robots": list(robots.values()), "explicit": explicit, "telemetry": telemetry,
+        "live": inc is None, "active": cfg.shoot_active_thresh, "soft": cfg.shoot_soft_thresh,
+        "delta": (inc or {}).get("delta", 0), "auto": (inc or {}).get("period") == "auto",
+        "late": (inc or {}).get("shift") in ("endgame", "auto", "unknown"),
+        "jump": cfg.non_fuel_jump_min, "balls": wb["total_hub_balls"],
+        "unassigned": wb.get("unattr_hub_balls", 0), "peak": wb["peak_balls_in_air"],
+    })
+
+
+def _weights(plan, wb, rates, xp, period, cfg):
+    kind, teams, dt = plan["method"], plan["teams"], plan["durations"]
+    if not teams:
+        return {}, kind
+    prefix = "soft_" if kind.startswith("soft_") else ""
+    if kind.endswith("solo"):
+        return {teams[0]: 1.0}, kind
+    if kind.endswith("multi"):
+        weights, method = _choose_multi_robot_weights(
+            sorted(teams), dict(zip(teams, dt)), wb, rates, xp, period, cfg,
+        )
+        return weights, prefix + method
+    if kind == "balls_only":
+        total = sum(dt)
+        return {r: count / total for r, count in zip(teams, dt)}, kind
+    prior, used = match13.xp_ratios(teams, xp, period=period, min_xp=cfg.match13_min_xp)
+    if kind.endswith("split"):
+        weights = native.call("missing_split", [*dt, *prior.values()], len(teams))
+        return dict(zip(teams, weights)), prefix + ("match13_xp" if used else "duration_fallback")
+    return prior, kind + ("_match13_xp" if used else "_uniform")
+
+
 def attribute_match_points(
     launch_timeline: Sequence[tuple[float, Mapping[str, dict]]],
     score_timeline: Sequence[tuple[float, Mapping[str, int], Optional[str], Optional[float]]],
@@ -327,156 +378,32 @@ def attribute_match_points(
             if pv is None or iv >= pv:
                 prev_scores[al] = iv
 
-    # Helper: gather active & soft shooting evidence + visibility context for an alliance in [w0, w1]
-    def _window_evidence(t_now: float, al: str, lat_max: float) -> tuple[dict[str, float], dict[str, float], dict, float, dict]:
-        w0 = t_now - lat_max
-        w1 = t_now - cfg.latency_min_s
-        if w1 < w0:
-            w1 = t_now
-        rset = roster_set[al]
-        active_s: dict[str, float] = defaultdict(float)
-        soft_s: dict[str, float] = defaultdict(float)
-        unlabelled_s = 0.0
-        boxed_roster: set[str] = set()
-        az_boxed_roster: set[str] = set()
-        min_dist_hub: dict[str, float] = {}
-        for t_eff, rk, ral, act, sc, dt, hb, dh, ax_m in flat_launch:
-            if ral != al or t_eff < w0 or t_eff > w1:
-                continue
-            if has_explicit_roster[al] and rk not in rset:
-                if act == "shooting" or sc >= cfg.shoot_active_thresh:
-                    unlabelled_s += dt
-                continue
-            if hb:
-                boxed_roster.add(rk)
-                if ax_m < 0.0 or ax_m <= 5.8:
-                    az_boxed_roster.add(rk)
-            if dh < min_dist_hub.get(rk, 99.0):
-                min_dist_hub[rk] = dh
-            if act == "shooting" or sc >= cfg.shoot_active_thresh:
-                active_s[rk] += dt
-            elif sc >= cfg.shoot_soft_thresh:
-                soft_s[rk] += dt * max(0.2, sc)
-        wb = _summarize_ball_window(events, air_samples, w0, t_now, al)
-        if has_explicit_roster[al]:
-            wb["clean_by_r"] = {k: v for k, v in wb["clean_by_r"].items() if k in rset}
-            wb["all_by_r"] = {k: v for k, v in wb["all_by_r"].items() if k in rset}
-
-        # Determine which explicit roster teammates were missing/unboxed in this window
-        if has_box_telemetry and has_explicit_roster[al] and len(roster[al]) >= 2:
-            missing_roster = [r for r in roster[al] if r not in boxed_roster]
-        else:
-            missing_roster = []
-            boxed_roster = set(roster[al])
-            az_boxed_roster = set(roster[al])
-
-        # Only admit a non-LaunchNet robot into active_s from 60Hz balls if strongly confirmed (>=4 clean balls)
-        for rb, cnt in wb["clean_by_r"].items():
-            if cnt >= 4.0 and rb not in active_s:
-                active_s[rb] = max(active_s[rb], 0.45)
-
-        # Missing/unboxed shooter recovery (conservation of 3 robots):
-        # When hub-bound balls launch from an UNBOXED origin (robot is None) while teammate(s)
-        # have no visible box in main, ONLY trigger unboxed-teammate recovery if no non-Hub-front
-        # visible teammate is already confirmed shooting (otherwise the unattributed rim balls
-        # likely belong to the already-active shooter, not to an idle unboxed teammate!).
-        unattr_b = float(wb.get("unattr_hub_balls") or 0.0)
-        non_hub_active = [
-            r for r in active_s
-            if min_dist_hub.get(r, 99.0) > 2.1 or wb["clean_by_r"].get(r, 0.0) >= 2.0
-        ]
-        if missing_roster and unattr_b >= 2.0 and not non_hub_active:
-            unlabelled_s = max(unlabelled_s, 1.0)
-
-        win_ctx = {
-            "boxed": boxed_roster,
-            "az_boxed": az_boxed_roster,
-            "missing": missing_roster,
-            "min_dist_hub": min_dist_hub,
-            "unattr_only_missing": bool(missing_roster and unattr_b >= 2.0 and not active_s and not soft_s),
-        }
-        return dict(active_s), dict(soft_s), wb, unlabelled_s, win_ctx
-
-    def _is_suspect_missing_solo(
-        r_only: str,
-        inc: Mapping[str, Any],
-        wb: Mapping[str, Any],
-        win_ctx: Mapping[str, Any],
-    ) -> bool:
-        """True when 1 visible robot claims solo while >=1 teammate is unboxed/missing and
-        evidence suggests the unboxed robot (fast/corner/behind-Hub) is contributing."""
-        missing = win_ctx["missing"]
-        if not missing:
-            return False
-        clean_r = float(wb["clean_by_r"].get(r_only, 0.0))
-        if clean_r >= 2.0:
-            return False
-        unattr_b = float(wb.get("unattr_hub_balls") or 0.0)
-        delta = float(inc["delta"])
-        per = str(inc["period"])
-        dh = float(win_ctx["min_dist_hub"].get(r_only, 99.0))
-        if unattr_b >= 1.0:
-            return True
-        if per == "auto" and dh <= 2.1 and delta >= 3.0:
-            return True
-        if delta >= 5.0:
-            return True
-        return False
-
-    # PASS 1: Inspect every increment, resolve solo shooters first & calibrate empirical solo fire rates
-    solo_pts_acc: dict[str, float] = defaultdict(float)
-    solo_s_acc: dict[str, float] = defaultdict(float)
-    solo_intervals_counted: dict[str, float] = defaultdict(float)  # last t_end per robot to avoid double counting dt
-    prepped: list[tuple[dict, dict[str, float], dict[str, float], dict, float, dict]] = []
-
+    # The sorted timeline lets us send only the current latency window over the ABI.
+    times = [sample[0] for sample in flat_launch]
+    prepped = []
+    solo_samples = defaultdict(list)
     for inc in increments:
-        act_s, soft_s, wb, unlab_s, wctx = _window_evidence(inc["t"], inc["alliance"], cfg.latency_max_s)
-        if not act_s and not soft_s and wb["total_hub_balls"] <= 0.0:
-            # Try slightly wider latency window (broadcast scoreboard sometimes lags 3.5-4.5s)
-            act_s, soft_s, wb, unlab_s, wctx = _window_evidence(inc["t"], inc["alliance"], cfg.latency_expand_max_s)
-        prepped.append((inc, act_s, soft_s, wb, unlab_s, wctx))
+        t, al = inc["t"], inc["alliance"]
+        for lookback in (cfg.latency_max_s, cfg.latency_expand_max_s):
+            start, stop = t - lookback, t - cfg.latency_min_s
+            rows = flat_launch[bisect_left(times, start):bisect_right(times, stop if stop >= start else t)]
+            wb = _summarize_ball_window(events, air_samples, start, t, al)
+            plan = _claim(rows, al, wb, cfg, roster=roster[al], explicit=has_explicit_roster[al],
+                          telemetry=has_box_telemetry, shooting=shoot_s_total, inc=inc)
+            if not plan["expand"]:
+                break
+        prepped.append((inc, plan, wb))
+        if plan["calibrate"]:
+            solo_samples[plan["teams"][0]].extend((t, inc["delta"], plan["durations"][0]))
 
-        # Only calibrate solo rate when no unlabelled or suspicious unboxed teammate is co-shooting!
-        if len(act_s) == 1 and unlab_s < 0.35:
-            r_only = next(iter(act_s))
-            if _is_suspect_missing_solo(r_only, inc, wb, wctx):
-                continue
-            solo_pts_acc[r_only] += float(inc["delta"])
-            # Track non-overlapping wall time covered by solo increments
-            prev_t = solo_intervals_counted.get(r_only, -1e9)
-            w0 = max(prev_t, inc["t"] - cfg.latency_max_s)
-            w1 = inc["t"] - cfg.latency_min_s
-            if w1 > w0:
-                solo_s_acc[r_only] += min(act_s[r_only], w1 - w0)
-            solo_intervals_counted[r_only] = max(prev_t, w1)
-
-    solo_rates: dict[str, float] = {}
-    for rk, pts in solo_pts_acc.items():
-        dur = solo_s_acc.get(rk, 0.0)
-        if dur >= cfg.solo_cal_min_s and pts >= cfg.solo_cal_min_pts:
-            rate = float(pts) / max(dur, 0.1)
-            solo_rates[rk] = max(cfg.min_fire_rate_bps, min(cfg.max_fire_rate_bps, rate))
-
-    def _split_with_missing_or_unlabelled(
-        r_only: str,
-        r_dur: float,
-        others: list[str],
-        other_dur: float,
-        period: str,
-    ) -> tuple[dict[str, float], str]:
-        cands = [r_only] + [o for o in others if o != r_only]
-        xp_w, used_m13 = match13.xp_ratios(
-            cands, match13_xp,
-            period=("auto" if period == "auto" else "teleop"),
-            min_xp=cfg.match13_min_xp,
-        )
-        o_list = [o for o in others if o != r_only]
-        o_xp_sum = sum(xp_w.get(o, 1.0) for o in o_list) or 1.0
-        raw_w = {r_only: xp_w.get(r_only, 1.0) * max(float(r_dur), 0.2)}
-        for o in o_list:
-            raw_w[o] = xp_w.get(o, 1.0) * (max(float(other_dur), 0.2) * (xp_w.get(o, 1.0) / o_xp_sum))
-        tot_w = sum(raw_w.values()) or 1.0
-        return {r: v / tot_w for r, v in raw_w.items()}, ("match13_xp" if used_m13 else "duration_fallback")
+    solo_rates = {}
+    for rk, intervals in solo_samples.items():
+        rate, = native.call("calibrate_solo", [
+            cfg.latency_min_s, cfg.latency_max_s, cfg.solo_cal_min_s, cfg.solo_cal_min_pts,
+            cfg.min_fire_rate_bps, cfg.max_fire_rate_bps, *intervals,
+        ])
+        if rate >= 0:
+            solo_rates[rk] = rate
 
     # PASS 2: Attribute every OCR increment using the tiered cascade
     ocr_pts_by_robot: dict[str, float] = defaultdict(float)
@@ -487,121 +414,23 @@ def attribute_match_points(
     non_fuel_pts: dict[str, float] = {"blue": 0.0, "red": 0.0}
     attributed_events: list[dict] = []
 
-    for inc, act_s, soft_s, wb, unlab_s, wctx in prepped:
+    for inc, plan, wb in prepped:
         al = inc["alliance"]
         delta = float(inc["delta"])
         period = inc["period"]
         shift = inc["shift"]
         t_s = inc["t"]
 
-        weights: dict[str, float] = {}
-        method = "unattributed"
-
-        if len(act_s) == 1 and unlab_s >= 0.6 and len(roster[al]) >= 2:
-            # An unlabelled/missing teammate is co-shooting alongside the 1 labelled shooter:
-            # avoid giving 100% as fake solo; split using equal-duration Match13 xP / solo prior
-            # (never inflate duration of an unboxed robot above the visible robot).
-            r_only = next(iter(act_s))
-            others = wctx["missing"] or [r for r in roster[al] if r != r_only]
-            r_dur = max(float(act_s[r_only]), 0.4)
-            other_dur = min(r_dur, max(0.4, float(unlab_s))) if wctx["missing"] else float(unlab_s)
-            weights, method = _split_with_missing_or_unlabelled(
-                r_only, r_dur, others, other_dur, period,
-            )
-        elif len(act_s) == 1:
-            r_only = next(iter(act_s))
-            if _is_suspect_missing_solo(r_only, inc, wb, wctx):
-                # Missing/unboxed teammate while visible robot lacks clean visual ball proof:
-                # split across [r_only] + missing_roster weighted by Match13 xP at equal duration.
-                r_dur = max(float(act_s[r_only]), 0.4)
-                weights, method = _split_with_missing_or_unlabelled(
-                    r_only, r_dur, wctx["missing"], r_dur, period,
-                )
-            else:
-                weights = {r_only: 1.0}
-                method = "solo"
-        elif len(act_s) >= 2:
-            active_list = sorted(act_s.keys())
-            weights, method = _choose_multi_robot_weights(
-                active_list, act_s, wb, solo_rates, match13_xp, period, cfg,
-            )
-        elif soft_s:
-            if len(soft_s) == 1:
-                r_only = next(iter(soft_s))
-                if wctx["missing"] and delta >= 6.0 and float(wb["clean_by_r"].get(r_only, 0.0)) < 2.0:
-                    weights, sub_m = _split_with_missing_or_unlabelled(
-                        r_only, soft_s[r_only], wctx["missing"], max(0.85, float(soft_s[r_only])), period,
-                    )
-                    method = f"soft_{sub_m}"
-                else:
-                    weights = {r_only: 1.0}
-                    method = "soft_solo"
-            else:
-                soft_list = sorted(soft_s.keys())
-                weights, sub_m = _choose_multi_robot_weights(
-                    soft_list, soft_s, wb, solo_rates, match13_xp, period, cfg,
-                )
-                method = f"soft_{sub_m}"
-        elif wb["total_hub_balls"] > 0.0 or wb["peak_balls_in_air"] > 0:
-            # Balls were in the air heading to hub, but robot shooter missed LaunchNet
-            if wb["clean_by_r"]:
-                tot_c = sum(wb["clean_by_r"].values())
-                # If only 1-2 noisy balls landed on a single robot while a teammate is unboxed
-                # during a large burst (delta >= 5), avoid awarding 100% fake balls_only.
-                if (
-                    len(wb["clean_by_r"]) == 1
-                    and tot_c < 3.0
-                    and delta >= 5.0
-                    and wctx["missing"]
-                ):
-                    r_only = next(iter(wb["clean_by_r"]))
-                    weights, method = _split_with_missing_or_unlabelled(
-                        r_only, 0.5, wctx["missing"], 0.5, period,
-                    )
-                else:
-                    weights = {r: v / tot_c for r, v in wb["clean_by_r"].items()}
-                    method = "balls_only"
-            elif roster[al]:
-                # If unattributed hub-bound balls are flying while teammate(s) are unboxed
-                # and no visible robot fired LaunchNet, prioritize the unboxed/missing robot(s)
-                # (or all unboxed + alliance-zone robots when balls are generic).
-                if wctx.get("unattr_only_missing") and wctx["missing"]:
-                    cands = list(wctx["missing"])
-                else:
-                    cands = [
-                        r for r in roster[al]
-                        if (r in wctx["missing"]) or (r in wctx["az_boxed"])
-                    ] or roster[al]
-                xp_w, used_m13 = match13.xp_ratios(
-                    cands, match13_xp,
-                    period=("auto" if period == "auto" else "teleop"),
-                    min_xp=cfg.match13_min_xp,
-                )
-                weights = xp_w
-                method = "airborne_match13_xp" if used_m13 else "airborne_uniform"
-        else:
-            # No shooter detected AND no hub-bound balls in air: likely climb / foul jump!
-            if delta >= cfg.non_fuel_jump_min and shift in ("endgame", "auto", "unknown"):
-                non_fuel_pts[al] += delta
-                method_pts["non_fuel_ignored"] += delta
-                attributed_events.append({
-                    "t": round(t_s, 2), "alliance": al, "delta": int(delta),
-                    "period": period, "shift": shift, "method": "non_fuel_ignored",
-                    "balls_in_air": wb["peak_balls_in_air"], "splits": {},
-                })
-                continue
-            # Small score drift (e.g. delayed hub ball rolling through after volley ended)
-            if roster[al]:
-                # Prefer already-seen shooters or missing teammates over visibly idle neutral-zone robots
-                prior_shooters = [r for r in roster[al] if shoot_s_total.get(r, 0.0) > 0.3]
-                cands = prior_shooters or roster[al]
-                xp_w, used_m13 = match13.xp_ratios(
-                    cands, match13_xp,
-                    period=("auto" if period == "auto" else "teleop"),
-                    min_xp=cfg.match13_min_xp,
-                )
-                weights = xp_w
-                method = "residual_match13_xp" if used_m13 else "residual_uniform"
+        weights, method = _weights(plan, wb, solo_rates, match13_xp, period, cfg)
+        if method == "non_fuel_ignored":
+            non_fuel_pts[al] += delta
+            method_pts[method] += delta
+            attributed_events.append({
+                "t": round(t_s, 2), "alliance": al, "delta": int(delta),
+                "period": period, "shift": shift, "method": method,
+                "balls_in_air": wb["peak_balls_in_air"], "splits": {},
+            })
+            continue
 
         splits = {}
         for rk, w in weights.items():
@@ -641,100 +470,41 @@ def attribute_match_points(
         ("endgame", "endgameCount", "teleop"),
     )
 
-    def _shift_fallback_shares(al_teams: list[str], sh_name: str, per_name: str) -> dict[str, float]:
-        sh_dur = {r: shoot_s_by_shift.get((r, sh_name), 0.0) for r in al_teams}
-        active_sh = [r for r, d in sh_dur.items() if d > 0.15]
-        if active_sh:
-            xp_w, _ = match13.xp_ratios(active_sh, match13_xp, period=per_name, min_xp=cfg.match13_min_xp)
-            raw = {
-                r: sh_dur[r] * solo_rates.get(r, xp_w.get(r, 1.0) * 10.0)
-                for r in active_sh
-            }
-            s_raw = sum(raw.values())
-            if s_raw > 0.0:
-                return {r: raw.get(r, 0.0) / s_raw for r in al_teams}
-        xp_w, _ = match13.xp_ratios(al_teams, match13_xp, period=per_name, min_xp=cfg.match13_min_xp)
-        return xp_w
-
-    for al in ("blue", "red"):
-        al_teams = roster[al]
-        tba_al = (tba_hub_scores or {}).get(al) if isinstance(tba_hub_scores, Mapping) else None
-        has_shift_tba = bool(
-            isinstance(tba_al, Mapping)
-            and any(tba_al.get(k) is not None for _, k, _ in SHIFT_TBA_KEYS[1:])
-        )
-        has_period_tba = bool(
-            isinstance(tba_al, Mapping)
-            and (tba_al.get("autoCount") is not None or tba_al.get("teleopCount") is not None
-                 or tba_al.get("auto") is not None or tba_al.get("teleop") is not None)
-        )
-
-        if has_shift_tba and al_teams:
-            reconciled_with_tba = True
-            for sh_name, tba_k, per_name in SHIFT_TBA_KEYS:
-                target = float(tba_al.get(tba_k) or 0.0)
-                if target <= 0.0:
-                    continue
-                # Distribute official shift fuel count using our OCR-attributed shift shares.
-                # Guard against frozen/broken OCR (e.g. 7 OCR pts vs 133 TBA pts) by smoothly
-                # blending with shift fallback prior whenever OCR coverage < 45% on large shifts.
-                ocr_sh = {r: ocr_pts_by_robot_shift.get((r, sh_name), 0.0) for r in al_teams}
-                tot_ocr = sum(ocr_sh.values())
-                if tot_ocr > 0.0:
-                    ocr_shares = {r: v / tot_ocr for r, v in ocr_sh.items()}
-                    if target >= 15.0 and tot_ocr < 0.45 * target:
-                        fb_shares = _shift_fallback_shares(al_teams, sh_name, per_name)
-                        w_ocr = max(0.0, min(1.0, tot_ocr / (0.45 * target)))
-                        shares = {
-                            r: w_ocr * ocr_shares[r] + (1.0 - w_ocr) * fb_shares.get(r, 0.0)
-                            for r in al_teams
-                        }
-                    else:
-                        shares = ocr_shares
-                else:
-                    shares = _shift_fallback_shares(al_teams, sh_name, per_name)
-                for r, w in shares.items():
-                    pts = target * w
-                    final_shifts[r][sh_name] += pts
-                    if per_name == "auto":
-                        final_auto[r] += pts
-                    else:
-                        final_teleop[r] += pts
-        elif has_period_tba and al_teams:
-            reconciled_with_tba = True
-            for per_name, k1, k2 in (("auto", "autoCount", "auto"), ("teleop", "teleopCount", "teleop")):
-                target = float(tba_al.get(k1) if tba_al.get(k1) is not None else (tba_al.get(k2) or 0.0))
-                if target <= 0.0:
-                    continue
-                ocr_p = {r: ocr_pts_by_robot_period.get((r, per_name), 0.0) for r in al_teams}
-                tot_ocr = sum(ocr_p.values())
-                if tot_ocr > 0.0:
-                    ocr_shares = {r: v / tot_ocr for r, v in ocr_p.items()}
-                    if target >= 15.0 and tot_ocr < 0.45 * target:
-                        xp_w, _ = match13.xp_ratios(al_teams, match13_xp, period=per_name, min_xp=cfg.match13_min_xp)
-                        w_ocr = max(0.0, min(1.0, tot_ocr / (0.45 * target)))
-                        shares = {
-                            r: w_ocr * ocr_shares[r] + (1.0 - w_ocr) * xp_w.get(r, 0.0)
-                            for r in al_teams
-                        }
-                    else:
-                        shares = ocr_shares
-                else:
-                    xp_w, _ = match13.xp_ratios(al_teams, match13_xp, period=per_name, min_xp=cfg.match13_min_xp)
-                    shares = xp_w
-                for r, w in shares.items():
-                    if per_name == "auto":
-                        final_auto[r] += target * w
-                    else:
-                        final_teleop[r] += target * w
-        else:
-            # No TBA breakdown: use live OCR attributed totals directly
-            for r in al_teams:
+    for al, teams in roster.items():
+        if not teams:
+            continue
+        official = tba_hub_scores.get(al) if isinstance(tba_hub_scores, Mapping) else None
+        official = official if isinstance(official, Mapping) else {}
+        by_shift = any(official.get(key) is not None for _, key, _ in SHIFT_TBA_KEYS[1:])
+        by_period = any(official.get(k) is not None for k in ("auto", "teleop", "autoCount", "teleopCount"))
+        if not by_shift and not by_period:
+            for r in teams:
                 final_auto[r] += ocr_pts_by_robot_period.get((r, "auto"), 0.0)
-                final_teleop[r] += (
-                    ocr_pts_by_robot_period.get((r, "teleop"), 0.0)
-                    + ocr_pts_by_robot_period.get((r, "unknown"), 0.0)
-                )
+                final_teleop[r] += (ocr_pts_by_robot_period.get((r, "teleop"), 0.0)
+                                    + ocr_pts_by_robot_period.get((r, "unknown"), 0.0))
+            continue
+        reconciled_with_tba = True
+        buckets = SHIFT_TBA_KEYS if by_shift else (
+            ("auto", "autoCount", "auto"), ("teleop", "teleopCount", "teleop"),
+        )
+        points = ocr_pts_by_robot_shift if by_shift else ocr_pts_by_robot_period
+        for bucket, key, period in buckets:
+            value = official.get(key)
+            if value is None and not by_shift:
+                value = official.get(period)
+            target = float(value or 0)
+            if target <= 0:
+                continue
+            data = [target, by_shift, period == "auto", cfg.match13_min_xp,
+                    *match13.xp_inputs(teams, match13_xp)]
+            for r in teams:
+                data.extend((points.get((r, bucket), 0), shoot_s_by_shift.get((r, bucket), 0),
+                             solo_rates.get(r, -1)))
+            totals = final_auto if period == "auto" else final_teleop
+            for r, pts in zip(teams, native.call("official", data, len(teams))):
+                totals[r] += pts
+                if by_shift:
+                    final_shifts[r][bucket] += pts
 
     # Collect shooting robot locations (~0.5 s cadence) per robot for shot charts & analytics
     L_m, W_m = 16.541, 8.069
@@ -915,8 +685,6 @@ def attribute_live_increment(
     w0 = float(t_now) - cfg.latency_max_s
     w1 = float(t_now) - cfg.latency_min_s
 
-    active_s: dict[str, float] = defaultdict(float)
-    soft_s: dict[str, float] = defaultdict(float)
     # Scan only recent tail of launch_timeline
     recent = []
     for t_s, st_map in reversed(launch_timeline or ()):
@@ -926,14 +694,6 @@ def attribute_live_increment(
     recent.reverse()
 
     flat, _ = _de_lag_samples(recent)
-    for t_eff, rk, ral, act, sc, dt, _hb, _dh, _ax in flat:
-        if ral != alliance or t_eff < w0 or t_eff > w1:
-            continue
-        if act == "shooting" or sc >= cfg.shoot_active_thresh:
-            active_s[rk] += dt
-        elif sc >= cfg.shoot_soft_thresh:
-            soft_s[rk] += dt * max(0.2, sc)
-
     if ball_tracker is not None:
         ws = ball_tracker.summarize_window(w0, float(t_now), alliance)
         wb = {
@@ -950,24 +710,6 @@ def attribute_live_increment(
             "ambiguity_frac": 1.0, "mean_balls_in_air": 0.0, "peak_balls_in_air": 0,
         }
 
-    for rb, cnt in wb["clean_by_r"].items():
-        if cnt >= 4.0 and rb not in active_s:
-            active_s[rb] = max(active_s[rb], 0.45)
-
-    if len(active_s) == 1:
-        return {next(iter(active_s)): 1.0}, "solo"
-    if len(active_s) >= 2:
-        return _choose_multi_robot_weights(
-            sorted(active_s.keys()), active_s, wb, solo_rates or {}, match13_xp, period, cfg,
-        )
-    if soft_s:
-        if len(soft_s) == 1:
-            return {next(iter(soft_s)): 1.0}, "soft_solo"
-        w, m = _choose_multi_robot_weights(
-            sorted(soft_s.keys()), soft_s, wb, solo_rates or {}, match13_xp, period, cfg,
-        )
-        return w, f"soft_{m}"
-    if wb["clean_by_r"]:
-        tot = sum(wb["clean_by_r"].values())
-        return {r: v / tot for r, v in wb["clean_by_r"].items()}, "balls_only"
-    return {}, "none"
+    rows = (s for s in flat if w0 <= s[0] <= w1)
+    plan = _claim(rows, alliance, wb, cfg)
+    return _weights(plan, wb, solo_rates or {}, match13_xp, period, cfg)

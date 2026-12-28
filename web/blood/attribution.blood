@@ -1,0 +1,144 @@
+namespace scorer
+
+// Expected points by period. Each team supplies presence, auto, teleop,
+// total xP. NaN represents a missing value. Estimate an unknown teammate
+// from the mean of known weights, then normalize the selected group.
+priv fn prior(auto: bool, floor: f64, p: [f64], mut weights: [f64]) -> bool {
+    let n = weights.len()
+    let known: f64 = 0.0
+    let sum: f64 = 0.0
+    for i in 0..n {
+        let j = 4*i
+        let x = if auto { p[j+1] } else { p[j+2] }
+        if !x.is_finite() || x <= 0.0 { x = if auto { p[j+2] } else { p[j+3] } }
+        if x.is_finite() {
+            x = std.num.max(floor,x)
+            sum += x
+            known += 1.0
+        }
+        weights[i] = x
+    }
+    let total: f64 = 0.0
+    for i in 0..n {
+        if !weights[i].is_finite() { weights[i] = if known > 0.0 { sum/known } else { 0.0 } }
+        total += weights[i]
+    }
+    for i in 0..n {
+        weights[i] = if total > 0.0 { weights[i]/total } else { 1.0/n.to_f64() }
+    }
+    if n == 1 { return p[0] > 0.0 }
+    total > 0.0
+}
+
+@export("px_expected")
+pub fn expected(p: [f64], mut out: [f64]) -> u32 {
+    if out.len() == 0 || p.len() != 2+4*(out.len()-1) { return 0 }
+    let end = out.len()
+    let used = prior(p[0] > 0.0,p[1],p[2..p.len()],mut out[1..end])
+    out[0] = if used { 1.0 } else { 0.0 }
+    1
+}
+
+// Flight windows overlap. Count each wall-clock interval at most once for
+// solo fire-rate calibration, even when one volley causes several OCR jumps.
+@export("px_calibrate_solo")
+pub fn calibrate_solo(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() < 6 || (p.len()-6)%3 != 0 || out.len() != 1 { return 0 }
+    let last = -1e9
+    let duration: f64 = 0.0
+    let points: f64 = 0.0
+    for i in 0..((p.len()-6)/3) {
+        let j = 6+3*i
+        let lo = std.num.max(last,p[j]-p[1])
+        let hi = p[j]-p[0]
+        if hi > lo { duration += std.num.min(p[j+2],hi-lo) }
+        last = std.num.max(last,hi)
+        points += p[j+1]
+    }
+    out[0] = -1.0
+    if duration >= p[2] && points >= p[3] {
+        out[0] = std.num.max(p[4],std.num.min(p[5],points/std.num.max(duration,0.1)))
+    }
+    1
+}
+
+// Divide the unseen shooting interval among missing teammates by xP.
+// p = labelled duration, unseen duration, priors (labelled first).
+@export("px_missing_split")
+pub fn missing_split(p: [f64], mut out: [f64]) -> u32 {
+    if out.len() < 1 || p.len() != 2+out.len() { return 0 }
+    let others: f64 = 0.0
+    for i in 1..out.len() { others += p[2+i] }
+    if others == 0.0 { others = 1.0 }
+    out[0] = p[2]*std.num.max(p[0],0.2)
+    let total = out[0]
+    for i in 1..out.len() {
+        let w = p[2+i]
+        out[i] = w*(std.num.max(p[1],0.2)*(w/others))
+        total += out[i]
+    }
+    if total != 0.0 { for i in 0..out.len() { out[i] = out[i]/total } }
+    1
+}
+
+// One official shift or period. Header: target, per-shift, auto, xP floor.
+// Then n Match13 records, then n triples of OCR points, shooting seconds
+// and calibrated rate (-1 if absent). Only active robots shape the shift prior.
+@export("px_official")
+pub fn official(p: [f64], mut out: [f64]) -> u32 {
+    let n = out.len()
+    if p.len() != 4+n*7 { return 0 }
+    let target = p[0]
+    let start = 4+4*n
+    let all = Vec.filled<f64>(n,0.0)
+    let _ = prior(p[2] > 0.0,p[3],p[4..start],mut all)
+    let records: Vec<f64> = []
+    let active: Vec<u64> = []
+    let total: f64 = 0.0
+    let estimated: f64 = 0.0
+    for i in 0..n {
+        let j = start+3*i
+        total += p[j]
+        out[i] = 0.0
+        if p[1] > 0.0 && p[j+1] > 0.15 {
+            active.push(i)
+            for k in 0..4u64 { records.push(p[4+4*i+k]) }
+        }
+    }
+    let moving = Vec.filled<f64>(active.len(),0.0)
+    let _ = prior(p[2] > 0.0,p[3],records,mut moving)
+    for k in 0..active.len() {
+        let i = active[k]
+        let j = start+3*i
+        let rate = if p[j+2] >= 0.0 { p[j+2] } else { moving[k]*10.0 }
+        out[i] = p[j+1]*rate
+        estimated += out[i]
+    }
+    // Frozen scoreboards otherwise amplify a handful of observations.
+    let blend = if total <= 0.0 { 0.0 } else if target >= 15.0 && total < 0.45*target {
+        total/(0.45*target)
+    } else { 1.0 }
+    for i in 0..out.len() {
+        let j = start+3*i
+        let fallback = if estimated > 0.0 { out[i]/estimated } else { all[i] }
+        let ocr = if total > 0.0 { p[j]/total } else { 0.0 }
+        out[i] = target*(blend*ocr+(1.0-blend)*fallback)
+    }
+    1
+}
+
+test "missing and active shooters receive different priors" {
+    let out = Vec.filled<f64>(2,0.0)
+    // A 1:3 overall prior, but only the first robot shot during this shift.
+    assert official([20.0,1.0,0.0,1.0, 1.0,1.0,2.0,3.0, 1.0,2.0,6.0,8.0,
+                     0.0,1.0,-1.0, 0.0,0.0,-1.0],mut out) == 1
+    assert out[0] == 20.0 && out[1] == 0.0
+    assert missing_split([1.0,1.0,0.25,0.75],mut out) == 1
+    assert out[0] == 0.25 && out[1] == 0.75
+}
+
+test "do not double count overlapping solo shot intervals" {
+    let out = Vec.filled<f64>(1,0.0)
+    assert calibrate_solo([0.0,2.0,1.0,1.0,0.8,22.0, 2.0,3.0,2.0, 3.0,3.0,2.0],mut out) == 1
+    assert out[0] == 2.0
+}

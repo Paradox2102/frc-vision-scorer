@@ -1,0 +1,161 @@
+namespace domain
+
+// A candidate can be on the roster, detected by LaunchNet, or seen only by
+// the high-frequency ball tracker. Preserve roster order for ties.
+@derive(std.Json)
+priv struct Shooter {
+    id: str, roster: bool, clean: f64, shooting: f64,
+    samples: Vec<Vec<f64>>
+}
+
+@derive(std.Json)
+priv struct Window {
+    robots: Vec<Shooter>, explicit: bool, telemetry: bool, live: bool,
+    active: f64, soft: f64, delta: f64, auto: bool, late: bool, jump: f64,
+    balls: f64, unassigned: f64, peak: f64
+}
+
+// The chosen evidence determines the subset on which to normalize the
+// external prior. Durations apply to the selected subset only.
+@derive(std.Json)
+priv struct Plan {
+    method: str, teams: Vec<str>, durations: Vec<f64>,
+    calibrate: bool, expand: bool
+}
+
+priv fn pick(method: str, teams: Vec<str>, durations: Vec<f64>) -> Plan {
+    Plan {method:method.clone(), teams:teams.clone(), durations:durations.clone(), calibrate:false, expand:false}
+}
+
+priv fn share(method: str, first: str, duration: f64, others: Vec<str>, other: f64) -> Plan {
+    let teams: Vec<str> = [first.clone()]
+    for id in others { if id != first { teams.push(id.clone()) } }
+    pick(method, teams, [duration,other])
+}
+
+priv fn solo(first: str, dt: f64, calibrate: bool) -> Plan {
+    let result = pick("solo", [first.clone()], [dt])
+    result.calibrate = calibrate
+    result
+}
+
+priv fn choose_claim(w: Window) -> Plan {
+    let roster: Vec<str> = []
+    for r in w.robots { if r.roster { roster.push(r.id.clone()) } }
+    let visible = w.telemetry && w.explicit && roster.len() >= 2
+    let missing: Vec<str> = []
+    let near: Vec<str> = []
+    let previous: Vec<str> = []
+    let active: Vec<str> = []
+    let soft: Vec<str> = []
+    let clean: Vec<str> = []
+    let durations: Vec<f64> = []
+    let weak: Vec<f64> = []
+    let counts: Vec<f64> = []
+    let unlabelled: f64 = 0.0
+    let strong = false
+    let weak_count: f64 = 0.0
+    for r in w.robots {
+        let allowed = !w.explicit || r.roster
+        let dt: f64 = 0.0
+        let partial: f64 = 0.0
+        let distance: f64 = 99.0
+        let boxed = false
+        let zone = false
+        // Rows are shooting, score, seconds, has box, distance, alliance x.
+        for s in r.samples {
+            if s[0] > 0.0 || s[1] >= w.active {
+                if allowed { dt += s[2] } else { unlabelled += s[2] }
+            } else if s[1] >= w.soft { partial += s[2]*std.num.max(0.2,s[1]) }
+            if s[3] > 0.0 {
+                boxed = true
+                if s[5] <= 5.8 { zone = true }
+            }
+            if s[4] < distance { distance = s[4] }
+        }
+        if !allowed { continue }
+        if r.roster {
+            if visible && !boxed { missing.push(r.id.clone()) }
+            if !visible || !boxed || zone { near.push(r.id.clone()) }
+            if r.shooting > 0.3 { previous.push(r.id.clone()) }
+        }
+        if r.clean > 0.0 { clean.push(r.id.clone()); counts.push(r.clean) }
+        if dt == 0.0 && r.clean >= 4.0 { dt = 0.45 }
+        if dt > 0.0 {
+            active.push(r.id.clone())
+            durations.push(dt)
+            if distance > 2.1 || r.clean >= 2.0 { strong = true }
+        }
+        if partial > 0.0 { soft.push(r.id.clone()); weak.push(partial); weak_count = r.clean }
+    }
+
+    // Recover an unseen teammate only if a visible shooter away from the
+    // hub or clean launch evidence cannot already explain the burst.
+    let lost = missing.len() > 0
+    if lost && w.unassigned >= 2.0 && !strong { unlabelled = std.num.max(unlabelled,1.0) }
+    if active.len() > 1 { return pick("multi",active,durations) }
+    if active.len() == 1 {
+        let id = active[0]
+        let dt = std.num.max(durations[0],0.4)
+        if unlabelled >= 0.6 && roster.len() >= 2 {
+            if !lost { return share("split",id,dt,roster,unlabelled) }
+            return share("split",id,dt,missing,std.num.min(dt,std.num.max(0.4,unlabelled)))
+        }
+        if lost {
+            for r in w.robots {
+                if r.id != id || r.clean >= 2.0 { continue }
+                if w.unassigned >= 1.0 || (w.auto && !strong && w.delta >= 3.0) || w.delta >= 5.0 {
+                    return share("split",id,dt,missing,dt)
+                }
+            }
+        }
+        return solo(id,durations[0],unlabelled < 0.35)
+    }
+    if soft.len() > 1 { return pick("soft_multi",soft,weak) }
+    if soft.len() == 1 {
+        if lost && w.delta >= 6.0 && weak_count < 2.0 {
+            return share("soft_split",soft[0],weak[0],missing,std.num.max(0.85,weak[0]))
+        }
+        return pick("soft_solo",soft,weak)
+    }
+    if w.live && clean.len() == 0 { return pick("none",[],[]) }
+    if w.balls > 0.0 || w.peak > 0.0 || w.live {
+        if clean.len() > 0 {
+            if clean.len() == 1 && counts[0] < 3.0 && w.delta >= 5.0 && lost {
+                return share("split",clean[0],0.5,missing,0.5)
+            }
+            return pick("balls_only",clean,counts)
+        }
+        if roster.len() == 0 { return pick("unattributed",[],[]) }
+        if lost && w.unassigned >= 2.0 { return pick("airborne",missing,[]) }
+        if near.len() > 0 { return pick("airborne",near,[]) }
+        return pick("airborne",roster,[])
+    }
+    if w.delta >= w.jump && w.late { return pick("non_fuel_ignored",[],[]) }
+    if previous.len() > 0 { return pick("residual",previous,[]) }
+    if roster.len() > 0 { return pick("residual",roster,[]) }
+    pick("unattributed",[],[])
+}
+
+@export("px_claim")
+pub fn claim(data: [u8], mut buf: [u8]) -> u64 {
+    let w = decode<Window>(data) ?? return 0
+    for r in w.robots { for s in r.samples { if s.len() != 6 { return 0 } } }
+    let plan = choose_claim(w)
+    plan.expand = !w.live && w.balls <= 0.0 && (plan.method == "non_fuel_ignored" ||
+        plan.method == "airborne" || plan.method == "residual" || plan.method == "unattributed")
+    write_json(plan,mut buf)
+}
+
+test "a visible robot near the hub cannot take sole credit for a missing teammate's burst" {
+    let visible = Shooter {id:"1",roster:true,clean:0.0,shooting:0.0,
+                           samples:[[1.0,0.8,0.1,1.0,1.8,3.0]]}
+    let missing = Shooter {id:"2",roster:true,clean:0.0,shooting:0.0,samples:[]}
+    let window = Window {robots:[visible,missing], explicit:true,telemetry:true,live:false,
+                         active:0.36,soft:0.16,delta:3.0,auto:true,late:true,jump:10.0,
+                         balls:0.0,unassigned:0.0,peak:0.0}
+    let plan = choose_claim(window)
+    assert plan.method == "split" && plan.teams.len() == 2 && !plan.calibrate
+    window.telemetry = false
+    assert choose_claim(window).calibrate
+}

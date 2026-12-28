@@ -14,7 +14,13 @@ ROOT = Path(__file__).resolve().parents[2]
 @cache
 def original(module):
     """Use the pinned revision, even when main or this checkout has changed."""
-    if module not in {
+    extras = {
+        "match13": "web.match13",
+        "score_attribution": "web.field.score_attribution",
+        "field_rules": "web.scouting.field_rules",
+        "zones": "web.field.zones",
+    }
+    if module not in extras and module not in {
         "identity_confidence",
         "hindsight.whole_match",
         "fuel_launch",
@@ -22,9 +28,10 @@ def original(module):
         "window_labels",
     }:
         raise ValueError("Unknown reference module")
-    path = "web/field/" + module.replace(".", "/") + ".py"
+    qualified = extras.get(module, "web.field." + module)
+    path = qualified.replace(".", "/") + ".py"
     src = subprocess.check_output(["git", "show", f"{BASELINE}:{path}"], cwd=ROOT)
-    name = "web.field." + module + "_baseline"
+    name = qualified + "_baseline"
     with TemporaryDirectory() as folder:
         temp = Path(folder) / Path(path).name
         temp.write_bytes(src)

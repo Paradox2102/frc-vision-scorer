@@ -170,7 +170,7 @@ priv struct PathReport {
 }
 
 priv fn sample(t: f64, p: Point, kind: str, source: Option<u64>) -> Waypoint {
-    Waypoint { t:t,x:p.x,y:p.y,kind:kind.clone(),source:source.clone() }
+    Waypoint { t:t,x:p.x,y:p.y,kind:kind.clone(),source:source }
 }
 
 priv fn append_segment(mut result: PathReport, w: Waypoint, f: Field, nodes: Vec<Point>) {

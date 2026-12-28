@@ -219,6 +219,20 @@ def get_match_team_xp(
     return out
 
 
+def xp_inputs(teams, team_xp):
+    """Encode Match13 records for the scorer. Preserve missing or invalid numbers as NaN."""
+    inputs = []
+    for team in teams:
+        rec = (team_xp or {}).get(team)
+        inputs.append(team in (team_xp or {}))
+        for key in ("auto_xp", "teleop_xp", "total_xp"):
+            try:
+                inputs.append(float(rec.get(key)) if isinstance(rec, Mapping) else float("nan"))
+            except (TypeError, ValueError):
+                inputs.append(float("nan"))
+    return inputs
+
+
 def xp_ratios(
     teams: Sequence[str],
     team_xp: Optional[Mapping[str, Mapping[str, Any]]],
@@ -235,48 +249,9 @@ def xp_ratios(
     ``used_match13=False``.
     """
     uniq = list(dict.fromkeys(str(t) for t in teams))
-    if not uniq:
-        return {}, False
-    if len(uniq) == 1:
-        return {uniq[0]: 1.0}, bool(team_xp and uniq[0] in team_xp)
+    from web import native
 
-    raw: dict[str, Optional[float]] = {}
-    has_any = False
-    for t in uniq:
-        rec = (team_xp or {}).get(t)
-        val = None
-        if isinstance(rec, Mapping):
-            if period == "auto":
-                val = rec.get("auto_xp")
-                if val is None or float(val) <= 0.0:
-                    val = rec.get("teleop_xp")
-            else:
-                val = rec.get("teleop_xp")
-                if val is None or float(val) <= 0.0:
-                    val = rec.get("total_xp")
-        if val is not None:
-            try:
-                fval = float(val)
-                if fval == fval:  # finite / not NaN
-                    raw[t] = fval
-                    has_any = True
-                    continue
-            except (TypeError, ValueError):
-                pass
-        raw[t] = None
-
-    if not has_any:
-        eq = 1.0 / len(uniq)
-        return {t: eq for t in uniq}, False
-
-    known_vals = [max(min_xp, float(v)) for v in raw.values() if v is not None]
-    default_unknown = float(sum(known_vals) / len(known_vals)) if known_vals else min_xp
-    pos = {
-        t: (max(min_xp, float(v)) if v is not None else default_unknown)
-        for t, v in raw.items()
-    }
-    tot = sum(pos.values())
-    if tot <= 0.0:
-        eq = 1.0 / len(uniq)
-        return {t: eq for t in uniq}, False
-    return {t: pos[t] / tot for t in uniq}, True
+    inputs = [period == "auto", min_xp]
+    inputs.extend(xp_inputs(uniq, team_xp))
+    used, *weights = native.call("expected", inputs, len(uniq) + 1)
+    return dict(zip(uniq, weights)), bool(used)

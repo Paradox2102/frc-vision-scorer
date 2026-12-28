@@ -1,0 +1,212 @@
+namespace hud
+
+pub struct Reference { points:Vec<vision.XY>, alliance:str, team:str }
+pub struct Radar {
+    length:f64, width:f64, scale:f64, base:vision.Frame,
+    ox:f64 = 0.0,oy:f64 = 0.0, image:str = "",
+    dark:bool = false, background:Vec<f64> = [235.0,235.0,235.0],
+    reference:Vec<Reference> = [], clean:Option<vision.Frame> = .None
+}
+
+priv fn gray(value:u32) -> u32 { bgr(value,value,value) }
+
+priv fn radar_color(side:str) -> u32 {
+    if side == "blue" { return bgr(255,120,0) }
+    if side == "red" { return bgr(0,0,255) }
+    gray(150)
+}
+
+priv fn mix_color(r:Radar,rgb:u32,fraction:f64) -> u32 {
+    let result:u32 = 0
+    for i in 0..3u64 {
+        let shift = (i*8).to_u32()
+        let channel = ((rgb >> shift) & 255).to_f64()
+        let base = r.background[i]
+        result += (base+(channel-base)*fraction).to_u32() << shift
+    }
+    result
+}
+
+pub fn Radar.field_to_pixel(r:Radar,x:f64,y:f64) -> vision.XY {
+    vision.xy(r.ox+x*r.scale,r.oy+(r.width-y)*r.scale)
+}
+
+priv fn map_point(r:Radar,p:std.json.Value) -> vision.XY { r.field_to_pixel(num(p,0),num(p,1)) }
+
+priv fn labels(mut base:vision.Frame,outline:bool) needs { Draw } {
+    for side in ["BLUE","RED"] {
+        let blue = side == "BLUE"
+        let x = if blue { 8i32 } else { base.width.to_i32()-48 }
+        let color = if blue { bgr(255,120,0) } else { bgr(0,0,255) }
+        if outline {
+            let wh = measure(side,0.5,1)
+            x = std.num.min(x,base.width.to_i32()-wh.x-6)
+            rect(mut base,box(x-4,14-wh.y,x+wh.x+3,22),gray(20),-1)
+            color = if blue { bgr(255,190,70) } else { bgr(70,70,255) }
+        }
+        text(mut base,side,pt(x,18),0.5,color,1,AA)
+    }
+}
+
+priv fn map_image(mut r:Radar,season:str) -> bool needs { Draw,vision.Media,std.sys.Fs } {
+    if season.len() < 4 || !season.is_char_boundary(4) { return false }
+    let year = std.num.parse_u64(season[0..4]) ?? return false
+    let root = "data/field/advantagescope"
+    let name = "${year}_field2d"
+    if season.contains("andymark") && (std.sys.Fs.exists("$root/${year}_andymark_field2d.json") ?? false) {
+        name = "${year}_andymark_field2d"
+    }
+    let raw = std.sys.Fs.read("$root/$name.json") ?? return false
+    let meta = std.json.Value.parse_bytes(raw) ?? return false
+    let photo = vision.Frame.decode(std.sys.Fs.read("$root/$name.jpg") ?? return false) ?? return false
+    let a = field(meta,"field_top_left_px")
+    let b = field(meta,"field_bottom_right_px")
+    let x = num(a,0)
+    let y = num(a,1)
+    let kx = (num(b,0)-x)/r.length
+    let ky = (num(b,1)-y)/r.width
+    if kx <= 0.0 || ky <= 0.0 { return false }
+    let left = std.num.max(0.0,(x-0.45*kx).floor())
+    let top = std.num.max(0.0,(y-0.45*ky).floor())
+    let w = std.num.min(photo.width.to_f64(),(num(b,0)+0.45*kx).ceil())-left
+    let h = std.num.min(photo.height.to_f64(),(num(b,1)+0.45*ky).ceil())-top
+    if w < 2.0 || h < 2.0 { return false }
+    let view = photo.crop(vision.Rect {x:left.to_u32(),y:top.to_u32(),width:w.to_u32(),height:h.to_u32()}) ?? return false
+    let tw = (w*r.scale/kx).round()
+    let th = (h*r.scale/ky).round()
+    if tw < 1.0 || tw > 8192.0 || th < 1.0 || th > 8192.0 { return false }
+    r.base = view.resize_area(tw.to_u32(),th.to_u32()) ?? return false
+    r.ox = (x-left)*tw/w
+    r.oy = (y-top)*th/h
+    r.image = move name
+    labels(mut r.base,true)
+    let sums = [0u64,0u64,0u64]
+    for i in 0..r.base.bgr.len() { sums[i%3] += r.base.bgr[i].to_u64() }
+    for i in 0..3u64 { r.background[i] = sums[i].to_f64()/(tw*th) }
+    r.dark = 0.114*r.background[0]+0.587*r.background[1]+0.299*r.background[2] < 150.0
+    true
+}
+
+priv fn footprint(mut r:Radar,corners:[vision.XYZ],color:u32) needs { Draw } {
+    let points:Vec<Point> = []
+    for p in corners { points.push(project(r.field_to_pixel(p.x,p.y))) }
+    polygon(mut r.base,points,color,0.22)
+    polyline(mut r.base,points,color,2,LINE,true)
+}
+
+priv fn base_map(mut r:Radar,field:vision.FieldModel) needs { Draw } {
+    let w = r.base.width.to_i32()
+    let h = r.base.height.to_i32()
+    std.slice.fill(mut r.base.bgr,235)
+    rect(mut r.base,box(0,0,w-1,h-1),gray(80),2)
+    line(mut r.base,pt(w/2,0),pt(w/2,h),gray(185),2,LINE)
+    if field.season.is_empty() || field.season.starts_with("2026") {
+        let centers = hubs(field)
+        for hub in centers {
+            let a = hub.center.x
+            let b = hub.center.y
+            let half = 47.0*0.0254/2.0
+            footprint(mut r,ring(a-half,b-half,a+half,b+half,0.0),bgr(200,200,0))
+        }
+        for hub in centers {
+            let x = hub.center.x
+            footprint(mut r,ring(x-0.564,std.num.max(0.0,hub.near-1.854),x+0.564,hub.near,0.0),bgr(0,140,230))
+            footprint(mut r,ring(x-0.564,hub.far,x+0.564,std.num.min(field.width_m,hub.far+1.854),0.0),bgr(0,140,230))
+        }
+        for id in [31u32,15u32] {
+            let a = field.tags.get(id) ?? continue
+            let b = field.tags.get(id+1) ?? continue
+            let x = (a.position.x+b.position.x)/2.0
+            let u = x+if id == 31 { 1.016 } else { -1.016 }
+            let y = a.position.y
+            footprint(mut r,ring(std.num.min(x,u),y-0.5969,std.num.max(x,u),y+0.5969,0.0),bgr(200,0,200))
+        }
+        let rail = Wireframe {}
+        for pair in [[17u32,28u32],[22u32,23u32],[6u32,7u32],[1u32,12u32]] {
+            trench(mut rail,field,pair[0],pair[1])
+            if rail.edges.len() >= 4 {
+                let edges = rail.edges
+                footprint(mut r,[edges[0].a,edges[1].a,edges[2].a,edges[3].a],bgr(180,170,230))
+                rail.edges.clear()
+            }
+        }
+    } else if field.season.starts_with("2025") {
+        for start in [17u32,6u32] {
+            let tags:Vec<vision.XY> = []
+            let center = vision.xy(0.0,0.0)
+            for i in 0..6u64 {
+                let tag = field.tags.get(start+i.to_u32()) ?? continue
+                center.x += tag.position.x/6.0
+                center.y += tag.position.y/6.0
+                tags.push(vision.xy(tag.position.x,tag.position.y))
+            }
+            if tags.len() != 6 { continue }
+            let radius = 0.0
+            for p in tags { radius += center.distance(p)/(6.0*0.8660254037844386) }
+            let nodes:Vec<vision.XYZ> = []
+            for i in 0..6u64 {
+                let a = (i.to_f64()+0.5)*3.141592653589793/3.0
+                nodes.push(vision.xyz(center.x+radius*a.cos(),center.y+radius*a.sin(),0.0))
+            }
+            footprint(mut r,nodes,bgr(200,200,0))
+        }
+    }
+    labels(mut r.base,false)
+}
+
+pub fn new_radar(field:vision.FieldModel,scale:f64) -> Radar
+    needs { Draw,std.sys.Fs,vision.Media } fails { vision.Error } {
+    let width = (field.length_m*scale).round()
+    let height = (field.width_m*scale).round()
+    if !(width >= 1.0 && height >= 1.0 && width <= 8192.0 && height <= 8192.0) { fail .Dimensions }
+    let base = vision.Frame.black(width.to_u32(),height.to_u32())?
+    let radar = Radar {length:field.length_m,width:field.width_m,scale:scale,base:move base}
+    if !map_image(mut radar,field.season) { base_map(mut radar,field) }
+    radar
+}
+
+priv fn outlined(mut img:vision.Frame,word:str,p:Point,size:f64,fg:u32,bg:u32) needs { Draw } {
+    text(mut img,word,p,size,bg,3,AA)
+    text(mut img,word,p,size,fg,1,AA)
+}
+
+priv fn radar_trail(mut img:vision.Frame,r:Radar,trail:std.json.Value,rgb:u32) needs { Draw } {
+    if trail.len() < 2 { return }
+    for i in 1..trail.len() {
+        let .Some(a) = trail.at_view(i-1) else { continue }
+        let .Some(b) = trail.at_view(i) else { continue }
+        let alpha = 0.25+0.55*i.to_f64()/trail.len().to_f64()
+        line(mut img,project(map_point(r,a)),project(map_point(r,b)),mix_color(r,rgb,alpha),2,AA)
+    }
+}
+
+priv fn radar_track(mut img:vision.Frame,r:Radar,item:std.json.Value,rows:Map<str,Label>,trails:bool) needs { Draw } {
+    let (found,label) = radar_text(item,rows)
+    let side = if found { resolved_alliance(item,rows) } else { "" }
+    let rgb = radar_color(side)
+    if trails {
+        radar_trail(mut img,r,field(item,"trail"),rgb)
+        return
+    }
+    let c = project(map_point(r,field(item,"pos")))
+    let bg = if r.dark { gray(15) } else { gray(250) }
+    if string(item,"state") == "coasting" {
+        let faded = mix_color(r,rgb,0.55)
+        if r.dark { circle(mut img,c,8,bg,4,AA) }
+        circle(mut img,c,8,faded,2,AA)
+        circle(mut img,c,2,faded,-1,AA)
+    } else {
+        circle(mut img,c,9,if r.dark { gray(245) } else { gray(20) },2,AA)
+        circle(mut img,c,8,rgb,-1,AA)
+    }
+    if flag(item,"corner_only",false) {
+        for angle in [0.0f64,90.0,180.0,270.0] {
+            if r.dark { Draw.ellipse(mut img.bgr,img.width,img.height,c.x,c.y,13,angle,angle+50.0,bg,3) }
+            Draw.ellipse(mut img.bgr,img.width,img.height,c.x,c.y,13,angle,angle+50.0,
+                         if r.dark { gray(225) } else { gray(60) },1)
+        }
+    }
+    if !label.is_empty() {
+        outlined(mut img,label,pt(c.x-4*label.len().to_i32(),c.y-14),0.42,if r.dark { gray(250) } else { gray(20) },bg)
+    }
+}

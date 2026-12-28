@@ -1,0 +1,167 @@
+namespace host
+
+priv struct Analysis {
+    tr:inference.Tracker, views:Vec<inference.View>, game:scoring.Game
+    ctx:hud.Context, layout:Layout, roi:inference.Regions, plan:inference.Windows
+    backend:str, stride:u64, post:bool, event:str
+    done:u64=0, stopped:bool=false, scores:ScorePair=ScorePair{}, points:Map<str,i64>=Map.new()
+    messages:Vec<str>=[], trails:Map<str,Vec<Vec<f64>>>=Map.new(), times:Map<str,f64>=Map.new()
+}
+
+priv fn elapsed_s(start:u64) -> f64 needs {std.sys.Clock} {
+    (std.sys.Clock.now()-start).to_f64()*1e-9
+}
+
+priv fn schedule_for_video(plan:inference.Windows,stride:u64) -> Vec<f64> fails {inference.Error} {
+    let args:Vec<f64>=[stride.to_f64()]
+    let count:u64=0
+    for r in plan.ranges {
+        if r.last<r.first {continue}
+        count+=1+(r.last-r.first)/stride
+        args.append_copy([r.first.to_f64(),r.last.to_f64()])
+    }
+    if count==0 || count>10000000 {fail inference.Error{message:"Invalid analysis interval"}}
+    let out=Vec.filled<f64>(count,0.0)
+    if scorer.schedule(args,mut out)!=1 {fail inference.Error{message:"Invalid analysis stride"}}
+    out
+}
+
+priv fn score_input(a:Analysis,index:i64,fps:f64,scene:inference.Scene,rows:Vec<RobotRow>,frame:vision.Frame)
+    -> scoring.FrameData needs {vision.Media,std.sys.Process} {
+    let data=scoring.FrameData{frame_num:index,processed_frame_num:.Some(a.done.to_i64()),
+                               robots:cj(rows),cameras:cj(scene.cameras)}
+    if a.plan.index_of(index) is .Some(i) {
+        let p=a.plan.periods[i].clone()
+        data.period=p.label.clone()
+        data.remaining=.Some(std.num.max(0.0,p.start_seconds.to_f64()-(index-p.start_frame).to_f64()/fps))
+    }
+    if !a.plan.periods.is_empty() {
+        let first=a.plan.periods[0].true_start_frame ?? a.plan.periods[0].start_frame
+        data.t_match=.Some((index-first).to_f64()/fps)
+    }
+    if a.done>=10 && a.done%5==0 {
+        data.blue_score=inference.read_number(frame,a.roi.blue,false)
+        data.red_score=inference.read_number(frame,a.roi.red,false)
+    }
+    data
+}
+
+priv fn analyze(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Analysis,mut source:vision.Reader,
+                mut worker:inference.Worker,mut rec:vision.Recorder,field:vision.FieldModel)
+    needs {std.sys.Clock,std.sys.Process,std.sys.Env,std.sys.Fs,vision.Media,hud.Draw} fails {inference.Error} {
+    let frames=schedule_for_video(a.plan,a.stride)?
+    let info=source.info
+    let roster=hud.roster_alliance_map(cj(job.roster.blue),cj(job.roster.red))
+    let previous:u64=0
+    let detect_time:f64=0.0
+    let draw_time:f64=0.0
+    let start=std.sys.Clock.now()
+    for raw in frames {
+        let n=raw.to_u64()
+        let index=n.to_i64()
+        if !job_control(queue,job.id,index) {a.stopped=true;break}
+        let frame=source.at(n) ?? fail inference.Error{message:"Video decode failed at frame $index"}
+        let tick=std.sys.Clock.now()
+        let scene=inference.observe(mut worker,frame,n,a.views,field.length_m,field.width_m,job.input.config)?
+        detect_time+=elapsed_s(tick)
+        if a.done==0 {
+            let names=cj(scene.names)
+            queue.with_mutex {mut jobs => jobs.classes=names.clone()}
+        }
+        let fused=inference.fuse(scene.observations,job.input.config)
+        let delta=if a.done==0 {a.stride}else{n-previous}
+        if delta>2*a.stride {a.tr=inference.tracker(field.length_m,job.input.config);a.trails=Map.new()}
+        a.tr.advance(fused,a.stride.to_f64()/info.fps,Map.new())
+        previous=n
+        let robots=robot_rows(a.tr)
+        let input=score_input(a,index,info.fps,scene,robots,frame)
+        let update=scoring.step(mut a.game,frame,input)
+        a.scores=ScorePair{blue:update.blue_score,red:update.red_score}
+        a.points=update.robot_scores.clone()
+        for event in update.events {rec.add_event(c_map(event))}
+        let row:Map<str,std.json.Value>=Map.new()
+        cp_field(mut row,"frame_num",index)
+        cp_field(mut row,"scores",a.scores)
+        cp_field(mut row,"robots",robots)
+        let draw_start=std.sys.Clock.now()
+        let draw=draw_list(a.tr,fused,scene,index,a.points,mut a.trails)
+        let record=cj(draw)
+        let labels=hud.labels_for_frame(cj(row),Map.new(),roster)
+        let preview=hud.draw_frame(mut a.ctx,frame,record,labels,index) ?? fail inference.Error{message:"HUD failed at frame $index"}
+        let log:Option<Map<str,std.json.Value>>=if a.post {.Some(c_map(record))}else{.None}
+        rec.add_frame(preview,move row,move log) ?? fail inference.Error{message:"Could not record frame $index"}
+        draw_time+=elapsed_s(draw_start)
+        let progress=100.0*(a.done+1).to_f64()/frames.len().to_f64()
+        let listening=queue.with_mutex {mut jobs =>
+            let ok=false
+            if locate(jobs,job.id) is .Some(i) {
+                jobs.items[i].progress=.Some(progress)
+                ok=jobs.items[i].client.is_some() && jobs.items[i].messages.len()<3
+            }
+            ok
+        }
+        if listening {
+            let jpg=preview.jpeg(75) ?? []
+            let message=WsFrame{frame_num:index,processed_frame_num:a.done,total_frames:info.frames,fps:info.fps,
+                frame_data:std.enc.base64_str(jpg,.Standard),backend:a.backend.clone(),scores:a.scores.clone(),
+                robots:live_rows(a.tr,a.points),scoring_events:update.events.clone()}
+            send_job(queue,job.id,std.json.encode(message))
+        }
+        a.done+=1
+    }
+    a.times.insert("loop",elapsed_s(start))
+    a.times.insert("loop.detect",detect_time)
+    a.times.insert("loop.draw",draw_time)
+    if a.done==0 {fail inference.Error{message:"Stopped by user"}}
+}
+
+priv fn run_video(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,db_path:str)
+    needs {std.sys.Clock,std.sys.Process,std.sys.Env,std.sys.Fs,vision.Media,storage.SQLite,hud.Draw}
+    fails {inference.Error} {
+    let start=std.sys.Clock.now()
+    if !job_control(queue,job.id,0) {fail inference.Error{message:"Job stopped"}}
+    let source=vision.Reader.open(job.input.video) ?? fail inference.Error{message:"Cannot open video file"}
+    defer vision.Reader.close(move source)
+    let first=source.read() ?? fail inference.Error{message:"Video decode failed"}
+    let frame=first ?? fail inference.Error{message:"Video has no frames"}
+    let info=source.info
+    if info.fps<=0.0 {fail inference.Error{message:"Video FPS unavailable"}}
+    let event=text_field(job.event.data,"event_key")
+    let roi=inference.regions(job.event.regions)
+    let season=event_season(event)
+    let clock=std.sys.Clock.now()
+    let plan=scan_clock(queue,job,mut source,roi.clock,season)?
+    let scan_s=elapsed_s(clock)
+    let field=cal_field(cal_season(event)) ?? fail inference.Error{message:"Missing field layout"}
+    let views=inference.views(event,frame.width,frame.height,Map.new())?
+    let layout=hud_layout(event,views,roi,frame.height)
+    let ctx=hud.new_context(field,cj(layout),frame.height) ?? fail inference.Error{message:"Cannot initialize replay HUD"}
+    let flags=job.input.config.clone()
+    let cfg=scoring.Config{event_key:event.clone(),match_key:job.input.key.clone(),replay_id:job.id.clone(),year:season.year,
+        fps:info.fps,settings:cj(flags),periods:cj(plan.periods),alliances:cj(ScoreRoster{blue:job.roster.blue.clone(),red:job.roster.red.clone()})}
+    for v in views {
+        if v.view.calibration is .Some(cal) {cfg.calibrations.insert(v.view.name.clone(),cal.clone())}
+    }
+    let a=Analysis{tr:inference.tracker(field.length_m,flags),views:move views,game:scoring.start(cfg),
+        layout:move layout,ctx:move ctx,roi:move roi,plan:move plan,backend:"detector",
+        event:event.clone(),stride:inference.stride(info.fps,flags),
+        post:inference.enabled(flags,"hud_post_render",true) || inference.enabled(flags,"robot_orientation",false)}
+    if !cfg.calibrations.contains("main") {a.messages.push("No main camera calibration. Field positions require a calibrated camera.")}
+    a.messages.push("Detector tracking only. Mask propagation has not run.")
+    a.times.insert("clock_scan",scan_s)
+    update_progress(queue,job.id,"Tracking robots",0.0)
+    let worker=inference.Worker.open()?
+    defer inference.Worker.close(move worker)
+    let dir=std.path.join("web/replays",job.id)
+    let example=hud.draw_frame(mut a.ctx,frame,.Null,Map.new(),0) ?? fail inference.Error{message:"Cannot compose HUD"}
+    let rec=vision.Recorder.open(dir,"hud.mp4",example,info.fps/a.stride.to_f64(),!a.post) ??
+        fail inference.Error{message:"Cannot open replay recorder"}
+    let result=try analyze(queue,job,mut a,mut source,mut worker,mut rec,field)
+    if result is .Err(err) {vision.Recorder.abort(move rec);fail err}
+    let replay=vision.Recorder.close_video(move rec) ?? fail inference.Error{message:"Cannot close replay encoder"}
+    update_progress(queue,job.id,"Saving results",99.0)
+    save_results(queue,job,mut replay,mut a,db_path,info,start)?
+}
+
+@derive(std.Json)
+priv struct ScoreRoster {red:Vec<str>,blue:Vec<str>}

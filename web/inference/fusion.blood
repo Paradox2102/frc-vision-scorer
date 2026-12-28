@@ -1,0 +1,115 @@
+namespace inference
+
+pub fn number(settings:Map<str,std.json.Value>,key:str,fallback:f64) -> f64 {
+    let item = settings.get(key) ?? return fallback
+    item.as_f64() ?? fallback
+}
+
+pub fn enabled(settings:Map<str,std.json.Value>,key:str,fallback:bool) -> bool {
+    let item = settings.get(key) ?? return fallback
+    item.as_bool() ?? fallback
+}
+
+pub struct Observation {
+    point:vision.XY, color:str, camera:str
+    box:Option<Box> = .None, object:Option<i64> = .None
+    confidence:f64 = 1.0, tracking:Option<f64> = .None
+    weight:f64 = 1.0, center:Option<vision.XYZ> = .None
+    occluded:bool = false
+}
+
+pub struct Fused {
+    point:vision.XY, color:str, box:Option<Box> = .None,
+    confidence:f64, tracking:Option<f64> = .None
+    members:Vec<Observation>
+}
+
+priv fn merge(items:Vec<Observation>) -> Fused {
+    let main:Option<Box> = .None
+    let visible = false
+    for item in items {
+        if !item.occluded { visible=true }
+        if main.is_none() && vision.is_main_camera(item.camera) { main=item.box }
+    }
+    let prefer_main = for item in items {
+        if vision.is_main_camera(item.camera) && (!visible || !item.occluded) { break true }
+    } else { false }
+    let x=0.0
+    let y=0.0
+    let weight=0.0
+    let red=0.0
+    let blue=0.0
+    let first = ""
+    let strongest = -1.0
+    let probability = -1.0
+    let confidence = 0.0
+    let tracking:Option<f64> = .None
+    for item in items {
+        let score = item.weight * (if item.confidence>0.0 {item.confidence} else {1.0})
+        if item.color=="blue" || item.color=="red" {
+            if first.is_empty() {first=item.color.clone()}
+            if item.color=="blue" {blue+=score} else {red+=score}
+        }
+        if score>strongest {strongest=score;confidence=item.confidence}
+        if item.tracking.is_some() && score>probability {probability=score;tracking=item.tracking}
+        if (visible && item.occluded) || (prefer_main && !vision.is_main_camera(item.camera)) { continue }
+        x += score*item.point.x
+        y += score*item.point.y
+        weight += score
+    }
+    let color = if blue>red {"blue"} else if red>blue {"red"} else if first.is_empty() {"unknown"} else {first.clone()}
+    let point = if weight>0.0 {vision.xy(x/weight,y/weight)} else {items[0].point}
+    Fused {point:point,color:move color,box:main,confidence:confidence,tracking:tracking,members:items.clone()}
+}
+
+pub fn fuse(detections:Vec<Observation>,settings:Map<str,std.json.Value>) -> Vec<Fused> {
+    let n = detections.len()
+    if n==0 { return [] }
+    let rays = enabled(settings,"fuse_ray_gate",false)
+    let layout:Vec<f64> = [0.6,0.7,number(settings,"fuse_ray_cross_m",1.0),
+        number(settings,"fuse_ray_along_frac",0.6),number(settings,"fuse_ray_along_max_m",6.0),
+        number(settings,"fuse_ray_near_slack_m",0.75)]
+    let ids:Map<str,u64> = Map.new()
+    for d in detections {
+        if !ids.contains(d.camera) { let index=ids.len();ids.insert(d.camera.clone(),index) }
+        let key=ids.get(d.camera) ?? 0
+        let b=d.box ?? Box{x1:0.0,x2:0.0,y1:0.0,y2:0.0}
+        let c=d.center ?? vision.xyz(0.0,0.0,0.0)
+        let label:f64 = if d.color=="blue" {1.0} else if d.color=="red" {2.0} else {0.0}
+        layout.append_copy([key.to_f64(),d.point.x,d.point.y,label,b.x1,b.y1,b.x2,b.y2,c.x,c.y,
+                            if rays && d.center.is_some() {1.0} else {0.0}])
+    }
+    let ids_out=Vec.filled<f64>(n,0.0)
+    if scorer.cluster(layout,mut ids_out)!=1 {return []}
+    let members:Vec<Vec<Observation>>=[]
+    let order:Vec<u64>=[]
+    for _ in 0..n {members.push([])}
+    for rank in 0..n {
+        for i in 0..n {
+            let code=ids_out[i].to_u64()
+            if code%n!=rank {continue}
+            let group=code/n
+            if group>=n {continue}
+            if members[group].is_empty() {order.push(group)}
+            members[group].push(detections[i].clone())
+        }
+    }
+    let result:Vec<Fused>=[]
+    for i in order {result.push(merge(members[i]))}
+    result
+}
+
+test "fusion preserves a main box and weights position by unobstructed views" {
+    let main = Observation{point:vision.xy(1.0,3.0),camera:"main",color:"blue",box:.Some(Box{x1:1.0,x2:3.0,y1:2.0,y2:4.0})}
+    let corner = Observation{point:vision.xy(1.4,3.0),camera:"corner_left",color:"blue"}
+    let output=fuse([main.clone(),corner.clone()],Map.new())
+    assert output.len()==1 && output[0].point.x==1.0 && output[0].members.len()==2
+    main.occluded=true
+    let other=fuse([main.clone(),corner.clone()],Map.new())
+    assert other[0].point.x==1.4 && other[0].box.is_some()
+    // The radius pass votes on color. Only cross-ray merging rejects
+    // opposite colors, and a single camera must not collapse two boxes.
+    corner.camera="main"
+    corner.color="red"
+    assert fuse([main.clone(),corner.clone()],Map.new()).len()==2
+}

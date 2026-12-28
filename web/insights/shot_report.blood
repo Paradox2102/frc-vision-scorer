@@ -1,0 +1,180 @@
+namespace insights
+
+priv fn deviation(values:Vec<f64>) -> f64 {
+    let mu = mean(values)
+    let sum:f64 = 0.0
+    for x in values {sum += (x-mu)*(x-mu)}
+    ratio(sum,values.len().to_f64()).sqrt()
+}
+
+priv fn typical_positive(rows:Vec<Map<str,std.json.Value>>,key:str) -> f64 {
+    let values:Vec<f64> = []
+    for x in column(rows,key) {if x > 0.0 {values.push(x)}}
+    median(values)
+}
+
+priv fn dot_overlay(data:ShootingData) -> Vec<Vec<f64>> {
+    let out:Vec<Vec<f64>> = []
+    let start = std.num.max(data.dots.len(),120)-120
+    for i in start..data.dots.len() {out.push(data.dots[i].clone())}
+    out
+}
+
+priv fn shot_cells(data:ShootingData,g:FloorGrid) -> Vec<Vec<std.json.Value>> {
+    let keys = data.cells.keys()
+    keys.sort()
+    let cells:Vec<Vec<std.json.Value>> = []
+    for item in keys {
+        let count = data.cells.get(item) ?? 0.0
+        if count > 0.0 {cells.push(sparse_cell(item/g.ny,item%g.ny,count,2))}
+    }
+    cells
+}
+
+priv fn distances(data:ShootingData) -> Vec<u64> {
+    let hist = Vec.filled<u64>(8,0)
+    for d in data.distances {hist[std.num.min(7.0,std.num.max(0.0,d.floor())).to_u64()] += 1}
+    hist
+}
+
+priv fn shift_points(values:Vec<f64>,n:u64) -> Map<str,std.json.Value> {
+    let row:Map<str,std.json.Value> = Map.new()
+    for i in 0..7u64 {num(mut row,phase_name(i),values[i]/std.num.max(1,n).to_f64(),2)}
+    row
+}
+
+priv fn method_shares(values:Vec<f64>) -> Map<str,std.json.Value> {
+    let keys = ["solo","fire_rate","match13_xp","other"]
+    let sum = accurate_sum(values)
+    let out:Map<str,std.json.Value> = Map.new()
+    for i in 0..4u64 {num(mut out,keys[i],otherwise(ratio(values[i],sum),0.0),3)}
+    out
+}
+
+priv fn shooting_team(t:ShootTeam,event:ShootEvent,p:Map<str,std.json.Value>) -> Ranked {
+    let n = t.rows.len()
+    let row = team_head(t.id,t.rows,n,p)
+    let points = column(t.rows,"total_points")
+    let auto = mean(column(t.rows,"auto_points"))
+    let tele = mean(column(t.rows,"teleop_points"))
+    let avg = mean(points)
+    let shot = column(t.rows,"shooting_s")
+    let pass = column(t.rows,"passing_s")
+    let rate = typical_positive(t.rows,"fire_rate_bps")
+    let shot_v = accurate_sum(column(t.rows,"n_shot_volleys"))
+    let pass_v = accurate_sum(column(t.rows,"n_pass_volleys"))
+    put(mut row,"role_profile",role_profile(avg,mean(shot),mean(pass)))
+    num(mut row,"total_points_per_match",avg,1)
+    num(mut row,"auto_points_per_match",auto,1)
+    num(mut row,"teleop_points_per_match",tele,1)
+    num(mut row,"total_points_sum",accurate_sum(points),1)
+    num(mut row,"points_std",deviation(points),1)
+    num(mut row,"points_min",quantile(points,0.0),1)
+    num(mut row,"points_max",quantile(points,1.0),1)
+    num(mut row,"points_median",median(points),1)
+    num(mut row,"auto_share",otherwise(ratio(auto,avg),0.0),3)
+    num(mut row,"alliance_score_share",mean(column(t.rows,"alliance_share")),3)
+    num(mut row,"fire_rate_bps",rate,2)
+    num(mut row,"solo_fire_rate_bps",typical_positive(t.rows,"solo_fire_rate_bps"),2)
+    let peaks = t.peaks.clone()
+    peaks.sort_by {a,b => compare_float(b,a)}
+    let top:Vec<f64> = []
+    for i in 0..std.num.min(peaks.len(),10) {top.push(peaks[i])}
+    num(mut row,"peak_fire_rate_bps",sustained_peak(peaks,param(p,"peak_min_hits").to_u64())/event.window,1)
+    num(mut row,"peak_fire_rate_best_bps",if peaks.len() > 0 {peaks[0]/event.window} else {std.f64.NAN},1)
+    put(mut row,"peak_fire_rate_windows",top)
+    num(mut row,"shooting_s_per_match",mean(shot),1)
+    num(mut row,"passing_s_per_match",mean(pass),1)
+    num(mut row,"shot_volleys_per_match",shot_v/n.to_f64(),1)
+    num(mut row,"pass_volleys_per_match",pass_v/n.to_f64(),1)
+    num(mut row,"mean_shot_volley_s",ratio(accurate_sum(shot),shot_v),2)
+    num(mut row,"mean_pass_volley_s",ratio(accurate_sum(pass),pass_v),2)
+    num(mut row,"shots_counted_per_match",mean(column(t.rows,"shots_counted")),1)
+    num(mut row,"passes_counted_per_match",mean(column(t.rows,"passes_counted")),1)
+    num(mut row,"estimated_balls_fed_per_match",mean(pass)*otherwise(rate,4.5),1)
+    let seconds = accurate_sum(shot)
+    num(mut row,"points_per_shooting_s",if seconds >= 1.0 {accurate_sum(points)/seconds} else {std.f64.NAN},2)
+    let ranges = t.shots.distances
+    num(mut row,"shoot_dist_mean_m",mean(ranges),2)
+    num(mut row,"shoot_dist_min_m",quantile(ranges,0.0),2)
+    num(mut row,"shoot_dist_max_m",quantile(ranges,1.0),2)
+    num(mut row,"shoot_dist_std_m",if ranges.len() > 1 {deviation(ranges)} else {std.f64.NAN},2)
+    num(mut row,"pass_dist_mean_m",mean(t.passes.distances),2)
+    row.insert("mean_shoot_pos",average_position(t.shots,.Null))
+    row.insert("mean_pass_pos",average_position(t.passes,.Null))
+    put(mut row,"method_breakdown",method_shares(t.methods))
+    put(mut row,"shift_points",shift_points(t.shifts,n))
+    put(mut row,"shoot_dist_hist",distances(t.shots))
+    put(mut row,"shoot_cells",shot_cells(t.shots,event.grid))
+    put(mut row,"pass_cells",shot_cells(t.passes,event.grid))
+    put(mut row,"shoot_volleys",dot_overlay(t.shots))
+    put(mut row,"pass_volleys",dot_overlay(t.passes))
+    Ranked {id:t.id,score:score(row,"total_points_per_match"),secondary:param(row,"teleop_points_per_match"),
+            tertiary:param(row,"fire_rate_bps"),row:move row}
+}
+
+priv fn scatter_item(t:Ranked,rank:u64) -> Map<str,std.json.Value> {
+    let names = ["team","role","n_matches","low_data","total_pts","auto_pts","teleop_pts","fire_rate",
+                 "peak_rate","shooting_s","passing_s","shoot_dist","pts_per_s"]
+    let keys = ["team_number","role_profile","n_matches","low_data","total_points_per_match","auto_points_per_match",
+                "teleop_points_per_match","fire_rate_bps","peak_fire_rate_bps","shooting_s_per_match","passing_s_per_match",
+                "shoot_dist_mean_m","points_per_shooting_s"]
+    let row:Map<str,std.json.Value> = Map.new()
+    for i in 0..names.len() {row.insert(names[i].clone(),t.row.get(keys[i]) ?? .Null)}
+    put(mut row,"rank",rank)
+    row
+}
+
+priv fn shooting_summary(event:ShootEvent,ordered:Vec<Ranked>,p:Map<str,std.json.Value>) -> Map<str,std.json.Value> {
+    let scatter:Vec<Map<str,std.json.Value>> = []
+    for t in ordered {scatter.push(scatter_item(t,scatter.len()+1))}
+    let row:Map<str,std.json.Value> = Map.new()
+    num(mut row,"mean_total_points",mean(column(scatter,"total_pts")),1)
+    num(mut row,"median_fire_rate_bps",median(column(scatter,"fire_rate")),2)
+    num(mut row,"median_peak_fire_rate_bps",median(column(scatter,"peak_rate")),1)
+    put(mut row,"peak_window_s",event.window)
+    put(mut row,"peak_min_hits",param(p,"peak_min_hits").to_u64())
+    num(mut row,"median_shoot_dist_m",median(event.total.shots.distances),2)
+    put(mut row,"shift_points_avg",shift_points(event.total.shifts,event.team_matches))
+    put(mut row,"dist_hist",distances(event.total.shots))
+    put(mut row,"shoot_cells",shot_cells(event.total.shots,event.grid))
+    put(mut row,"pass_cells",shot_cells(event.total.passes,event.grid))
+    put(mut row,"scatter",scatter)
+    row
+}
+
+priv fn shooting_passing(matches:Vec<Match>,p:Map<str,std.json.Value>) -> Map<str,std.json.Value> {
+    let cell = param(p,"cell_m")
+    let f = dimensions(2026)
+    let grid = FloorGrid {nx:(f.length/cell).ceil().to_u64(),ny:(f.width/cell).ceil().to_u64(),cell:cell,length:f.length,width:f.width,scale:1.0}
+    let event = ShootEvent {grid:grid}
+    for md in matches {shoot_match(md,mut event)}
+    let list:Vec<Ranked> = []
+    for t in event.teams {list.push(shooting_team(t,event,p))}
+    list.sort_by(descending)
+    let out:Map<str,std.json.Value> = Map.new()
+    put(mut out,"event_summary",shooting_summary(event,list,p))
+    let ranking = ranked(move list,"","")
+    out.insert("teams",ranking.get("teams") ?? .Null)
+    out.insert("order",ranking.get("ranking") ?? .Null)
+    put(mut out,"legend","Ranked by attributed HUB points per match (actual match score reconciled with official TBA hubScore when available, split across simultaneous shooters via high-Hz ball fire rates, solo calibration, or Match13 teleop xP). Spatial maps are in alliance perspective (own wall at x = 0, HUB at x = 4.62 m).")
+    let meta = grid_meta(grid)
+    let dims:Vec<f64> = [f.length,f.width]
+    put(mut meta,"field_m",dims)
+    put(mut out,"grid",meta)
+    let hub:Vec<f64> = [4.62,rounded(f.width/2.0,2)]
+    put(mut out,"hub_pos_alliance",hub)
+    let zones:Map<str,std.json.Value> = Map.new()
+    num(mut zones,"own_max_x",HUB_NEAR,3)
+    num(mut zones,"opp_min_x",f.length-HUB_NEAR,3)
+    put(mut out,"zones",zones)
+    let shifts:Vec<str> = []
+    for i in 0..7u64 {shifts.push(phase_name(i))}
+    let bins:Vec<str> = ["0–1m","1–2m","2–3m","3–4m","4–5m","5–6m","6–7m","7m+"]
+    put(mut out,"shifts",shifts)
+    put(mut out,"dist_bins_m",bins)
+    put(mut out,"n_matches_with_data",event.n)
+    event.missing.sort()
+    put(mut out,"missing_matches",event.missing)
+    out
+}

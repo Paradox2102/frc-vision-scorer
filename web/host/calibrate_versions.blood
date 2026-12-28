@@ -1,0 +1,155 @@
+namespace host
+
+priv fn cal_edit(ctx:CalContext,versions:[vision.Version]) -> http.Response
+        needs {std.sys.Fs,std.sys.Clock,std.sys.Random} {
+    let id = text_field(ctx.body,"version_id")
+    let version = vision.Version{version_id:"",calibration:vision.CameraCalibration{
+        image_size:[1920,1080],field_season:cal_season(ctx.event),mode:"pinhole"}}
+    for v in versions {
+        if v.version_id == id && !id.is_empty() { version = v.clone(); break }
+        if version.version_id.is_empty() || v.created_at > version.created_at { version = v.clone() }
+    }
+    let out = c_success()
+    if ctx.id == 101 {
+        let data = c_item(ctx.body,"masks")
+        let masks:Vec<Vec<u32>> = []
+        if !data.is_null() {
+            masks = std.json.decode<Vec<Vec<u32>>>(data.encode()) ?? return bad("Invalid camera masks")
+            for rect in masks {
+                if (try vision.Rect.from_array(rect)).is_err() { return bad("A mask needs [x,y,width,height]") }
+            }
+        }
+        cp_field(mut out,"masks",masks)
+        version.calibration.masks = move masks
+    } else {
+        let crop = std.num.max(0.0,std.num.min(0.5,c_num(ctx.body,"robot_track_top_crop",0.0)))
+        version.calibration.robot_track_top_crop = crop
+        cp_field(mut out,"robot_track_top_crop",crop)
+    }
+    let selected_id = version.version_id
+    if selected_id.is_empty() {
+        let source = c_source(ctx.event,ctx.camera,"")
+        let _ = cal_save_version(ctx.event,ctx.camera,version.calibration.clone(),.None,.None,source)
+                ?? return c_error("Failed to save calibration")
+    } else {
+        if !valid_match(selected_id) { return bad("Invalid calibration version") }
+        let path = cal_version_path(ctx.event,ctx.camera,selected_id)
+        if selected_id == "legacy" { c_save(path,version.calibration) ?? return c_error("Failed to save calibration") }
+        else {
+            let original = c_read(path)
+            if original.is_empty() { return not_found("No calibration version") }
+            cp_field(mut original,"calibration",version.calibration)
+            c_save(path,original) ?? return c_error("Failed to update calibration")
+        }
+    }
+    http.Response.json(200,out)
+}
+
+priv fn pending_path(event:str,camera:str) -> str { "web/uploads/calibration_autofix_${event}_$camera.json" }
+priv fn drift_path(event:str) -> str { "web/uploads/calibration_drift_$event.json" }
+
+priv fn cal_drift(event:str) -> http.Response needs {std.sys.Fs} {
+    let data = c_read(drift_path(event))
+    for camera in data.keys() {
+        if !valid_match(camera) { continue }
+        let versions = c_versions(event,camera)
+        let pending = c_read(pending_path(event,camera))
+        let rows = c_map(c_item(data,camera))
+        for key in rows.keys() {
+            let record = c_map(c_item(rows,key))
+            let changed = if vision.select_epoch(versions,key,false) is .Some(epoch) {
+                epoch.version_id != text_field(record,"epoch")
+            } else { false }
+            record.insert("recalibrated",.Bool(changed))
+            record.insert("autofix_pending",.Bool(pending.contains(key)))
+            cp_field(mut rows,key,record)
+        }
+        cp_field(mut data,camera,rows)
+    }
+    let response:Map<str,std.json.Value> = Map.new()
+    cp_field(mut response,"drift",data)
+    http.Response.json(200,response)
+}
+
+priv fn clear_cal_drift(event:str,camera:str,key:str) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let path = drift_path(event)
+    let all = c_read(path)
+    let inner = c_map(c_item(all,camera))
+    if inner.remove(key).is_some() {
+        cp_field(mut all,camera,inner)
+        c_save(path,all)?
+    }
+}
+
+priv fn autofix_request(ctx:CalContext,versions:[vision.Version]) -> http.Response
+        needs {std.sys.Fs,std.sys.Clock,std.sys.Random} {
+    let file = pending_path(ctx.event,ctx.camera)
+    let data = c_read(file)
+    let record = c_map(c_item(data,ctx.key))
+    let out:Map<str,std.json.Value> = Map.new()
+    if ctx.id == 107 {
+        out.insert("autofix",.Null)
+        if !ctx.key.is_empty() && !record.is_empty() {
+            let info:Map<str,std.json.Value> = Map.new()
+            for k in ["summary","base_epoch","created_at"] { info.insert(k.clone(),c_item(record,k)) }
+            cp_field(mut out,"autofix",info)
+        }
+        return http.Response.json(200,out)
+    }
+    out.insert("status",.Str("ok"))
+    if ctx.id == 109 {
+        let cal = vision.CameraCalibration.from_json(c_item(record,"calibration").encode()) ??
+                  return bad("no pending auto-fix for this match")
+        let prev = vision.select_epoch(versions,ctx.key,false)
+        preserve_settings(mut cal,prev)
+        let source = c_source(ctx.event,ctx.camera,"")
+        source.insert("autofix",.Bool(true))
+        for field in ["base_epoch","summary"] { source.insert(field.clone(),c_item(record,field)) }
+        cp_field(mut out,"rms_error",cal.rms_error)
+        let label = c_optional(text_field(ctx.body,"label")) ?? "auto-fix (pose re-solve)"
+        let id = cal_save_version(ctx.event,ctx.camera,move cal,c_optional(ctx.key),.Some(move label),source) ??
+                 return c_error("Failed to save the accepted pose")
+        out.insert("version_id",.Str(move id))
+        cp_field(mut out,"start_match",ctx.key)
+        clear_cal_drift(ctx.event,ctx.camera,ctx.key) ?? return c_error("Failed to clear drift status")
+    } else {
+        let prefix = if ctx.key.is_empty() { "" } else { "match=${ctx.key}&" }
+        out.insert("redirect",.Str("/calibrate?${prefix}camera=${ctx.camera}"))
+    }
+    if data.remove(ctx.key).is_some() { c_save(file,data) ?? return c_error("Failed to clear pending pose") }
+    http.Response.json(200,out)
+}
+
+priv fn version_request(ctx:CalContext) -> http.Response needs {std.sys.Fs,std.sys.Clock,std.sys.Random} {
+    if ctx.id == 106 { return cal_drift(ctx.event) }
+    let versions = c_versions(ctx.event,ctx.camera)
+    let out:Map<str,std.json.Value> = Map.new()
+    match ctx.id {
+        100 => {
+            let latest = vision.select_version(versions,.None)
+            out.insert("has_calibration",.Bool(latest.is_some()))
+            out.insert("rms_error",.Null)
+            let cal = if latest is .Some(v) {
+                cp_field(mut out,"rms_error",v.calibration.rms_error)
+                v.calibration.clone()
+            } else { vision.CameraCalibration{image_size:[]} }
+            cp_field(mut out,"masks",cal.masks)
+            cp_field(mut out,"robot_track_top_crop",cal.robot_track_top_crop)
+        }
+        101 | 102 => return cal_edit(ctx,versions)
+        105 => {
+            let list:Vec<Map<str,std.json.Value>> = []
+            for v in versions { list.push(cal_version_info(v,false)) }
+            cp_field(mut out,"versions",list)
+        }
+        107 | 109 | 110 => return autofix_request(ctx,versions)
+        128 => {
+            out.insert("version",.Null)
+            if vision.select_epoch(versions,ctx.key,false) is .Some(epoch) {
+                cp_field(mut out,"version",cal_version_info(epoch,true))
+            }
+        }
+        _ => return missing()
+    }
+    http.Response.json(200,out)
+}

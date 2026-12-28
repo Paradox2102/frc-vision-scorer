@@ -1,0 +1,179 @@
+namespace scoring
+
+/// Attribution consumes time in one common frame of reference. It is
+/// normally source-video time, independent of match clock interruptions.
+@derive(std.Json)
+pub struct Launch {
+    t:f64, robots:std.json.Value
+}
+
+@derive(std.Json)
+pub struct Reading {
+    t:f64, blue:Option<i64> = .None, red:Option<i64> = .None
+    period:str = "", remaining:Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct InAir {
+    t:f64, blue:i64 = 0, red:i64 = 0
+}
+
+@derive(std.Json)
+pub struct Timeline {
+    launches:Vec<Launch> = [], scores:Vec<Reading> = []
+    ball_events:Vec<std.json.Value> = [], air_samples:Vec<InAir> = []
+    tba_hub_scores:std.json.Value = .Null, match13_xp:std.json.Value = .Null, alliances:std.json.Value = .Null
+}
+
+priv struct Sample {
+    t:f64, id:str, side:str, action:str, score:f64, dt:f64 = 0.1
+    boxed:bool, distance:f64, ax:f64, x:f64, y:f64
+}
+
+priv struct Evidence {
+    samples:Vec<Sample> = [], locations:Vec<Sample> = [], telemetry:bool = false
+}
+
+priv fn sample_order(a:Sample,b:Sample) -> std.Ordering {compare_float(a.t,b.t)}
+
+priv fn fallback(s:str,empty:str) -> str {
+    if s.is_empty() {empty.clone()} else {s.clone()}
+}
+
+priv fn hub_distance(x:f64,y:f64,red:bool) -> f64 {
+    let dx = x - (if red {16.541-4.625} else {4.625})
+    let dy = y - 8.069*0.5
+    (dx*dx+dy*dy).sqrt()
+}
+
+// Restore capture time before computing each robot's support durations.
+// Bound stale poses to half a second, including the final observation.
+priv fn delag(launches:Vec<Launch>,since:f64) -> Evidence {
+    let e = Evidence {}
+    let group:Map<str,Vec<Sample>> = Map.new()
+    let keys_seen:Vec<str> = []
+    let last:Map<str,f64> = Map.new()
+    for l in launches {
+        if l.t < since {continue}
+        if l.robots is .Object {keys,values} {
+            for i in 0..keys.len() {
+                let id = keys.get(i)
+                let st = values.get(i)
+                let t = std.num.max(0.0,l.t-otherwise(jnum(st,"t_lag_s"),0.0))
+                let al = fallback(jstr(st,"alliance"),"blue")
+                let x = jnum(st,"x")
+                let y = jnum(st,"y")
+                let valid = x.is_finite() && y.is_finite()
+                let ax = if valid {if al == "red" {16.541-x} else {x}} else {-1.0}
+                let boxed = true
+                if st.get_view("has_box") is .Some(_) {e.telemetry = true; boxed = jbool(st,"has_box")}
+                let dist = otherwise(jnum(st,"dist_hub_m"),otherwise(hub_distance(x,y,al == "red"),99.0))
+                let row = Sample {t:t,id:id.clone(),side:al,action:fallback(jstr(st,"action"),"idle"),
+                                  score:otherwise(jnum(st,"shoot_score"),0.0),boxed:boxed,distance:dist,ax:ax,x:x,y:y}
+                if !group.contains(id) {keys_seen.push(id.clone())}
+                if valid && row.action == "shooting" && t-(last.get(id) ?? -1e9) >= 0.45 {
+                    last.insert(id.clone(),t)
+                    e.locations.push(row.clone())
+                }
+                group.push_entry(id.clone(),row)
+            }
+        }
+    }
+    for id in keys_seen {
+        let rows = group.get(id) ?? continue
+        rows.sort_by(sample_order)
+        let diffs:Vec<f64> = []
+        for i in 0..rows.len() {
+            let dt = 0.1
+            if i+1 < rows.len() {
+                dt = rows[i+1].t-rows[i].t
+                if dt > 0.0 {diffs.push(dt)}
+            } else if !diffs.is_empty() {dt = median(diffs)}
+            rows[i].dt = std.num.max(0.02,std.num.min(0.5,dt))
+            e.samples.push(rows[i].clone())
+        }
+    }
+    e.samples.sort_by(sample_order)
+    e
+}
+
+priv struct Phase {period:str,shift:str}
+
+priv fn phase(r:Reading) -> Phase {
+    let p = std.text.ascii_lower_str(fallback(r.period,"unknown"))
+    if p == "auto_pause" || p == "auto" {return Phase {period:"auto",shift:"auto"}}
+    if p != "teleop" {return Phase {period:p,shift:"unknown"}}
+    let t = r.remaining ?? return Phase {period:p,shift:"teleop"}
+    let shift = if t > 130.0 {"transition"} else if t > 105.0 {"shift1"}
+        else if t > 80.0 {"shift2"} else if t > 55.0 {"shift3"} else if t > 30.0 {"shift4"} else {"endgame"}
+    Phase {period:p,shift:shift}
+}
+
+priv fn phase_at(scores:Vec<Reading>,t:f64) -> Phase {
+    if scores.len() == 0 {return Phase {period:"teleop",shift:"unknown"}}
+    let lo:u64 = 0
+    let hi = scores.len()-1
+    while lo < hi {
+        let mid = lo+(hi-lo)/2
+        if scores[mid].t < t {lo = mid+1} else {hi = mid}
+    }
+    phase(scores[lo])
+}
+
+priv fn reading_order(a:Reading,b:Reading) -> std.Ordering {compare_float(a.t,b.t)}
+
+priv struct Increment {
+    t:f64, side:str, delta:f64, bucket:Phase
+}
+
+priv fn reading(n:Option<i64>) -> f64 {
+    if n is .Some(v) {v.to_f64()} else {std.f64.NAN}
+}
+
+priv fn increments(scores:Vec<Reading>) -> Vec<Increment> {
+    let args:Vec<f64> = []
+    for row in scores {args.push(reading(row.blue)); args.push(reading(row.red))}
+    let deltas = zeros(args.len())
+    let _ = scorer.increments(args,mut deltas)
+    let changes:Vec<Increment> = []
+    for i in 0..deltas.len() {
+        if deltas[i] <= 0.0 {continue}
+        let row = scores[i/2]
+        changes.push(Increment {t:row.t,side:if i%2 == 0 {"blue"} else {"red"},
+                                delta:deltas[i],bucket:phase(row)})
+    }
+    changes
+}
+
+priv struct Ball {
+    t:f64, id:str, side:str, kind:str, ambiguous:bool, hub:bool, count:f64
+}
+
+priv fn ball_order(a:Ball,b:Ball) -> std.Ordering {compare_float(a.t,b.t)}
+
+priv fn normalize(events:Vec<std.json.Value>) -> Vec<Ball> {
+    let out:Vec<Ball> = []
+    for e in events {
+        let count = otherwise(jnum(e,"mult"),otherwise(jnum(e,"multiplicity"),1.0))
+        out.push(Ball {t:otherwise(jnum(e,"t_launch"),0.0),id:text(e.get("robot") ?? .Null),
+                       side:jstr(e,"alliance"),kind:jstr(e,"kind"),ambiguous:jbool(e,"ambiguous"),
+                       hub:jbool(e,"hub_bound"),count:if count == 0.0 {1.0} else {count}})
+    }
+    out.sort_by(ball_order)
+    out
+}
+
+priv struct Roster {ids:Vec<str> = [], explicit:bool = false}
+
+priv fn lineup(al:str,alliances:std.json.Value,e:Evidence) -> Roster {
+    let out = Roster {}
+    if alliances.get_view(al) is .Some(team) {
+        for i in 0..team.len() {
+            let v = text(team.at(i) ?? .Null).trim()
+            if !v.is_empty() && !out.ids.contains(v) {out.ids.push(v.clone())}
+        }
+    }
+    if !out.ids.is_empty() {out.explicit = true; return out}
+    for r in e.samples {if r.side == al && !out.ids.contains(r.id) {out.ids.push(r.id.clone())}}
+    out
+}

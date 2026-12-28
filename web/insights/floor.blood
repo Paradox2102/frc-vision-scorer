@@ -1,0 +1,316 @@
+namespace insights
+
+@derive(Copy)
+priv struct FloorGrid { nx:u64, ny:u64, cell:f64, scale:f64, length:f64, width:f64 }
+
+priv fn floor_grid(doc:std.json.Value) -> Option<FloorGrid> {
+    let .Some(g) = doc.get_view("grid") else {return .None}
+    let x = jint(g,"nx")
+    let y = jint(g,"ny")
+    if x < 1 || y < 1 || x > 4096 || y > 4096 {return .None}
+    let scale = jnum(g,"density_scale")
+    let cell = jnum(g,"cell_m")
+    let dims = doc.get("field_m") ?? .Null
+    .Some(FloorGrid {nx:x.to_u64(),ny:y.to_u64(),cell:if cell > 0.0 {cell} else {0.25},
+        scale:if scale > 0.0 {std.num.max(1.0,scale)} else {255.0},
+        length:otherwise(index_number(dims,0),FIELD_2026),width:otherwise(index_number(dims,1),8.069)})
+}
+
+priv fn grid_meta(g:FloorGrid) -> Map<str,std.json.Value> {
+    let row:Map<str,std.json.Value> = Map.new()
+    put(mut row,"nx",g.nx)
+    put(mut row,"ny",g.ny)
+    put(mut row,"cell_m",g.cell)
+    row
+}
+
+priv fn pixel_value(x:f64) -> u8 {
+    std.num.min(255.0,std.num.max(0.0,otherwise(x,0.0))).to_u8()
+}
+
+priv fn grid_bytes(fr:std.json.Value,g:FloorGrid) -> (Vec<u8>,Vec<u8>) {
+    let d = Vec.filled<u8>(g.nx*g.ny,0)
+    let c = Vec.filled<u8>(g.nx*g.ny,0)
+    if fr.get_view("cells") is .Some(cells) {
+        for i in 0..cells.len() {
+            let .Some(row) = cells.at_view(i) else {continue}
+            let x = index_number(row,0)
+            let y = index_number(row,1)
+            if !(x >= 0.0 && y >= 0.0 && x < g.nx.to_f64() && y < g.ny.to_f64()) {continue}
+            let idx = y.to_u64()*g.nx+x.to_u64()
+            d[idx] = pixel_value(index_number(row,2))
+            c[idx] = pixel_value(index_number(row,3))
+        }
+    }
+    (move d,move c)
+}
+
+priv fn phase_number(tele:bool,remain:f64) -> u64 {
+    if !tele {return 0}
+    if remain > 130.0 {return 1}
+    if remain > 105.0 {return 2}
+    if remain > 80.0 {return 3}
+    if remain > 55.0 {return 4}
+    if remain > 30.0 {return 5}
+    6
+}
+
+priv fn phase_name(i:u64) -> str {
+    let names = ["auto","transition","shift1","shift2","shift3","shift4","endgame"]
+    names[i].clone()
+}
+
+priv fn zone_name(i:u64) -> str {
+    if i == 0 {"blue_alliance"} else if i == 1 {"neutral"} else {"red_alliance"}
+}
+
+priv struct FloorMap {
+    grid:Option<FloorGrid> = .None
+    counts:Vec<u64> = Vec.filled<u64>(7,0)
+    sums:Vec<Vec<f64>> = []
+}
+
+priv fn map_floor(mut map:FloorMap,doc:std.json.Value,frames:std.json.Value) {
+    let .Some(g) = floor_grid(doc) else {return}
+    if map.grid is .Some(before) {
+        if before.nx != g.nx || before.ny != g.ny {return}
+    } else {
+        map.grid = .Some(g)
+        for _ in 0..7u64 {map.sums.push(Vec.filled<f64>(g.nx*g.ny,0.0))}
+    }
+    let inverse = (1.0/g.scale).to_f32()
+    for i in 0..frames.len() {
+        let .Some(fr) = frames.at_view(i) else {continue}
+        let period = std.text.ascii_lower_str(jstr(fr,"period"))
+        let rem = jnum(fr,"remaining")
+        if period != "auto" && (period != "teleop" || !rem.is_finite()) {continue}
+        let index = phase_number(period == "teleop",rem)
+        let (d,_) = grid_bytes(fr,g)
+        map.counts[index] += 1
+        for k in 0..d.len() {
+            if d[k] > 0 {map.sums[index][k] += (d[k].to_f32()*inverse).to_f64()}
+        }
+    }
+}
+
+priv fn floor_maps(map:FloorMap) -> Map<str,std.json.Value> {
+    let out:Map<str,std.json.Value> = Map.new()
+    let .Some(g) = map.grid else {return out}
+    for i in 0..7u64 {
+        let row:Map<str,std.json.Value> = Map.new()
+        let cells:Vec<Vec<std.json.Value>> = []
+        put(mut row,"n_frames",map.counts[i])
+        if map.counts[i] > 0 {
+            for j in 0..map.sums[i].len() {
+                let d = map.sums[i][j]/map.counts[i].to_f64()
+                if d >= 0.015 {cells.push(sparse_cell(j%g.nx,j/g.nx,d,3))}
+            }
+        }
+        put(mut row,"cells",cells)
+        put(mut out,phase_name(i),row)
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Mass { t:f64, value:f64 }
+
+priv fn endpoints(mut series:Vec<Mass>) -> (f64,f64) {
+    if series.len() < 4 {return (std.f64.NAN,std.f64.NAN)}
+    series.sort_by {a,b => compare_float(a.t,b.t)}
+    let first:Vec<f64> = []
+    let last:Vec<f64> = []
+    for i in 0..std.num.min(series.len()/4,3) {
+        first.push(series[i].value)
+        last.push(series[series.len()-1-i].value)
+    }
+    (median(first),median(last))
+}
+
+priv struct Inflow { mass:f64 = 0.0, times:Vec<Vec<f64>> = [], active:f64 = std.f64.NAN }
+
+priv fn inflow(frames:std.json.Value,red:bool,won:Option<bool>) -> Inflow {
+    let result = Inflow {}
+    let inactive:Vec<Vec<Mass>> = [[],[],[],[],[],[],[]]
+    let active:Vec<f64> = []
+    let key = "${side(red)}_alliance"
+    for i in 0..frames.len() {
+        let .Some(fr) = frames.at_view(i) else {continue}
+        let period = std.text.ascii_lower_str(jstr(fr,"period"))
+        let rem = jnum(fr,"remaining")
+        if period != "teleop" || !rem.is_finite() {continue}
+        let mass = jnum(child(fr,"zones",key),"mass")
+        if !mass.is_finite() {continue}
+        let t = jnum(fr,"t_match")
+        let bucket = shift(Instant {t:t,remaining:rem,teleop:true,frame:0},red,won)
+        if bucket == 2 {active.push(mass)}
+        if bucket == 3 && t.is_finite() {inactive[phase_number(true,rem)].push(Mass {t:t,value:mass})}
+    }
+    result.active = mean(active)
+    for i in 0..inactive.len() {
+        if inactive[i].len() < 4 {continue}
+        let (a,b) = endpoints(mut inactive[i])
+        result.mass += std.num.max(0.0,b-a)
+        result.times.push([inactive[i][0].t,inactive[i][inactive[i].len()-1].t])
+    }
+    result
+}
+
+priv fn zone_stats(frames:std.json.Value,mut auto:Vec<Mass>) -> Map<str,std.json.Value> {
+    let out:Map<str,std.json.Value> = Map.new()
+    for z in 0..3u64 {
+        let key = zone_name(z)
+        let fields = ["mass","clear_frac","sparse_frac","dense_frac","piece_count"]
+        let values:Vec<Vec<f64>> = [[],[],[],[],[]]
+        for i in 0..frames.len() {
+            let .Some(fr) = frames.at_view(i) else {continue}
+            let zone = child(fr,"zones",key)
+            if !zone.is_object() {continue}
+            for k in 0..fields.len() {values[k].push(otherwise(jnum(zone,fields[k]),0.0))}
+            let t = jnum(fr,"t_match")
+            if z == 1 && t.is_finite() && std.text.ascii_lower_str(jstr(fr,"period")) == "auto" {
+                auto.push(Mass {t:t,value:jnum(zone,"mass")})
+            }
+        }
+        if values[0].len() == 0 {continue}
+        let row:Map<str,std.json.Value> = Map.new()
+        for k in 0..fields.len() {
+            let field = if k == 0 {"mass_m2"} else {fields[k].clone()}
+            num(mut row,"mean_$field",mean(values[k]),if k == 4 {1} else {3})
+        }
+        put(mut out,key,row)
+    }
+    out
+}
+
+priv fn volley_seconds(v:std.json.Value) -> f64 {
+    let duration = jnum(v,"duration_s")
+    if duration.is_finite() && duration != 0.0 {return duration}
+    std.num.max(0.0,otherwise(jnum(v,"t_end"),0.0)-otherwise(jnum(v,"t_start"),0.0))
+}
+
+@derive(Copy)
+priv struct Feed {
+    idx:u64, seconds:f64 = 0.0, neutral:bool = false
+    shooting:f64 = 0.0, passing:f64 = 0.0, shots:u64 = 0, passes:u64 = 0
+}
+
+priv fn feed_stats(md:Match,idx:u64,flow:Inflow) -> Feed {
+    let team = md.teams[idx]
+    let result = Feed {idx:idx}
+    for s in team.samples {
+        if s.ax <= HUB_NEAR {continue}
+        if !s.time.teleop {result.neutral = true}
+        for span in flow.times {
+            if span[0] <= s.time.t && s.time.t <= span[1] {result.seconds += md.dt;break}
+        }
+    }
+    if md.floor.get_view("volleys") is .Some(volleys) {
+        for i in 0..volleys.len() {
+            let .Some(v) = volleys.at_view(i) else {continue}
+            if jint(v,"robot") != team.id {continue}
+            let action = jstr(v,"action")
+            if action == "shooting" {result.shooting += volley_seconds(v);result.shots += 1}
+            if action == "passing" {result.passing += volley_seconds(v);result.passes += 1}
+        }
+    }
+    result
+}
+
+priv fn floor_teams(md:Match,red:bool,flow:Inflow,cleared:f64,minimum:f64,mut teams:Map<i64,Vec<Map<str,std.json.Value>>>) {
+    let stats:Vec<Feed> = []
+    let pass:f64 = 0.0
+    let eligible:f64 = 0.0
+    for i in 0..md.teams.len() {
+        if md.teams[i].red != red || md.teams[i].station.is_none() {continue}
+        let f = feed_stats(md,i,flow)
+        if f.seconds >= minimum {eligible += f.seconds}
+        pass += f.passing
+        stats.push(move f)
+    }
+    for s in stats {
+        let team = md.teams[s.idx]
+        if md.excluded.contains(team.id) {continue}
+        let value = if pass > 0.5 && s.passing > 0.0 {flow.mass*(s.passing/pass)}
+            else if eligible > 0.0 && s.seconds >= minimum {flow.mass*(s.seconds/eligible)}
+            else if flow.times.len() > 0 {0.0} else {std.f64.NAN}
+        let row = match_head(md,team)
+        num(mut row,"inactive_feed_s",s.seconds,1)
+        num(mut row,"feeding_inflow_m2",value,3)
+        num(mut row,"shooting_s",s.shooting,1)
+        num(mut row,"passing_s",s.passing,1)
+        put(mut row,"n_shot_volleys",s.shots)
+        put(mut row,"n_pass_volleys",s.passes)
+        let key = std.text.show(team.id)
+        let points = record(md.floor,"point_attribution","robots",key)
+        for action in ["shots","passes"] {
+            let name = "${action}_counted_60hz"
+            row.insert(name.clone(),points.get(name) ?? record(md.floor,"ball_tracking","${action}_by_robot",key))
+        }
+        row.insert("estimated_fire_rate_bps",points.get("estimated_fire_rate_bps") ?? .Null)
+        for scope in ["auto","teleop","total"] {
+            row.insert("attributed_${scope}_points",points.get("${scope}_points") ?? .Null)
+        }
+        put(mut row,"auto_neutral_entered",s.neutral)
+        num(mut row,"auto_neutral_cleared_m2",if s.neutral {cleared} else {std.f64.NAN},3)
+        num(mut row,"active_own_zone_m2",flow.active,3)
+        teams.push_entry(team.id,move row)
+    }
+}
+
+priv fn floor_fuel(matches:Vec<Match>,p:Map<str,std.json.Value>) -> Map<str,std.json.Value> {
+    let map = FloorMap {}
+    let summaries:Vec<Map<str,std.json.Value>> = []
+    let missing:Vec<str> = []
+    let teams:Map<i64,Vec<Map<str,std.json.Value>>> = Map.new()
+    for md in matches {
+        let frames = md.floor.get_view("frames")
+        if frames.is_none() || !jbool(md.floor,"frames") {missing.push(md.source.match_key.clone());continue}
+        let .Some(list) = frames else {continue}
+        map_floor(mut map,md.floor,list)
+        let auto:Vec<Mass> = []
+        let zones = zone_stats(list,mut auto)
+        let (a,b) = endpoints(mut auto)
+        let cleared = if a.is_finite() {std.num.max(0.0,a-b)} else {std.f64.NAN}
+        let row = match_fields(md)
+        put(mut row,"n_snapshots",list.len())
+        num(mut row,"auto_neutral_start_m2",a,3)
+        num(mut row,"auto_neutral_end_m2",b,3)
+        num(mut row,"auto_neutral_cleared_m2",cleared,3)
+        num(mut row,"auto_neutral_clear_frac",if a > 0.1 {cleared/a} else {std.f64.NAN},3)
+        let incoming:Map<str,std.json.Value> = Map.new()
+        let active:Map<str,std.json.Value> = Map.new()
+        for red in [false,true] {
+            let flow = inflow(list,red,winner(md.replay.lineup))
+            num(mut incoming,side(red),flow.mass,3)
+            num(mut active,side(red),flow.active,3)
+            floor_teams(md,red,flow,cleared,param(p,"min_feed_zone_s"),mut teams)
+        }
+        put(mut row,"inactive_inflow_m2",incoming)
+        put(mut row,"active_own_zone_m2",active)
+        put(mut row,"mean_zones",zones)
+        summaries.push(move row)
+    }
+    let list:Vec<Ranked> = []
+    for id in teams.keys_view() {
+        let .Some(rows) = teams.get_view(id) else {continue}
+        let row = team_head(id,rows,rows.len(),p)
+        for key in ["feeding_inflow_m2","shooting_s","passing_s","attributed_auto_points","attributed_teleop_points","attributed_total_points"] {
+            num(mut row,"${key}_per_match",mean(column(rows,key)),if key == "feeding_inflow_m2" {3} else {1})
+        }
+        num(mut row,"estimated_fire_rate_bps",mean(column(rows,"estimated_fire_rate_bps")),2)
+        num(mut row,"auto_neutral_clear_m2",mean(column(rows,"auto_neutral_cleared_m2")),3)
+        num(mut row,"active_own_zone_m2",mean(column(rows,"active_own_zone_m2")),3)
+        list.push(Ranked {id:id,score:score(row,"feeding_inflow_m2_per_match"),secondary:param(row,"auto_neutral_clear_m2"),row:move row})
+    }
+    let ranked = ranked(move list,"","")
+    let out:Map<str,std.json.Value> = Map.new()
+    missing.sort()
+    if map.grid is .Some(g) {put(mut out,"grid",grid_meta(g))} else {out.insert("grid",.Null)}
+    put(mut out,"shift_maps",floor_maps(map))
+    put(mut out,"match_summaries",summaries)
+    put(mut out,"floor_fuel_missing",missing)
+    out.insert("order",ranked.get("ranking") ?? .Null)
+    out.insert("teams",ranked.get("teams") ?? .Null)
+    out
+}

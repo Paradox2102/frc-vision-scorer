@@ -1,0 +1,164 @@
+namespace hud
+
+pub struct Timed { t:f64,item:std.json.Value }
+pub struct Floor {
+    frames:Vec<Timed> = [],nx:u32 = 0,ny:u32 = 0,scale:f64 = 255.0,
+    fps:f64 = 60.0,effective:f64 = 60.0,sx:f64 = 1.0,sy:f64 = 1.0,
+    balls:Vec<Timed> = [],awards:Vec<Timed> = [],air:Vec<Timed> = [],
+    hoppers:std.json.Value = .Null,robots:Map<str,std.json.Value> = Map.new(),
+    colors:Map<str,u32> = Map.new(),totals:Totals = Totals {},cache:Option<vision.Frame> = .None,cache_index:u64 = 0
+}
+
+@derive(std.Json)
+priv struct FloorFile {
+    grid:std.json.Value,frames:Vec<std.json.Value>,
+    ball_tracking:std.json.Value = .Null,point_attribution:std.json.Value = .Null
+}
+
+priv fn ordered(a:Timed,b:Timed) -> Ordering {
+    if a.t < b.t { return .Less }
+    if a.t > b.t { return .Greater }
+    .Equal
+}
+
+priv fn ceiling_time(series:[Timed],t:f64) -> u64 {
+    let lo:u64 = 0
+    let hi = series.len()
+    while lo < hi {
+        let mid = lo+(hi-lo)/2
+        if series[mid].t <= t { lo = mid+1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn series(doc:std.json.Value,name:str,time_key:str) -> Vec<Timed> {
+    let .Some(rows) = doc.get_view(name) else { return [] }
+    let out:Vec<Timed> = []
+    for i in 0..rows.len() {
+        let .Some(item) = rows.at_view(i) else { continue }
+        let t = if time_key.is_empty() { num(item,0) } else { real(item,time_key,0.0) }
+        out.push(Timed {t:t,item:item.to_owned()})
+    }
+    out.sort_by(ordered)
+    out
+}
+
+priv fn robot_key(v:std.json.Value) -> str {
+    let raw = v.get("robot") ?? return ""
+    if raw.is_null() { return "" }
+    let key = raw.as_str() ?? raw.encode()
+    if key == "None" { return "" }
+    key
+}
+
+priv fn key_order(a:str,b:str) -> Ordering {
+    let x = std.num.parse_u64(a) ?? 18446744073709551615u64
+    let y = std.num.parse_u64(b) ?? 18446744073709551615u64
+    if x < y { return .Less }
+    if x > y { return .Greater }
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+pub fn robot_trail_colors(blue:[str],red:[str]) -> Map<str,u32> {
+    let result = Map.new<str,u32>()
+    let extras = [gray(230),bgr(160,200,255),bgr(200,255,200)]
+    let next:u64 = 0
+    for left in [true,false] {
+        let palette = if left { [bgr(255,170,30),bgr(60,225,60),bgr(255,90,175)] }
+                      else { [bgr(50,50,255),bgr(0,150,255),bgr(185,115,255)] }
+        let teams:Vec<str> = []
+        let unique = Set.new<str>()
+        let keys = if left { blue } else { red }
+        for key in keys {
+            if !key.is_empty() && key != "None" && unique.insert(key.clone()) { teams.push(key.clone()) }
+        }
+        teams.sort_by(key_order)
+        for i in 0..teams.len() {
+            if i < 3 { result.insert(teams[i].clone(),palette[i]) }
+            else { result.insert(teams[i].clone(),extras[next%3]); next += 1 }
+        }
+    }
+    result
+}
+
+priv fn floor_data(dir:str) -> Vec<u8> needs {vision.Media,std.sys.Fs} {
+    let path = std.path.join(dir,"floor_fuel.json.gz")
+    if !(std.sys.Fs.exists(path) ?? false) { return std.sys.Fs.read(std.path.join(dir,"floor_fuel.json")) ?? [] }
+    let reader = vision.GzipReader.open(path) ?? return []
+    defer { vision.GzipReader.close(move reader) ?? () }
+    let data:Vec<u8> = []
+    loop {
+        let chunk = reader.read_line(536870912) ?? return []
+        let .Some(raw) = move chunk else { break }
+        if data.len()+raw.len() > 536870912 { return [] }
+        data.append_move(move raw)
+        data.push(10)
+    }
+    data
+}
+
+pub fn parse_floor_fuel(bytes:[u8],source_fps:f64,sx:f64,sy:f64) -> Floor {
+    let file = std.json.decode_bytes<FloorFile>(bytes) ?? return Floor {}
+    let nx = integer(file.grid,"nx",0)
+    let ny = integer(file.grid,"ny",0)
+    if nx < 1 || ny < 1 || nx > 4096 || ny > 4096 { return Floor {} }
+    let fps = if source_fps > 1.0 { source_fps } else { 60.0 }
+    let effective = real(file.ball_tracking,"effective_hz",0.0)
+    let scale = real(file.grid,"density_scale",255.0)
+    let out = Floor {
+        nx:nx.to_u32(),ny:ny.to_u32(),scale:if scale <= 0.0 {255.0} else {std.num.max(1.0,scale)},
+        fps:fps,effective:if effective > 0.0 {effective} else {std.num.min(60.0,fps)},sx:sx,sy:sy,
+        balls:series(file.ball_tracking,"events","t_launch"),awards:series(file.point_attribution,"events","t"),
+        air:series(file.ball_tracking,"air_samples",""),hoppers:field(file.ball_tracking,"hopper_regions"),
+        robots:std.json.decode<Map<str,std.json.Value>>(field(file.point_attribution,"robots").encode()) ?? Map.new()
+    }
+    for i in 0..file.frames.len() {
+        let n = opt_number(file.frames[i],"frame_num") ?? continue
+        let row = std.mem.replace(mut file.frames[i],.Null)
+        out.frames.push(Timed {t:n.to_f64(),item:move row})
+    }
+    out.frames.sort_by(ordered)
+    let blue:Vec<str> = []
+    let red:Vec<str> = []
+    for key in out.robots.keys_view() {
+        let .Some(info) = out.robots.get_view(key) else { continue }
+        let side = string(info,"alliance")
+        if side == "blue" { blue.push(key.clone()) }
+        if side == "red" { red.push(key.clone()) }
+    }
+    for ball in out.balls {
+        let side = string(ball.item,"alliance")
+        if side == "blue" { blue.push(robot_key(ball.item)) }
+        if side == "red" { red.push(robot_key(ball.item)) }
+    }
+    out.colors = robot_trail_colors(blue,red)
+    out
+}
+
+priv fn decode_density(item:std.json.Value,nx:u32,ny:u32,scale:f64) -> Vec<f32> {
+    let data = Vec.filled<f32>(nx.to_u64()*ny.to_u64(),0.0)
+    let .Some(cells) = item.get_view("cells") else { return data }
+    for i in 0..cells.len() {
+        let .Some(cell) = cells.at_view(i) else { continue }
+        let x = num(cell,0)
+        let y = num(cell,1)
+        if x >= 0.0 && x < nx.to_f64() && y >= 0.0 && y < ny.to_f64() {
+            data[y.to_u64()*nx.to_u64()+x.to_u64()] = unit(num(cell,2)/scale).to_f32()
+        }
+    }
+    data
+}
+
+priv fn fuel_image(mut fuel:Floor,r:Radar,idx:u64) -> vision.Frame needs {Draw} {
+    if idx == fuel.cache_index && fuel.cache is .Some(cached) { return cached.clone() }
+    let base = if r.clean is .Some(clean) { clean.clone() } else { r.base.clone() }
+    let density = decode_density(fuel.frames[idx].item,fuel.nx,fuel.ny,fuel.scale)
+    draw_floor_density(mut base,r,density,fuel.nx,fuel.ny)
+    draw_clusters(mut base,r,field(fuel.frames[idx].item,"clusters"))
+    draw_pieces(mut base,r,field(fuel.frames[idx].item,"pieces"))
+    fuel.cache_index = idx
+    fuel.cache = .Some(base.clone())
+    base
+}

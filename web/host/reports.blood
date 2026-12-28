@@ -7,6 +7,8 @@ priv fn report_routes(mut b:http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get,"/api/scouting/events",53)?
     b.add(.Get,"/api/scouting/{event_key}/match/{match_key}",57)?
     b.add(.Get,"/api/scouting/roborecon/status",58)?
+    b.add(.Get,"/api/scouting/{event_key}/export",66)?
+    b.add(.Get,"/api/scouting/{event_key}/fuel/{match_key}/playback",67)?
     b.add(.Post,"/api/scouting/{event_key}/push-roborecon",59)?
     b.add(.Get,"/api/scouting/{event_key}/metrics",54)?
     b.add(.Get,"/api/scouting/{event_key}/teams",55)?
@@ -119,6 +121,8 @@ priv fn report_request(req:http.Request,path:str) -> http.Response
         56 => "metric"
         57 => "match"
         59 => "push"
+        66 => "export"
+        67 => "fuel"
         _ => return missing()
     }
     let season = event_season(key)

@@ -1,0 +1,201 @@
+namespace host
+
+priv const CAL_UPLOADS:str = "web/uploads"
+priv const CAL_LAYOUT:str = "data/field/composite_layout.json"
+
+priv fn calibration_routes(mut b:http.RouterBuilder) fails {http.RouteConflict} {
+    b.add(.Get,"/api/calibration",100)?
+    b.add(.Post,"/api/calibration/masks",101)?
+    b.add(.Post,"/api/calibration/robot-track-top-crop",102)?
+    b.add(.Post,"/api/calibration/manual",103)?
+    b.add(.Post,"/api/calibration/auto",104,http.RoutePolicy{max_body:.Some(67108864)})?
+    b.add(.Get,"/api/calibration/versions",105)?
+    b.add(.Get,"/api/calibration/drift",106)?
+    b.add(.Get,"/api/calibration/autofix",107)?
+    b.add(.Post,"/api/calibration/autofix/preview",108)?
+    b.add(.Post,"/api/calibration/autofix/approve",109)?
+    b.add(.Post,"/api/calibration/autofix/reject",110)?
+    b.add(.Get,"/api/calibration/auto/status",111)?
+    b.add(.Get,"/api/calibration/predicted-tags",112)?
+    b.add(.Get,"/api/calibration/auto/preview",113)?
+    b.add(.Get,"/api/calibration/auto/frame",114)?
+    b.add(.Post,"/api/calibration/auto/run",115)?
+    b.add(.Post,"/api/calibration/auto/confirm",116)?
+    b.add(.Post,"/api/calibration/auto/dismiss",117)?
+    b.add(.Post,"/api/calibration/auto/accept",118)?
+    b.add(.Get,"/api/calibration/per-match",119)?
+    b.add(.Get,"/api/calibration/per-match/preview",120)?
+    b.add(.Post,"/api/calibration/per-match/reject",121)?
+    b.add(.Post,"/api/calibration/per-match/restore",122)?
+    b.add(.Get,"/api/calibration/layout",123)?
+    b.add(.Get,"/api/calibration/layout/preview",124)?
+    b.add(.Get,"/api/calibration/layout/frame",125)?
+    b.add(.Post,"/api/calibration/layout",126)?
+    b.add(.Post,"/api/calibration/layout/redetect",127)?
+    b.add(.Get,"/api/calibration/epoch",128)?
+    b.add(.Post,"/api/calibration/frame",129)?
+    b.add(.Post,"/api/calibration/refine-tag",130)?
+    b.add(.Post,"/api/calibration/solve-homography",131)?
+    b.add(.Get,"/api/calibration/lens-options",132)?
+    b.add(.Post,"/api/calibration/solve-tags",133)?
+    b.add(.Get,"/api/calibration/landmarks",134)?
+    b.add(.Get,"/api/calibration/tag-map",135)?
+}
+
+priv struct CalContext {
+    id:u64
+    body:Map<str,std.json.Value>
+    event:str
+    camera:str
+    key:str
+}
+
+priv fn calibration_request(req:http.Request,path:str,event:Map<str,std.json.Value>) -> http.Response
+        needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Random,storage.SQLite,
+               vision.Media,vision.TagJudge,vision.KeypointDetector,hud.Draw} {
+    let id = req.route_id().to_u64()
+    if id == 118 {
+        let content = req.header("content-type") ?? ""
+        let parts = content.split(";")
+        if parts.is_empty() || std.text.lower(parts[0].trim()) != "application/json" {
+            return http.Response.json(415,BadRequest{error:"Content-Type must be application/json"})
+        }
+    }
+    let body:Map<str,std.json.Value> = Map.new()
+    if !req.body_bytes().is_empty() {
+        body = std.json.decode_bytes<Map<str,std.json.Value>>(req.body_bytes()) ?? return bad("Invalid calibration request")
+    }
+    let name = text_field(body,"event")
+    if name.is_empty() { name = param(req,"event") }
+    let camera = text_field(body,"camera")
+    if camera.is_empty() { camera = param(req,"camera") }
+    if camera.is_empty() { camera = "main" }
+    let key = text_field(body,"match_key")
+    if key.is_empty() { key = text_field(body,"match") }
+    if key.is_empty() { key = param(req,"match") }
+    if name.is_empty() && (id >= 129 && id <= 131 || id == 133) { name = "test" }
+    if name.is_empty() && id < 134 { return http.Response.status_json(422) }
+    if !valid_match(name) || !valid_match(camera) || !valid_match(key) { return bad("Invalid event, camera or match key") }
+    let ctx = CalContext{id:id,body:move body,event:move name,camera:move camera,key:move key}
+    match id {
+        100 | 101 | 102 | 105 | 106 | 107 | 109 | 110 | 128 => version_request(ctx)
+        108 | 129 | 130 => c_frame_request(ctx,event)
+        103 | 104 | 131 => c_pose_request(ctx,event)
+        111 | 112 | 113 | 114 | 116 | 117 | 118 => review_request(ctx)
+        119 | 120 | 121 | 122 => permatch_request(ctx)
+        115 => start_calibration(ctx,event)
+        132 => http.Response.json(200,cal_options(ctx,ctx.key))
+        133 => solve_tags(ctx,event)
+        134 | 135 => field_map(ctx,param(req,"season"))
+        _ => missing()
+    }
+}
+
+priv fn cj<T:std.Json>(value:T) -> std.json.Value { std.json.Value.parse(std.json.encode(value)) ?? .Null }
+
+priv fn cp_field<T:std.Json>(mut row:Map<str,std.json.Value>,key:str,value:T) {
+    row.insert(key.clone(),cj(value))
+}
+
+priv fn c_map(value:std.json.Value) -> Map<str,std.json.Value> {
+    std.json.decode<Map<str,std.json.Value>>(value.encode()) ?? Map.new()
+}
+
+priv fn c_item(row:Map<str,std.json.Value>,key:str) -> std.json.Value { row.get(key) ?? .Null }
+
+priv fn c_num(row:Map<str,std.json.Value>,key:str,fallback:f64) -> f64 {
+    c_item(row,key).as_f64() ?? fallback
+}
+
+priv fn c_flag(row:Map<str,std.json.Value>,key:str) -> bool { c_item(row,key).as_bool() ?? false }
+
+priv fn c_read(file:str) -> Map<str,std.json.Value> needs {std.sys.Fs} {
+    let obj = load_object(file) ?? return Map.new()
+    c_map(obj)
+}
+
+priv fn c_save<T:std.Json>(file:str,data:T) needs {std.sys.Fs} fails {std.sys.IoError} {
+    save_local(file,std.json.encode(data))?
+}
+
+priv fn c_error(message:str) -> http.Response { http.Response.json(500,BadRequest{error:message.clone()}) }
+
+priv fn c_conflict(message:str) -> http.Response { http.Response.json(409,BadRequest{error:message.clone()}) }
+
+priv fn c_success() -> Map<str,std.json.Value> {
+    let data:Map<str,std.json.Value> = Map.new()
+    data.insert("status",.Str("ok"))
+    data
+}
+
+priv fn c_optional(name:str) -> Option<str> { if name.is_empty() { .None } else { .Some(name.clone()) } }
+
+priv fn c_source(event:str,camera:str,method:str) -> Map<str,std.json.Value> needs {std.sys.Fs} {
+    let source:Map<str,std.json.Value> = Map.new()
+    if !method.is_empty() { source.insert("method",.Str(method.clone())) }
+    if cal_layout(event,camera) is .Some(layout) { cp_field(mut source,"crop",layout.crop.as_vec()) }
+    source
+}
+
+priv fn cal_layout(event:str,camera:str) -> Option<vision.CameraLayout> needs {std.sys.Fs} {
+    let all = vision.load_layout(CAL_LAYOUT,CAL_UPLOADS,event) ?? return .None
+    for layout in all { if layout.name == camera { return .Some(layout.clone()) } }
+    .None
+}
+
+priv fn cal_season(event:str) -> str needs {std.sys.Fs} {
+    event_season(event).tag_layout ?? ""
+}
+
+priv fn cal_field(season:str) -> Option<vision.FieldModel> needs {std.sys.Fs} {
+    if season.is_empty() || safe_key(season) != season { return .None }
+    let fm = vision.FieldModel.load("data/field/$season.json",season) ?? return .None
+    .Some(move fm)
+}
+
+priv fn c_versions(event:str,camera:str) -> Vec<vision.Version> needs {std.sys.Fs} {
+    vision.load_versions(CAL_UPLOADS,event,camera,false) ?? []
+}
+
+priv fn cal_version_path(event:str,camera:str,id:str) -> str {
+    let suffix = if id == "legacy" { "" } else { "__$id" }
+    "web/uploads/calibration_${event}_${camera}$suffix.json"
+}
+
+priv fn cal_save_version(event:str,camera:str,move cal:vision.CameraCalibration,start:Option<str>,
+                         label:Option<str>,source:Map<str,std.json.Value>) -> str
+        needs {std.sys.Fs,std.sys.Clock,std.sys.Random} fails {std.sys.IoError,std.os.Errno} {
+    let stamp = now()
+    let date = stamp[0..19].clone()
+    let compact = date.replace("-","").replace(":","").replace("T","-")
+    let stamp_us = (std.sys.Clock.wall().ns/1000)%1000000+1000000
+    let digits = "$stamp_us"
+    let id = "$compact-${digits[1..7]}"
+    if exists(cal_version_path(event,camera,id)) {
+        let token = std.Uuid.v4()?
+        id = "$id-${token.text()}"
+    }
+    let v = vision.Version{calibration:move cal,start_match:start.clone(),label:label.clone(),created_at:date.clone(),
+                           version_id:id.clone(),source:.Some(cj(source))}
+    c_save(cal_version_path(event,camera,id),v)?
+    id
+}
+
+priv fn preserve_settings(mut cal:vision.CameraCalibration,prior:Option<vision.Version>) {
+    if prior is .Some(old) {
+        cal.masks = old.calibration.masks.clone()
+        cal.robot_track_top_crop = old.calibration.robot_track_top_crop
+    }
+}
+
+priv fn cal_version_info(v:vision.Version,include_source:bool) -> Map<str,std.json.Value> {
+    let out:Map<str,std.json.Value> = Map.new()
+    cp_field(mut out,"version_id",v.version_id)
+    cp_field(mut out,"start_match",v.start_match)
+    cp_field(mut out,"label",v.label)
+    cp_field(mut out,"created_at",v.created_at)
+    cp_field(mut out,"rms_error",v.calibration.rms_error)
+    cp_field(mut out,"mode",v.calibration.mode)
+    if include_source { cp_field(mut out,"source",v.source) }
+    out
+}

@@ -4,7 +4,9 @@ namespace vision
 @repr(transparent)
 priv struct Capture { priv raw: u64 }
 
-pub extern service Media {
+pub shareable extern service Media {
+    fn flip(mut pixels:[u8],w:u32,h:u32) -> i32 = "pxcv_flip"
+    fn unsharp(mut pixels:[u8],w:u32,h:u32,size:u32,sigma:f64,weight:f64) -> i32 = "pxcv_unsharp"
     fn gray(src:[u8], w:u32, h:u32, mut dst:[u8]) -> i32 = "pxcv_gray"
     fn convex(mut src:[u8], w:u32, h:u32, points:[i32], value:i32) -> i32 = "pxcv_convex"
     fn blur(mut src:[u8], w:u32, h:u32, sigma:f64) -> i32 = "pxcv_blur"
@@ -28,6 +30,7 @@ pub extern service Media {
     fn has_apriltag() -> i32 = "pxcv_has_apriltag"
     fn detect(src:[u8], w:u32, h:u32, small:i32, mut out:[f64]) -> i32 = "pxcv_detect"
     fn homography(image:[f64], field:[f64], mut out:[f64]) -> i32 = "pxcv_homography"
+    fn ransac(obj:[f64],image:[f64],k:[f64],tolerance:f64,iterations:i32,confidence:f64,mut pose:[f64],mut mask:[u8]) -> i32 = "pxcv_ransac"
     fn pnp(obj:[f64], image:[f64], k:[f64], method:i32, mut out:[f64]) -> i32 = "pxcv_pnp"
     fn refine(obj:[f64], image:[f64], k:[f64], d:[f64], mut pose:[f64]) -> i32 = "pxcv_refine"
     fn pinhole(obj:[f64], image:[f64], width:u32, height:u32, flags:i32, mut out:[f64]) -> i32 = "pxcv_pinhole"
@@ -60,6 +63,10 @@ priv fn render(frame: Frame, width: u32, height: u32, area: i32) -> Frame needs 
 
 pub fn Frame.resize(frame: Frame, width: u32, height: u32) -> Frame needs { Media } fails { Error } {
     render(frame,width,height,0)?
+}
+
+pub fn Frame.resize_cubic(frame: Frame, width: u32, height: u32) -> Frame needs { Media } fails { Error } {
+    render(frame,width,height,2)?
 }
 
 pub fn Frame.resize_area(frame: Frame, width: u32, height: u32) -> Frame needs { Media } fails { Error } {

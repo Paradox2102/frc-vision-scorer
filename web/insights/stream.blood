@@ -1,0 +1,148 @@
+namespace insights
+
+priv fn diameter(camera:vision.Camera,x:f64,y:f64) -> f64 {
+    let gx = (x/0.05).round_ties_even()*0.05
+    let gy = (y/0.05).round_ties_even()*0.05
+    let a = camera.field_to_image(vision.xyz(gx,gy,0.5))
+    let b = camera.field_to_image(vision.xyz(gx,gy,1.5))
+    0.15*a.distance(b)
+}
+
+priv fn spread(values:Vec<f64>) -> f64 {
+    if values.len() == 0 {return std.f64.NAN}
+    let lo = values[0]
+    let hi = values[0]
+    for x in values {lo = std.num.min(lo,x);hi = std.num.max(hi,x)}
+    hi-lo
+}
+
+// In principal-axis coordinates the quadratic removes the arc of
+// the launch. Robust residual spread is the across-stream width.
+priv fn stream_width(points:Vec<Obs>) -> f64 {
+    if points.len() < 12 {return std.f64.NAN}
+    let u:Vec<f64> = []
+    let v:Vec<f64> = []
+    for p in points {u.push(p.u);v.push(p.v)}
+    let x = mean(u)
+    let y = mean(v)
+    let xx:f64 = 0.0
+    let xy:f64 = 0.0
+    let yy:f64 = 0.0
+    for p in points {
+        xx += (p.u-x)*(p.u-x)
+        yy += (p.v-y)*(p.v-y)
+        xy += (p.u-x)*(p.v-y)
+    }
+    let angle = 0.5*(2.0*xy).atan2(xx-yy)
+    let a = angle.cos()
+    let b = angle.sin()
+    let s:Vec<f64> = []
+    let r:Vec<f64> = []
+    let q:Vec<f64> = []
+    for p in points {
+        let along = (p.u-x)*a+(p.v-y)*b
+        s.push(along)
+        q.push(along*along)
+        r.push((p.v-y)*a-(p.u-x)*b)
+    }
+    if spread(s) < 20.0 {return std.f64.NAN}
+    let q0 = mean(q)
+    let ss:f64 = 0.0
+    let sq:f64 = 0.0
+    let qq:f64 = 0.0
+    let sr:f64 = 0.0
+    let qr:f64 = 0.0
+    for i in 0..s.len() {
+        let dz = q[i]-q0
+        ss += q[i]
+        sq += s[i]*dz
+        qq += dz*dz
+        sr += s[i]*r[i]
+        qr += dz*r[i]
+    }
+    let det = ss*qq-sq*sq
+    let quadratic = if det > 1e-10 {(ss*qr-sq*sr)/det} else {0.0}
+    let linear = (sr-quadratic*sq)/ss
+    let errors:Vec<f64> = []
+    for i in 0..s.len() {errors.push(r[i]-linear*s[i]-quadratic*q[i])}
+    let center = median(errors)
+    let abs:Vec<f64> = []
+    for e in errors {abs.push((e-center).abs())}
+    1.4826*median(abs)
+}
+
+@derive(Copy)
+priv struct Flight { u:f64, v:f64, du:f64, dv:f64, young:bool, diameter:f64 }
+
+priv fn side_observations(mut groups:Map<i64,Vec<Flight>>,ball:Ball,camera:vision.Camera) {
+    if !ball.shooting || (ball.view != "" && ball.view != "main") || ball.track.len() < 4 || !ball.x.is_finite() || !ball.y.is_finite() {return}
+    let size = diameter(camera,ball.x,ball.y)
+    if !size.is_finite() || size < 4.0 {return}
+    for i in 0..ball.track.len() {
+        let p = ball.track[i]
+        if p.ms < 50.0 || p.ms > 350.0 {continue}
+        let first = ball.track[std.num.max(i,2)-2]
+        let last = ball.track[std.num.min(i+2,ball.track.len()-1)]
+        let dx = last.u-first.u
+        let dy = last.v-first.v
+        let length = dx.hypot(dy)
+        if length < 2.0 {continue}
+        let frame = (p.time*60.0).round_ties_even().to_i64()
+        groups.push_entry(frame,Flight {u:p.u,v:p.v,du:dx/length,dv:dy/length,young:p.ms<=200.0,diameter:size})
+    }
+}
+
+priv fn count_neighbors(mut stats:BallStats,group:Vec<Flight>) {
+    if group.len() < 2 {return}
+    for i in 0..group.len() {
+        let pt = group[i]
+        if !pt.young {continue}
+        let d:f64 = 1e30
+        let beside = false
+        for j in 0..group.len() {
+            if i == j {continue}
+            let x = group[j].u-pt.u
+            let y = group[j].v-pt.v
+            let dist = x.hypot(y)
+            if dist >= d {continue}
+            d = dist
+            beside = d < 2.5*pt.diameter && (y*pt.du-x*pt.dv).abs() > 2.0*(x*pt.du+y*pt.dv).abs()
+        }
+        stats.n += 1.0
+        if beside {stats.beside += 1.0}
+    }
+}
+
+priv fn measure_stream(mut stats:BallStats,raw:Vec<Ball>,id:i64,camera:vision.Camera) {
+    let order:Vec<u64> = []
+    let groups:Map<i64,Vec<Flight>> = Map.new()
+    for b in raw {
+        if b.id != id {continue}
+        order.push(b.index)
+        side_observations(mut groups,b,camera)
+    }
+    for group in groups.values_view() {count_neighbors(mut stats,group)}
+    order.sort_by {i,j => compare_float(raw[i].launch.time,raw[j].launch.time)}
+    let i:u64 = 0
+    while i < order.len() {
+        let start = i
+        let t = raw[order[i]].launch.time
+        i += 1
+        while i < order.len() && raw[order[i]].launch.time-raw[order[i-1]].launch.time <= 0.25 && raw[order[i]].launch.time-t <= 0.4 {i += 1}
+        let x:Vec<f64> = []
+        let y:Vec<f64> = []
+        let points:Vec<Obs> = []
+        for j in start..i {
+            let ball = raw[order[j]]
+            if ball.track.len() == 0 || !ball.x.is_finite() || !ball.y.is_finite() {continue}
+            x.push(ball.x)
+            y.push(ball.y)
+            for point in ball.track {if point.ms >= 33.0 && point.ms <= 300.0 {points.push(point)}}
+        }
+        if x.len() < 4 || spread(x) > 0.2 || spread(y) > 0.2 {continue}
+        let size = diameter(camera,mean(x),mean(y))
+        if !size.is_finite() || size < 4.0 {continue}
+        let width = stream_width(points)
+        if width.is_finite() {stats.stream.push(rounded(width/size,3))}
+    }
+}

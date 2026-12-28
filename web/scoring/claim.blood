@@ -1,0 +1,171 @@
+namespace scoring
+
+priv struct Counts {
+    balls:f64, unassigned:f64, ambiguity:f64, peak:f64
+    clean:Map<str,f64> = Map.new(), ids:Vec<str> = []
+}
+
+priv fn add_id(mut ids:Vec<str>,id:str) -> u64 {
+    for i in 0..ids.len() {if ids[i] == id {return i}}
+    ids.push(id.clone())
+    ids.len()-1
+}
+
+priv fn ball_window(events:Vec<Ball>,air:Vec<InAir>,inc:Increment,start:f64) -> Counts {
+    let ids:Vec<str> = []
+    let args:Vec<f64> = [start,inc.t,0.0]
+    for ev in events {
+        if ev.t > inc.t {break}
+        if ev.t < start {continue}
+        let rid = if ev.id == "" {-1.0} else {add_id(mut ids,ev.id).to_f64()}
+        args.push(ev.t)
+        args.push(flag(ev.hub && ev.side == inc.side))
+        args.push(rid)
+        args.push(flag(ev.ambiguous))
+        args.push(ev.count)
+        args[2] += 1.0
+    }
+    for row in air {
+        if row.t >= start && row.t <= inc.t {
+            args.push(row.t)
+            args.push(if inc.side == "red" {row.red.to_f64()} else {row.blue.to_f64()})
+        }
+    }
+    let out = zeros(5+2*ids.len())
+    let _ = scorer.counts(args,mut out)
+    let result = Counts {balls:out[0],unassigned:out[1],ambiguity:out[2],peak:out[4]}
+    for i in 0..ids.len() {
+        if out[6+2*i] > 0.0 {
+            result.clean.insert(ids[i].clone(),out[6+2*i])
+            result.ids.push(ids[i].clone())
+        }
+    }
+    result
+}
+
+priv struct Context {
+    history:Evidence, events:Vec<Ball>, live:bool = false
+    blue:Roster = Roster {}, red:Roster = Roster {}
+    shooting:Map<str,f64> = Map.new()
+}
+
+priv struct Claim {inc:Increment, counts:Counts, plan:domain.Plan}
+
+priv fn choose(ctx:Context,inc:Increment,air:Vec<InAir>,lag:f64) -> Claim {
+    let start = inc.t-lag
+    let cnt = ball_window(ctx.events,air,inc,start)
+    let roster = if inc.side == "blue" {ctx.blue.clone()} else {ctx.red.clone()}
+    let ids = roster.ids.clone()
+    let samples:Map<str,Vec<Vec<f64>>> = Map.new()
+    for row in ctx.history.samples {
+        if row.t > inc.t-0.25 {break}
+        if row.t < start || row.side != inc.side {continue}
+        let _ = add_id(mut ids,row.id)
+        samples.push_entry(row.id.clone(),[flag(row.action == "shooting"),row.score,
+                                            row.dt,flag(row.boxed),row.distance,row.ax])
+    }
+    for key in cnt.ids {let _ = add_id(mut ids,key)}
+    let robots:Vec<domain.Shooter> = []
+    for id in ids {
+        robots.push(domain.Shooter {id:id.clone(),roster:roster.ids.contains(id),
+            clean:cnt.clean.get(id) ?? 0.0,shooting:ctx.shooting.get(id) ?? 0.0,
+            samples:samples.get(id) ?? []})
+    }
+    let shift = inc.bucket.shift
+    let plan = domain.choose_claim(domain.Window {
+        robots:robots,explicit:roster.explicit,telemetry:!ctx.live && ctx.history.telemetry,
+        live:ctx.live,active:0.36,soft:0.16,delta:if ctx.live {0.0} else {inc.delta},
+        auto:!ctx.live && inc.bucket.period == "auto",jump:10.0,
+        late:!ctx.live && (shift == "endgame" || shift == "auto" || shift == "unknown"),
+        balls:cnt.balls,unassigned:if ctx.live {0.0} else {cnt.unassigned},peak:cnt.peak})
+    Claim {inc:inc.clone(),counts:cnt,plan:plan}
+}
+
+priv fn xp_inputs(mut args:Vec<f64>,teams:Vec<str>,xp:std.json.Value) {
+    for id in teams {
+        if xp.get_view(id) is .Some(rec) {
+            args.push(1.0)
+            for key in ["auto_xp","teleop_xp","total_xp"] {args.push(jnum(rec,key))}
+        } else {
+            args.push(0.0)
+            for _ in 0..3 {args.push(std.f64.NAN)}
+        }
+    }
+}
+
+priv struct Shares {method:str, teams:Vec<str> = [], weights:Vec<f64> = []}
+
+priv fn weights(c:Claim,rates:Map<str,f64>,xp:std.json.Value) -> Shares {
+    let method = c.plan.method
+    let teams = c.plan.teams.clone()
+    let n = teams.len()
+    if n == 0 {return Shares {method:method.clone()}}
+    if method.ends_with("solo") {return Shares {method:method.clone(),teams:teams,weights:[1.0]}}
+    if method == "balls_only" {
+        let sum:f64 = 0.0
+        let w:Vec<f64> = []
+        for count in c.plan.durations {sum += count}
+        for count in c.plan.durations {w.push(count/sum)}
+        return Shares {method:"balls_only",teams:teams,weights:w}
+    }
+    let prefix = if method.starts_with("soft_") {"soft_"} else {""}
+    let multi = method.ends_with("multi")
+    if multi {teams.sort()}
+    let prior = zeros(n)
+    let p:Vec<f64> = []
+    let auto = c.inc.bucket.period == "auto"
+    xp_inputs(mut p,teams,xp)
+    let used = scorer.expected_prior(auto,5.0,p,mut prior)
+    if multi {
+        let args:Vec<f64> = [2.0,c.counts.ambiguity,0.45,flag(auto),flag(used)]
+        for i in 0..n {
+            let id = teams[i]
+            let dt = 0.1
+            for j in 0..n {if c.plan.teams[j] == id {dt = c.plan.durations[j]}}
+            args.push(c.counts.clean.get(id) ?? 0.0)
+            args.push(dt)
+            args.push(rates.get(id) ?? -1.0)
+            args.push(prior[i])
+        }
+        let result = zeros(n+1)
+        let _ = scorer.credit(args,mut result)
+        let tier = ["fire_rate_direct","fire_rate_solo_cal","match13_xp","duration_fallback"]
+        let w:Vec<f64> = []
+        for i in 0..n {w.push(result[i+1])}
+        let name = tier[result[0].to_u64()]
+        return Shares {method:"${prefix}${name}",teams:teams,weights:w}
+    }
+    if method.ends_with("split") {
+        let inputs = c.plan.durations.clone()
+        for x in prior {inputs.push(x)}
+        let result = zeros(n)
+        let _ = scorer.missing_split(inputs,mut result)
+        let name = if used {"match13_xp"} else {"duration_fallback"}
+        return Shares {method:"${prefix}${name}",teams:teams,weights:result}
+    }
+    let name = if used {"match13_xp"} else {"uniform"}
+    Shares {method:"${method}_${name}",teams:teams,weights:prior}
+}
+
+// Calibrate from intervals with one visible shooter before assigning
+// overlapping volleys. Each interval includes its original OCR time.
+priv fn solo_rates(claims:Vec<Claim>) -> Map<str,f64> {
+    let intervals:Map<str,Vec<f64>> = Map.new()
+    for c in claims {
+        if !c.plan.calibrate {continue}
+        let id = c.plan.teams[0]
+        intervals.push_entry(id.clone(),c.inc.t)
+        intervals.push_entry(id.clone(),c.inc.delta)
+        intervals.push_entry(id.clone(),c.plan.durations[0])
+    }
+    let out:Map<str,f64> = Map.new()
+    for id in intervals.keys() {
+        let args:Vec<f64> = [0.25,3.2,1.5,4.0,0.8,22.0]
+        let data = intervals.get(id) ?? continue
+        for x in data {args.push(x)}
+        let rate:Vec<f64> = [0.0]
+        let _ = scorer.calibrate_solo(args,mut rate)
+        if rate[0] >= 0.0 {out.insert(id.clone(),rate[0])}
+    }
+    out
+}

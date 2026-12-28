@@ -1,0 +1,173 @@
+namespace inference
+
+/// The six persistent field slots are distinct from the ephemeral object
+/// IDs of a camera tracker. Reacquisition always happens in field coordinates.
+pub struct Track {
+    id:u64, alliance:str, vector:Vec<f64> = [], missed:u64 = 0, hits:u64 = 0
+    last:vision.XY, corner:bool = false, detection:Option<u64> = .None
+    box:Option<Box> = .None, confidence:f64 = 0.0, probability:Option<f64> = .None
+    generation:u64 = 0, elapsed:f64 = 0.0
+}
+pub struct Occlusion {
+    blocked:bool = false, blind:bool = false, distance:f64 = -1.0
+    portal:Option<vision.XY> = .None, radius:f64 = 0.0
+}
+pub struct Tracker { slots:Vec<Track>, settings:Map<str,std.json.Value>, length:f64 }
+
+pub fn tracker(length:f64,settings:Map<str,std.json.Value>) -> Tracker {
+    let slots:Vec<Track>=[]
+    for i in 0..6u64 {
+        slots.push(Track{id:i,alliance:if i<3 {"blue"} else {"red"},last:vision.xy(0.0,0.0)})
+    }
+    Tracker{slots:move slots,settings:settings.clone(),length:length}
+}
+
+priv fn filter_step(mut t:Track,op:f64,a:f64,b:f64,noise:f64) {
+    let input=t.vector.clone()
+    input.append_copy([op,a,b,noise])
+    let _=scorer.kalman(input,mut t.vector)
+}
+
+priv fn distance(x:f64,y:f64,other:vision.XY) -> f64 {
+    let dx=x-other.x
+    let dy=y-other.y
+    (dx*dx+dy*dy).sqrt()
+}
+
+priv fn measure(mut t:Track,d:Fused,index:u64,dt:f64,settings:Map<str,std.json.Value>) {
+    if t.vector.is_empty() {
+        t.generation+=1
+        t.hits=0
+        t.vector=[d.point.x,d.point.y,0.0,0.0,0.05,0.0,0.0,0.0,0.0,0.05,0.0,0.0,0.0,0.0,4.0,0.0,0.0,0.0,0.0,4.0]
+    } else {
+        let scale=if d.box.is_none() {number(settings,"corner_only_r_scale",8.0)} else {1.0}
+        let limit=dt*number(settings,"max_speed_m_s",5.5)
+        let offset=distance(t.vector[0],t.vector[1],d.point)
+        if limit>0.0 && offset>limit { scale*=offset*offset/(limit*limit) }
+        filter_step(mut t,1.0,d.point.x,d.point.y,0.05*scale)
+    }
+    t.last=d.point
+    t.missed=0
+    t.elapsed=0.0
+    t.hits+=1
+    t.corner=d.box.is_none()
+    t.detection=.Some(index)
+    t.box=d.box
+    t.confidence=d.confidence
+    t.probability=d.tracking
+}
+
+priv fn costs(tracks:Tracker,ids:Vec<u64>,obs:Vec<Fused>,cols:Vec<u64>,
+              hidden:Map<u64,Occlusion>,dt:f64) -> Vec<f64> {
+    let s=tracks.settings.clone()
+    let batch:Vec<f64>=[number(s,"gate_m",2.5),4.0,number(s,"gate_widen_per_miss",0.5),dt,
+        if enabled(s,"kin_gate_enabled",false) {1.0} else {0.0},number(s,"kin_max_speed_mps",6.5),
+        if enabled(s,"coast_gate_phys",false) {1.0} else {0.0},number(s,"phys_reach_mps",5.0),
+        number(s,"phys_reach_slack_m",1.0),number(s,"phys_corner_slack_m",2.0),
+        number(s,"phys_excess_weight",2.0),number(s,"color_penalty",3.0)]
+    for i in ids {
+        let t=tracks.slots[i].clone()
+        let h=hidden.get(i) ?? Occlusion{}
+        let p=h.portal ?? vision.xy(0.0,0.0)
+        for j in cols {
+            let d=obs[j].clone()
+            batch.append_copy([t.vector[0],t.vector[1],d.point.x,d.point.y,t.missed.to_f64(),
+                if h.portal.is_some(){1.0}else{0.0},p.x,p.y,h.radius,h.distance,0.0,1.0,
+                t.last.x,t.last.y,t.elapsed,if t.corner || d.box.is_none(){1.0}else{0.0},
+                if d.color=="unknown"{1.0}else{0.0}])
+        }
+    }
+    let result=Vec.filled<f64>(ids.len()*cols.len()*3,0.0)
+    let _=scorer.associate(batch,mut result)
+    let matrix:Vec<f64>=[ids.len().to_f64(),cols.len().to_f64(),if enabled(s,"assign_partial_fix",false){1.0}else{0.0},1e6]
+    for i in 0..(result.len()/3) {
+        matrix.push(if result[i*3]==1.0 {result[i*3+1]}else{std.f64.INFINITY})
+    }
+    matrix
+}
+
+priv fn bind_alliance(mut tr:Tracker,obs:Vec<Fused>,hidden:Map<u64,Occlusion>,dt:f64,color:str) {
+    let ids:Vec<u64>=[]
+    let free:Vec<u64>=[]
+    let cols:Vec<u64>=[]
+    for t in tr.slots {
+        if t.alliance!=color {continue}
+        if t.vector.is_empty() {free.push(t.id)} else {ids.push(t.id)}
+    }
+    for i in 0..obs.len() {
+        if obs[i].color==color || (obs[i].color=="unknown" && ((obs[i].point.x<tr.length*0.5)==(color=="blue"))) {cols.push(i)}
+    }
+    let used=Vec.filled<bool>(cols.len(),false)
+    let k=std.num.min(ids.len(),cols.len())
+    let settings=tr.settings.clone()
+    if k!=0 {
+        let cost=costs(tr,ids,obs,cols,hidden,dt)
+        let output=Vec.filled<f64>(2*k,0.0)
+        let _=scorer.assign(cost,mut output)
+        for i in 0..k {
+            let row=output[i].to_u64()
+            let col=output[k+i].to_u64()
+            if !cost[4+row*cols.len()+col].is_finite() {continue}
+            used[col]=true
+            measure(mut tr.slots[ids[row]],obs[cols[col]],cols[col],dt,settings)
+        }
+    }
+    let guard=number(settings,"dup_seed_guard_m",0.0)
+    let next:u64=0
+    for i in 0..cols.len() {
+        if next==free.len() {break}
+        if used[i] {continue}
+        let d=obs[cols[i]].clone()
+        if guard>0.0 {
+            let dup=for id in ids {
+                let v=tr.slots[id].vector.clone()
+                if distance(v[0],v[1],d.point)<guard {break true}
+            } else {false}
+            if dup {continue}
+        }
+        measure(mut tr.slots[free[next]],d,cols[i],dt,settings)
+        next+=1
+    }
+}
+
+pub fn Tracker.advance(mut tr:Tracker,obs:Vec<Fused>,dt:f64,hidden:Map<u64,Occlusion>) {
+    let q=number(tr.settings,"kf_q",2.0)
+    for i in 0..tr.slots.len() {
+        if tr.slots[i].vector.is_empty() { continue }
+        tr.slots[i].elapsed+=dt
+        tr.slots[i].detection=.None
+        filter_step(mut tr.slots[i],0.0,dt,0.0,q)
+    }
+    bind_alliance(mut tr,obs,hidden,dt,"blue")
+    bind_alliance(mut tr,obs,hidden,dt,"red")
+    for i in 0..tr.slots.len() {
+        if tr.slots[i].vector.is_empty() || tr.slots[i].detection.is_some() {continue}
+        let h=hidden.get(i) ?? Occlusion{}
+        let blind=h.blocked && h.blind && enabled(tr.settings,"blind_zone_hold",false)
+        let decay=if blind {0.0} else {number(tr.settings,"coast_vel_decay",0.85)}
+        let budget=if h.blocked {number(tr.settings,"max_coast_occluded",90.0)} else {number(tr.settings,"max_coast_open",8.0)}
+        if blind && number(tr.settings,"blind_zone_max_coast",0.0)>0.0 {budget=number(tr.settings,"blind_zone_max_coast",0.0)}
+        tr.slots[i].vector[2]*=decay
+        tr.slots[i].vector[3]*=decay
+        tr.slots[i].missed+=1
+        if tr.slots[i].missed.to_f64()>budget { tr.slots[i].vector=[] }
+    }
+}
+
+test "slots coast, retain alliance through occlusion and expire when visible" {
+    let tr=tracker(16.5,Map.new())
+    let d=Fused{point:vision.xy(2.0,3.0),color:"blue",confidence:1.0,members:[]}
+    tr.advance([d.clone()],0.2,Map.new())
+    assert tr.slots[0].vector[0]==2.0
+    d.point.x=2.5
+    tr.advance([d.clone()],0.2,Map.new())
+    assert tr.slots[0].vector[2]>0.0
+    let shadow:Map<u64,Occlusion>=Map.new()
+    shadow.insert(0,Occlusion{blocked:true})
+    for _ in 0..10u64 {tr.advance([],0.2,shadow)}
+    assert tr.slots[0].missed==10 && tr.slots[0].vector.len()==20
+    tr.advance([d.clone()],0.2,Map.new())
+    assert tr.slots[0].hits==3 && tr.slots[0].missed==0
+    for _ in 0..9u64 {tr.advance([],0.2,Map.new())}
+    assert tr.slots[0].vector.is_empty()
+}

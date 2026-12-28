@@ -132,3 +132,26 @@ priv fn accurate_sum(values:Vec<f64>) -> f64 {
 priv fn accurate_mean(values:Vec<f64>) -> f64 {
     ratio(accurate_sum(values),values.len().to_f64())
 }
+
+priv fn column(rows:Vec<Map<str,std.json.Value>>,key:str) -> Vec<f64> {
+    let out:Vec<f64> = []
+    for row in rows {
+        let x = score(row,key)
+        if x.is_finite() {out.push(x)}
+    }
+    out
+}
+
+priv fn child(x:std.json.Value,a:str,b:str) -> std.json.Value {
+    let .Some(v) = x.get_view(a) else {return .Null}
+    v.get(b) ?? .Null
+}
+
+priv fn record(x:std.json.Value,a:str,b:str,key:str) -> std.json.Value {
+    let .Some(v) = x.get_view(a) else {return .Null}
+    child(v,b,key)
+}
+
+priv fn sparse_cell(x:u64,y:u64,value:f64,digits:u64) -> Vec<std.json.Value> {
+    [std.json.Value.from_u64(x),std.json.Value.from_u64(y),std.json.Value.from_f64(rounded(value,digits))]
+}

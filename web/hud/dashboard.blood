@@ -1,0 +1,113 @@
+namespace hud
+
+pub const PANEL_MAX_WIDTH:u32 = 720
+pub const PANEL_HEADER:u32 = 26
+
+@derive(Copy,std.Json)
+pub struct Viewport { x:i32, y:i32, width:i32, height:i32 }
+pub struct Panel { cell:Viewport, image:Option<Viewport> }
+pub struct Layout { height:i32, radar:Option<Viewport>, panels:Vec<Panel> }
+
+pub fn panel_size(w:u32,h:u32,limit:u32) -> Point {
+    if w <= limit { return pt(w.to_i32(),h.to_i32()) }
+    pt(limit.to_i32(),std.num.max(1i32,(h.to_f64()*(limit.to_f64()/w.to_f64())).to_i32()))
+}
+
+priv fn fit(size:Point,x:i32,y:i32,w:i32,h:i32,limit:f64) -> Option<Viewport> {
+    if size.x <= 0 || size.y <= 0 || w <= 0 || h <= 0 { return .None }
+    let scale = std.num.min(limit,std.num.min(w.to_f64()/size.x.to_f64(),h.to_f64()/size.y.to_f64()))
+    let u = std.num.max(1i32,(size.x.to_f64()*scale).to_i32())
+    let v = std.num.max(1i32,(size.y.to_f64()*scale).to_i32())
+    .Some(Viewport {x:x+(w-u)/2,y:y+(h-v)/2,width:u,height:v})
+}
+
+pub fn dashboard_layout(width:u32,height:u32,radar_size:Point,panels:[Point]) -> Layout {
+    let w = width.to_i32()
+    let h = std.num.clamp((height.to_f64()*0.48).to_i32(),300i32,560i32)
+    let body_h = h-54
+    let map_width = if panels.len() == 0 { w-24 } else { (w.to_f64()*0.34).to_i32() }
+    let radar = fit(radar_size,12,42,map_width-12,body_h,2.0)
+    let cells:Vec<Panel> = []
+    if panels.len() > 0 {
+        let left = map_width+12
+        let n = panels.len().to_i32()
+        let cell = std.num.max(1i32,(w-left-12-10*(n-1))/n)
+        for i in 0..panels.len() {
+            let x = left+i.to_i32()*(cell+10)
+            cells.push(Panel {cell:Viewport {x:x,y:42,width:cell,height:body_h},
+                              image:fit(panels[i],x+4,46,cell-8,body_h-8,1.7)})
+        }
+    }
+    Layout {height:h,radar:radar,panels:move cells}
+}
+
+pub fn paste(mut target:vision.Frame,src:vision.Frame,x:u32,y:u32) {
+    if !target.valid() || !src.valid() || x >= target.width || y >= target.height { return }
+    let n = std.num.min(target.width-x,src.width).to_u64()*3
+    let stride = target.width.to_u64()*3
+    let offset = y.to_u64()*stride+x.to_u64()*3
+    for i in 0..std.num.min(target.height-y,src.height).to_u64() {
+        target.bgr.copy_from_slice(offset+i*stride,src.bgr,i*src.width.to_u64()*3,n)
+    }
+}
+
+priv fn paste_fit(mut target:vision.Frame,src:vision.Frame,area:Option<Viewport>)
+    needs { vision.Media } fails { vision.Error } {
+    let .Some(dest) = area else { return }
+    let resized = src.resize(dest.width.to_u32(),dest.height.to_u32())?
+    paste(mut target,resized,dest.x.to_u32(),dest.y.to_u32())
+}
+
+pub fn camera_panel(name:str,frame:vision.Frame,limit:u32) -> vision.Frame
+    needs { Draw,vision.Media } fails { vision.Error } {
+    let size = panel_size(frame.width,frame.height,limit)
+    let w = size.x.to_u32()
+    let h = size.y.to_u32()
+    let panel = vision.Frame.black(w,h+PANEL_HEADER)?
+    let end = PANEL_HEADER.to_u64()*w.to_u64()*3
+    std.slice.fill(mut panel.bgr[0..end],18)
+    if w != frame.width { paste(mut panel,frame.resize(w,h)?,0,PANEL_HEADER) }
+    else { paste(mut panel,frame,0,PANEL_HEADER) }
+    text(mut panel,name,pt(8,18),0.55,bgr(230,230,230),1,AA)
+    panel
+}
+
+pub fn compose(frame:vision.Frame,radar:vision.Frame,panels:[vision.Frame]) -> vision.Frame
+    needs { Draw,vision.Media } fails { vision.Error } {
+    let dims:Vec<Point> = []
+    for p in panels { dims.push(pt(p.width.to_i32(),p.height.to_i32())) }
+    let layout = dashboard_layout(frame.width,frame.height,pt(radar.width.to_i32(),radar.height.to_i32()),dims)
+    let dash = vision.Frame.black(frame.width,layout.height.to_u32())?
+    std.slice.fill(mut dash.bgr,16)
+    let label = bgr(235,235,235)
+    text(mut dash,"FIELD MAP",pt(12,33),0.7,label,1,AA)
+    paste_fit(mut dash,radar,layout.radar)?
+    if panels.len() > 0 {
+        text(mut dash,"CORNER CAMERA HUD",pt(layout.panels[0].cell.x,33),0.7,label,1,AA)
+        for i in 0..panels.len() {
+            let panel = layout.panels[i]
+            let cell = panel.cell
+            rect(mut dash,box(cell.x,cell.y,cell.x+cell.width,cell.y+cell.height),bgr(55,55,55),1)
+            paste_fit(mut dash,panels[i],panel.image)?
+        }
+    }
+    let w = frame.width.to_i32()
+    line(mut dash,pt(0,0),pt(w,0),bgr(80,80,80),1,LINE)
+    let out = vision.Frame.black(frame.width,frame.height+dash.height)?
+    paste(mut out,frame,0,0)
+    paste(mut out,dash,0,frame.height)
+    out
+}
+
+test "panels and field image fit the dashboard, retain header and preserve the source view" {
+    provide { Draw,vision.Media } {
+        let raw = vision.Frame.black(640,360) ?? fail std.NotFound {}
+        let radar = vision.Frame.black(400,210) ?? fail std.NotFound {}
+        let panel = camera_panel("Corner",raw,320) ?? fail std.NotFound {}
+        assert panel.width == 320 && panel.height == 206 && panel.bgr[0] == 18
+        let result = compose(raw,radar,[panel]) ?? fail std.NotFound {}
+        assert result.width == 640 && result.height == 660 && result.bgr[360*640*3] == 80
+        let layout = dashboard_layout(1920,723,pt(760,378),[pt(720,531),pt(720,531)])
+        assert layout.height == 347 && layout.panels.len() == 2 && layout.radar.is_some()
+    }
+}

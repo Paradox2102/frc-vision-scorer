@@ -1,0 +1,42 @@
+namespace scoring
+
+/// Per-alliance scoreboard state. Unreadable frames neither break nor
+/// confirm a run. Only reachable sequences of large jumps can resync.
+pub struct ScoreFilter {
+    last:i64 = 0, last_t:Option<f64> = .None
+    pending:i64 = 0, run:u64 = 0
+    rejected:u64 = 0, resyncs:u64 = 0
+}
+
+pub fn accept(mut state:ScoreFilter,input:Option<i64>,time:Option<f64>) -> Option<i64> {
+    let value = input ?? return .None
+    let dt:f64 = -1.0
+    if time is .Some(t) && state.last_t is .Some(last) {dt = std.num.max(0.0,t-last)}
+    let action:Vec<f64> = [0.0]
+    let args:Vec<f64> = [value.to_f64(),state.last.to_f64(),20.0,dt,40.0,3.0,12.0,
+                          state.pending.to_f64(),state.run.to_f64(),60.0,3.0]
+    let _ = scorer.score(args,mut action)
+    if action[0] == 1.0 || action[0] == 4.0 {
+        if action[0] == 4.0 {state.resyncs += 1}
+        state.last = value
+        if time is .Some(t) {state.last_t = .Some(t)}
+        state.run = 0
+        state.pending = 0
+        return .Some(value)
+    }
+    if action[0] == 3.0 {state.run = 0}
+    if action[0] == 3.0 || action[0] == 2.0 {state.run += 1; state.pending = value}
+    state.rejected += 1
+    .None
+}
+
+test "OCR rejects implausible runs and recovers the real endgame jump" {
+    let f = ScoreFilter {}
+    assert accept(mut f,.Some(4),.Some(0.0)) == .Some(4)
+    for n in [661i64,675,688] {assert accept(mut f,.Some(n),.Some(1.0)) == .None}
+    assert accept(mut f,.Some(38),.Some(1.0)) == .None
+    assert accept(mut f,.None,.Some(1.5)) == .None
+    assert accept(mut f,.Some(61),.Some(2.0)) == .None
+    assert accept(mut f,.Some(64),.Some(3.0)) == .Some(64)
+    assert f.rejected == 5 && f.resyncs == 1
+}

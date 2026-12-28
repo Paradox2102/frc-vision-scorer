@@ -8,7 +8,6 @@
 #include <cstring>
 #include <memory>
 #include <string>
-#include <sys/stat.h>
 
 namespace {
 bool size_ok(uint32_t w, uint32_t h, size_t n) {
@@ -18,43 +17,6 @@ bool size_ok(uint32_t w, uint32_t h, size_t n) {
 cv::Mat bgr(const uint8_t *src, uint32_t w, uint32_t h) {
     return cv::Mat(int(h), int(w), CV_8UC3, const_cast<uint8_t *>(src));
 }
-}
-
-extern "C" cv::VideoCapture *pxcv_open(const char *name, size_t length, double *props, size_t n) noexcept {
-    if (!length || n != 4 || std::memchr(name, 0, length)) return nullptr;
-    try {
-        std::string path(name, length);
-        struct stat st{};
-        if (stat(path.c_str(), &st) || !S_ISREG(st.st_mode)) return nullptr;
-        auto cap = std::make_unique<cv::VideoCapture>(path, cv::CAP_FFMPEG);
-        if (!cap->isOpened()) return nullptr;
-        props[0] = cap->get(cv::CAP_PROP_FRAME_WIDTH);
-        props[1] = cap->get(cv::CAP_PROP_FRAME_HEIGHT);
-        props[2] = cap->get(cv::CAP_PROP_FPS);
-        props[3] = cap->get(cv::CAP_PROP_FRAME_COUNT);
-        return cap.release();
-    } catch (...) { return nullptr; }
-}
-
-extern "C" void pxcv_close(cv::VideoCapture *cap) noexcept { delete cap; }
-
-extern "C" int pxcv_seek(cv::VideoCapture *cap, double pos, int millis) noexcept {
-    try { return cap->set(millis ? cv::CAP_PROP_POS_MSEC : cv::CAP_PROP_POS_FRAMES, pos); }
-    catch (...) { return 0; }
-}
-
-extern "C" int pxcv_grab(cv::VideoCapture *cap) noexcept {
-    try { return cap->grab(); }
-    catch (...) { return -1; }
-}
-
-extern "C" int pxcv_retrieve(cv::VideoCapture *cap, uint32_t w, uint32_t h,
-                              uint8_t *dst, size_t n) noexcept {
-    if (!size_ok(w,h,n)) return 0;
-    try {
-        auto image = bgr(dst,w,h);
-        return cap->retrieve(image) && image.data == dst;
-    } catch (...) { return 0; }
 }
 
 extern "C" int pxcv_resize(const uint8_t *src, size_t n, uint32_t w, uint32_t h,
@@ -197,5 +159,26 @@ extern "C" int pxcv_dilate(const float *src,size_t n,uint32_t side,uint32_t radi
         cv::Mat out(int(side),static_cast<int>(side),CV_32FC1,dst);
         cv::dilate(img,out,disk);
         return out.data == reinterpret_cast<uint8_t *>(dst);
+    } catch (...) { return 0; }
+}
+
+extern "C" int pxcv_flip(uint8_t *p,size_t n,uint32_t w,uint32_t h) noexcept {
+    if (!size_ok(w,h,n)) return 0;
+    try {
+        auto image = bgr(p,w,h);
+        cv::flip(image,image,1);
+        return image.data == p;
+    } catch (...) { return 0; }
+}
+
+extern "C" int pxcv_unsharp(uint8_t *p,size_t n,uint32_t w,uint32_t h,
+                            uint32_t size,double sigma,double weight) noexcept {
+    if (!size_ok(w,h,n) || size>255) return 0;
+    try {
+        auto image = bgr(p,w,h);
+        cv::Mat blurred;
+        cv::GaussianBlur(image,blurred,{int(size),int(size)},sigma);
+        cv::addWeighted(image,weight,blurred,1-weight,0,image);
+        return image.data == p;
     } catch (...) { return 0; }
 }

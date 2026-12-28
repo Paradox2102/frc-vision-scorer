@@ -1,0 +1,38 @@
+namespace host
+
+priv fn update_progress(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,id:str,message:str,progress:f64) {
+    queue.with_mutex { mut jobs =>
+        if locate(jobs,id) is .Some(i) { mark_progress(mut jobs.items[i],message,progress) }
+    }
+}
+
+priv fn scan_clock(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut source:vision.Reader,
+                   box:vision.Rect,season:domain.Season) -> inference.Windows
+    needs {vision.Media,std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock} fails {inference.Error} {
+    let info = source.info
+    let step = std.num.max(1u64,(info.fps*0.5).round_ties_even().to_u64())
+    let height = (0.67*info.height.to_f64()).to_u64()
+    let path = inference.clock_cache(job.input.video,step,height) ?? ""
+    let gap = std.num.parse_f64(std.sys.Env.var("MATCH_CLOCK_BAD_GAP_SECONDS") ?? "") ?? 2.0
+    let auto = (job.input.config.get("auto_period_only") ?? .Null).as_bool() ?? false
+    let lead = (job.input.config.get("auto_start_lead_seconds") ?? .Null).as_f64() ?? 2.5
+    update_progress(queue,job.id,"Scanning match clock…",0.0)
+    let cached = inference.cached_clock(path)
+    let samples = cached.clone() ?? []
+    if cached.is_none() {
+        let frame:u64=0
+        while frame<info.frames {
+            if !job_control(queue,job.id,frame.to_i64()) { fail inference.Error {message:"Job stopped"} }
+            let image = source.at(frame) ?? break
+            let seconds = if box.y.to_u64()+box.height.to_u64()<=height {
+                inference.read_number(image,box,true)
+            } else { Option<i64>.None }
+            samples.push(inference.Sample {frame:frame,value:seconds})
+            frame+=step
+        }
+        if !path.is_empty() { inference.save_clock(path,samples) }
+    }
+    let plan = inference.windows(info,season,samples,auto,gap,lead)
+    inference.refine_start(mut plan,mut source)
+    plan
+}

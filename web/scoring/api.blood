@@ -1,0 +1,39 @@
+namespace scoring
+
+/// One job, including camera calibrations and resolved settings. Periods,
+/// lineups, robot data and scores use the replay/TBA JSON field names.
+@derive(std.Json)
+pub struct Config {
+    event_key:str, match_key:str, replay_id:str, year:i64, fps:f64
+    settings:std.json.Value = .Null
+    periods:std.json.Value = .Null
+    calibrations:Map<str,vision.CameraCalibration> = Map.new()
+    calibration_version:Option<str> = .None
+    alliances:std.json.Value = .Null
+    tba_hub_scores:std.json.Value = .Null
+    match13:std.json.Value = .Null
+}
+
+/// Source frame number and observations. Robots are replay records with
+/// slot, team_number, alliance, field_pos, box, confirmed, state. Each
+/// camera's object lists use {box:[x0,y0,x1,y1],conf,...} in crop pixels.
+@derive(std.Json)
+pub struct FrameData {
+    frame_num:i64
+    processed_frame_num:Option<i64> = .None
+    period:str = ""
+    remaining:Option<f64> = .None
+    t_match:Option<f64> = .None
+    robots:std.json.Value = .Null
+    cameras:std.json.Value = .Null
+    launches:std.json.Value = .Null
+    red_score:Option<i64> = .None
+    blue_score:Option<i64> = .None
+}
+
+@derive(std.Json)
+pub struct Update {
+    red_score:i64 = 0, blue_score:i64 = 0
+    events:Vec<std.json.Value> = []
+    robot_scores:Map<str,i64> = Map.new()
+}

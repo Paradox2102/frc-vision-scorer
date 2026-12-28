@@ -1,0 +1,165 @@
+namespace hud
+
+// Uniform arc-length samples followed by a 40 cm Gaussian smooth the grid
+// quantization in the scouting feed. Keep the exact start and end locations.
+pub fn smooth_arc(path:[vision.XY]) -> Vec<vision.XY> {
+    let raw:Vec<vision.XY> = []
+    let distance:Vec<f64> = []
+    let total = 0.0
+    for p in path {
+        if !p.x.is_finite() || !p.y.is_finite() { continue }
+        if !raw.is_empty() { total += p.distance(raw[raw.len()-1]) }
+        distance.push(total)
+        raw.push(p)
+    }
+    if raw.len() < 3 || total < 1e-6 || total > 1e5 { return raw }
+    let count = std.num.max(3u64,(total/0.10).to_u64()+1)
+    let samples:Vec<vision.XY> = []
+    let step:u64 = 1
+    for i in 0..count {
+        let d = total*i.to_f64()/(count-1).to_f64()
+        while step+1 < raw.len() && distance[step] <= d { step += 1 }
+        let span = distance[step]-distance[step-1]
+        let t = if span == 0.0 { 1.0 } else { (d-distance[step-1])/span }
+        let a = raw[step-1]
+        let b = raw[step]
+        samples.push(vision.xy(a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t))
+    }
+    let weights:Vec<f64> = []
+    let norm = 0.0
+    for i in 0..25u64 {
+        let a = (i.to_f64()-12.0)/4.0
+        let w = (-0.5*a*a).exp()
+        norm += w
+        weights.push(w)
+    }
+    let result:Vec<vision.XY> = [raw[0]]
+    for i in 1..count-1 {
+        let p = vision.xy(0.0,0.0)
+        for j in 0..25u64 {
+            let at = std.num.clamp(i+j,12u64,count+11)-12
+            let sample = samples[at]
+            p.x += sample.x*weights[j]/norm
+            p.y += sample.y*weights[j]/norm
+        }
+        result.push(p)
+    }
+    result.push(raw[raw.len()-1])
+    result
+}
+
+pub fn set_reference_paths(mut r:Radar,paths:std.json.Value) {
+    r.reference.clear()
+    for i in 0..paths.len() {
+        let .Some(row) = paths.at_view(i) else { continue }
+        let .Some(points) = row.get_view("path_m") else { continue }
+        let raw:Vec<vision.XY> = []
+        for j in 0..points.len() {
+            let .Some(p) = points.at_view(j) else { continue }
+            raw.push(vision.xy(num(p,0),num(p,1)))
+        }
+        if raw.is_empty() { continue }
+        let coords:Vec<vision.XY> = []
+        for p in smooth_arc(raw) { coords.push(r.field_to_pixel(p.x,p.y)) }
+        let team = norm_team(field(row,"team_number")).unwrap_or("")
+        r.reference.push(Reference {points:move coords,team:move team,alliance:string(row,"alliance")})
+    }
+}
+
+priv fn radar_dash(mut img:vision.Frame,a:vision.XY,b:vision.XY,rgb:u32,width:i32,dash:f64,gap:f64) needs { Draw } {
+    let dist = a.distance(b)
+    if !dist.is_finite() || dist < 1e-6 || dist > 1000000.0 { return }
+    let dx = (b.x-a.x)/dist
+    let dy = (b.y-a.y)/dist
+    let pos = 0.0
+    while pos < dist {
+        let end = std.num.min(pos+dash,dist)
+        line(mut img,point(a.x+dx*pos,a.y+dy*pos),point(a.x+dx*end,a.y+dy*end),rgb,width,AA)
+        pos = end+gap
+    }
+}
+
+priv fn draw_references(mut img:vision.Frame,r:Radar) needs { Draw } {
+    if r.reference.is_empty() { return }
+    let overlay = img.clone()
+    for item in r.reference {
+        if item.points.is_empty() { continue }
+        let color = radar_color(item.alliance)
+        for i in 1..item.points.len() { radar_dash(mut overlay,item.points[i-1],item.points[i],color,8,16.0,10.0) }
+        circle(mut overlay,project(item.points[0]),8,color,2,AA)
+        let end = project(item.points[item.points.len()-1])
+        line(mut overlay,pt(end.x-8,end.y-8),pt(end.x+8,end.y+8),color,3,AA)
+        line(mut overlay,pt(end.x-8,end.y+8),pt(end.x+8,end.y-8),color,3,AA)
+    }
+    Draw.blend(mut img.bgr,img.width,img.height,overlay.bgr,0.5)
+    for item in r.reference {
+        if item.points.is_empty() || item.team.is_empty() { continue }
+        let start = project(item.points[0])
+        outlined(mut img,item.team,pt(start.x+10,start.y-8),0.42,radar_color(item.alliance),gray(250))
+    }
+    let origin = pt(8,img.height.to_i32()-8)
+    let note = "- - scouted (Manta)"
+    if r.dark { outlined(mut img,note,origin,0.42,gray(225),gray(15)) }
+    else { text(mut img,note,origin,0.42,gray(90),1,AA) }
+}
+
+priv fn draw_pieces(mut img:vision.Frame,r:Radar,pieces:std.json.Value) needs { Draw } {
+    for i in 0..pieces.len() {
+        let .Some(p) = pieces.at_view(i) else { continue }
+        if field(p,"x").is_null() || field(p,"y").is_null() { continue }
+        let coord = r.field_to_pixel(real(p,"x",0.0),real(p,"y",0.0))
+        let center = point(coord.x.round(),coord.y.round())
+        let radius = std.num.max(3i32,pixel((0.085*r.scale).round()))
+        if string(p,"state") == "occluded" { circle(mut img,center,radius,bgr(40,175,200),1,AA) }
+        else {
+            circle(mut img,center,radius+1,gray(25),-1,AA)
+            circle(mut img,center,radius,bgr(25,230,255),-1,AA)
+        }
+    }
+}
+
+priv fn arrow(mut img:vision.Frame,a:vision.XY,b:vision.XY,rgb:u32,width:i32,tip:f64) needs { Draw } {
+    Draw.line(mut img.bgr,img.width,img.height,pixel(a.x),pixel(a.y),pixel(b.x),pixel(b.y),rgb,width,AA,tip)
+}
+
+priv fn draw_launches(mut img:vision.Frame,r:Radar,launches:std.json.Value) needs { Draw } {
+    for i in 0..launches.len() {
+        let .Some(row) = launches.at_view(i) else { continue }
+        let action = string(row,"action")
+        let target = field(row,"target")
+        if (action != "shooting" && action != "passing") || target.len() < 2 { continue }
+        let p = r.field_to_pixel(real(row,"x",0.0),real(row,"y",0.0))
+        let q = map_point(r,target)
+        let dist = p.distance(q)
+        if dist < 12.0 { continue }
+        let dx = (q.x-p.x)/dist
+        let dy = (q.y-p.y)/dist
+        let a = vision.xy(p.x+11.0*dx,p.y+11.0*dy)
+        let b = vision.xy(q.x-10.0*dx,q.y-10.0*dy)
+        let rgb = if action == "shooting" { bgr(0,185,255) } else { bgr(240,230,40) }
+        if action == "shooting" {
+            arrow(mut img,a,b,gray(20),4,0.14)
+            arrow(mut img,a,b,rgb,2,0.14)
+        } else {
+            radar_dash(mut img,a,b,gray(20),3,8.0,6.0)
+            radar_dash(mut img,a,b,rgb,2,8.0,6.0)
+            arrow(mut img,vision.xy(b.x-dx*14.0,b.y-dy*14.0),b,rgb,2,0.55)
+        }
+        circle(mut img,project(p),13,rgb,2,AA)
+    }
+}
+
+test "scouted paths keep pinned endpoints and draw under live tracks" {
+    provide { std.sys.MemFs,Draw,vision.Media } {
+        let radar = new_radar(demo_field(),56.0) ?? fail std.NotFound {}
+        let data = std.json.Value.parse(r#"[{"path_m":[[1,1],[1,2],[2,2]],"team_number":3128,"alliance":"blue"}]"#)?
+        set_reference_paths(mut radar,data)
+        let path = radar.reference[0].points
+        assert path.len() == 21 && path[0].x == 56.0 && path[20].x == 112.0
+        let image = radar.base.clone()
+        draw_references(mut image,radar)
+        draw_launches(mut image,radar,std.json.Value.parse(r#"[{"x":1,"y":1,"action":"passing","target":[3,4]}]"#)?)
+        draw_pieces(mut image,radar,std.json.Value.parse(r#"[{"x":2,"y":2,"state":"occluded"}]"#)?)
+        assert image.bgr.len() == radar.base.bgr.len()
+    }
+}

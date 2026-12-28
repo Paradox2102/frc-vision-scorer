@@ -1,0 +1,68 @@
+namespace hud
+
+pub const THUMB_MAX_DIFF:u8 = 2
+pub const MISALIGNED_FRAC:f64 = 0.02
+pub const COLOUR_CURRENT:str = "current"
+pub const COLOUR_BT601:str = "bt601-legacy"
+
+priv fn fingerprint(frame:vision.Frame, matrix:[f32]) -> str needs { Draw } {
+    let bytes = Vec.filled<u8>(32*18,0)
+    if Draw.thumbnail(frame.bgr,frame.width,frame.height,matrix,32,18,mut bytes) != 1 { return "" }
+    std.enc.base64_str(bytes,.Standard)
+}
+
+pub fn main_thumb(frame:vision.Frame) -> str needs { Draw } { fingerprint(frame,[]) }
+
+// BGR channel permutation of inv(RGB_to_YCbCr_601) * RGB_to_YCbCr_709.
+// Transform first so saturation occurs per decoded pixel before downsampling.
+pub fn main_thumb_bt601(frame:vision.Frame) -> str needs { Draw } {
+    let matrix:Vec<f32> = [
+        0.9582,0.03222177,0.00957823,
+        -0.06712707,1.1721668,-0.10503972,
+        0.00792238,0.07847762,0.9136
+    ]
+    fingerprint(frame,matrix)
+}
+
+pub fn thumb_array(encoded:str) -> Vec<u8> fails { std.Malformed } {
+    if encoded.len() != 768 { fail std.Malformed {at:0} }
+    let bytes = std.enc.base64_decode_vec(encoded,.Standard)?
+    if bytes.len() != 576 { fail std.Malformed {at:0} }
+    bytes
+}
+
+pub fn thumb_diff(a:str,b:str) -> u8 {
+    let x = thumb_array(a) ?? return 255
+    let y = thumb_array(b) ?? return 255
+    let distance:u8 = 0
+    for i in 0..x.len() {
+        let delta = if x[i] > y[i] { x[i]-y[i] } else { y[i]-x[i] }
+        distance = std.num.max(distance,delta)
+    }
+    distance
+}
+
+pub fn match_thumb(frame:vision.Frame,recorded:str,prefer_legacy:bool) -> Option<str> needs { Draw } {
+    for legacy in [prefer_legacy,!prefer_legacy] {
+        let candidate = if legacy { main_thumb_bt601(frame) } else { main_thumb(frame) }
+        if thumb_diff(candidate,recorded) <= THUMB_MAX_DIFF {
+            return .Some(if legacy { COLOUR_BT601 } else { COLOUR_CURRENT })
+        }
+    }
+    .None
+}
+
+test "fingerprints distinguish color matrices, malformed records and dropped frames" {
+    provide { Draw } {
+        let img = vision.Frame.black(320,180) ?? fail std.NotFound {}
+        let dark = main_thumb(img)
+        assert thumb_array(dark)?.len() == 576 && thumb_diff(dark,"bad") == 255
+        fill(mut img,box(0,0,319,179),bgr(0,255,0),1.0)
+        let current = main_thumb(img)
+        let old = main_thumb_bt601(img)
+        assert thumb_diff(dark,current) == 150
+        assert match_thumb(img,current,false) == .Some(COLOUR_CURRENT)
+        assert match_thumb(img,old,true) == .Some(COLOUR_BT601)
+        assert match_thumb(img,dark,false).is_none()
+    }
+}

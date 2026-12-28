@@ -1,0 +1,302 @@
+namespace host
+
+@derive(std.Json)
+priv struct CalMatch { key:str, video_key:Option<str> = .None }
+
+@derive(std.Json)
+priv struct CalJob { event:str, matches:Vec<CalMatch>, cameras:Vec<str>,force:bool }
+
+priv struct CalVideo { key:str, path:str }
+
+priv fn cal_matches(event:str,data:Map<str,std.json.Value>) -> Vec<CalMatch> {
+    if text_field(data,"event_key") != event { return [] }
+    let raw = c_item(data,"matches")
+    let rows = std.json.decode<Vec<Map<str,std.json.Value>>>(raw.encode()) ?? return []
+    let matches:Vec<CalMatch> = []
+    for row in rows {
+        let key = text_field(row,"key")
+        if !events.valid_match_key(key) || !key.starts_with("${event}_") { continue }
+        matches.push(CalMatch{key:move key,video_key:c_optional(text_field(row,"video_key"))})
+    }
+    matches
+}
+
+priv fn earlier_key(left:str,right:str) -> std.Ordering {
+    let a = domain.rank(left)
+    let b = domain.rank(right)
+    for i in 0..3u64 {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    .Equal
+}
+
+priv fn local_keys(event:str) -> Vec<str> needs {std.sys.Fs} {
+    let keys:Vec<str> = []
+    for entry in events.list_calib_videos(event,[]) {
+        if entry.source != "footage" || !entry.event_match || !entry.match_default { continue }
+        if entry.match_key is .Some(key) { keys.push(key.clone()) }
+    }
+    keys.sort_by(earlier_key)
+    keys
+}
+
+priv fn local_reference(event:str) -> Option<CalVideo> needs {std.sys.Fs} {
+    for key in local_keys(event) {
+        if events.local_video_for(key) is .Some(path) { return .Some(CalVideo{key:key.clone(),path:move path}) }
+    }
+    .None
+}
+
+priv fn reference_video(event:str,matches:[CalMatch]) -> CalVideo
+        needs {std.sys.Fs,std.sys.Env,std.sys.Process} fails {events.Error} {
+    if local_reference(event) is .Some(found) { return move found }
+    let candidates:Vec<CalMatch> = []
+    for item in matches {
+        let .Some(video) = item.video_key else { continue }
+        if video.is_empty() || !valid_match(video) || !events.valid_match_key(item.key) ||
+           !item.key.starts_with("${event}_qm") { continue }
+        candidates.push(item.clone())
+    }
+    candidates.sort_by { a,b => earlier_key(a.key,b.key) }
+    for item in candidates {
+        let .Some(video) = item.video_key else { continue }
+        std.sys.Fs.make_dir_all(events.DOWNLOAD_DIR) ?? fail events.Error{message:"Cannot create the footage directory"}
+        let path = "${events.DOWNLOAD_DIR}/${item.key}.mp4"
+        events.download_video("https://www.youtube.com/watch?v=$video",path)?
+        return CalVideo{key:item.key.clone(),path:move path}
+    }
+    fail events.Error{message:"No local footage or qualification match video is available for $event."}
+}
+
+priv fn cal_job_active(event:str) -> bool needs {std.sys.Fs,std.sys.Clock} {
+    let path = auto_job_path(event)
+    let stat = std.sys.Fs.stat(path) ?? return false
+    let pid = std.sys.Fs.read_text("$path.pid") ?? ""
+    if pid.is_empty() {
+        if std.sys.Clock.wall().ns-stat.modified.ns < 120000000000 { return true }
+    } else if (std.num.parse_u64(pid) ?? 0) != 0 && exists("/proc/$pid") { return true }
+    // A worker that died before finalization must not block the next attempt.
+    std.sys.Fs.remove("$path.pid") ?? ()
+    std.sys.Fs.remove(path) ?? ()
+    false
+}
+
+priv fn cal_launch(file:str) -> bool needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
+    // Let the short-lived setsid process fork. The server reaps setsid now
+    // and never accumulates zombies from detached direct children.
+    let program = std.sys.Fs.resolve("/proc/self/exe") ?? return false
+    let cmd = std.sys.argv_command(["setsid","--fork",move program])
+    let env:Vec<str> = []
+    for item in std.sys.Env.vars() {
+        let (key,value) = item
+        if key != "PARALLAX_CALIBRATION_JOB" { env.push("$key=$value") }
+    }
+    env.push("PARALLAX_CALIBRATION_JOB=$file")
+    cmd.env = .Some(move env)
+    cmd.stdout = .Null
+    cmd.stderr = .Inherit
+    let result = std.sys.Process.run_status(cmd) ?? return false
+    result.status == .Code(0)
+}
+
+priv fn schedule_calibration(event:str,data:Map<str,std.json.Value>,cameras:Vec<str>,force:bool) -> bool
+        needs {std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Process} {
+    if !valid_match(event) || event.is_empty() || cal_job_active(event) { return false }
+    let names = if cameras.is_empty() { camera_list(event,true) } else { cameras.clone() }
+    let job = CalJob{event:event.clone(),matches:cal_matches(event,data),cameras:move names,force:force}
+    let file = auto_job_path(event)
+    std.sys.Fs.make_dir_all(CAL_UPLOADS) ?? return false
+    let fd = std.sys.Fs.open(file,.CreateNew) ?? return false
+    let written = try std.sys.Fs.write_all(fd,std.json.encode(job))
+    std.sys.Fs.close_quiet(move fd)
+    if written.is_err() || !cal_launch(file) {
+        std.sys.Fs.remove(file) ?? ()
+        return false
+    }
+    true
+}
+
+priv fn start_calibration(ctx:CalContext,data:Map<str,std.json.Value>) -> http.Response
+        needs {std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Process} {
+    let camera = text_field(ctx.body,"camera")
+    let names = camera_list(ctx.event,false)
+    if !camera.is_empty() {
+        if !names.contains(camera) { return bad("unknown camera '$camera'") }
+        names = [camera.clone()]
+    }
+    if cal_job_active(ctx.event) { return c_conflict("auto-calibration already running for ${ctx.event}") }
+    let force = c_flag(ctx.body,"force")
+    if !schedule_calibration(ctx.event,data,names,force) { return c_error("Could not start calibration") }
+    let out:Map<str,std.json.Value> = Map.new()
+    out.insert("status",.Str("started"))
+    cp_field(mut out,"event",ctx.event)
+    cp_field(mut out,"cameras",names)
+    cp_field(mut out,"force",force)
+    http.Response.json(200,out)
+}
+
+priv fn cal_skip(event:str,camera:str,force:bool) -> bool needs {std.sys.Fs,std.sys.Clock} {
+    if force { return false }
+    let rec = c_read(auto_path(event,camera))
+    let status = text_field(rec,"status")
+    if status == "failed" {
+        let stamp = text_field(rec,"created_at")
+        if stamp.len() == 19 { stamp = "${stamp}Z" }
+        let time = std.time.parse_rfc3339(stamp) ?? return false
+        return std.sys.Clock.wall().ns-time.ns < 21600000000000
+    }
+    status == "ready" || status == "confirmed" || status == "verified"
+}
+
+priv fn cal_progress(event:str,camera:str,status:str,reason:str,key:Option<str>)
+        needs {std.sys.Fs,std.sys.Clock} {
+    let rec:Map<str,std.json.Value> = Map.new()
+    cp_field(mut rec,"status",status)
+    cp_field(mut rec,"reason",reason)
+    cp_field(mut rec,"created_at",now())
+    cp_field(mut rec,"match_key",key)
+    for name in ["method","timestamp","calibration","epoch","preview","resolved_at","resolved_version"] {
+        rec.insert(name.clone(),.Null)
+    }
+    for name in ["metrics","per_tag","auto_tags"] { cp_field(mut rec,name,Map.new<str,str>()) }
+    c_save(auto_path(event,camera),rec) ?? ()
+}
+
+priv fn c_lenders(event:str,camera:str,key:str,ready:[str]) -> Vec<vision.LensLender> needs {std.sys.Fs} {
+    let out:Vec<vision.LensLender> = []
+    for name in camera_list(event,true) {
+        if !vision.can_lend(camera,name) { continue }
+        let versions = c_versions(event,name)
+        if !versions.is_empty() {
+            let .Some(v) = vision.select_epoch(versions,key,false) else { continue }
+            if v.calibration.mode == "pinhole" && v.calibration.k.is_some() {
+                out.push(vision.LensLender{camera:name.clone(),calibration:v.calibration.clone(),version_id:.Some(v.version_id.clone())})
+            }
+            continue
+        }
+        let available = for item in ready { if item == name { break true } } else { false }
+        if !available { continue }
+        let rec = c_read(auto_path(event,name))
+        if text_field(rec,"status") != "ready" { continue }
+        let cal = vision.CameraCalibration.from_json(c_item(rec,"calibration").encode()) ?? continue
+        if cal.mode == "pinhole" && cal.k.is_some() {
+            out.push(vision.LensLender{camera:name.clone(),calibration:move cal,kind:"auto_record"})
+        }
+    }
+    out
+}
+
+priv fn c_auto_cfg(camera:str) -> vision.AutoConfig needs {std.sys.Env} {
+    let check = std.num.parse_u64(std.sys.Env.var("CALIB_CHECK_MIN_TAGS") ?? "2") ?? 2
+    let gate = std.num.parse_f64(std.sys.Env.var("CALIB_DRIFT_MAX_M") ?? "0.5") ?? 0.5
+    let corner = std.num.parse_f64(std.sys.Env.var("CORNER_CHECK_MAX_M") ?? "0.1") ?? 0.1
+    vision.AutoConfig{check_min_tags:check,verify_min_tags:check,drift_max_m:if camera == "main" { gate } else { std.num.min(gate,corner) }}
+}
+
+priv fn c_run_camera(video:CalVideo,event:str,layout:vision.CameraLayout,field:vision.FieldModel,
+                     samples:[vision.Frame],lenders:Vec<vision.LensLender>) -> str
+        needs {std.sys.Fs,std.sys.Clock,std.sys.Env,vision.Media,vision.TagJudge,vision.KeypointDetector,hud.Draw}
+        fails {std.sys.IoError,vision.Error} {
+    let name = layout.name
+    let epoch = vision.select_epoch(c_versions(event,name),video.key,false)
+    let masks = layout.masks.clone()
+    if epoch is .Some(v) {
+        if !v.calibration.masks.is_empty() {
+            masks = []
+            for mask in v.calibration.masks { masks.push(vision.Rect.from_array(mask)?) }
+        }
+    }
+    let cfg = c_auto_cfg(name)
+    let orientation = vision.inspect_frames(samples,layout,field)?
+    if orientation.status == "mirrored" { cfg.flip = .Some(layout.clone()) }
+    let req = vision.AutoRequest{match_key:video.key.clone(),camera:name.clone(),created_at:now(),epoch:move epoch,
+                                 lenders:lenders.clone(),masks:move masks,config:move cfg}
+    let review = vision.run_camera(video.path,layout.crop,field,req)?
+    let record = c_map(cj(review.result.record))
+    cp_field(mut record,"orientation",orientation)
+    cp_field(mut record,"crop",layout.crop.as_vec())
+    record.insert("frame",.Null)
+    if review.background is .Some(image) {
+        let prefix = auto_prefix(event,name)
+        let raw = "${prefix}_frame.jpg"
+        let preview = "$prefix.jpg"
+        std.sys.Fs.write_atomic("web/uploads/$raw",image.jpeg(90)?)?
+        let drawn = image.clone()
+        hud.render_overlay(mut drawn,review.result.overlay)
+        std.sys.Fs.write_atomic("web/uploads/$preview",drawn.jpeg(90)?)?
+        record.insert("preview",.Str(move preview))
+        record.insert("frame",.Str(move raw))
+    }
+    c_save(auto_path(event,name),record)?
+    text_field(record,"status")
+}
+
+priv fn perform_calibration(job:CalJob)
+        needs {std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Process,vision.Media,vision.TagJudge,vision.KeypointDetector,hud.Draw} {
+    let event = job.event
+    let todo:Vec<str> = []
+    for name in job.cameras {
+        if !valid_match(name) || name.is_empty() || cal_skip(event,name,job.force) { continue }
+        todo.push(name.clone())
+        cal_progress(event,name,"running","Finding reference footage.",.None)
+    }
+    if todo.is_empty() { return }
+    let .Some(field) = cal_field(cal_season(event)) else {
+        for name in todo { cal_progress(event,name,"failed","No AprilTag layout for this event.",.None) }
+        return
+    }
+    let video = reference_video(event,job.matches) catch { events.Error{message} => {
+        for name in todo { cal_progress(event,name,"failed",message,.None) }
+        return
+    } }
+    let samples = vision.video_samples(video.path) ?? []
+    let ready:Vec<str> = []
+    let failed:Vec<str> = []
+    for retry in [false,true] {
+        for name in todo {
+            if retry && (!failed.contains(name) || name == "main") { continue }
+            let .Some(layout) = cal_layout(event,name) else {
+                cal_progress(event,name,"failed","The camera is absent from the current broadcast layout.",.Some(video.key.clone()))
+                continue
+            }
+            let lenders = c_lenders(event,name,video.key,ready)
+            if retry {
+                let prev = c_read(auto_path(event,name))
+                if !text_field(prev,"epoch").is_empty() { continue }
+                let tried = std.json.decode<Vec<str>>(c_item(prev,"lens_lenders_tried").encode()) ?? []
+                let any = for lender in lenders { if !tried.contains(lender.camera) { break true } } else { false }
+                if !any { continue }
+            }
+            cal_progress(event,name,"running","Aggregating AprilTags.",.Some(video.key.clone()))
+            let status = c_run_camera(video,event,layout,field,samples,lenders) catch {
+                vision.Error.MissingDetector => {
+                    cal_progress(event,name,"failed","The native AprilTag detector is unavailable.",.Some(video.key.clone()))
+                    continue
+                }
+                _ => {
+                    cal_progress(event,name,"failed","Could not decode or calibrate this camera.",.Some(video.key.clone()))
+                    continue
+                }
+            }
+            if status == "ready" { ready.push(name.clone()) }
+            if status == "failed" { failed.push(name.clone()) }
+        }
+    }
+}
+
+priv fn calibration_worker(job_path:str) -> u8
+        needs {std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Process,vision.Media,vision.TagJudge,vision.KeypointDetector,hud.Draw} {
+    if !job_path.starts_with("web/uploads/calibration_run_") || !job_path.ends_with(".json") { return 2 }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(job_path,16777216) ?? return 2
+    let job = std.json.decode_bytes<CalJob>(data.into_vec()) ?? return 2
+    if !valid_match(job.event) || job.event.is_empty() || auto_job_path(job.event) != job_path { return 2 }
+    defer std.sys.Fs.remove(job_path) ?? ()
+    let owner = "$job_path.pid"
+    let stats = std.sys.Fs.read_text("/proc/self/stat") ?? ""
+    let parts = stats.split(" ")
+    if !parts.is_empty() { std.sys.Fs.write_atomic(owner,parts[0]) ?? () }
+    defer std.sys.Fs.remove(owner) ?? ()
+    perform_calibration(job)
+    0
+}

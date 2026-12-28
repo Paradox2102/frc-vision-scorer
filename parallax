@@ -6,6 +6,18 @@ export PATH="$HOME/.local/bin:$HOME/.deno/bin:/opt/homebrew/bin:/usr/local/bin:$
 case "${1:-desktop}" in
     native)
         shift
+        # Weights and the ML environment normally live in the primary checkout.
+        # Keep replays, uploads and the database relative to this worktree.
+        if [ -z "${PARALLAX_MODEL_ROOT:-}" ]; then
+            common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || :)
+            if [ -n "$common" ]; then PARALLAX_MODEL_ROOT=$(dirname "$common")
+            else PARALLAX_MODEL_ROOT=$PWD
+            fi
+            export PARALLAX_MODEL_ROOT
+        fi
+        if [ -z "${PARALLAX_MODEL_PYTHON:-}" ] && [ -x "$PARALLAX_MODEL_ROOT/.venv/bin/python" ]; then
+            export PARALLAX_MODEL_PYTHON="$PARALLAX_MODEL_ROOT/.venv/bin/python"
+        fi
         bash web/host/build.sh --if-needed >&2
         exec .parallax-dev/blood/parallax "$@"
         ;;

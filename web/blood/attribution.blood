@@ -31,6 +31,10 @@ pub fn expected_prior(auto: bool, floor: f64, p: [f64], mut weights: [f64]) -> b
 }
 
 @export("px_expected")
+pub fn abi_expected(p: [f64], mut out: [f64]) -> u32 {
+    expected(p,mut out)
+}
+
 pub fn expected(p: [f64], mut out: [f64]) -> u32 {
     if out.len() == 0 || p.len() != 2+4*(out.len()-1) { return 0 }
     let end = out.len()
@@ -42,6 +46,10 @@ pub fn expected(p: [f64], mut out: [f64]) -> u32 {
 // Flight windows overlap. Count each wall-clock interval at most once for
 // solo fire-rate calibration, even when one volley causes several OCR jumps.
 @export("px_calibrate_solo")
+pub fn abi_calibrate_solo(p: [f64], mut out: [f64]) -> u32 {
+    calibrate_solo(p,mut out)
+}
+
 pub fn calibrate_solo(p: [f64], mut out: [f64]) -> u32 {
     if p.len() < 6 || (p.len()-6)%3 != 0 || out.len() != 1 { return 0 }
     let last = -1e9
@@ -65,6 +73,10 @@ pub fn calibrate_solo(p: [f64], mut out: [f64]) -> u32 {
 // Divide the unseen shooting interval among missing teammates by xP.
 // p = labelled duration, unseen duration, priors (labelled first).
 @export("px_missing_split")
+pub fn abi_missing_split(p: [f64], mut out: [f64]) -> u32 {
+    missing_split(p,mut out)
+}
+
 pub fn missing_split(p: [f64], mut out: [f64]) -> u32 {
     if out.len() < 1 || p.len() != 2+out.len() { return 0 }
     let others: f64 = 0.0
@@ -85,6 +97,10 @@ pub fn missing_split(p: [f64], mut out: [f64]) -> u32 {
 // Then n Match13 records, then n triples of OCR points, shooting seconds
 // and calibrated rate (-1 if absent). Only active robots shape the shift prior.
 @export("px_official")
+pub fn abi_official(p: [f64], mut out: [f64]) -> u32 {
+    official(p,mut out)
+}
+
 pub fn official(p: [f64], mut out: [f64]) -> u32 {
     let n = out.len()
     if p.len() != 4+n*7 { return 0 }
@@ -146,6 +162,10 @@ test "do not double count overlapping solo shot intervals" {
 // Interleaved blue/red score observations. Missing scores do not reset the
 // running maximum. A recovered OCR read must not count the same points twice.
 @export("px_increments")
+pub fn abi_increments(p:[f64], mut out:[f64]) -> u32 {
+    increments(p,mut out)
+}
+
 pub fn increments(p:[f64], mut out:[f64]) -> u32 {
     if p.len()%2 != 0 || out.len() != p.len() { return 0 }
     let high = [0.0f64,0.0]

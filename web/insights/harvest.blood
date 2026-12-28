@@ -1,0 +1,380 @@
+namespace insights
+
+priv struct FloorSample {
+    idx:u64, t:f64, tele:bool, phase:u64, cut:bool = true
+    density:Vec<u8>, confidence:Vec<u8>
+    filtered:Vec<f32> = [], local:Vec<f32> = [], reference:Vec<f64> = []
+}
+
+priv struct Harvester {
+    id:Option<i64>, red:bool, pos:Vec<vision.XY> = []
+    path:f64 = 0.0, tracked:f64 = 0.0
+    intake:f64 = 0.0, auto:f64 = 0.0, tele:f64 = 0.0
+    own:f64 = 0.0, neutral:f64 = 0.0, steal:f64 = 0.0
+    dense:f64 = 0.0, percentile:f64 = 0.0, weight:f64 = 0.0, count:u64 = 0
+    map:Vec<f64> = []
+}
+
+priv struct Harvest {
+    grid:FloorGrid, ball:f64, frames:Vec<FloorSample>, robots:Vec<Harvester>
+    pickups:Vec<Map<str,std.json.Value>> = [], attributed:f64 = 0.0, unassigned:f64 = 0.0
+    pickup:Vec<f64>, landing:Vec<f64>, steal:Vec<f64>
+}
+
+priv fn floor_samples(doc:std.json.Value,g:FloorGrid) -> Vec<FloorSample> {
+    let out:Vec<FloorSample> = []
+    let .Some(frames) = doc.get_view("frames") else {return out}
+    for i in 0..frames.len() {
+        let .Some(fr) = frames.at_view(i) else {continue}
+        let t = jnum(fr,"t_match")
+        let period = jstr(fr,"period")
+        if !t.is_finite() || (period != "auto" && period != "teleop") {continue}
+        let (d,c) = grid_bytes(fr,g)
+        let tele = period == "teleop"
+        out.push(FloorSample {idx:i,t:t,tele:tele,phase:phase_number(tele,jnum(fr,"remaining")),density:move d,confidence:move c})
+    }
+    out.sort_by {a,b => compare_float(a.t,b.t)}
+    for i in 1..out.len() {
+        out[i].cut = out[i].tele != out[i-1].tele || out[i].t-out[i-1].t > 1.5
+    }
+    out
+}
+
+priv fn motion_params() -> Map<str,std.json.Value> {
+    for m in registry() {if m.key == "movement" {return defaults(m)}}
+    Map.new()
+}
+
+@derive(Copy)
+priv struct Location { time:f64, x:f64, y:f64 }
+
+priv fn missing_xy() -> vision.XY {vision.xy(std.f64.NAN,std.f64.NAN)}
+
+priv fn align_track(frames:Vec<FloorSample>,track:Vec<Location>) -> Vec<vision.XY> {
+    let out = Vec.filled<vision.XY>(frames.len(),missing_xy())
+    if track.len() == 0 {return out}
+    let j:u64 = 0
+    for i in 0..frames.len() {
+        let t = frames[i].t
+        while j+1 < track.len() && track[j].time < t {j += 1}
+        let a = track[if j > 0 {j-1} else {0}]
+        let b = track[j]
+        let lo = (t-a.time).abs()
+        let hi = (b.time-t).abs()
+        if lo <= 0.6 && hi <= 0.6 && b.time > a.time {
+            let f = std.num.min(1.0,std.num.max(0.0,(t-a.time)/(b.time-a.time)))
+            out[i] = vision.xy(a.x+f*(b.x-a.x),a.y+f*(b.y-a.y))
+        } else if std.num.min(lo,hi) <= 0.6 {
+            out[i] = if lo <= hi {vision.xy(a.x,a.y)} else {vision.xy(b.x,b.y)}
+        }
+    }
+    out
+}
+
+priv fn harvesters(md:Match,frames:Vec<FloorSample>) -> Vec<Harvester> {
+    let robots:Vec<Harvester> = []
+    let p = motion_params()
+    for team in md.teams {
+        if team.samples.len() == 0 {continue}
+        let tr = trace(team,md,p)
+        let loc:Vec<Location> = []
+        let path:f64 = 0.0
+        for i in 0..tr.points.len() {
+            let pt = tr.points[i]
+            if pt.segment < 0.0 || !pt.x.is_finite() || !pt.y.is_finite() {continue}
+            loc.push(Location {time:pt.time.t,x:pt.x,y:pt.y})
+            if i > 0 && tr.points[i-1].segment == pt.segment {
+                let prev = tr.points[i-1]
+                path += (pt.x-prev.x).hypot(pt.y-prev.y)
+            }
+        }
+        robots.push(Harvester {id:.Some(team.id),red:team.red,pos:align_track(frames,loc),path:path,tracked:tr.tracked})
+    }
+    let labelled = robots.len()
+    let slots:Vec<str> = []
+    for s in md.unknown {if !slots.contains(s.slot) {slots.push(s.slot.clone())}}
+    slots.sort()
+    for slot in slots {
+        let loc:Vec<Location> = []
+        let red = false
+        for s in md.unknown {
+            if s.slot != slot {continue}
+            if loc.len() == 0 {red = s.red}
+            loc.push(Location {time:s.time.t,x:s.x,y:s.y})
+        }
+        loc.sort_by {a,b => compare_float(a.time,b.time)}
+        let xy = align_track(frames,loc)
+        for i in 0..xy.len() {
+            if !xy[i].x.is_finite() {continue}
+            for j in 0..labelled {
+                if robots[j].pos[i].distance(xy[i]) <= 0.75 {xy[i] = missing_xy();break}
+            }
+        }
+        robots.push(Harvester {id:.None,red:red,pos:move xy})
+    }
+    robots
+}
+
+@derive(Copy)
+priv struct Offset { x:i64, y:i64 }
+
+priv fn kernel(g:FloorGrid,radius:f64) -> Vec<Offset> {
+    let out:Vec<Offset> = []
+    let n = std.num.min(4096.0,(radius/g.cell+1e-9).floor()).to_i64()
+    for y in (-n)..(n+1) {
+        for x in (-n)..(n+1) {
+            if (x*x+y*y).to_f64()*g.cell*g.cell <= radius*radius+1e-9 {out.push(Offset {x:x,y:y})}
+        }
+    }
+    out
+}
+
+// The denoiser repeats edge samples. The spatial disk uses a zero border,
+// with one fixed divisor even when it reaches outside the field.
+priv fn filter_floor(mut frames:Vec<FloorSample>,g:FloorGrid,k:u64,radius:f64) {
+    let n = g.nx*g.ny
+    let half = if frames.len() < 3 {0u64} else {k/2}
+    let offsets = kernel(g,radius)
+    let coefficient = 1.0f32/offsets.len().to_f32()
+    for f in 0..frames.len() {
+        let filtered = Vec.filled<f32>(n,0.0)
+        for j in 0..n {
+            let value = frames[f].density[j]
+            if half == 1 {
+                let before = frames[if f > 0 {f-1} else {0}].density[j]
+                let after = frames[std.num.min(f+1,frames.len()-1)].density[j]
+                value = std.num.max(std.num.min(before,value),std.num.min(std.num.max(before,value),after))
+            } else if half > 1 {
+                let samples:Vec<u8> = []
+                for z in 0..(2*half+1) {
+                    let index = std.num.min(std.num.max(half,f+z)-half,frames.len()-1)
+                    samples.push(frames[index].density[j])
+                }
+                samples.sort()
+                value = samples[half]
+            }
+            filtered[j] = value.to_f32()/g.scale.to_f32()
+        }
+        let local = Vec.filled<f32>(n,0.0)
+        let reference:Vec<f64> = []
+        for j in 0..n {
+            let x = (j%g.nx).to_i64()
+            let y = (j/g.nx).to_i64()
+            let d:f32 = 0.0
+            for delta in offsets {
+                let xx = x+delta.x
+                let yy = y+delta.y
+                if xx < 0 || yy < 0 || xx >= g.nx.to_i64() || yy >= g.ny.to_i64() {continue}
+                d += filtered[yy.to_u64()*g.nx+xx.to_u64()]*coefficient
+            }
+            local[j] = d
+            let observed = frames[f].confidence[j].to_f32()/g.scale.to_f32() >= 0.2 ||
+                frames[f].density[j].to_f32()/g.scale.to_f32() < 4.0f32/255.0
+            if d > 0.015 && observed {reference.push(d.to_f64())}
+        }
+        reference.sort_by(compare_float)
+        frames[f].filtered = move filtered
+        frames[f].local = move local
+        frames[f].reference = move reference
+    }
+}
+
+priv fn zone(x:f64,length:f64) -> u64 {
+    if x <= HUB_NEAR {0} else if x >= length-HUB_NEAR {2} else {1}
+}
+
+priv fn zone_side(z:u64,red:bool) -> str {
+    if z == 1 {"neutral"} else if (z == 2) == red {"own"} else {"opponent"}
+}
+
+@derive(Copy)
+priv struct Sweep { id:u64, x:f32, y:f32, vx:f32, vy:f32, length2:f32 }
+
+// Ownership is the minimum squared distance to a swept segment. A cut
+// resets both the robot's path and the optional post-occlusion hold.
+priv fn owners(h:Harvest,radius:f64,settle:u64) -> Vec<u64> {
+    let n = h.grid.nx*h.grid.ny
+    let blank = h.robots.len()
+    let owner = Vec.filled<u64>(n*h.frames.len(),blank)
+    let remaining = Vec.filled<u64>(n,0)
+    for f in 0..h.frames.len() {
+        let cut = h.frames[f].cut
+        let sweeps:Vec<Sweep> = []
+        for j in 0..h.robots.len() {
+            let path = h.robots[j].pos
+            let a = path[if cut {f} else {f-1}]
+            let b = path[f]
+            if !a.x.is_finite() {a = b}
+            if !b.x.is_finite() {b = a}
+            if !a.x.is_finite() {continue}
+            let vx = (b.x-a.x).to_f32()
+            let vy = (b.y-a.y).to_f32()
+            sweeps.push(Sweep {id:j,x:a.x.to_f32(),y:a.y.to_f32(),vx:vx,vy:vy,length2:std.num.max(1e-9f32,vx*vx+vy*vy)})
+        }
+        for cell in 0..n {
+            let x = (((cell%h.grid.nx).to_f64()+0.5)*h.grid.cell).to_f32()
+            let y = (((cell/h.grid.nx).to_f64()+0.5)*h.grid.cell).to_f32()
+            let distance:f32 = 1e30
+            let best = blank
+            for s in sweeps {
+                let u = std.num.max(0.0f32,std.num.min(1.0f32,((x-s.x)*s.vx+(y-s.y)*s.vy)/s.length2))
+                let dx = x-(s.x+u*s.vx)
+                let dy = y-(s.y+u*s.vy)
+                let d = dx*dx+dy*dy
+                if d < distance {distance = d; best = s.id}
+            }
+            if distance <= (radius*radius).to_f32() {
+                owner[f*n+cell] = best
+                remaining[cell] = settle
+            } else if !cut && remaining[cell] > 0 {
+                owner[f*n+cell] = owner[(f-1)*n+cell]
+                remaining[cell] -= 1
+            } else {remaining[cell] = 0}
+        }
+    }
+    owner
+}
+
+@derive(Copy)
+priv struct Pickup {
+    drop:f64 = 0.0, gain:f64 = 0.0, pre:u64
+    zones:[f64;3] = [0.0,0.0,0.0], x:f64 = 0.0, y:f64 = 0.0
+}
+
+@derive(Copy)
+priv struct Change { cell:u64, key:u64, pre:u64, drop:f64 }
+
+priv fn targeting(sample:FloorSample,g:FloorGrid,x:f64,y:f64) -> f64 {
+    let j = std.num.min(g.nx-1,(x/g.cell).to_u64()) + g.nx*std.num.min(g.ny-1,(y/g.cell).to_u64())
+    let threshold = sample.local[j].to_f64()+1e-6
+    let lo:u64 = 0
+    let hi = sample.reference.len()
+    while hi > lo {
+        let m = (hi+lo)/2
+        if sample.reference[m] <= threshold {lo = m+1} else {hi = m}
+    }
+    ratio(lo.to_f64(),sample.reference.len().to_f64())
+}
+
+priv fn pickup_row(robot:Harvester,t:f64,x:f64,y:f64,balls:f64,z:u64) -> Map<str,std.json.Value> {
+    let out:Map<str,std.json.Value> = Map.new()
+    num(mut out,"t",t,2)
+    put(mut out,"team",robot.id)
+    put(mut out,"alliance",side(robot.red))
+    num(mut out,"x",x,2)
+    num(mut out,"y",y,2)
+    num(mut out,"balls",balls,2)
+    put(mut out,"zone",zone_side(z,robot.red))
+    out
+}
+
+priv fn credit_step(mut h:Harvest,key:u64,step:Pickup,share:f64) {
+    let i = key%h.robots.len()
+    let f = key/h.robots.len()
+    let amount = step.drop*share
+    if amount <= 0.0 {return}
+    let x = step.x/step.drop
+    let y = step.y/step.drop
+    let pct = targeting(h.frames[step.pre],h.grid,x,y)
+    let strongest:u64 = 0
+    for z in 0..3u64 {
+        if step.zones[z] > step.zones[strongest] {strongest = z}
+        let value = step.zones[z]*share
+        if z == 1 {h.robots[i].neutral += value}
+        else if (z == 2) == h.robots[i].red {h.robots[i].own += value}
+        else {h.robots[i].steal += value}
+    }
+    h.robots[i].intake += amount
+    if h.frames[f].tele {h.robots[i].tele += amount} else {h.robots[i].auto += amount}
+    if amount/h.ball >= 0.5 {h.robots[i].count += 1}
+    if pct.is_finite() {
+        h.robots[i].weight += amount
+        h.robots[i].percentile += pct*amount
+    }
+    h.pickups.push(pickup_row(h.robots[i],h.frames[f].t,x,y,amount/h.ball,strongest))
+}
+
+// Each run shares its boundary sample with the preceding run. Summing
+// endpoint changes cancels flicker and counts spilled fuel against intake.
+priv fn assign_runs(mut h:Harvest,owner:Vec<u64>,threshold:f64) {
+    let g = h.grid
+    let n = g.nx*g.ny
+    let nr = h.robots.len()
+    let nf = h.frames.len()
+    let steps = Vec.filled<Pickup>(nr*nf,Pickup {pre:nf-1})
+    let changes:Vec<Change> = []
+    for cell in 0..n {
+        let x = ((cell%g.nx).to_f64()+0.5)*g.cell
+        let y = ((cell/g.nx).to_f64()+0.5)*g.cell
+        let z = zone(x,g.length)
+        let unowned:[f64;7] = [0.0,0.0,0.0,0.0,0.0,0.0,0.0]
+        let f:u64 = 0
+        while f < nf {
+            let pre = if h.frames[f].cut {f} else {f-1}
+            let r = owner[f*n+cell]
+            while f+1 < nf && !h.frames[f+1].cut && owner[(f+1)*n+cell] == r {f += 1}
+            let delta = h.frames[f].filtered[cell].to_f64()-h.frames[pre].filtered[cell].to_f64()
+            let k = f
+            f += 1
+            if delta.abs() < threshold {continue}
+            let area = delta*(g.cell*g.cell)
+            if r == nr {unowned[h.frames[k].phase] += area;continue}
+            let key = k*nr+r
+            steps[key].pre = std.num.min(steps[key].pre,pre)
+            if area > 0.0 {steps[key].gain += area;continue}
+            steps[key].drop -= area
+            steps[key].x -= area*x
+            steps[key].y -= area*y
+            steps[key].zones[z] -= area
+            h.attributed -= area
+            changes.push(Change {cell:cell,key:key,pre:pre,drop:-area})
+        }
+        for net in unowned {
+            if net > 0.0 {h.landing[cell] += net}
+            else {h.unassigned -= net}
+        }
+    }
+    if nr == 0 {return}
+    let net = Vec.filled<f64>(7*nr,0.0)
+    let drops = Vec.filled<f64>(7*nr,0.0)
+    for i in 0..steps.len() {
+        let index = h.frames[i/nr].phase*nr+i%nr
+        net[index] += steps[i].drop-steps[i].gain
+        drops[index] += steps[i].drop
+    }
+    for i in 0..net.len() {
+        net[i] = if drops[i] > 0.0 {std.num.min(1.0,std.num.max(net[i],0.0)/drops[i])} else {0.0}
+    }
+    for i in 0..steps.len() {
+        let index = h.frames[i/nr].phase*nr+i%nr
+        credit_step(mut h,i,steps[i],net[index])
+    }
+    for r in 0..nr {h.robots[r].map = Vec.filled<f64>(n,0.0)}
+    for change in changes {
+        let r = change.key%nr
+        let j = change.cell
+        let credit = change.drop*net[h.frames[change.key/nr].phase*nr+r]
+        h.pickup[j] += credit
+        h.robots[r].map[j] += credit
+        let z = zone(((j%g.nx).to_f64()+0.5)*g.cell,g.length)
+        if z != 1 && (z == 0) == h.robots[r].red {h.steal[j] += credit}
+        if h.frames[change.pre].local[j] >= 0.12 {h.robots[r].dense += credit}
+    }
+}
+
+priv fn harvest(md:Match,p:Map<str,std.json.Value>) -> Option<Harvest> {
+    let .Some(g) = floor_grid(md.floor) else {return .None}
+    let frames = floor_samples(md.floor,g)
+    if frames.len() < 2 {return .None}
+    let radius = param(p,"pickup_radius_m")
+    filter_floor(mut frames,g,param(p,"denoise_frames").to_u64(),radius)
+    let robots = harvesters(md,frames)
+    let empty = Vec.filled<f64>(g.nx*g.ny,0.0)
+    let result = Harvest {grid:g,ball:param(p,"ball_area_m2"),frames:move frames,robots:move robots,
+        pickup:empty.clone(),steal:empty.clone(),landing:move empty}
+    let hz = otherwise(jnum(md.floor,"sample_hz"),2.0)
+    let settle = (param(p,"settle_s")*std.num.max(hz,0.0)).round_ties_even().to_u64()
+    let owner = owners(result,radius,settle)
+    assign_runs(mut result,owner,std.num.max(1e-6,param(p,"min_delta")))
+    .Some(move result)
+}

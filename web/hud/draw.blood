@@ -1,4 +1,141 @@
 namespace hud
 
-@derive(Copy)
-pub struct Color { b:u8, g:u8, r:u8 }
+pub shareable extern service Draw {
+    fn line(mut image:[u8],w:u32,h:u32,x:i32,y:i32,u:i32,v:i32,rgb:u32,weight:i32,style:i32,tip:f64) = "pxhud_line"
+    fn rect(mut image:[u8],w:u32,h:u32,x:i32,y:i32,u:i32,v:i32,rgb:u32,weight:i32,alpha:f64) = "pxhud_rect"
+    fn circle(mut image:[u8],w:u32,h:u32,x:i32,y:i32,radius:i32,rgb:u32,weight:i32,style:i32) = "pxhud_circle"
+    fn text(mut image:[u8],w:u32,h:u32,label:[u8],x:i32,y:i32,scale:f64,rgb:u32,weight:i32,style:i32) = "pxhud_text"
+    fn measure(label:[u8],scale:f64,weight:i32,mut out:[i32]) = "pxhud_measure"
+    fn poly(mut image:[u8],w:u32,h:u32,xy:[i32],rgb:u32,weight:i32,style:i32,closed:i32,alpha:f64) = "pxhud_poly"
+    fn tint(mut image:[u8],w:u32,h:u32,mask:[u8],rgb:u32,alpha:f64) = "pxhud_mask"
+    fn mask(mut data:[u8],w:u32,h:u32,xy:[i32]) = "pxhud_fill_mask"
+    fn contour(data:[u8],w:u32,h:u32,eps:f64,mut xy:[i32]) -> u64 = "pxhud_contour"
+    fn thumbnail(data:[u8],w:u32,h:u32,matrix:[f32],tw:u32,th:u32,mut out:[u8]) -> i32 = "pxhud_thumbnail"
+    fn ellipse(mut image:[u8],w:u32,h:u32,x:i32,y:i32,r:i32,a:f64,b:f64,rgb:u32,weight:i32) = "pxhud_ellipse"
+    fn oval(mut image:[u8],w:u32,h:u32,x:i32,y:i32,a:i32,b:i32,rgb:u32,weight:i32) = "pxhud_oval"
+    fn blend(mut image:[u8],w:u32,h:u32,other:[u8],alpha:f64) = "pxhud_blend"
+    fn hsv(data:[u8],w:u32,h:u32,mut output:[u8]) = "pxhud_hsv"
+    fn dilate(mut mask:[u8],w:u32,h:u32,k:i32) = "pxhud_dilate"
+    fn density(data:[f32],w:u32,h:u32,sigma:f64,mut result:[f32],tw:u32,th:u32) = "pxhud_density"
+}
+
+@derive(Copy, std.Json)
+pub struct Point { x:i32,y:i32 }
+@derive(Copy, std.Json)
+pub struct Box { x:i32,y:i32,u:i32,v:i32 }
+
+pub fn bgr(b:u32,g:u32,r:u32) -> u32 { (r & 255)*65536 + (g & 255)*256 + (b & 255) }
+pub fn pt(x:i32,y:i32) -> Point { Point {x:x,y:y} }
+pub fn box(x:i32,y:i32,u:i32,v:i32) -> Box { Box {x:x,y:y,u:u,v:v} }
+
+priv const AA:i32 = 16
+priv const LINE:i32 = 8
+priv const WHITE:u32 = 16777215
+priv const BLACK:u32 = 0
+
+priv fn pixel(x:f64) -> i32 {
+    if !x.is_finite() { return 0 }
+    std.num.clamp(x,-1000000.0,1000000.0).to_i32()
+}
+
+priv fn point(x:f64,y:f64) -> Point { pt(pixel(x),pixel(y)) }
+priv fn project(p:vision.XY) -> Point { point(p.x,p.y) }
+
+pub fn line(mut img:vision.Frame, a:Point,b:Point,rgb:u32,width:i32,style:i32) needs { Draw } {
+    Draw.line(mut img.bgr,img.width,img.height,a.x,a.y,b.x,b.y,rgb,width,style,0.0)
+}
+
+pub fn rect(mut img:vision.Frame, area:Box,rgb:u32,width:i32) needs { Draw } {
+    Draw.rect(mut img.bgr,img.width,img.height,area.x,area.y,area.u,area.v,rgb,width,1.0)
+}
+
+pub fn fill(mut img:vision.Frame, area:Box,rgb:u32,alpha:f64) needs { Draw } {
+    Draw.rect(mut img.bgr,img.width,img.height,area.x,area.y,area.u,area.v,rgb,-1,alpha)
+}
+
+pub fn circle(mut img:vision.Frame, p:Point,radius:i32,rgb:u32,width:i32,style:i32) needs { Draw } {
+    Draw.circle(mut img.bgr,img.width,img.height,p.x,p.y,radius,rgb,width,style)
+}
+
+pub fn text(mut img:vision.Frame, label:str,p:Point,scale:f64,rgb:u32,width:i32,style:i32) needs { Draw } {
+    Draw.text(mut img.bgr,img.width,img.height,label,p.x,p.y,scale,rgb,width,style)
+}
+
+pub fn measure(label:str, scale:f64, width:i32) -> Point needs { Draw } {
+    let size = [0i32,0i32]
+    Draw.measure(label,scale,width,mut size)
+    pt(size[0],size[1])
+}
+
+priv fn pairs(shape:[Point]) -> Vec<i32> {
+    let xy = Vec.with_capacity<i32>(shape.len()*2)
+    for p in shape {
+        xy.push(p.x)
+        xy.push(p.y)
+    }
+    xy
+}
+
+pub fn polyline(mut img:vision.Frame, shape:[Point],rgb:u32,width:i32,style:i32,closed:bool) needs { Draw } {
+    Draw.poly(mut img.bgr,img.width,img.height,pairs(shape),rgb,width,style,if closed {1} else {0},1.0)
+}
+
+pub fn polygon(mut img:vision.Frame, shape:[Point],rgb:u32,alpha:f64) needs { Draw } {
+    Draw.poly(mut img.bgr,img.width,img.height,pairs(shape),rgb,-1,LINE,1,alpha)
+}
+
+pub fn mask_poly(mask:[u8], w:u32,h:u32) -> Vec<Point> needs { Draw } {
+    let out:Vec<Point> = []
+    let xy = Vec.filled<i32>(256,0)
+    let n = Draw.contour(mask,w,h,1.5,mut xy)
+    if n == 0 { return out }
+    if n*2 > xy.len() {
+        xy = Vec.filled<i32>(n*2,0)
+        if Draw.contour(mask,w,h,1.5,mut xy) != n { return out }
+    }
+    let step = (n+63)/64
+    let i:u64 = 0
+    while i < n {
+        out.push(pt(xy[2*i],xy[2*i+1]))
+        i += step
+    }
+    out
+}
+
+pub fn poly_mask(shape:[Point], w:u32,h:u32) -> Vec<u8> needs { Draw } {
+    if shape.len() < 3 || w > 32768 || h > 32768 { return [] }
+    let mask = Vec.filled<u8>(w.to_u64()*h.to_u64(),0)
+    Draw.mask(mut mask,w,h,pairs(shape))
+    mask
+}
+
+test "OpenCV BGR primitives draw in place and recover the largest mask polygon" {
+    provide { Draw } {
+        let img = vision.Frame.black(128,96) ?? fail std.NotFound {}
+        line(mut img,pt(0,0),pt(10,10),bgr(7,20,30),1,LINE)
+        assert img.bgr[0] == 7 && img.bgr[1] == 20 && img.bgr[2] == 30
+        let shape = [pt(10,10),pt(80,10),pt(80,80),pt(10,80)]
+        let mask = poly_mask(shape,128,96)
+        assert mask[20*128+20] == 1 && mask[0] == 0
+        assert mask_poly(mask,128,96).len() == 4
+        polygon(mut img,shape,bgr(200,0,0),0.5)
+        assert img.bgr[3*(20*128+20)] == 100
+        rect(mut img,box(8,8,40,40),WHITE,2)
+        circle(mut img,pt(80,80),5,WHITE,1,AA)
+        text(mut img,"Label",pt(12,32),0.6,WHITE,1,AA)
+        assert measure("Label",0.6,1).x > 20
+    }
+}
+
+test "parallel drawing operates on separate caller-owned buffers" {
+    provide { Draw,std.tasks.PoolTasks } {
+        let tones = [20u32,70u32,125u32,200u32]
+        let results = std.tasks.par_map<u32,bool>(tones) { tone =>
+            let frame = vision.Frame.black(70,60) ?? return false
+            rect(mut frame,box(0,0,69,59),bgr(tone,tone,tone),-1)
+            text(mut frame,"Label",pt(10,25),0.5,WHITE,1,AA)
+            frame.bgr[0].to_u32() == tone
+        }
+        for ok in results { assert ok }
+    }
+}

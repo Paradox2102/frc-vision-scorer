@@ -1,0 +1,107 @@
+namespace hud
+
+pub fn ground_center_offset(summary:std.json.Value) -> f64 {
+    real(field(summary,"config"),"ground_center_offset_m",0.0)+real(field(summary,"output_center_push"),"m",0.0)
+}
+
+// A legacy replay only saved field positions. Require every corner of the
+// robot volume to remain on the visible side of the calibrated lens.
+pub fn backfill_box(cal:vision.Camera,pos:vision.XY,gco:f64) -> Option<Vec<f64>> {
+    let center = cal.push_from_camera(pos,std.num.max(0.0,0.475-gco))
+    let x = 1e100f64
+    let y = 1e100f64
+    let u = -1e100f64
+    let v = -1e100f64
+    for dx in [-0.475f64,0.475] {
+        for dy in [-0.475f64,0.475] {
+            for z in [0.0f64,0.5] {
+                let p = cal.visible_point(vision.xyz(center.x+dx,center.y+dy,z),.None) ?? return .None
+                if !p.x.is_finite() || !p.y.is_finite() { return .None }
+                x = std.num.min(x,p.x)
+                y = std.num.min(y,p.y)
+                u = std.num.max(u,p.x)
+                v = std.num.max(v,p.y)
+            }
+        }
+    }
+    .Some([x,y,u,v])
+}
+
+priv fn numbers(values:[f64]) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for n in values { out.push(std.json.Value.from_f64(n)) }
+    .List(move out)
+}
+
+pub fn build_backfill_lines(frames:std.json.Value,cal:vision.Camera,gco:f64,w:u32,h:u32) -> Map<i64,std.json.Value> {
+    let lines = Map.new<i64,std.json.Value>()
+    let trails = Map.new<str,Vec<vision.XY>>()
+    for index in 0..frames.len() {
+        let .Some(frame) = frames.at_view(index) else { continue }
+        let key = integer(frame,"i",index.to_i64())
+        let main = std.buf.new<std.json.Value>()
+        let radar = std.buf.new<std.json.Value>()
+        let current = Map.new<str,Vec<vision.XY>>()
+        let robots = field(frame,"robots")
+        for j in 0..robots.len() {
+            let .Some(robot) = robots.at_view(j) else { continue }
+            let slot = string(robot,"slot")
+            let pos = field(robot,"field_pos")
+            if slot.is_empty() || pos.len() < 2 { continue }
+            let p = vision.XY {x:num(pos,0),y:num(pos,1)}
+            let trail = trails.get(slot) ?? []
+            if trail.len() == 16 { let _ = trail.remove(0) ?? p }
+            trail.push(p)
+            let history = std.buf.new<std.json.Value>()
+            for q in trail { history.push(numbers([q.x,q.y])) }
+            current.insert(slot.clone(),move trail)
+            let dot = std.json.object()
+            dot.push("slot",.Str(slot.clone()))
+            dot.push("alliance",field(robot,"alliance"))
+            dot.push("pos",numbers([p.x,p.y]))
+            dot.push("state",.Str("visible"))
+            dot.push("corner_only",.Bool(false))
+            dot.push("trail",.List(move history))
+            radar.push(std.json.ObjectBuilder.finish(move dot))
+            let b = backfill_box(cal,p,gco) ?? continue
+            if b[2] <= 0.0 || b[3] <= 0.0 || b[0] >= w.to_f64() || b[1] >= h.to_f64() { continue }
+            let entry = std.json.object()
+            entry.push("slot",.Str(slot.clone()))
+            entry.push("slot_id",if slot_id_from_label(slot) is .Some(id) { std.json.Value.from_i64(id) } else { .Null })
+            entry.push("alliance",field(robot,"alliance"))
+            entry.push("box",numbers(b))
+            entry.push("ghost",.Bool(false))
+            entry.push("score",.Null)
+            entry.push("mask_poly",.Null)
+            main.push(std.json.ObjectBuilder.finish(move entry))
+        }
+        trails = move current
+        let line = std.json.object()
+        line.push("i",std.json.Value.from_i64(key))
+        line.push("frame_num",field(frame,"frame_num"))
+        line.push("main",.List(move main))
+        line.push("radar",.List(move radar))
+        line.push("corners",std.json.ObjectBuilder.finish(std.json.object()))
+        line.push("hubs",.List(std.buf.new<std.json.Value>()))
+        line.push("hub_boxes",.List(std.buf.new<std.json.Value>()))
+        lines.insert(key,std.json.ObjectBuilder.finish(move line))
+    }
+    lines
+}
+
+pub fn load_draw_list(path:str) -> Map<i64,std.json.Value> needs {vision.Media} {
+    let lines = Map.new<i64,std.json.Value>()
+    let reader = vision.GzipReader.open(path) ?? return lines
+    defer { vision.GzipReader.close(move reader) ?? () }
+    loop {
+        let raw = reader.read_line(16777216) ?? break
+        let .Some(data) = raw else { break }
+        let blank = true
+        for b in data { if b > 32 { blank = false; break } }
+        if blank { continue }
+        let item = std.json.Value.parse_bytes(data) ?? break
+        let index = opt_number(item,"i") ?? break
+        lines.insert(index,move item)
+    }
+    lines
+}

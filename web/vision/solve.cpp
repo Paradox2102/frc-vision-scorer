@@ -103,3 +103,24 @@ extern "C" int pxcv_fisheye(const double *obj, size_t n, const double *img, size
         return 1;
     } catch (...) { return 0; }
 }
+
+extern "C" int pxcv_ransac(const double *obj,size_t n,const double *img,size_t m,
+                           const double *k,size_t nk,double tolerance,int iterations,double confidence,
+                           double *pose,size_t count,uint8_t *mask,size_t nm) noexcept {
+    if (!matches(n,m) || n < 12 || nk != 9 || count != 6 || nm != n/3 ||
+        iterations <= 0 || iterations > 100000 || !(confidence>0 && confidence<1 && tolerance>0)) return 0;
+    try {
+        cv::Mat r,t,inliers;
+        if (!cv::solvePnPRansac(rows(obj,n,3),rows(img,m,2),rows(k,nk,3),cv::Mat::zeros(5,1,CV_64F),
+                r,t,false,iterations,float(tolerance),confidence,inliers,cv::SOLVEPNP_EPNP)) return 0;
+        for (int i=0; i<3; ++i) { pose[i] = r.at<double>(i); pose[3+i] = t.at<double>(i); }
+        if (inliers.type() != CV_32S || !inliers.isContinuous()) return 0;
+        std::memset(mask,0,nm);
+        for (size_t i=0;i<inliers.total();++i) {
+            const auto index = inliers.ptr<int>()[i];
+            if (index < 0 || size_t(index) >= nm) return 0;
+            mask[index] = 1;
+        }
+        return 1;
+    } catch (...) { return 0; }
+}

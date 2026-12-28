@@ -7,14 +7,14 @@
 #include <string.h>
 
 sqlite3 *pxdb_open(const uint8_t *path, size_t len, int32_t readonly) {
-    if (!len || len > INT_MAX || memchr(path, 0, len)) return NULL;
+    if (!sqlite3_threadsafe() || !len || len > INT_MAX || memchr(path, 0, len)) return NULL;
     char *name = sqlite3_malloc64(len + 1);
     if (!name) return NULL;
     memcpy(name, path, len);
     name[len] = 0;
     sqlite3 *db = NULL;
     int flags = readonly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
-    int rc = sqlite3_open_v2(name, &db, flags, NULL);
+    int rc = sqlite3_open_v2(name, &db, flags | SQLITE_OPEN_FULLMUTEX, NULL);
     sqlite3_free(name);
     if (rc != SQLITE_OK || sqlite3_busy_timeout(db, 30000) != SQLITE_OK) {
         sqlite3_close(db);

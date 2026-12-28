@@ -1,0 +1,17 @@
+namespace vision
+
+pub fn select_epoch(versions:[Version],key:str,at_start:bool) -> Option<Version> {
+    if versions.is_empty() { return .None }
+    let query = domain.SelectEpoch{epochs:[],key:if key.is_empty() { .None } else { .Some(key.clone()) },at_start:at_start}
+    for v in versions {
+        let source = v.source.clone() ?? .Null
+        let method = source.get("method") ?? .Null
+        let segment = source.get("segment") ?? .Null
+        let adopted = segment.get("match_key") ?? .Null
+        query.epochs.push(domain.Epoch{start:v.start_match.clone(),created:v.created_at.clone(),version:v.version_id.clone(),
+                                    method:method.as_str() ?? "",adopted:adopted.as_str() ?? ""})
+    }
+    let i = domain.select_epoch(query)
+    if i >= versions.len() { return .None }
+    .Some(versions[i].clone())
+}

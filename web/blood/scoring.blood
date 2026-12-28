@@ -3,6 +3,10 @@ namespace scorer
 // OCR is authoritative. Isolated misreads cannot pull a confirmed score down
 // by a large step. A genuine high-rate volley can re-sync after a plausible run.
 @export("px_score")
+pub fn abi_score(p: [f64], mut out: [f64]) -> u32 {
+    score(p,mut out)
+}
+
 pub fn score(p: [f64], mut out: [f64]) -> u32 {
     if p.len() != 11 || out.len() != 1 { return 0 }
     let delta = p[0] - p[1]
@@ -22,6 +26,10 @@ pub fn score(p: [f64], mut out: [f64]) -> u32 {
 // absent), external expected-points weight. Prefer direct evidence unless
 // a fast stream appears to have merged. Return the tier and normalized shares.
 @export("px_credit")
+pub fn abi_credit(p: [f64], mut out: [f64]) -> u32 {
+    credit(p,mut out)
+}
+
 pub fn credit(p: [f64], mut out: [f64]) -> u32 {
     if out.len() < 2 || p.len() != 5 + 4*(out.len()-1) { return 0 }
     let n = out.len()-1
@@ -77,6 +85,10 @@ pub fn credit(p: [f64], mut out: [f64]) -> u32 {
 // First choice is the most recent eligible trajectory. Otherwise restrict
 // candidates to the alliance and then its half of the field when possible.
 @export("px_shooter")
+pub fn abi_shooter(p: [f64], mut out: [f64]) -> u32 {
+    shooter(p,mut out)
+}
+
 pub fn shooter(p: [f64], mut out: [f64]) -> u32 {
     if p.len() < 4 || p.len()%4 != 0 || out.len() != 2 { return 0 }
     let best_rank = -1.0

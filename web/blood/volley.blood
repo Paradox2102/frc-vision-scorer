@@ -5,6 +5,10 @@ namespace scorer
 // A summary is stored on the first row of each accepted run. Position
 // samples stay aligned with source rows and are marked by their own flag.
 @export("px_volleys")
+pub fn abi_volleys(p: [f64], mut out: [f64]) -> u32 {
+    volleys(p,mut out)
+}
+
 pub fn volleys(p: [f64], mut out: [f64]) -> u32 {
     if p.len() < 4 || (p.len()-4)%9 != 0 { return 0 }
     let n = (p.len()-4)/9
@@ -75,6 +79,10 @@ pub fn volleys(p: [f64], mut out: [f64]) -> u32 {
 // Hub-bound events use multiplicity for merged blobs. Ambiguous sightings
 // contribute to totals but cannot be used as clean shooter evidence.
 @export("px_counts")
+pub fn abi_counts(p: [f64], mut out: [f64]) -> u32 {
+    counts(p,mut out)
+}
+
 pub fn counts(p: [f64], mut out: [f64]) -> u32 {
     if p.len() < 3 { return 0 }
     summarize(p[0],p[1],p[2..p.len()],mut out)
@@ -84,6 +92,10 @@ pub fn counts(p: [f64], mut out: [f64]) -> u32 {
 // pairs shares the same events and in-air samples. Each result row uses the
 // same robot indices as all other windows, including the wider retry.
 @export("px_count_windows")
+pub fn abi_count_windows(p:[f64], mut out:[f64]) -> u32 {
+    count_windows(p,mut out)
+}
+
 pub fn count_windows(p:[f64], mut out:[f64]) -> u32 {
     if p.len() < 4 || !p[0].is_finite() || p[0] < 1.0 || p[0] > ((p.len()-2)/2).to_f64() { return 0 }
     let windows = p[0].to_u64()
@@ -137,6 +149,10 @@ priv fn summarize(lo:f64, hi:f64, p:[f64], mut out:[f64]) -> u32 {
 // Per robot: pose, blue, shooting, net probability (-1 if absent), corner-only,
 // classical shoot/pass, net lag, hub x/y, history count and [t,s,p] history.
 @export("px_launch")
+pub fn abi_launch(p: [f64], mut out: [f64]) -> u32 {
+    launch(p,mut out)
+}
+
 pub fn launch(p: [f64], mut out: [f64]) -> u32 {
     if p.len() < 8 || out.len()%8 != 0 { return 0 }
     let n = out.len()/8

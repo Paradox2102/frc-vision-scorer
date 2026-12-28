@@ -1,0 +1,257 @@
+namespace hud
+
+@derive(std.Json,Copy)
+pub struct HudFlags {
+    robot_mask:bool = true, bumper_band:bool = true, robot_label:bool = true,
+    robot_box:bool = false, ground_plane:bool = false, velocity_arrow:bool = false,
+    ball_boxes:bool = false, coasting_ghost:bool = true
+}
+
+priv fn enabled(key:str,fallback:bool) -> bool needs { std.sys.Env } {
+    let value = std.sys.Env.var("HUD_DRAW_$key") ?? return fallback
+    value != "0" && value != "false" && value != "False"
+}
+
+pub fn draw_flags() -> HudFlags needs { std.sys.Env } {
+    HudFlags {robot_mask:enabled("ROBOT_MASK",true),bumper_band:enabled("BUMPER_BAND",true),
+              robot_label:enabled("ROBOT_LABEL",true),robot_box:enabled("ROBOT_BOX",false),
+              ground_plane:enabled("GROUND_PLANE",false),velocity_arrow:enabled("VELOCITY_ARROW",false),
+              ball_boxes:enabled("BALL_BOXES",false),coasting_ghost:enabled("COASTING_GHOST",true)}
+}
+
+pub fn flags_from_dict(value:std.json.Value) -> HudFlags {
+    HudFlags {robot_mask:flag(value,"robot_mask",true),bumper_band:flag(value,"bumper_band",true),
+              robot_label:flag(value,"robot_label",true),robot_box:flag(value,"robot_box",false),
+              ground_plane:flag(value,"ground_plane",false),velocity_arrow:flag(value,"velocity_arrow",false),
+              ball_boxes:flag(value,"ball_boxes",false),coasting_ghost:flag(value,"coasting_ghost",true)}
+}
+
+pub fn alliance_color(side:str) -> u32 {
+    if side == "blue" { return bgr(255,80,20) }
+    if side == "red" { return bgr(30,30,255) }
+    bgr(190,190,190)
+}
+
+priv fn slot_color(id:Option<i64>,fallback:u32) -> u32 {
+    match id.unwrap_or(-1) {
+        0 => bgr(0,220,0), 1 => bgr(255,220,0), 2 => bgr(0,220,220),
+        3 => bgr(30,30,255), 4 => bgr(225,50,225), 5 => bgr(0,165,255),
+        _ => fallback
+    }
+}
+
+pub fn box_from_json(value:std.json.Value) -> Option<Box> {
+    if !value.is_array() || value.len() < 4 { return .None }
+    .Some(box(pixel(num(value,0)),pixel(num(value,1)),pixel(num(value,2)),pixel(num(value,3))))
+}
+
+priv fn shape_from_json(value:std.json.Value) -> Vec<Point> {
+    let points:Vec<Point> = []
+    for i in 0..value.len() {
+        let .Some(p) = value.at_view(i) else { continue }
+        if p.is_array() && p.len() >= 2 { points.push(point(num(p,0),num(p,1))) }
+    }
+    points
+}
+
+pub fn bumper_band_box(img:vision.Frame,b:Box) -> Option<Box> {
+    let x = std.num.max(0i32,b.x)
+    let y = std.num.max(0i32,b.y)
+    let u = std.num.min(img.width.to_i32(),b.u)
+    let v = std.num.min(img.height.to_i32(),b.v)
+    if u <= x || v <= y { return .None }
+    let dx = (u-x).to_f64()
+    let dy = (v-y).to_f64()
+    let left = x+(dx*0.08).to_i32()
+    let right = u-(dx*0.08).to_i32()
+    let top = y+(dy*0.45).to_i32()
+    let bottom = y+(dy*0.96).to_i32()
+    if right <= left || bottom <= top { return .Some(box(x,y,u,v)) }
+    let pad_x = ((right-left).to_f64()*0.15).to_i32()
+    let pad_y = ((bottom-top).to_f64()*0.15).to_i32()
+    .Some(box(std.num.max(x,left-pad_x),std.num.max(y,top-pad_y),
+              std.num.min(u,right+pad_x),std.num.min(v,bottom+pad_y)))
+}
+
+pub fn draw_robot(mut img:vision.Frame,b:Box,tag:Tag,flags:HudFlags,mask:[u8]) needs { Draw } {
+    let rgb = alliance_color(tag.alliance)
+    if flags.robot_mask && mask.len() != 0 {
+        Draw.tint(mut img.bgr,img.width,img.height,mask,slot_color(tag.slot_id,rgb),0.35)
+    }
+    if flags.bumper_band {
+        if bumper_band_box(img,b) is .Some(band) {
+            fill(mut img,band,rgb,0.28)
+            rect(mut img,band,rgb,2)
+            line(mut img,pt(band.x,band.v),pt(band.u,band.v),WHITE,2,LINE)
+        }
+    }
+    if flags.robot_box { rect(mut img,b,rgb,2) }
+    if flags.robot_label {
+        let label = if tag.slot_id is .Some(id) { "${slot_label(id)} ${tag.text}" } else { tag.text.clone() }
+        let size = measure(label,0.55,2)
+        rect(mut img,box(b.x,std.num.max(0i32,b.y-size.y-9),b.x+size.x+7,b.y),BLACK,-1)
+        text(mut img,label,pt(b.x+3,b.y-5),0.55,rgb,2,AA)
+    }
+}
+
+pub fn draw_projected_robot_plane(mut img:vision.Frame,b:Box,cam:vision.Camera,pos:vision.XY,
+                                   velocity:vision.XY,rgb:u32,flags:HudFlags) needs { Draw } {
+    if flags.ground_plane && img.valid() {
+        if bumper_band_box(img,b) is .Some(area) {
+            let height = std.num.max(10i32,((area.v-area.y).to_f64()*0.45).to_i32())
+            let skew = ((area.u-area.x).to_f64()*0.12).to_i32()
+            let x = std.num.min(area.x,img.width.to_i32()-1)
+            let u = std.num.min(area.u,img.width.to_i32()-1)
+            let y = std.num.min(area.v,img.height.to_i32()-1)
+            let v = std.num.min(area.v+height,img.height.to_i32()-1)
+            let strip = [pt(x,y),pt(u,y),pt(u-skew,v),pt(x+skew,v)]
+            polygon(mut img,strip,rgb,0.18)
+            polyline(mut img,strip,rgb,2,LINE,true)
+        }
+    }
+    let speed = velocity.x.hypot(velocity.y)
+    if !flags.velocity_arrow || speed < 0.15 || !speed.is_finite() { return }
+    let scale = std.num.min(1.0,0.35+speed*0.20)/speed
+    let carrot = vision.xyz(pos.x+velocity.x*scale,pos.y+velocity.y*scale,0.0)
+    let .Some(a) = drawable(cam,vision.xyz(pos.x,pos.y,0.0),img.width,img.height) else { return }
+    let .Some(z) = drawable(cam,carrot,img.width,img.height) else { return }
+    Draw.line(mut img.bgr,img.width,img.height,pixel(a.x),pixel(a.y),pixel(z.x),pixel(z.y),WHITE,2,LINE,0.35)
+}
+
+pub fn dashed(mut img:vision.Frame,a:Point,b:Point,rgb:u32,width:i32,dash:f64,gap:f64) needs { Draw } {
+    let dx = b.x.to_f64()-a.x.to_f64()
+    let dy = b.y.to_f64()-a.y.to_f64()
+    let distance = dx.hypot(dy)
+    if distance <= 0.0 || dash <= 0.0 || gap < 0.0 { return }
+    let pos = 0.0
+    while pos < distance {
+        let end = std.num.min(pos+dash,distance)
+        let start = point(a.x.to_f64()+dx/distance*pos,a.y.to_f64()+dy/distance*pos)
+        let finish = point(a.x.to_f64()+dx/distance*end,a.y.to_f64()+dy/distance*end)
+        line(mut img,start,finish,rgb,width,LINE)
+        pos = end+gap
+    }
+}
+
+pub fn draw_dashed_box(mut img:vision.Frame,b:Box,rgb:u32,width:i32) needs { Draw } {
+    let corners = [pt(b.x,b.y),pt(b.u,b.y),pt(b.u,b.v),pt(b.x,b.v)]
+    for i in 0..4u64 { dashed(mut img,corners[i],corners[(i+1)%4],rgb,width,8.0,6.0) }
+}
+
+pub fn draw_ghost(mut img:vision.Frame,b:Box,side:str,label:str) needs { Draw } {
+    let rgb = if side == "blue" { bgr(153,60,0) } else { bgr(0,30,153) }
+    draw_dashed_box(mut img,b,rgb,2)
+    text(mut img,"$label coast",pt(b.x,std.num.max(12i32,b.y-5)),0.45,rgb,1,AA)
+}
+
+pub fn draw_phantom(mut img:vision.Frame,b:Box,label:str) needs { Draw } {
+    let rgb = bgr(150,150,150)
+    draw_dashed_box(mut img,b,rgb,1)
+    text(mut img,label,pt(b.x,std.num.max(12i32,b.y-5)),0.45,rgb,1,AA)
+}
+
+pub fn draw_entry(mut img:vision.Frame,item:std.json.Value,rows:Map<str,Label>,flags:HudFlags,corner:bool) -> bool
+    needs { Draw } {
+    let .Some(area) = box_from_json(field(item,"box")) else { return false }
+    let tag = entry_text(item,rows)
+    if tag.kind == "phantom" {
+        draw_phantom(mut img,area,tag.text)
+        return true
+    }
+    if tag.kind == "ghost" && !corner {
+        if flags.coasting_ghost { draw_ghost(mut img,area,tag.alliance,tag.text) }
+    } else {
+        let mask = if !corner && flags.robot_mask {
+            poly_mask(shape_from_json(field(item,"mask_poly")),img.width,img.height)
+        } else { Vec.new<u8>() }
+        draw_robot(mut img,area,tag,flags,mask)
+    }
+    false
+}
+
+priv fn detection(mut img:vision.Frame,b:Box,rgb:u32,label:str) needs { Draw } {
+    rect(mut img,b,rgb,2)
+    let size = measure(label,0.5,2)
+    rect(mut img,box(b.x,b.y-size.y-8,b.x+size.x+4,b.y),BLACK,-1)
+    text(mut img,label,pt(b.x+2,b.y-5),0.5,rgb,2,LINE)
+}
+
+pub fn draw_hub_box(mut img:vision.Frame,b:Box) needs { Draw } { detection(mut img,b,bgr(0,255,0),"hub") }
+pub fn draw_ball_box(mut img:vision.Frame,b:Box) needs { Draw } { detection(mut img,b,bgr(0,255,255),"ball") }
+
+pub fn draw_hub(mut img:vision.Frame,p:Point,alliance:str) needs { Draw } {
+    let color = if alliance == "blue" { bgr(255,0,0) } else { bgr(0,0,255) }
+    circle(mut img,p,20,color,3,LINE)
+    text(mut img,"$alliance hub",pt(p.x-30,p.y-25),0.6,color,2,LINE)
+}
+
+pub fn draw_ocr_regions(mut img:vision.Frame,regions:std.json.Value) needs { Draw } {
+    if regions is .Object {keys,values} {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            let .Some(area) = box_from_json(values.get(i)) else { continue }
+            let color = if key.contains("blue") { bgr(255,0,0) }
+                        else if key.contains("red") { bgr(0,0,255) } else { bgr(0,255,255) }
+            rect(mut img,box(area.x,area.y,area.x+area.u,area.y+area.v),color,2)
+            text(mut img,key,pt(area.x,area.y-5),0.4,color,1,LINE)
+        }
+    }
+}
+
+pub fn draw_note(mut img:vision.Frame,message:str) needs { Draw } {
+    let wh = measure(message,0.5,1)
+    let w = img.width.to_i32()
+    let h = img.height.to_i32()
+    let p = pt(w-wh.x-10,h-10)
+    rect(mut img,box(p.x-4,p.y-wh.y-6,w-4,h-4),BLACK,-1)
+    text(mut img,message,p,0.5,bgr(230,230,230),1,AA)
+}
+
+pub fn select_coasting_ghosts(tracks:std.json.Value) -> Vec<(i64,Box)> {
+    let result:Vec<(i64,Box)> = []
+    for i in 0..tracks.len() {
+        let .Some(t) = tracks.at_view(i) else { continue }
+        if string(t,"state") != "coasting" { continue }
+        let .Some(b) = box_from_json(field(t,"box")) else { continue }
+        let .Some(id) = opt_number(t,"slot_id") else { continue }
+        result.push((id,b))
+    }
+    result
+}
+
+pub fn encode_seed_thumbnail(frame:vision.Frame,boxes:[Box],max_width:u32) -> str needs { Draw,vision.Media } {
+    let img = frame.clone()
+    for b in boxes { rect(mut img,b,bgr(60,220,60),2) }
+    if img.width > max_width {
+        let h = std.num.max(1u32,(img.height.to_f64()*max_width.to_f64()/img.width.to_f64()).to_u32())
+        img = img.resize(max_width,h) ?? return ""
+    }
+    let bytes = img.jpeg(70) ?? return ""
+    let out = ""
+    std.enc.push_base64(mut out,bytes,bytes.len(),.Standard)
+    out
+}
+
+test "robot evidence uses slot tint, bumper band, confirmed and rejected tags, and optional projections" {
+    provide { Draw,vision.Media,std.sys.Env.Test } {
+        std.sys.Env.Test.set("HUD_DRAW_BUMPER_BAND","false")
+        let flags = draw_flags()
+        assert !flags.bumper_band && flags.robot_mask && !flags.robot_box
+        let img = vision.Frame.black(480,320) ?? fail std.NotFound {}
+        let item = std.json.Value.parse(r#"{"slot":"B1","box":[30,40,100,160],"alliance":"blue",
+            "mask_poly":[[25,30],[105,30],[105,165],[25,165]],"score":13}"#)?
+        let rows = Map.new<str,Label>()
+        rows.insert("B1",Label {team:.Some("3128"),confirmed:true})
+        assert !draw_entry(mut img,item,rows,flags,false)
+        assert img.bgr[(100*480+55)*3+1] == 77
+        assert draw_entry(mut img,item,Map.new(),flags,false)
+        let b = box(30,40,100,160)
+        draw_ghost(mut img,b,"red","R1")
+        let base = flags_from_dict(.Null)
+        assert base.bumper_band && bumper_band_box(img,b).is_some()
+        let cam = vision.Camera.ground(vision.Matrix.identity(),480,320) ?? fail std.NotFound {}
+        draw_projected_robot_plane(mut img,b,cam,vision.xy(50.0,100.0),vision.xy(1.0,0.0),
+                                   WHITE,HudFlags {ground_plane:true,velocity_arrow:true})
+        assert encode_seed_thumbnail(img,[b],240).starts_with("/9j/")
+    }
+}

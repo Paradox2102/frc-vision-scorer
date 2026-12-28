@@ -109,7 +109,7 @@ pub fn Frame.judge_crop(frame:Frame,center:XY,size_px:f64,out_px:u32) -> Vec<u8>
     let dst = Frame.black(2*half,2*half)?
     std.slice.fill(mut dst.bgr,128)
     let _ = padded(mut dst.bgr,frame.bgr,frame.width,frame.height,x,y,dst.width,dst.height,3)
-    render(dst,out_px,out_px,2)?.jpeg(92)?
+    dst.resize_cubic(out_px,out_px)?.jpeg(92)?
 }
 
 priv fn normalized_patch(image:Frame,rect:Rect) -> Option<Vec<f64>> needs { Media } {

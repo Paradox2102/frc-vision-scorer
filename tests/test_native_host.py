@@ -32,6 +32,7 @@ def native_server(tmp_path):
         "HOME": str(tmp_path),
         "FRC_PORT": str(port),
         "FRC_HOST": "127.0.0.1",
+        "AUTO_CALIB_ON_LOAD": "0",
         "VLM_SERVER_URL": "http://127.0.0.1:1/v1",
         "SAM3_TRACK_FPS": "6",
         "PARALLAX_DB_PATH": str(db),
@@ -591,3 +592,34 @@ def test_native_publication_validation_offline(native_server):
     response = client.post("/api/scouting/2026sim/push-roborecon?metrics=unknown")
     assert response.status_code == 400
     assert "unknown" in response.json()["detail"]
+
+
+def test_native_job_decode_failure_and_terminal_reattach(native_server):
+    from websockets.sync.client import connect
+
+    client,_=native_server
+    job=client.post("/api/infer",files={"video_file":("invalid.mp4",b"not a video")}).json()["job_id"]
+    socket_url=str(client.base_url).replace("http:","ws:").rstrip("/")+"/ws/infer/"+job
+    with connect(socket_url,open_timeout=3,close_timeout=1,proxy=None) as ws:
+        ws.send(['{"type":"robot_', 'identifications","red_teams":["10"]}'])
+        first=json.loads(ws.recv(timeout=3))
+        assert first["type"]=="status" and first["status"]=="processing"
+        error=json.loads(ws.recv(timeout=3))
+        assert error["type"]=="error" and "video" in error["error"].lower()
+    assert client.get("/api/job/active").json()=={"job_id":None}
+    with connect(socket_url,open_timeout=3,close_timeout=1,proxy=None) as ws:
+        result=json.loads(ws.recv(timeout=3))
+        assert result["status"]=="error" and result["error"]==error["error"]
+    assert client.post(f"/api/job/{job}/pause").status_code==400
+
+
+def test_native_models_and_event_state(native_server,tmp_path):
+    client,_=native_server
+    before=client.get("/api/status").json()
+    assert not before["has_event"] and before["event_key"] is None
+    assert before["model_classes"]["fuel_hub_model"]["1"]=="robot"
+    assert before["model_path"]["corner_model"] is None
+    assert client.post("/api/detect-robots",json={}).status_code==400
+    load_fixture(client,tmp_path)
+    after=client.get("/api/status").json()
+    assert after["has_event"] and after["event_key"]=="2026sim"

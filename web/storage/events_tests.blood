@@ -122,3 +122,21 @@ test "schedule imports roll back every earlier match if a roster insert fails" {
         assert get_event_matches(db,id)?.len() == 2
     }
 }
+
+priv fn independent_connection(id:i64) -> bool needs { SQLite } fails { Error } {
+    let db = open(":memory:")?
+    defer close(move db)
+    init_db(db)?
+    let key = "2026worker$id"
+    let _ = upsert_event(db,Event {event_key:key.clone(),event_name:key.clone(),year:2026})?
+    let events = get_all_events(db)?
+    events.len() == 1 && string(events[0],"event_key")? == key
+}
+
+test "parallel workers can independently initialize, write and release SQLite handles" {
+    provide { SQLite,std.tasks.PoolTasks } {
+        let ids = [1i64,2i64,3i64,4i64]
+        let results = std.tasks.par_map<i64,bool>(ids) { id => independent_connection(id) ?? false }
+        for ok in results { assert ok }
+    }
+}

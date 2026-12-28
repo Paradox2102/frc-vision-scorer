@@ -27,7 +27,7 @@ pub fn main() -> u8 fails { storage.Error } {
 The host chooses the path. Use `open_readonly` for consumers that must never
 create a database. An absent row returns `.None` from single-result lookups.
 Database failures include the stage and numeric SQLite error code. The
-connection waits up to 30 seconds for another writer. Operations that change
+SQLite library must support threading. Each connection requests SQLite serialized mode and waits up to 30 seconds for another writer. Operations that change
 several tables open and close their own transactions.
 
 ## Working with records

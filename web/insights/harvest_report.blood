@@ -1,0 +1,199 @@
+namespace insights
+
+priv struct IntakePool {
+    id:i64, rows:Vec<Map<str,std.json.Value>> = [], count:u64 = 0
+    total:Harvester, map:Vec<f64> = []
+}
+
+priv struct HarvestEvent {
+    grid:Option<FloorGrid> = .None
+    pickup:Vec<f64> = [], landing:Vec<f64> = [], steal:Vec<f64> = []
+    summaries:Vec<Map<str,std.json.Value>> = [], calibration:Vec<f64> = [], missing:Vec<str> = []
+}
+
+priv fn harvest_summary(md:Match,h:Harvest,mut calib:Vec<f64>) -> Map<str,std.json.Value> {
+    let intake:Map<str,std.json.Value> = Map.new()
+    let steals:Map<str,std.json.Value> = Map.new()
+    let unlabelled:Map<str,std.json.Value> = Map.new()
+    let scored:Map<str,std.json.Value> = Map.new()
+    let ratios:Map<str,std.json.Value> = Map.new()
+    for red in [true,false] {
+        let balls:f64 = 0.0
+        let steal:f64 = 0.0
+        let anon:f64 = 0.0
+        for r in h.robots {
+            if r.red != red {continue}
+            balls += r.intake/h.ball
+            steal += r.steal/h.ball
+            if r.id.is_none() {anon += r.intake/h.ball}
+        }
+        let alliance = side(red)
+        let count = jnum(child(md.fuel,"tba_hub_scores",alliance),"totalCount")
+        let share = ratio(balls,count)
+        if share.is_finite() {calib.push(rounded(share,3))}
+        num(mut intake,alliance,balls,1)
+        num(mut steals,alliance,steal,1)
+        num(mut unlabelled,alliance,anon,1)
+        num(mut scored,alliance,count,0)
+        num(mut ratios,alliance,share,3)
+    }
+    let total = h.attributed+h.unassigned
+    let row = match_fields(md)
+    put(mut row,"intake_balls",intake)
+    put(mut row,"steal_balls",steals)
+    put(mut row,"unlabelled_intake_balls",unlabelled)
+    put(mut row,"tba_fuel_scored",scored)
+    put(mut row,"intake_vs_scored",ratios)
+    num(mut row,"attributed_frac",ratio(h.attributed,total),3)
+    num(mut row,"drop_balls",total/h.ball,1)
+    num(mut row,"unattributed_balls",h.unassigned/h.ball,1)
+    if md.floor.get_view("frames") is .Some(list) {
+        if list.at_view(h.frames[0].idx) is .Some(first) {put(mut row,"zone_mass_start",zone_mass(first,true))}
+        if list.at_view(h.frames[h.frames.len()-1].idx) is .Some(last) {put(mut row,"zone_mass_end",zone_mass(last,true))}
+    }
+    put(mut row,"n_frames",h.frames.len())
+    row
+}
+
+priv fn pooled_harvest(mut pool:IntakePool,r:Harvester,grid:FloorGrid,same:bool) {
+    pool.count += 1
+    pool.total.intake += r.intake
+    pool.total.auto += r.auto
+    pool.total.tele += r.tele
+    pool.total.own += r.own
+    pool.total.neutral += r.neutral
+    pool.total.steal += r.steal
+    pool.total.dense += r.dense
+    pool.total.weight += r.weight
+    pool.total.percentile += r.percentile
+    pool.total.count += r.count
+    pool.total.path += r.path
+    pool.total.tracked += r.tracked
+    if !same {return}
+    if pool.map.len() == 0 {pool.map = Vec.filled<f64>(r.map.len(),0.0)}
+    for j in 0..r.map.len() {
+        if r.map[j] <= 0.0 {continue}
+        let raw_x = ((j%grid.nx).to_f64()+0.5)*grid.cell
+        let raw_y = ((j/grid.nx).to_f64()+0.5)*grid.cell
+        let (ax,ay) = project(dimensions(2026),raw_x,raw_y,r.red)
+        let x = std.num.min((grid.nx-1).to_f64(),std.num.max(0.0,(ax/grid.cell).floor())).to_u64()
+        let y = std.num.min((grid.ny-1).to_f64(),std.num.max(0.0,(ay/grid.cell).floor())).to_u64()
+        pool.map[y*grid.nx+x] += r.map[j]
+    }
+}
+
+priv fn missing_floor(md:Match,indices:Map<i64,u64>,mut pools:Vec<IntakePool>) {
+    for t in md.teams {
+        if md.excluded.contains(t.id) {continue}
+        let idx = indices.get(t.id) ?? continue
+        let row = match_head(md,t)
+        put(mut row,"counted",false)
+        put(mut row,"floor_fuel",false)
+        pools[idx].rows.push(move row)
+    }
+}
+
+priv fn harvest_match(md:Match,h:Harvest,indices:Map<i64,u64>,mut pools:Vec<IntakePool>,mut event:HarvestEvent) {
+    if event.grid.is_none() {
+        event.grid = .Some(h.grid)
+        event.pickup = Vec.filled<f64>(h.pickup.len(),0.0)
+        event.landing = Vec.filled<f64>(h.pickup.len(),0.0)
+        event.steal = Vec.filled<f64>(h.pickup.len(),0.0)
+    }
+    let g = event.grid.unwrap_or(h.grid)
+    let same = h.grid.nx == g.nx && h.grid.ny == g.ny
+    if same {
+        for i in 0..h.pickup.len() {
+            event.pickup[i] += h.pickup[i]
+            event.landing[i] += h.landing[i]
+            event.steal[i] += h.steal[i]
+        }
+    }
+    for t in md.teams {
+        if md.excluded.contains(t.id) {continue}
+        let idx = indices.get(t.id) ?? continue
+        let row = match_head(md,t)
+        put(mut row,"floor_fuel",true)
+        let found = for r in h.robots {
+            if r.id != .Some(t.id) {continue}
+            harvest_totals(mut row,r,h.ball,"",1.0)
+            num(mut row,"tracked_s",r.tracked,1)
+            pooled_harvest(mut pools[idx],r,h.grid,same)
+            break true
+        } else {false}
+        put(mut row,"counted",found)
+        pools[idx].rows.push(move row)
+    }
+    let summary = harvest_summary(md,h,mut event.calibration)
+    event.summaries.push(move summary)
+}
+
+priv fn harvest_sparse(map:Vec<f64>,nx:u64,ball:f64,team:bool) -> Vec<Vec<std.json.Value>> {
+    let cells:Vec<Vec<std.json.Value>> = []
+    let minimum:f64 = if team {0.25} else {0.05}
+    if nx > 0 {
+        for i in 0..map.len() {
+            let value = map[i]/ball
+            if value >= minimum {cells.push(sparse_cell(i%nx,i/nx,value,if team {1} else {2}))}
+        }
+    }
+    cells
+}
+
+priv fn harvest_calibration(values:Vec<f64>) -> Map<str,std.json.Value> {
+    let row:Map<str,std.json.Value> = Map.new()
+    let stats:Map<str,std.json.Value> = Map.new()
+    put(mut stats,"n",values.len())
+    num(mut stats,"median",median(values),2)
+    num(mut stats,"p25",quantile(values,0.25),2)
+    num(mut stats,"p75",quantile(values,0.75),2)
+    put(mut row,"intake_vs_scored",stats)
+    put(mut row,"source","tba_hub_scores (MatchData.fuel_attribution)")
+    row
+}
+
+priv fn fuel_harvest(matches:Vec<Match>,p:Map<str,std.json.Value>) -> Map<str,std.json.Value> {
+    let ball = param(p,"ball_area_m2")
+    let radius = decimal(param(p,"pickup_radius_m"))
+    let event = HarvestEvent {}
+    let indices:Map<i64,u64> = Map.new()
+    let pools:Vec<IntakePool> = []
+    for id in team_ids(matches) {
+        indices.insert(id,pools.len())
+        pools.push(IntakePool {id:id,total:Harvester {id:.Some(id),red:false}})
+    }
+    for md in matches {
+        let .Some(h) = harvest(md,p) else {
+            event.missing.push(md.source.match_key.clone())
+            missing_floor(md,indices,mut pools)
+            continue
+        }
+        harvest_match(md,h,indices,mut pools,mut event)
+    }
+    let nx = if event.grid is .Some(g) {g.nx} else {0u64}
+    let teams:Vec<Ranked> = []
+    for pool in pools {
+        let row = team_head(pool.id,pool.rows,pool.count,p)
+        harvest_totals(mut row,pool.total,ball,"_per_match",pool.count.to_f64())
+        num(mut row,"steal_share",ratio(pool.total.steal,pool.total.intake),3)
+        for key in ["density_targeting","dense_share","balls_per_10m","balls_per_min"] {
+            num(mut row,"${key}_per_match",mean(column(pool.rows,key)),3)
+        }
+        put(mut row,"pickup_map",harvest_sparse(pool.map,nx,ball,true))
+        teams.push(Ranked {id:pool.id,score:score(row,"intake_balls_per_match"),secondary:param(row,"density_targeting"),row:move row})
+    }
+    let legend = "Intake = floor fuel that was there before a robot came within $radius m and gone after it left (per 0.25 m cell, 2 Hz grid, flicker while it was there ignored), minus fuel that appeared next to it (bulldozed / spilled), netted per robot per match phase; 1 ball = ${decimal(ball)} m² of covered carpet. Steals = intake from the opponent alliance zone. Density targeting = intake-weighted percentile of the local fuel density (within $radius m) the robot picked from, against every fuel-holding spot on the field at that moment (1.0 = always the densest pile). Dense share = intake from spots >= 0.12 local density. Unlabelled tracks take part as anonymous robots (their intake shows only in the alliance totals). Noise floor: robots' paths shifted 30 s in time still 'intake' ~1/6 as much. Landings = fuel that appeared away from robots, netted per cell per phase."
+    let out = ranked(move teams,"intake_balls_per_match",legend)
+    if event.grid is .Some(g) {put(mut out,"grid",grid_output(g))} else {out.insert("grid",.Null)}
+    let maps:Map<str,std.json.Value> = Map.new()
+    put(mut maps,"pickups",harvest_sparse(event.pickup,nx,ball,false))
+    put(mut maps,"landings",harvest_sparse(event.landing,nx,ball,false))
+    put(mut maps,"steals",harvest_sparse(event.steal,nx,ball,false))
+    put(mut out,"event_maps",maps)
+    put(mut out,"match_summaries",event.summaries)
+    event.missing.sort()
+    put(mut out,"floor_fuel_missing",event.missing)
+    put(mut out,"calibration",harvest_calibration(event.calibration))
+    put(mut out,"map_units","event_maps + teams[].pickup_map: sparse [[ix, iy, balls]] on the grid, summed over the event; event maps in field coords (blue wall at ix=0), pickup_map in alliance perspective (own zone at ix=0)")
+    out
+}

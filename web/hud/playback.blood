@@ -1,0 +1,167 @@
+namespace hud
+
+priv const UPLOADS:str = "web/uploads"
+priv const LAYOUT:str = "data/field/composite_layout.json"
+priv const DEFAULT_SEASON:str = "2026-rebuilt-welded"
+
+@derive(Show)
+pub struct RenderError { message:str }
+
+priv fn problem(s:str) -> RenderError { RenderError {message:s.clone()} }
+
+priv fn valid_name(name:str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+priv fn event_layout(event:str,mut warnings:Vec<str>) -> str needs {std.sys.Fs} {
+    let info = if valid_name(event) {
+        std.json.Value.parse(std.sys.Fs.read_text("$UPLOADS/field_season_$event.json") ?? "") ?? .Null
+    } else { std.json.Value.Null }
+    let year = opt_number(info,"year") ?? (domain.year_of(event) ?? 2026i64)
+    let season = domain.season(year,string(info,"variant") == "andymark")
+    if season.tag_layout is .Some(s) { return s.clone() }
+    warnings.push("event has no AprilTag field layout: radar uses the $DEFAULT_SEASON field")
+    DEFAULT_SEASON
+}
+
+priv fn main_calibration(event:str,camera:str,id:str,key:str,mut warnings:Vec<str>) -> Option<vision.CameraCalibration>
+    needs {std.sys.Fs} {
+    let versions = vision.load_versions(UPLOADS,event,camera,false) ?? return .None
+    for v in versions { if !id.is_empty() && v.version_id == id { return .Some(v.calibration.clone()) } }
+    let chosen = vision.select_epoch(versions,key,false) ?? return .None
+    let name = if id.is_empty() { "None" } else { "'$id'" }
+    warnings.push("calibration version $name not found: using epoch ${chosen.version_id} for $key")
+    .Some(chosen.calibration.clone())
+}
+
+priv fn project_segments(event:str,camera:str,segments:std.json.Value,wire:Wireframe,w:u32,h:u32,mut warnings:Vec<str>) -> Vec<Segment>
+    needs {std.sys.Fs} {
+    let out:Vec<Segment> = []
+    if segments.len() == 0 { return out }
+    let versions = vision.load_versions(UPLOADS,event,camera,true) ?? []
+    for i in 0..segments.len() {
+        let .Some(seg) = segments.at_view(i) else { continue }
+        let id = string(seg,"version_id")
+        let first = opt_number(seg,"from_frame")
+        let stop = opt_number(seg,"until_frame")
+        let found = false
+        for v in versions {
+            if v.version_id != id { continue }
+            let cal = v.calibration.prepare() ?? continue
+            out.push(Segment {first:first,stop:stop,strokes:project_wireframe(wire,cal,w,h)})
+            found = true
+            break
+        }
+        if !found {
+            let a = if first is .Some(n) { "$n" } else { "None" }
+            let b = if stop is .Some(n) { "$n" } else { "None" }
+            warnings.push("calibration segment version '$id' not found: no wireframe on frames $a-$b")
+        }
+    }
+    out
+}
+
+priv fn corner_views(event:str,key:str) -> Vec<vision.CameraLayout> needs {std.sys.Fs} {
+    if !valid_name(event) { return [] }
+    let layout = vision.load_layout(LAYOUT,UPLOADS,event) ?? return []
+    let selection = Map.new<str,str>()
+    for c in layout {
+        let versions = vision.load_versions(UPLOADS,event,c.name,false) ?? continue
+        if vision.select_epoch(versions,key,false) is .Some(pick) { selection.insert(c.name.clone(),pick.version_id.clone()) }
+    }
+    let views = vision.load_views(LAYOUT,UPLOADS,event,selection) ?? return []
+    let out:Vec<vision.CameraLayout> = []
+    for v in views {
+        if v.name != "main" { out.push(vision.CameraLayout {name:v.name.clone(),crop:v.crop,masks:v.masks.clone()}) }
+    }
+    out
+}
+
+// Adjacent cameras can overlap by a few pixels. Keep the intersection fixed
+// in both views, just as we preserve the original broadcast graphics.
+pub fn mirrored_layouts(report:std.json.Value) -> Vec<vision.CameraLayout> {
+    let panels = std.json.decode<Map<str,std.json.Value>>(report.encode()) ?? return []
+    let out:Vec<vision.CameraLayout> = []
+    for name in panels.keys_view() {
+        let .Some(entry) = panels.get_view(name) else { continue }
+        if string(entry,"status") != "mirrored" { continue }
+        let view = json_camera(name,entry) ?? continue
+        let r = view.crop
+        for other in panels.keys_view() {
+            if other == name { continue }
+            let .Some(v) = panels.get_view(other) else { continue }
+            let s = json_rect(field(v,"crop")) ?? continue
+            let x = std.num.max(r.x,s.x)
+            let y = std.num.max(r.y,s.y)
+            let u = std.num.min(r.x+r.width,s.x+s.width)
+            let z = std.num.min(r.y+r.height,s.y+s.height)
+            if x < u && y < z { view.masks.push(vision.Rect {x:x-r.x,y:y-r.y,width:u-x,height:z-y}) }
+        }
+        out.push(move view)
+    }
+    out
+}
+
+priv struct Playback {
+    ctx:Context, lines:Map<i64,std.json.Value>, mirrors:Vec<vision.CameraLayout>,
+    first:u64, fps:f64, roster:Map<str,str>, warnings:Vec<str>
+}
+
+priv fn prepare_replay(row:Map<str,std.json.Value>,dir:str,summary:std.json.Value,frames:std.json.Value,video:vision.VideoInfo) -> Playback
+    needs {std.sys.Fs,std.sys.Env,vision.Media,Draw} fails {RenderError} {
+    let warnings:Vec<str> = []
+    let static_info = field(summary,"hud_static")
+    let draw_path = std.path.join(dir,"draw.jsonl.gz")
+    let approx = static_info.len() == 0 || !(std.sys.Fs.exists(draw_path) ?? false)
+    let wire_enabled = !approx && flag(static_info,"field_wireframe_overlay",false)
+    let event = row_string(row,"event_key")
+    if event.is_empty() { event = string(static_info,"event_key") }
+    let key = row_string(row,"match_key")
+    let camera = if approx { "main" } else { string(static_info,"camera") }
+    if camera.is_empty() { camera = "main" }
+    let id = if approx { string(summary,"calibration_version") } else { string(static_info,"calibration_version") }
+    let chosen:Option<vision.CameraCalibration> = if approx || wire_enabled { main_calibration(event,camera,id,key,mut warnings) } else { .None }
+    let season = if approx { "" } else { string(static_info,"field_season") }
+    if approx && chosen is .Some(cal) { season = cal.field_season.clone() }
+    if !valid_name(season) { season = event_layout(event,mut warnings) }
+    let model = vision.FieldModel.load("data/field/$season.json",season) ?? fail problem("field model missing: $season")
+    let ctx = new_context(model,static_info,video.height) ?? fail problem("cannot create HUD context")
+    ctx.approx = approx
+    let lines = Map.new<i64,std.json.Value>()
+    if approx {
+        let .Some(cal) = chosen else { fail problem("no draw list, and no main calibration to project boxes with") }
+        let cam = cal.prepare() ?? fail problem("cannot project boxes with main calibration")
+        ctx.overhead_height = (video.height.to_f64()*0.67).to_u32()
+        ctx.flags = draw_flags()
+        ctx.views = corner_views(event,key)
+        ctx.ocr_regions = .Null
+        ctx.camera_gaps = .Null
+        ctx.radar.reference = []
+        lines = build_backfill_lines(frames,cam,ground_center_offset(summary),video.width,ctx.overhead_height)
+    } else {
+        lines = load_draw_list(draw_path)
+        if wire_enabled {
+            let wire = wireframe(model)
+            let w = if ctx.main_crop is .Some(r) { r.width } else { video.width }
+            let h = if ctx.main_crop is .Some(r) { r.height } else { ctx.overhead_height }
+            if chosen is .Some(cal) && (try cal.prepare()) is .Ok(cam) {
+                ctx.wire = project_wireframe(wire,cam,w,h)
+            } else { warnings.push("field wireframe skipped: main calibration not found") }
+            ctx.wire_segments = project_segments(event,camera,field(static_info,"calibration_segments"),wire,w,h,mut warnings)
+        }
+    }
+    let ranges = field(summary,"processing_ranges")
+    let first = num(ranges.at(0) ?? .Null,0)
+    if ranges.len() == 0 { warnings.push("no processing_ranges: decoding from frame 0") }
+    if !(first >= 0.0 && first < 9e18) { fail problem("invalid processing_ranges") }
+    let fps = real(summary,"fps",numeric(row.get("fps") ?? .Null,8.0))
+    Playback {ctx:move ctx,lines:move lines,mirrors:mirrored_layouts(field(summary,"camera_orientation")),
+              first:first.to_u64(),fps:if fps > 0.0 { fps } else { 8.0 },
+              roster:roster_alliance_map(row.get("blue_teams") ?? .Null,row.get("red_teams") ?? .Null),
+              warnings:move warnings}
+}

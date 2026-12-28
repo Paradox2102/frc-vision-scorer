@@ -1,0 +1,191 @@
+namespace vision
+
+@derive(std.Json)
+pub struct KeypointConfig {
+    vis_thresh:f64 = 0.5
+    ransac_px:f64 = 14.0
+    refine_outlier_px:f64 = 8.0
+    max_model:str = "k1"
+}
+
+@derive(std.Json)
+pub struct PredictionSet { uv:Vec<XY>, vis_prob:Vec<f64> }
+
+pub service KeypointDetector default KeypointDetector.Disabled {
+    fn predict(image:Frame,season:str,points:[FieldKeypoint]) -> Option<PredictionSet>
+}
+
+pub layer KeypointDetector.Disabled:KeypointDetector {
+    fn predict(image:Frame,season:str,points:[FieldKeypoint]) -> Option<PredictionSet> { .None }
+}
+
+@derive(std.Json)
+pub struct KeypointFit {
+    calibration:CameraCalibration
+    model:str
+    n_candidates:u64
+    n_inliers:u64
+    rms_px:f64
+    inlier_names:Vec<str>
+    neural_count:u64
+    neural_spread_m:f64
+}
+
+priv struct KeypointMatch { name:str, image:XY, world:XYZ, decoded:bool }
+
+priv fn keypoint_matches(points:[FieldKeypoint],pred:PredictionSet,rows:[Correspondence],target:Target,threshold:f64)
+        -> Vec<KeypointMatch> fails { Error } {
+    if pred.uv.len() != points.len() || pred.vis_prob.len() != points.len() { fail .InvalidCalibration }
+    let out:Vec<KeypointMatch> = []
+    let seen:Set<u32> = Set.new()
+    for row in rows {
+        let .Some(id) = row.tag_id() else { continue }
+        if row.image.len() != 4 || row.world.len() != 4 { continue }
+        seen.insert(id)
+        for i in 0..4u64 {
+            out.push(KeypointMatch{name:"dec_${tag_name(id)}_c$i",image:row.image[i],world:row.world[i],decoded:true})
+        }
+    }
+    for i in 0..points.len() {
+        let key = points[i]
+        if key.tag_id is .Some(id) { if seen.contains(id) { continue } }
+        if pred.vis_prob[i] < threshold { continue }
+        let p = pred.uv[i]
+        if !(p.x >= -20.0 && p.x <= target.width.to_f64()+20.0 && p.y >= -20.0 && p.y <= target.height.to_f64()+20.0) {
+            continue
+        }
+        out.push(KeypointMatch{name:key.name.clone(),image:p,world:key.point,decoded:false})
+    }
+    out
+}
+
+priv struct KeypointSeed { k:Matrix, active:Vec<u64> }
+
+priv fn ransac_init(points:[KeypointMatch],target:Target,tolerance:f64) -> KeypointSeed needs { Media } fails { Error } {
+    let w = target.width.to_f64()
+    let h = target.height.to_f64()
+    let world:Vec<f64> = []
+    let image:Vec<f64> = []
+    for p in points {
+        world.push(p.world.x)
+        world.push(p.world.y)
+        world.push(p.world.z)
+        image.push(p.image.x)
+        image.push(p.image.y)
+    }
+    let best = KeypointSeed{k:Matrix.identity(),active:[]}
+    let quality = std.f64.INFINITY
+    for hfov in [52.0f64,64.0,76.0,44.0,86.0] {
+        let f = w*0.5/(hfov*HALF_PI/180.0).tan()
+        let k = Matrix.intrinsics(f,f,w/2.0,h/2.0)
+        let raw = Vec.filled<f64>(6,0.0)
+        let mask = Vec.filled<u8>(points.len(),0)
+        if Media.ransac(world,image,k.flat(),tolerance,400,0.995,mut raw,mut mask) == 0 { continue }
+        let pose = pose_from_vector(raw)?
+        let cam = Camera.projective(Lens.new(k,[],false)?,pose,target.width,target.height) ?? continue
+        let .Some(c) = cam.center else { continue }
+        if c.z < 0.15 || c.z > 20.0 || cam.forward.b.z > 0.35 { continue }
+        let active:Vec<u64> = []
+        let errs:Vec<f64> = []
+        for i in 0..points.len() {
+            if mask[i] == 0 { continue }
+            active.push(i)
+            errs.push(cam.field_to_image(points[i].world).distance(points[i].image))
+        }
+        if active.len() < 6 || active.len() < best.active.len() { continue }
+        let med = median_number(mut errs)
+        if active.len() == best.active.len() && med >= quality { continue }
+        quality = med
+        best = KeypointSeed{k:move k,active:move active}
+    }
+    if best.active.len() < 6 { fail .NoSolution }
+    best
+}
+
+priv fn point_fit(points:[KeypointMatch],mask:[u64],model:str,target:Target,lens:Lens)
+        -> CameraCalibration needs { Media } fails { Error } {
+    let rows:Vec<Correspondence> = []
+    for i in mask {
+        let point = points[i]
+        let repetitions:u64 = if point.decoded { 3 } else { 1 }
+        for _ in 0..repetitions {
+            rows.push(Correspondence{key:"k$i",image:[point.image],world:[point.world]})
+        }
+    }
+    let result = lens.k.flat()
+    for i in 0..5u64 { result.push(lens.d[i]) }
+    for _ in 0..7u64 { result.push(0.0) }
+    let unchecked = Target{width:target.width,height:target.height,field_season:target.field_season.clone(),check_plausible:false}
+    let cal = finish_fit(rows,unchecked,pack(rows)?,constraints(model)?.flags,move result)?
+    cal.crop_region = .None
+    cal
+}
+
+priv fn good_keypoint_fit(cal:CameraCalibration,points:[KeypointMatch],mask:[u64],target:Target) -> bool {
+    let cam = cal.prepare() ?? return false
+    let .Some(lens) = cam.lens else { return false }
+    let rows:Vec<Correspondence> = []
+    for i in mask {
+        let point = points[i]
+        if lens.fold_radius.is_finite() {
+            let p = cam.to_camera(point.world)
+            if p.z <= 0.2 || p.x.hypot(p.y)/p.z >= 0.85*lens.fold_radius { return false }
+        }
+        rows.push(Correspondence{key:"k$i",image:[point.image],world:[point.world]})
+    }
+    cam.plausibility(rows,target).is_none()
+}
+
+pub fn solve_calibration_from_keypoints(points:[FieldKeypoint],pred:PredictionSet,rows:[Correspondence],
+                                        target:Target,cfg:KeypointConfig) -> KeypointFit needs { Media } fails { Error } {
+    let samples = keypoint_matches(points,pred,rows,target,cfg.vis_thresh)?
+    if samples.len() < 6 && cfg.vis_thresh > 0.25 { samples = keypoint_matches(points,pred,rows,target,0.25)? }
+    if samples.len() < 6 { fail .NoSolution }
+    let initial = ransac_init(samples,target,cfg.ransac_px)?
+    let lens = Lens.new(initial.k,[0.0,0.0,0.0,0.0,0.0],false)?
+    let active = initial.active.clone()
+    let best:Option<CameraCalibration> = .None
+    let model = ""
+    let names = ["pp_k0","pp_k1","k1","full"]
+    let minimum = [6u64,7,10,14]
+    let count:u64 = if cfg.max_model == "pp_k0" { 1 } else if cfg.max_model == "pp_k1" { 2 }
+                    else if cfg.max_model == "full" { 4 } else { 3 }
+    for i in 0..count {
+        if active.len() < minimum[i] { break }
+        let mask = active.clone()
+        let cal = point_fit(samples,mask,names[i],target,lens) ?? continue
+        let cam = cal.prepare() ?? continue
+        let refined:Vec<u64> = []
+        for j in 0..samples.len() {
+            let p = samples[j]
+            if cam.field_to_image(p.world).distance(p.image) <= cfg.refine_outlier_px { refined.push(j) }
+        }
+        if refined.len() >= minimum[i] && refined != active {
+            let start = cal.lens()?
+            if (try point_fit(samples,refined,names[i],target,start)) is .Ok(revised) {
+                cal = move revised
+                mask = move refined
+            }
+        }
+        if !good_keypoint_fit(cal,samples,mask,target) { continue }
+        lens = cal.lens()?
+        best = .Some(move cal)
+        active = move mask
+        model = names[i].clone()
+    }
+    let .Some(winner) = best else { fail .NoSolution }
+    let inliers:Vec<str> = []
+    let neural:Vec<XYZ> = []
+    let span:f64 = 0.0
+    for i in active {
+        let point = samples[i]
+        inliers.push(point.name.clone())
+        if point.decoded { continue }
+        let p = point.world
+        for q in neural { span = std.num.max(span,distance_3d(p,q)) }
+        neural.push(p)
+    }
+    let rms = winner.rms_error
+    KeypointFit {calibration:move winner,model:move model,n_candidates:samples.len(),n_inliers:inliers.len(),rms_px:rms,
+                 inlier_names:move inliers,neural_count:neural.len(),neural_spread_m:span}
+}

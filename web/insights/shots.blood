@@ -1,0 +1,252 @@
+namespace insights
+
+priv struct ShootingData {
+    x:Vec<f64> = [], y:Vec<f64> = [], distances:Vec<f64> = []
+    dots:Vec<Vec<f64>> = [], cells:Map<u64,f64> = Map.new()
+    duration:f64 = 0.0, volleys:u64 = 0
+}
+
+priv struct ShootTeam {
+    id:i64, rows:Vec<Map<str,std.json.Value>> = [], shifts:Vec<f64> = Vec.filled<f64>(7,0.0)
+    methods:Vec<f64> = Vec.filled<f64>(4,0.0), peaks:Vec<f64> = []
+    shots:ShootingData = ShootingData {}, passes:ShootingData = ShootingData {}
+}
+
+priv struct ShootEvent {
+    grid:FloorGrid, window:f64 = 1.0, n:u64 = 0, missing:Vec<str> = []
+    teams:Vec<ShootTeam> = [], team_matches:u64 = 0, total:ShootTeam = ShootTeam {id:0}
+}
+
+priv fn method_code(name:str) -> u64 {
+    let method = std.text.ascii_lower_str(name)
+    if method == "solo" || method == "soft_solo" {return 0}
+    for key in ["fire_rate_direct","soft_fire_rate_direct","fire_rate_solo_cal","soft_fire_rate_solo_cal","balls_only"] {
+        if method == key {return 1}
+    }
+    for key in ["match13_xp","soft_match13_xp","airborne_match13_xp","residual_match13_xp"] {
+        if method == key {return 2}
+    }
+    3
+}
+
+priv fn role_profile(points:f64,shot:f64,pass:f64) -> str {
+    let seconds = shot+pass
+    if seconds < 1.5 && points < 8.0 {return "support"}
+    let share = pass/std.num.max(0.1,seconds)
+    if share >= 0.55 && points < 35.0 {return "feeder"}
+    if share >= 0.25 && shot >= 2.5 {return "hybrid"}
+    "scorer"
+}
+
+priv fn shoot_cell(mut data:ShootingData,x:f64,y:f64,distance:f64,shoot:bool,g:FloorGrid) {
+    if !x.is_finite() || !y.is_finite() {return}
+    data.x.push(x)
+    data.y.push(y)
+    let ix = std.num.min((g.nx-1).to_f64(),std.num.max(0.0,(x/g.cell).floor())).to_u64()
+    let iy = std.num.min((g.ny-1).to_f64(),std.num.max(0.0,(y/g.cell).floor())).to_u64()
+    let idx = ix*g.ny+iy
+    let prev = data.cells.get(idx) ?? 0.0
+    data.cells.insert(idx,prev+1.0)
+    if shoot {data.distances.push(otherwise(distance,(x-4.62).hypot(y-g.width/2.0)))}
+}
+
+priv fn shoot_data(doc:std.json.Value,rec:std.json.Value,id:i64,shoot:bool,g:FloorGrid) -> ShootingData {
+    let result = ShootingData {}
+    let action = if shoot {"shooting"} else {"passing"}
+    let raw = shoot && jbool(rec,"shooting_positions")
+    if raw {
+        if rec.get_view("shooting_positions") is .Some(points) {
+            for i in 0..points.len() {
+                let .Some(s) = points.at_view(i) else {continue}
+                shoot_cell(mut result,jnum(s,"ax"),jnum(s,"ay"),jnum(s,"dist_to_hub_m"),true,g)
+            }
+        }
+    }
+    if doc.get_view("volleys") is .Some(volleys) {
+        for i in 0..volleys.len() {
+            let .Some(v) = volleys.at_view(i) else {continue}
+            if jint(v,"robot") != id || jstr(v,"action") != action {continue}
+            result.volleys += 1
+            let duration = otherwise(jnum(v,"duration_s"),0.0)
+            result.duration += duration
+            if !shoot && jnum(v,"mean_dist_to_target_m").is_finite() {result.distances.push(jnum(v,"mean_dist_to_target_m"))}
+            let centroid = v.get("mean_pos_alliance") ?? .Null
+            let x = index_number(centroid,0)
+            let y = index_number(centroid,1)
+            if x.is_finite() && y.is_finite() {
+                let dot:Vec<f64> = [rounded(x,2),rounded(y,2),rounded(if duration != 0.0 {duration} else {0.5},1)]
+                if shoot {dot.push(rounded(otherwise(jnum(v,"attributed_points"),0.0),1))}
+                result.dots.push(move dot)
+            }
+            if raw {continue}
+            if jbool(v,"positions") {
+                let .Some(points) = v.get_view("positions") else {continue}
+                for j in 0..points.len() {
+                    let .Some(pos) = points.at_view(j) else {continue}
+                    shoot_cell(mut result,index_number(pos,3),index_number(pos,4),std.f64.NAN,shoot,g)
+                }
+            } else {shoot_cell(mut result,x,y,std.f64.NAN,shoot,g)}
+        }
+    }
+    result.duration = otherwise(jnum(rec,"${action}_s"),result.duration)
+    result
+}
+
+priv fn merge_data(mut total:ShootingData,data:ShootingData,full:bool) {
+    if full {
+        total.x.append_copy(data.x)
+        total.y.append_copy(data.y)
+        total.dots.append_cloned(data.dots)
+    }
+    total.distances.append_copy(data.distances)
+    for index in data.cells.keys_view() {
+        let count = (total.cells.get(index) ?? 0.0)+(data.cells.get(index) ?? 0.0)
+        total.cells.insert(index,count)
+    }
+}
+
+priv fn alliance_total(doc:std.json.Value,red:bool) -> f64 {
+    let name = side(red)
+    let tba = jnum(child(doc,"tba_hub_scores",name),"totalPoints")
+    if tba.is_finite() {return tba}
+    let total = record(doc,"point_attribution","alliance_totals",name)
+    if total.is_object() {return otherwise(jnum(total,"total_points"),0.0)}
+    if !total.is_null() {return otherwise(value_number(total),0.0)}
+    let points:Vec<f64> = []
+    let robots = child(doc,"point_attribution","robots")
+    if robots is .Object {keys,values} {
+        for i in 0..keys.len() {
+            if jstr(values.get(i),"alliance") == name {points.push(otherwise(jnum(values.get(i),"total_points"),0.0))}
+        }
+    }
+    accurate_sum(points)
+}
+
+priv fn shot_roster(md:Match,doc:std.json.Value) -> Vec<Team> {
+    let out:Vec<Team> = []
+    let seen:Vec<i64> = []
+    for red in [false,true] {
+        let roster = lineup_roster(md.replay.lineup,red)
+        let missing = true
+        for i in 0..roster.len() {
+            if roster[i] is .Some(id) {
+                out.push(Team {id:id,red:red,station:.Some(i.to_i64()+1)})
+                seen.push(id)
+                missing = false
+            }
+        }
+        if missing {
+            for n in numbers(child(doc,"alliances",side(red))) {
+                if n <= 0.0 || n > 1e9 {continue}
+                out.push(Team {id:n.to_i64(),red:red})
+                seen.push(n.to_i64())
+            }
+        }
+    }
+    let robots = child(doc,"point_attribution","robots")
+    if robots is .Object {keys,values} {
+        for i in 0..keys.len() {
+            let id = std.num.parse_i64(keys.get(i)) ?? continue
+            let a = jstr(values.get(i),"alliance")
+            if seen.contains(id) || (a != "" && a != "blue" && a != "red") {continue}
+            out.push(Team {id:id,red:a == "red"})
+            seen.push(id)
+        }
+    }
+    out
+}
+
+priv fn average_position(data:ShootingData,fallback:std.json.Value) -> std.json.Value {
+    if data.x.len() == 0 {return fallback.clone()}
+    let xy:Vec<f64> = [rounded(mean(data.x),2),rounded(mean(data.y),2)]
+    json(xy)
+}
+
+priv fn add_splits(mut team:ShootTeam,doc:std.json.Value,key:str,points:f64,auto:f64) {
+    let shifts = Vec.filled<f64>(7,0.0)
+    if doc.get_view("point_attribution") is .Some(pa) {
+        if pa.get_view("events") is .Some(events) {
+            for i in 0..events.len() {
+                let .Some(e) = events.at_view(i) else {continue}
+                let method = jstr(e,"method")
+                if method == "non_fuel_ignored" {continue}
+                let v = value_number(child(e,"splits",key))
+                if !v.is_finite() || v <= 0.0 {continue}
+                let name = std.text.ascii_lower_str(if jstr(e,"shift").is_empty() {jstr(e,"period")} else {jstr(e,"shift")})
+                for k in 0..7u64 {if name == phase_name(k) {shifts[k] += v}}
+                team.methods[method_code(method)] += v
+            }
+        }
+    }
+    let sum = accurate_sum(shifts)
+    if sum > 0.01 {
+        let scale = if points > 0.0 {points/sum} else {1.0}
+        for k in 0..7u64 {team.shifts[k] += shifts[k]*scale}
+    } else if points > 0.0 {team.shifts[0] += auto}
+}
+
+priv fn shot_team_index(mut list:Vec<ShootTeam>,id:i64) -> u64 {
+    for i in 0..list.len() {if list[i].id == id {return i}}
+    list.push(ShootTeam {id:id})
+    list.len()-1
+}
+
+priv fn shoot_match(md:Match,mut event:ShootEvent) {
+    let doc = if md.fuel.is_null() {md.floor} else {md.fuel}
+    let window = value_number(child(doc,"ball_tracking","peak_window_s"))
+    if window > 0.0 {event.window = window}
+    if !jbool(doc,"volleys") && child(doc,"point_attribution","robots").len() == 0 {
+        event.missing.push(md.source.match_key.clone())
+        return
+    }
+    event.n += 1
+    let by_team = firing(md)
+    for team in shot_roster(md,doc) {
+        let key = std.text.show(team.id)
+        let rec = record(doc,"point_attribution","robots",key)
+        let auto = otherwise(jnum(rec,"auto_points"),0.0)
+        let tele = otherwise(jnum(rec,"teleop_points"),0.0)
+        let total = otherwise(jnum(rec,"total_points"),auto+tele)
+        let hub = alliance_total(doc,team.red)
+        let shot = shoot_data(doc,rec,team.id,true,event.grid)
+        let pass = shoot_data(doc,rec,team.id,false,event.grid)
+        merge_data(mut event.total.shots,shot,false)
+        merge_data(mut event.total.passes,pass,false)
+        add_splits(mut event.total,doc,key,total,auto)
+        event.team_matches += 1
+        if md.excluded.contains(team.id) {continue}
+        let index = shot_team_index(mut event.teams,team.id)
+        merge_data(mut event.teams[index].shots,shot,true)
+        merge_data(mut event.teams[index].passes,pass,true)
+        add_splits(mut event.teams[index],doc,key,total,auto)
+        let row = match_head(md,team)
+        num(mut row,"auto_points",auto,1)
+        num(mut row,"teleop_points",tele,1)
+        num(mut row,"total_points",total,1)
+        num(mut row,"alliance_hub_total",hub,1)
+        num(mut row,"alliance_share",ratio(total,hub),3)
+        num(mut row,"shooting_s",shot.duration,1)
+        num(mut row,"passing_s",pass.duration,1)
+        put(mut row,"n_shot_volleys",shot.volleys)
+        put(mut row,"n_pass_volleys",pass.volleys)
+        for kind in ["shots","passes"] {
+            let value = rec.get("${kind}_counted_60hz") ?? record(doc,"ball_tracking","${kind}_by_robot",key)
+            num(mut row,"${kind}_counted",otherwise(value_number(value),0.0),0)
+        }
+        put(mut row,"clean_shots_counted",jint(rec,"clean_shots_60hz"))
+        num(mut row,"fire_rate_bps",jnum(rec,"estimated_fire_rate_bps"),2)
+        num(mut row,"solo_fire_rate_bps",jnum(rec,"solo_fire_rate_bps"),2)
+        let peak = std.f64.NAN
+        if by_team.get_view(team.id) is .Some(b) {
+            event.teams[index].peaks.append_copy(b.peak)
+            if b.peak.len() > 0 {peak = b.peak[0]/event.window}
+        }
+        num(mut row,"peak_fire_rate_bps",peak,1)
+        let distance = otherwise(mean(shot.distances),value_number(child(rec,"shooting_dist_to_hub_m","mean")))
+        num(mut row,"shoot_dist_mean_m",distance,2)
+        row.insert("shoot_pos",average_position(shot,rec.get("mean_shooting_pos_alliance") ?? .Null))
+        row.insert("pass_pos",average_position(pass,.Null))
+        put(mut row,"reconciled_with_tba",jbool(doc.get("point_attribution") ?? .Null,"reconciled_with_tba"))
+        event.teams[index].rows.push(move row)
+    }
+}

@@ -1,0 +1,101 @@
+namespace host
+
+@derive(std.Json)
+priv struct WsError { type:str="error", error:str }
+@derive(std.Json)
+priv struct WsProgress { type:str="status",status:str,message:str,progress:f64 }
+
+priv fn push_message(mut job:Job,line:str) {
+    if job.client.is_none() { return }
+    if job.messages.len() >= 96 { let _ = job.messages.remove(0) ?? return }
+    job.messages.push(line.clone())
+}
+
+priv fn mark_error(mut job:Job,message:str) {
+    job.status = "error"
+    job.error = .Some(message.clone())
+    job.running = false
+    push_message(mut job,std.json.encode(WsError {error:message.clone()}))
+}
+
+priv fn mark_progress(mut job:Job,message:str,progress:f64) {
+    job.message = .Some(message.clone())
+    job.progress = .Some(progress)
+    push_message(mut job,std.json.encode(WsProgress {
+        status:job.status.clone(),message:message.clone(),progress:progress
+    }))
+}
+
+priv fn next_job(mut jobs:Jobs,now_ns:u64) -> Option<Job> {
+    if jobs.closing { return .None }
+    for i in 0..jobs.items.len() {
+        if terminal(jobs.items[i]) || jobs.items[i].running || !jobs.items[i].claimed { continue }
+        if jobs.items[i].ready_at > now_ns { continue }
+        if jobs.items[i].stopped {
+            mark_error(mut jobs.items[i],"stopped while queued")
+            continue
+        }
+        if jobs.items[i].status=="queued" && jobs.items[i].client.is_none() {
+            mark_error(mut jobs.items[i],"client disconnected while queued")
+            continue
+        }
+        jobs.items[i].running = true
+        jobs.items[i].status = "processing"
+        mark_progress(mut jobs.items[i],"Opening video",0.0)
+        return .Some(jobs.items[i].clone())
+    }
+    .None
+}
+
+priv fn queued(mut j:Job,t:u64) {
+    if terminal(j) || j.running || !j.claimed || t<j.ready_at || t<j.heartbeat { return }
+    if j.heartbeat == 0 { j.heartbeat=t+1000000000; return }
+    j.heartbeat = t+1000000000
+    let action = transition(mut j,0,false,j.client.is_some())
+    if action==2 { mark_error(mut j,"stopped while queued") }
+    else if action==4 { mark_error(mut j,"client disconnected while queued") }
+    else {
+        j.status = "queued"
+        mark_progress(mut j,"Waiting for a free job slot…",0.0)
+    }
+}
+
+priv fn job_control(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,id:str,frame:i64) -> bool needs {std.sys.Clock} {
+    loop {
+        let command = queue.with_mutex { mut jobs =>
+            let action:u32 = 2
+            if !jobs.closing {
+                if locate(jobs,id) is .Some(i) {
+                    jobs.items[i].frame = frame
+                    action = transition(mut jobs.items[i],0,true,true)
+                }
+            }
+            action
+        }
+        if command != 1 { return command==0 }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+}
+
+priv fn dispatch(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,db_path:str)
+    needs {std.sys.Clock,std.sys.Process,std.sys.Env,std.sys.Fs,vision.Media,storage.SQLite,hud.Draw} {
+    loop {
+        let now_ns = std.sys.Clock.now()
+        let (closed,task) = queue.with_mutex { mut jobs => (jobs.closing,next_job(mut jobs,now_ns)) }
+        if closed { return }
+        let .Some(job) = task else { std.sys.Clock.sleep(std.time.millis(20)); continue }
+        let outcome = try run_video(queue,job,db_path)
+        queue.with_mutex { mut jobs =>
+            if locate(jobs,job.id) is .Some(i) {
+                match outcome {
+                    .Err(err) => mark_error(mut jobs.items[i],err.message)
+                    .Ok(_) => {
+                        jobs.items[i].status = "completed"
+                        jobs.items[i].running = false
+                        mark_progress(mut jobs.items[i],"Analysis complete",100.0)
+                    }
+                }
+            }
+        }
+    }
+}

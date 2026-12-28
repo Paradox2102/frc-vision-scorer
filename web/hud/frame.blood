@@ -1,0 +1,149 @@
+namespace hud
+
+pub struct Segment {
+    first:Option<i64>, stop:Option<i64>, strokes:Vec<Stroke>
+}
+
+pub struct Context {
+    flags:HudFlags, overhead_height:u32, main_crop:Option<vision.Rect> = .None,
+    views:Vec<vision.CameraLayout> = [], ocr_regions:std.json.Value = .Null,
+    camera_gaps:std.json.Value = .Null, radar:Radar, wire:Vec<Stroke> = [],
+    wire_segments:Vec<Segment> = [], phantoms:u64 = 0, approx:bool = false,
+    panel_max_width:u32 = PANEL_MAX_WIDTH
+}
+
+priv fn json_rect(v:std.json.Value) -> Option<vision.Rect> {
+    if v.len() != 4 { return .None }
+    for i in 0..4u64 {
+        let n = num(v,i)
+        if !(n >= 0.0 && n <= 65535.0) { return .None }
+    }
+    if num(v,2) < 1.0 || num(v,3) < 1.0 { return .None }
+    .Some(vision.Rect {x:num(v,0).to_u32(),y:num(v,1).to_u32(),width:num(v,2).to_u32(),height:num(v,3).to_u32()})
+}
+
+priv fn json_camera(name:str,v:std.json.Value) -> Option<vision.CameraLayout> {
+    let rect = json_rect(field(v,"crop")) ?? return .None
+    let masks = field(v,"masks")
+    let out:Vec<vision.Rect> = []
+    for i in 0..masks.len() {
+        if json_rect(masks.at(i) ?? .Null) is .Some(m) { out.push(m) }
+    }
+    .Some(vision.CameraLayout {name:name.clone(),crop:rect,masks:move out})
+}
+
+pub fn new_context(model:vision.FieldModel,static_info:std.json.Value,height:u32) -> Context
+    needs { Draw,vision.Media,std.sys.Fs } fails { vision.Error } {
+    let overhead = integer(static_info,"overhead_height",0)
+    let panel = integer(static_info,"panel_max_width",0)
+    let views = field(static_info,"views")
+    let cameras:Vec<vision.CameraLayout> = []
+    for i in 0..views.len() {
+        let .Some(view) = views.at_view(i) else { continue }
+        if json_camera(string(view,"name"),view) is .Some(camera) { cameras.push(move camera) }
+    }
+    let radar = new_radar(model,56.0)?
+    set_reference_paths(mut radar,field(static_info,"reference_paths"))
+    Context {
+        flags:flags_from_dict(field(static_info,"flags")),radar:move radar,
+        overhead_height:if overhead > 0 && overhead <= height.to_i64() { overhead.to_u32() } else { (height.to_f64()*0.67).to_u32() },
+        views:move cameras,main_crop:json_rect(field(static_info,"main_crop")),
+        camera_gaps:field(static_info,"camera_gaps"),ocr_regions:field(static_info,"ocr_regions"),
+        panel_max_width:if panel > 0 && panel <= 65535 { panel.to_u32() } else { PANEL_MAX_WIDTH }
+    }
+}
+
+priv fn in_gap(ctx:Context,camera:str,frame_num:i64) -> bool {
+    let .Some(ranges) = ctx.camera_gaps.get_view(camera) else { return false }
+    for i in 0..ranges.len() {
+        let .Some(r) = ranges.at_view(i) else { continue }
+        if r.len() == 2 && frame_num.to_f64() >= num(r,0) && frame_num.to_f64() <= num(r,1) { return true }
+    }
+    false
+}
+
+priv fn draw_at(mut img:vision.Frame,ctx:Context,frame_num:i64) needs { Draw } {
+    if ctx.wire_segments.len() == 0 || frame_num < 0 {
+        draw_wireframe(mut img,ctx.wire)
+        return
+    }
+    for s in ctx.wire_segments {
+        if s.first is .Some(f) && frame_num < f { continue }
+        if s.stop is .Some(f) && frame_num >= f { continue }
+        draw_wireframe(mut img,s.strokes)
+        return
+    }
+}
+
+priv fn entries(mut frame:vision.Frame,items:std.json.Value,rows:Map<str,Label>,flags:HudFlags,corner:bool) -> u64
+    needs { Draw } {
+    let n:u64 = 0
+    for i in 0..items.len() {
+        let .Some(item) = items.at_view(i) else { continue }
+        if draw_entry(mut frame,item,rows,flags,corner) { n += 1 }
+    }
+    n
+}
+
+pub fn render_radar(r:Radar,tracks:std.json.Value,rows:Map<str,Label>,fuel:std.json.Value) -> vision.Frame
+    needs { Draw } {
+    let img = r.base.clone()
+    draw_references(mut img,r)
+    draw_pieces(mut img,r,field(fuel,"pieces"))
+    for trails in [true,false] {
+        if !trails { draw_launches(mut img,r,field(fuel,"launches")) }
+        for i in 0..tracks.len() {
+            let .Some(item) = tracks.at_view(i) else { continue }
+            radar_track(mut img,r,item,rows,trails)
+        }
+    }
+    img
+}
+
+pub fn draw_frame(mut ctx:Context,frame:vision.Frame,record:std.json.Value,rows:Map<str,Label>,frame_num:i64) -> vision.Frame
+    needs { Draw,vision.Media } fails { vision.Error } {
+    let overhead = frame.crop(vision.Rect {x:0,y:0,width:frame.width,height:ctx.overhead_height})?
+    if ctx.main_crop is .Some(rect) {
+        let main = overhead.crop(rect)?
+        draw_at(mut main,ctx,frame_num)
+        paste(mut overhead,main,rect.x,rect.y)
+    } else { draw_at(mut overhead,ctx,frame_num) }
+    for key in ["hub_boxes","ball_boxes"] {
+        if key == "ball_boxes" && !ctx.flags.ball_boxes { continue }
+        let .Some(boxes) = record.get_view(key) else { continue }
+        for i in 0..boxes.len() {
+            let .Some(v) = boxes.at_view(i) else { continue }
+            let b = box_from_json(v) ?? continue
+            if key == "hub_boxes" { draw_hub_box(mut overhead,b) } else { draw_ball_box(mut overhead,b) }
+        }
+    }
+    if record.get_view("main") is .Some(items) {
+        if ctx.main_crop is .Some(rect) {
+            let main = overhead.crop(rect)?
+            ctx.phantoms += entries(mut main,items,rows,ctx.flags,false)
+            paste(mut overhead,main,rect.x,rect.y)
+        } else { ctx.phantoms += entries(mut overhead,items,rows,ctx.flags,false) }
+    }
+    if record.get_view("hubs") is .Some(items) {
+        for i in 0..items.len() {
+            let .Some(hub) = items.at_view(i) else { continue }
+            draw_hub(mut overhead,point(real(hub,"x",0.0),real(hub,"y",0.0)),string(hub,"alliance"))
+        }
+    }
+    if ctx.ocr_regions.len() != 0 { draw_ocr_regions(mut overhead,ctx.ocr_regions) }
+    if in_gap(ctx,"main",frame_num) { draw_note(mut overhead,"camera moving") }
+    let radar = render_radar(ctx.radar,field(record,"radar"),rows,.Null)
+    let panels:Vec<vision.Frame> = []
+    let corners = field(record,"corners")
+    for view in ctx.views {
+        let panel = frame.extract(view.crop,view.masks)?
+        if in_gap(ctx,view.name,frame_num) { draw_note(mut panel,"camera moving") }
+        if corners.get_view(view.name) is .Some(items) {
+            ctx.phantoms += entries(mut panel,items,rows,ctx.flags,true)
+        }
+        panels.push(camera_panel(view.name,panel,ctx.panel_max_width)?)
+    }
+    let out = compose(overhead,radar,panels)?
+    if ctx.approx { draw_note(mut out,"approx boxes") }
+    out
+}

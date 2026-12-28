@@ -1,0 +1,294 @@
+namespace scoring
+
+priv struct Stats {
+    id:str, side:str
+    auto:f64 = 0.0, teleop:f64 = 0.0, total:f64 = 0.0, rate:f64 = -1.0
+    shots:f64 = 0.0, clean:f64 = 0.0, passes:f64 = 0.0
+    shooting:f64 = 0.0, passing:f64 = 0.0
+    durations:Map<str,f64> = Map.new()
+    by_period:Map<str,f64> = Map.new(), by_shift:Map<str,f64> = Map.new()
+    methods:Map<str,f64> = Map.new(), official:Map<str,f64> = Map.new()
+}
+
+priv fn find_stats(stats:Vec<Stats>,id:str) -> Option<u64> {
+    for i in 0..stats.len() {if stats[i].id == id {return .Some(i)}}
+    .None
+}
+
+priv fn accumulate(ctx:Context,scores:Vec<Reading>,mut stats:Vec<Stats>) {
+    for row in ctx.history.samples {
+        let i = find_stats(stats,row.id) ?? continue
+        if row.action == "shooting" {
+            stats[i].shooting += row.dt
+            bump(mut stats[i].durations,phase_at(scores,row.t).shift,row.dt)
+        } else if row.action == "passing" {stats[i].passing += row.dt}
+    }
+    for ev in ctx.events {
+        let i = find_stats(stats,ev.id) ?? continue
+        if ev.kind == "shooting" && ev.hub {
+            stats[i].shots += ev.count
+            if !ev.ambiguous {stats[i].clean += ev.count}
+        } else if ev.kind == "passing" {stats[i].passes += ev.count}
+    }
+}
+
+priv struct Credits {
+    ignored:Map<str,f64> = Map.new(), totals:Map<str,f64> = Map.new()
+    events:Vec<std.json.Value> = []
+}
+
+priv fn credit(mut stats:Vec<Stats>,claims:Vec<Claim>,xp:std.json.Value) -> Credits {
+    let rates = solo_rates(claims)
+    for i in 0..stats.len() {stats[i].rate = rates.get(stats[i].id) ?? -1.0}
+    let out = Credits {}
+    for c in claims {
+        let s = weights(c,rates,xp)
+        let pts = c.inc.delta
+        let bucket = c.inc.bucket
+        bump(mut out.totals,s.method,pts)
+        let e:Map<str,std.json.Value> = Map.new()
+        num(mut e,"t",c.inc.t,2)
+        put(mut e,"alliance",c.inc.side)
+        put(mut e,"delta",pts.to_i64())
+        put(mut e,"period",bucket.period)
+        put(mut e,"shift",bucket.shift)
+        put(mut e,"method",s.method)
+        put(mut e,"balls_in_air",c.counts.peak.to_i64())
+        let splits:Map<str,std.json.Value> = Map.new()
+        if s.method == "non_fuel_ignored" {
+            bump(mut out.ignored,c.inc.side,pts)
+        } else {
+            num(mut e,"hub_balls_counted",c.counts.balls,1)
+            num(mut e,"ambiguity_frac",c.counts.ambiguity,2)
+            for i in 0..s.teams.len() {
+                let id = s.teams[i]
+                let award = pts*s.weights[i]
+                num(mut splits,id,award,2)
+                let j = find_stats(stats,id) ?? continue
+                stats[j].total += award
+                bump(mut stats[j].by_period,bucket.period,award)
+                bump(mut stats[j].by_shift,bucket.shift,award)
+                bump(mut stats[j].methods,s.method,award)
+            }
+        }
+        put(mut e,"splits",splits)
+        out.events.push(json(e))
+    }
+    out
+}
+
+// TBA shift counts supersede whole-period totals. Without official
+// evidence retain OCR points, including those with an unknown clock.
+priv fn reconcile(mut stats:Vec<Stats>,roster:Roster,official:std.json.Value,xp:std.json.Value) -> bool {
+    if roster.ids.is_empty() {return false}
+    let buckets:Vec<str> = ["auto","transition","shift1","shift2","shift3","shift4","endgame"]
+    let by_shift = false
+    for bucket in buckets {
+        if bucket != "auto" && jnum(official,"${bucket}Count").is_finite() {by_shift = true}
+    }
+    let by_period = false
+    for key in ["auto","teleop","autoCount","teleopCount"] {
+        if jnum(official,key).is_finite() {by_period = true}
+    }
+    let indices:Vec<u64> = []
+    for id in roster.ids {
+        let i = find_stats(stats,id) ?? continue
+        indices.push(i)
+        if !by_shift && !by_period {
+            stats[i].auto += stats[i].by_period.get("auto") ?? 0.0
+            stats[i].teleop += (stats[i].by_period.get("teleop") ?? 0.0)+(stats[i].by_period.get("unknown") ?? 0.0)
+        }
+    }
+    if !by_shift && !by_period {return false}
+    if !by_shift {buckets = ["auto","teleop"]}
+    for bucket in buckets {
+        let target = jnum(official,"${bucket}Count")
+        if !target.is_finite() && !by_shift {target = jnum(official,bucket)}
+        if !target.is_finite() || target <= 0.0 {continue}
+        let args:Vec<f64> = [target,flag(by_shift),flag(bucket == "auto"),5.0]
+        xp_inputs(mut args,roster.ids,xp)
+        for i in indices {
+            let s = stats[i]
+            args.push(if by_shift {s.by_shift.get(bucket) ?? 0.0} else {s.by_period.get(bucket) ?? 0.0})
+            args.push(s.durations.get(bucket) ?? 0.0)
+            args.push(s.rate)
+        }
+        let result = zeros(indices.len())
+        let _ = scorer.official(args,mut result)
+        for j in 0..indices.len() {
+            let i = indices[j]
+            if bucket == "auto" {stats[i].auto += result[j]} else {stats[i].teleop += result[j]}
+            if by_shift {bump(mut stats[i].official,bucket,result[j])}
+        }
+    }
+    true
+}
+
+priv fn sorted_tenths(src:Map<str,f64>) -> Map<str,std.json.Value> {
+    let out:Map<str,std.json.Value> = Map.new()
+    let keys = src.keys()
+    keys.sort()
+    for k in keys {num(mut out,k,src.get(k) ?? 0.0,1)}
+    out
+}
+
+// Match the pairwise reduction used by NumPy for shot chart means.
+// Small summation differences otherwise affect a final tie at .005.
+priv fn pair_sum(values:Vec<f64>,start:u64,n:u64) -> f64 {
+    if n > 128 {
+        let half = (n/16)*8
+        return pair_sum(values,start,half)+pair_sum(values,start+half,n-half)
+    }
+    let sum:f64 = 0.0
+    let i:u64 = 0
+    if n >= 8 {
+        let a = zeros(8)
+        while i+8 <= n {
+            for j in 0..8 {a[j] += values[start+i+j]}
+            i += 8
+        }
+        sum = ((a[0]+a[1])+(a[2]+a[3]))+((a[4]+a[5])+(a[6]+a[7]))
+    }
+    while i < n {sum += values[start+i]; i += 1}
+    sum
+}
+
+priv fn mean(values:Vec<f64>) -> f64 {
+    if values.len() == 0 {std.f64.NAN} else {pair_sum(values,0,values.len())/values.len().to_f64()}
+}
+
+priv fn positions(mut report:Map<str,std.json.Value>,id:str,locs:Vec<Sample>,scores:Vec<Reading>) {
+    let rows:Vec<Map<str,std.json.Value>> = []
+    let xs:Vec<f64> = []
+    let ys:Vec<f64> = []
+    let ax:Vec<f64> = []
+    let ay:Vec<f64> = []
+    let ds:Vec<f64> = []
+    for s in locs {
+        if s.id != id {continue}
+        let p = phase_at(scores,s.t)
+        let row:Map<str,std.json.Value> = Map.new()
+        num(mut row,"t",s.t,2)
+        put(mut row,"period",p.period)
+        put(mut row,"shift",p.shift)
+        let y = if s.side == "red" {8.069-s.y} else {s.y}
+        let d = hub_distance(s.x,s.y,s.side == "red")
+        num(mut row,"x",s.x,2)
+        num(mut row,"y",s.y,2)
+        num(mut row,"ax",s.ax,2)
+        num(mut row,"ay",y,2)
+        num(mut row,"dist_to_hub_m",d,2)
+        xs.push(rounded(s.x,2)); ys.push(rounded(s.y,2))
+        ax.push(rounded(s.ax,2)); ay.push(rounded(y,2))
+        ds.push(rounded(d,2))
+        rows.push(row)
+    }
+    put(mut report,"shooting_positions",rows)
+    if rows.is_empty() {
+        report.insert("mean_shooting_pos",.Null)
+        report.insert("mean_shooting_pos_alliance",.Null)
+        report.insert("shooting_dist_to_hub_m",.Null)
+    } else {
+        let d:Map<str,std.json.Value> = Map.new()
+        num(mut d,"mean",mean(ds),2)
+        ds.sort_by(compare_float)
+        num(mut d,"min",ds[0],2)
+        num(mut d,"max",ds[ds.len()-1],2)
+        put(mut report,"shooting_dist_to_hub_m",d)
+        let raw:Vec<f64> = [rounded(mean(xs),2),rounded(mean(ys),2)]
+        let aligned:Vec<f64> = [rounded(mean(ax),2),rounded(mean(ay),2)]
+        put(mut report,"mean_shooting_pos",raw)
+        put(mut report,"mean_shooting_pos_alliance",aligned)
+    }
+}
+
+priv fn robot_summary(s:Stats,locs:Vec<Sample>,scores:Vec<Reading>) -> Map<str,std.json.Value> {
+    let row:Map<str,std.json.Value> = Map.new()
+    let total = s.auto+s.teleop
+    put(mut row,"robot",s.id)
+    put(mut row,"alliance",s.side)
+    num(mut row,"auto_points",s.auto,1)
+    num(mut row,"teleop_points",s.teleop,1)
+    num(mut row,"total_points",total,1)
+    num(mut row,"ocr_points",s.total,1)
+    num(mut row,"shooting_s",s.shooting,2)
+    num(mut row,"passing_s",s.passing,2)
+    put(mut row,"shots_counted_60hz",s.shots.round_ties_even().to_i64())
+    put(mut row,"clean_shots_60hz",s.clean.round_ties_even().to_i64())
+    put(mut row,"passes_counted_60hz",s.passes.round_ties_even().to_i64())
+    let estimate = if s.rate >= 0.0 {s.rate} else {std.f64.NAN}
+    num(mut row,"solo_fire_rate_bps",estimate,2)
+    if s.rate < 0.0 && s.shooting >= 1.0 {
+        estimate = (if total > 0.0 {total} else {s.shots})/s.shooting
+    }
+    num(mut row,"estimated_fire_rate_bps",estimate,2)
+    put(mut row,"method_points",sorted_tenths(s.methods))
+    put(mut row,"shift_points",sorted_tenths(s.official))
+    positions(mut row,s.id,locs,scores)
+    row
+}
+
+priv fn summarize(stats:Vec<Stats>,ctx:Context,scores:Vec<Reading>,c:Credits,official:bool,used_xp:bool) -> std.json.Value {
+    let summary:Map<str,std.json.Value> = Map.new()
+    let totals:Map<str,std.json.Value> = Map.new()
+    let robots:Map<str,std.json.Value> = Map.new()
+    for side in ["blue","red"] {
+        let auto:f64 = 0.0
+        let tele:f64 = 0.0
+        let total:f64 = 0.0
+        for s in stats {
+            if s.side != side {continue}
+            auto += rounded(s.auto,1)
+            tele += rounded(s.teleop,1)
+            total += rounded(s.auto+s.teleop,1)
+            put(mut robots,s.id,robot_summary(s,ctx.history.locations,scores))
+        }
+        let row:Map<str,std.json.Value> = Map.new()
+        num(mut row,"auto_points",auto,1)
+        num(mut row,"teleop_points",tele,1)
+        num(mut row,"total_points",total,1)
+        num(mut row,"non_fuel_ignored",c.ignored.get(side) ?? 0.0,1)
+        put(mut totals,side,row)
+    }
+    put(mut summary,"reconciled_with_tba",official)
+    put(mut summary,"used_match13",used_xp)
+    put(mut summary,"robots",robots)
+    put(mut summary,"alliance_totals",totals)
+    put(mut summary,"method_totals",sorted_tenths(c.totals))
+    put(mut summary,"events",c.events)
+    json(summary)
+}
+
+/// Attribute the entire match. Select evidence and calibrate solo rates
+/// first, then weight simultaneous shooters and reconcile official counts.
+pub fn attribute_match_points(t:Timeline) -> std.json.Value {
+    let ctx = Context {history:delag(t.launches,-1e9),events:normalize(t.ball_events)}
+    ctx.blue = lineup("blue",t.alliances,ctx.history)
+    ctx.red = lineup("red",t.alliances,ctx.history)
+    let scores = t.scores.clone()
+    scores.sort_by(reading_order)
+    let stats:Vec<Stats> = []
+    for id in ctx.blue.ids {stats.push(Stats {id:id.clone(),side:"blue"})}
+    for id in ctx.red.ids {stats.push(Stats {id:id.clone(),side:"red"})}
+    accumulate(ctx,scores,mut stats)
+    for s in stats {ctx.shooting.insert(s.id.clone(),s.shooting)}
+    let claims:Vec<Claim> = []
+    for inc in increments(scores) {
+        let c = choose(ctx,inc,t.air_samples,3.2)
+        if c.plan.expand {c = choose(ctx,inc,t.air_samples,4.5)}
+        claims.push(c)
+    }
+    let c = credit(mut stats,claims,t.match13_xp)
+    let blue = reconcile(mut stats,ctx.blue,t.tba_hub_scores.get("blue") ?? .Null,t.match13_xp)
+    let red = reconcile(mut stats,ctx.red,t.tba_hub_scores.get("red") ?? .Null,t.match13_xp)
+    summarize(stats,ctx,scores,c,blue || red,t.match13_xp.len() > 0)
+}
+
+test "handoff between auto and teleop uses only positive OCR increments" {
+    let l = Launch {t:0.8,robots:std.json.Value.parse(r#"{"42":{"action":"shooting","x":1,"y":3}}"#) ?? .Null}
+    let t = Timeline {launches:[l],scores:[Reading {t:0.0,blue:.Some(0)},Reading {t:1.5,period:"auto_pause",blue:.Some(3)},
+                      Reading {t:2.0,period:"teleop",blue:.Some(2)}]}
+    let r = attribute_match_points(t)
+    assert jnum(child(r,"robots","42"),"auto_points") == 3.0
+    assert jnum(child(r,"alliance_totals","blue"),"total_points") == 3.0
+}

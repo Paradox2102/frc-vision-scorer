@@ -1,0 +1,137 @@
+namespace scoring
+
+priv struct VolleyRow {
+    t:f64, action:str, side:str, score:f64, lag:f64, x:f64,y:f64,target:std.json.Value
+}
+
+priv fn by_time(a:VolleyRow,b:VolleyRow) -> std.Ordering {compare_float(a.t,b.t)}
+
+priv struct Volley {
+    id:str, action:str, first:f64,last:f64,duration:f64,details:Map<str,std.json.Value>
+}
+
+priv fn by_start(a:Volley,b:Volley) -> std.Ordering {
+    if a.first != b.first {return compare_float(a.first,b.first)}
+    if a.id < b.id {return .Less}
+    if a.id > b.id {return .Greater}
+    .Equal
+}
+
+priv fn pair(x:f64,y:f64) -> Vec<f64> {[rounded(x,2),rounded(y,2)]}
+
+priv fn collect_volleys(mut out:Vec<Volley>,id:str,rows:Vec<VolleyRow>) {
+    let args:Vec<f64> = [0.3,0.8,16.541,8.069]
+    for s in rows {
+        for x in [s.t,flag(s.action == "shooting"),s.score,s.lag,s.x,s.y,flag(std.text.ascii_lower_str(s.side) == "red"),
+                  otherwise(index_number(s.target,0),4.62),otherwise(index_number(s.target,1),8.069*0.5)] {args.push(x)}
+    }
+    let res = zeros(rows.len()*14)
+    let _ = scorer.volleys(args,mut res)
+    for i in 0..rows.len() {
+        let k = 14*i
+        let stop = res[k].to_u64()
+        if stop == 0 {continue}
+        let points:Vec<Vec<f64>> = []
+        for j in i..stop {
+            let at = 14*j+10
+            if res[at] > 0.0 {
+                points.push([rounded(res[at+1],2),rounded(rows[j].x,2),rounded(rows[j].y,2),
+                             rounded(res[at+2],2),rounded(res[at+3],2)])
+            }
+        }
+        let row:Map<str,std.json.Value> = Map.new()
+        put(mut row,"robot",id)
+        put(mut row,"alliance",rows[i].side)
+        put(mut row,"action",rows[i].action)
+        num(mut row,"t_start",res[k+1],2)
+        num(mut row,"t_end",res[k+2],2)
+        num(mut row,"duration_s",res[k+3],2)
+        num(mut row,"mean_score",res[k+4],3)
+        put(mut row,"mean_pos",pair(res[k+5],res[k+6]))
+        put(mut row,"mean_pos_alliance",pair(res[k+7],res[k+8]))
+        put(mut row,"start_pos",pair(rows[i].x,rows[i].y))
+        put(mut row,"end_pos",pair(rows[stop-1].x,rows[stop-1].y))
+        num(mut row,"mean_dist_to_target_m",res[k+9],2)
+        put(mut row,"positions",points)
+        row.insert("target",rows[i].target.clone())
+        out.push(Volley {id:id.clone(),action:rows[i].action.clone(),first:rounded(res[k+1],2),
+                         last:rounded(res[k+2],2),duration:rounded(res[k+3],2),details:row})
+    }
+}
+
+priv fn collapse(launches:Vec<Launch>) -> Vec<Volley> {
+    let groups:Map<str,Vec<VolleyRow>> = Map.new()
+    for l in launches {
+        if l.robots is .Object {keys,values} {
+            for i in 0..keys.len() {
+                let s = values.get(i)
+                let action = jstr(s,"action")
+                if action != "shooting" && action != "passing" {continue}
+                let x = jnum(s,"x")
+                let y = jnum(s,"y")
+                if !x.is_finite() || !y.is_finite() {continue}
+                let score = jnum(s,if action == "shooting" {"shoot_score"} else {"pass_score"})
+                groups.push_entry(keys.get(i).clone(),VolleyRow {
+                    t:l.t,action:action,side:jstr(s,"alliance"),score:otherwise(score,0.0),
+                    lag:otherwise(jnum(s,"t_lag_s"),0.0),x:x,y:y,target:s.get("target") ?? .Null})
+            }
+        }
+    }
+    let out:Vec<Volley> = []
+    for id in groups.keys() {
+        let rows = groups.get(id) ?? continue
+        rows.sort_by(by_time)
+        collect_volleys(mut out,id,rows)
+    }
+    out.sort_by(by_start)
+    out
+}
+
+/// Reduce match-clock launch states to intervals, joining source-clock
+/// ball counts and OCR credits. Offset = video t minus match t.
+pub fn volleys(launches:Vec<Launch>,events:Vec<std.json.Value>,attribution:std.json.Value,offset:f64) -> Vec<Map<str,std.json.Value>> {
+    let out:Vec<Map<str,std.json.Value>> = []
+    let balls = normalize(events)
+    let credits = attribution.get("events") ?? .Null
+    for v in collapse(launches) {
+        let row = v.details.clone()
+        if balls.is_empty() && attribution.len() == 0 {out.push(row); continue}
+        let count:f64 = 0.0
+        let clean:f64 = 0.0
+        for b in balls {
+            if b.id != v.id || b.t-offset < v.first-0.35 || b.t-offset > v.last+0.35 {continue}
+            if (v.action == "shooting" && b.hub) || (v.action == "passing" && b.kind == "passing") {
+                count += b.count
+                if !b.ambiguous {clean += b.count}
+            }
+        }
+        put(mut row,"balls_counted",count.round_ties_even().to_i64())
+        put(mut row,"clean_balls_counted",clean.round_ties_even().to_i64())
+        num(mut row,"fire_rate_bps",count/std.num.max(0.1,v.duration),2)
+        if v.action == "shooting" && credits.len() > 0 {
+            let pts:f64 = 0.0
+            for i in 0..credits.len() {
+                let .Some(e) = credits.at_view(i) else {continue}
+                let t = jnum(e,"t")-offset
+                if v.first+0.2 <= t && t <= v.last+3.2 {
+                    pts += otherwise(value_number(child(e,"splits",v.id)),0.0)
+                }
+            }
+            num(mut row,"attributed_points",pts,1)
+        }
+        out.push(row)
+    }
+    out
+}
+
+test "match clock volleys compensate lag, align video evidence and mirror red positions" {
+    let states = std.json.Value.parse(r#"{"7":{"alliance":"red","action":"shooting","x":12.0,"y":1.0,"target":[11.92,4],"shoot_score":0.71,"t_lag_s":0.25}}"#) ?? .Null
+    let ball = std.json.Value.parse(r#"{"t_launch":11,"robot":"7","hub_bound":true,"multiplicity":4}"#) ?? .Null
+    let attr = std.json.Value.parse(r#"{"events":[{"t":13.1,"splits":{"7":6}}]}"#) ?? .Null
+    let rows = volleys([Launch {t:1.0,robots:states.clone()},Launch {t:1.6,robots:states}],[ball],attr,10.0)
+    assert rows.len() == 1
+    let row = json(rows[0])
+    assert jnum(row,"t_start") == 0.75 && jnum(row,"attributed_points") == 6.0
+    assert jnum(row,"fire_rate_bps") == 6.67
+    assert index_number(row.get("mean_pos_alliance") ?? .Null,0) == 4.54
+}

@@ -3,6 +3,8 @@ namespace scorer
 // State [x,y,vx,vy], row-major 4x4 covariance, dt or measurement, noise.
 // Use a separate result buffer so failed updates never partially mutate a track.
 @export("px_kalman")
+pub fn abi_kalman(p:[f64],mut out:[f64]) -> u32 { kalman(p,mut out) }
+
 pub fn kalman(p: [f64], mut out: [f64]) -> u32 {
     if p.len() != 24 || out.len() != 20 { return 0 }
     for i in 0..4u64 { out[i] = p[i] }
@@ -75,6 +77,8 @@ priv fn next_order(mut a: Vec<u64>, limit: u64) -> bool {
 }
 
 @export("px_assign")
+pub fn abi_assign(p:[f64],mut out:[f64]) -> u32 { assign(p,mut out) }
+
 pub fn assign(p: [f64], mut out: [f64]) -> u32 {
     if p.len() < 4 { return 0 }
     let n = p[0].to_u64()
@@ -151,6 +155,8 @@ priv fn shared_view(p: [f64], groups: Vec<u64>, a: u64, b: u64) -> bool {
 // Greedy radius clusters are anchored to the first measurement. In the
 // second pass only merge clusters with mutually exclusive camera sets.
 @export("px_cluster")
+pub fn abi_cluster(p:[f64],mut out:[f64]) -> u32 { cluster(p,mut out) }
+
 pub fn cluster(p: [f64], mut out: [f64]) -> u32 {
     if p.len() != 6+11*out.len() { return 0 }
     let n = out.len()
@@ -219,6 +225,8 @@ test "one observed robot chooses the second of three slots" {
 // record contains dt, has_measurement, x, y, R scale. Keep the 2x2 predicted
 // and filtered covariances for the Rauch-Tung-Striebel backwards pass.
 @export("px_smooth")
+pub fn abi_smooth(p:[f64],mut out:[f64]) -> u32 { smooth(p,mut out) }
+
 pub fn smooth(p: [f64], mut out: [f64]) -> u32 {
     if p.len() < 7 || (p.len()-2)%5 != 0 { return 0 }
     let n = (p.len()-2)/5
@@ -298,6 +306,8 @@ test "smoothing recovers motion across an occlusion" {
 // observed xy, missed frames, optional portal x/y/r, optional blind-zone
 // distance, rebind guard, last measured xy and age, corner-only, unknown.
 @export("px_associate")
+pub fn abi_associate(p:[f64],mut out:[f64]) -> u32 { associate(p,mut out) }
+
 pub fn associate(p: [f64], mut out: [f64]) -> u32 {
     let stride: u64 = 17
     if p.len() < 12 || (p.len()-12)%stride != 0 || out.len() != 3*((p.len()-12)/stride) { return 0 }
@@ -359,6 +369,8 @@ pub fn associate(p: [f64], mut out: [f64]) -> u32 {
 }
 
 @export("px_project")
+pub fn abi_project(p:[f64],mut out:[f64]) -> u32 { project(p,mut out) }
+
 pub fn project(p: [f64], mut out: [f64]) -> u32 {
     if p.len() != 6 || out.len() != 2 { return 0 }
     let dx = p[0]-p[2]
@@ -382,6 +394,8 @@ pub fn project(p: [f64], mut out: [f64]) -> u32 {
 // Score distinct robot-to-slot permutations, keeping the first winner and
 // the second-best score, including ties. A missing observation is -infinity.
 @export("px_reappearance")
+pub fn abi_reappearance(p:[f64],mut out:[f64]) -> u32 { reappearance(p,mut out) }
+
 pub fn reappearance(p: [f64], mut out: [f64]) -> u32 {
     if out.len() < 4 { return 0 }
     let n = out.len()-3
@@ -413,6 +427,8 @@ pub fn reappearance(p: [f64], mut out: [f64]) -> u32 {
 // One update of the consecutive-read state machine. Keep the current lock
 // while collecting evidence for a replacement, even if the first read disagrees.
 @export("px_lock")
+pub fn abi_lock_read(p:[f64],mut out:[f64]) -> u32 { lock_read(p,mut out) }
+
 pub fn lock_read(p: [f64], mut out: [f64]) -> u32 {
     if p.len() != 6 || out.len() != 2 { return 0 }
     out[0] = if p[0] != 0.0 { p[1]+1.0 } else { 1.0 }
@@ -424,6 +440,8 @@ pub fn lock_read(p: [f64], mut out: [f64]) -> u32 {
 // IoS matrix follows per-box validity flags. Multiple matches are ambiguous
 // even when one candidate has much better overlap. First-on-tie is intentional.
 @export("px_bumpers")
+pub fn abi_bumper_matches(p:[f64],mut out:[f64]) -> u32 { bumper_matches(p,mut out) }
+
 pub fn bumper_matches(p: [f64], mut out: [f64]) -> u32 {
     if p.len() < 1 || (p.len()-1)%(1+out.len()) != 0 { return 0 }
     let n = (p.len()-1)/(1+out.len())

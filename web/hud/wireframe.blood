@@ -1,0 +1,263 @@
+namespace hud
+
+@derive(Copy)
+pub struct Edge { a:vision.XYZ,b:vision.XYZ,rgb:u32,width:i32,samples:u64 }
+pub struct Stroke { points:Vec<Point>,rgb:u32,width:i32 }
+@derive(std.Json)
+pub struct Legend { label:str,color:str }
+pub struct Wireframe { edges:Vec<Edge> = [], legend:Vec<Legend> = [] }
+
+priv fn group_color(group:str) -> u32 {
+    match group {
+        "reef" | "stage" | "grid" | "hubs" => bgr(255,220,0),
+        "barge" | "charge_station" | "towers" => bgr(255,0,255),
+        "coral_station" | "source" | "substation" | "bumps" => bgr(0,140,255),
+        "processor" | "amp" | "trenches" => bgr(180,80,255),
+        "speaker" => bgr(0,80,255),
+        "barrier" => bgr(0,220,220),
+        "perimeter" => bgr(200,200,200),
+        "tape" => WHITE,
+        _ => bgr(160,160,160)
+    }
+}
+
+priv fn color_hex(rgb:u32) -> str {
+    let digits = "0123456789abcdef"
+    let value = "#"
+    for shift in [20u32,16u32,12u32,8u32,4u32,0u32] {
+        let index = ((rgb >> shift) & 15).to_u64()
+        value.push(digits[index..index+1])
+    }
+    value
+}
+
+priv fn add_legend(mut wire:Wireframe, group:str) {
+    wire.legend.push(Legend {label:group.replace("_"," "),color:color_hex(group_color(group))})
+}
+
+priv fn edge(mut wire:Wireframe,a:vision.XYZ,b:vision.XYZ,rgb:u32,width:i32,samples:u64) {
+    wire.edges.push(Edge {a:a,b:b,rgb:rgb,width:width,samples:samples})
+}
+
+priv fn structure(mut wire:Wireframe,group:str,a:vision.XYZ,b:vision.XYZ) {
+    edge(mut wire,a,b,group_color(group),2,if group == "hubs" {12} else {8})
+}
+
+priv fn ring(x:f64,y:f64,u:f64,v:f64,z:f64) -> Vec<vision.XYZ> {
+    [vision.xyz(x,y,z),vision.xyz(u,y,z),vision.xyz(u,v,z),vision.xyz(x,v,z)]
+}
+
+priv fn outline(mut wire:Wireframe, group:str, nodes:[vision.XYZ]) {
+    for i in 0..nodes.len() { structure(mut wire,group,nodes[i],nodes[(i+1)%nodes.len()]) }
+}
+
+priv fn prism(mut wire:Wireframe,group:str,bottom:[vision.XYZ],top:[vision.XYZ]) {
+    outline(mut wire,group,bottom)
+    outline(mut wire,group,top)
+    for i in 0..top.len() { structure(mut wire,group,bottom[i],top[i]) }
+}
+
+@derive(Copy)
+pub struct Hub { center:vision.XY, near:f64, far:f64 }
+
+// The midpoint between the cabinet's outer tag planes is independent of
+// the number of tags along each face. The highest group identifies the hubs.
+pub fn hubs(field:vision.FieldModel) -> Vec<Hub> {
+    let heights:Vec<f64> = []
+    for id in field.tags.keys_view() {
+        let value = field.tags.get(id) ?? continue
+        heights.push((value.position.z*1000.0).round())
+    }
+    if heights.len() == 0 { return [] }
+    heights.sort_by { a,b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let limit = heights[0]
+    for i in 1..heights.len() { if heights[i]-heights[i-1] > 50.0 { limit = heights[i] } }
+    let result:Vec<Hub> = []
+    for blue in [true,false] {
+        let count:u64 = 0
+        let x = 1e10
+        let y = 1e10
+        let u = -1e10
+        let v = -1e10
+        for id in field.tags.keys_view() {
+            let tag = field.tags.get(id) ?? continue
+            let p = tag.position
+            if (p.z*1000.0).round() < limit || (p.x < field.length_m/2.0) != blue { continue }
+            x = std.num.min(x,p.x)
+            y = std.num.min(y,p.y)
+            u = std.num.max(u,p.x)
+            v = std.num.max(v,p.y)
+            count += 1
+        }
+        if count >= 3 { result.push(Hub {center:vision.xy((x+u)/2.0,(y+v)/2.0),near:y,far:v}) }
+    }
+    result
+}
+
+priv fn hub_edges(mut wire:Wireframe,hub:Hub) {
+    let x = hub.center.x
+    let y = hub.center.y
+    let half = 47.0*0.0254/2.0
+    let top = 58.41*0.0254/2.0
+    let z = 72.0*0.0254
+    let deck = ring(x-half,y-half,x+half,y+half,z)
+    prism(mut wire,"hubs",ring(x-half,y-half,x+half,y+half,0.0),deck)
+    let radius = 41.932*0.0254/2.0
+    let opening:Vec<vision.XYZ> = []
+    for i in 0..6u64 {
+        let angle = 3.141592653589793*i.to_f64()/3.0
+        opening.push(vision.xyz(x+radius*angle.cos(),y+radius*angle.sin(),z))
+    }
+    outline(mut wire,"hubs",opening)
+    let roof = ring(x-top,y-top,x+top,y+top,120.36*0.0254)
+    for i in 0..4u64 {
+        structure(mut wire,"hubs",roof[i],roof[(i+1)%4])
+        structure(mut wire,"hubs",deck[i],roof[i])
+    }
+}
+
+priv fn bump(mut wire:Wireframe,x:f64,y:f64,v:f64) {
+    let base = ring(x-0.564,y,x+0.564,v,0.0)
+    outline(mut wire,"bumps",base)
+    let a = vision.xyz(x,y,0.1654)
+    let b = vision.xyz(x,v,0.1654)
+    for i in 0..4u64 { structure(mut wire,"bumps",base[i],if i < 2 { a } else { b }) }
+    structure(mut wire,"bumps",a,b)
+}
+
+priv fn tower(mut wire:Wireframe,field:vision.FieldModel,id:u32,sign:f64) {
+    let a = field.tags.get(id) ?? return
+    let b = field.tags.get(id+1) ?? return
+    let x = (a.position.x+b.position.x)/2.0
+    let u = x+sign*40.0*0.0254
+    let cy = a.position.y
+    let y = cy-47.0*0.0254/2.0
+    let v = cy+47.0*0.0254/2.0
+    let z = 72.125*0.0254
+    let panel = [vision.xyz(x,y,0.0),vision.xyz(x,v,0.0),vision.xyz(x,v,z),vision.xyz(x,y,z)]
+    outline(mut wire,"towers",panel)
+    let poles = [cy-32.25*0.0254/2.0,cy+32.25*0.0254/2.0]
+    for p in poles { structure(mut wire,"towers",vision.xyz(u,p,0.0),vision.xyz(u,p,z)) }
+    for height in [72.125f64,27.0,45.0,63.0] {
+        structure(mut wire,"towers",vision.xyz(u,y,height*0.0254),vision.xyz(u,v,height*0.0254))
+    }
+    for h in [35.125f64*0.0254,43.375*0.0254] {
+        for p in poles { structure(mut wire,"towers",vision.xyz(x,p,h),vision.xyz(u,p,h)) }
+    }
+}
+
+priv fn trench(mut wire:Wireframe,field:vision.FieldModel,id:u32,other:u32) {
+    let a = field.tags.get(id) ?? return
+    let b = field.tags.get(other) ?? return
+    let cx = (a.position.x+b.position.x)/2.0
+    let cy = field.width_m/2.0
+    let fixed = (a.position.y+b.position.y)/2.0 < cy
+    let half = if fixed { 0.1524/2.0 } else { 0.2032/2.0 }
+    let y = if fixed { cy-4.2545 } else { cy+2.838847 }
+    let v = if fixed { cy-2.455862 } else { cy+4.114006 }
+    let x = cx-half
+    let u = cx+half
+    let z = 0.56515
+    prism(mut wire,"trenches",ring(x,y,u,v,z),ring(x,y,u,v,z+0.1016))
+    for p in [y,v] {
+        structure(mut wire,"trenches",vision.xyz(x,p,0.0),vision.xyz(x,p,z))
+        structure(mut wire,"trenches",vision.xyz(u,p,0.0),vision.xyz(u,p,z))
+        structure(mut wire,"trenches",vision.xyz(x,p,0.0),vision.xyz(u,p,0.0))
+    }
+}
+
+priv fn field_2026(mut wire:Wireframe,field:vision.FieldModel) {
+    for name in ["hubs","bumps","towers","trenches"] { add_legend(mut wire,name) }
+    let cabinets = hubs(field)
+    for cabinet in cabinets { hub_edges(mut wire,cabinet) }
+    for cabinet in cabinets {
+        bump(mut wire,cabinet.center.x,std.num.max(0.0,cabinet.near-1.854),cabinet.near)
+        bump(mut wire,cabinet.center.x,cabinet.far,std.num.min(field.width_m,cabinet.far+1.854))
+    }
+    tower(mut wire,field,31,1.0)
+    tower(mut wire,field,15,-1.0)
+    trench(mut wire,field,17,28)
+    trench(mut wire,field,22,23)
+    trench(mut wire,field,6,7)
+    trench(mut wire,field,1,12)
+}
+
+@derive(std.Json)
+priv struct Model { groups:Map<str,Vec<Vec<f64>>> }
+
+priv fn glb(mut wire:Wireframe,season:str) needs { std.sys.Fs } {
+    if !storage.check_name(season) { return }
+    let json = std.sys.Fs.read_text("data/field/wireframes/$season.json") ?? return
+    let model = std.json.decode<Model>(json) ?? return
+    let known:Vec<str> = ["reef","barge","coral_station","processor","stage","speaker","amp",
+                          "source","grid","charge_station","substation","barrier","perimeter","tape"]
+    let rest:Vec<str> = []
+    for name in known { if model.groups.contains(name) { add_legend(mut wire,name) } }
+    for name in model.groups.keys_view() {
+        if name == "floor" || name == "other" { continue }
+        if !known.contains(name) { rest.push(name.clone()) }
+        let .Some(group) = model.groups.get_view(name) else { continue }
+        let rgb = group_color(name)
+        for seg in group {
+            if seg.len() != 6 { continue }
+            let a = vision.xyz(seg[0],seg[1],seg[2])
+            let b = vision.xyz(seg[3],seg[4],seg[5])
+            let d = a.sub(b)
+            let count = std.num.clamp((d.dot(d).sqrt()/0.25).ceil(),1.0,24.0).to_u64()
+            edge(mut wire,a,b,rgb,1,count)
+        }
+    }
+    rest.sort()
+    for name in rest { add_legend(mut wire,name) }
+}
+
+pub fn wireframe(field:vision.FieldModel) -> Wireframe needs { std.sys.Fs } {
+    let wire = Wireframe {}
+    wire.legend.push(Legend {label:"carpet grid",color:"#00ff00"})
+    let l = field.length_m
+    let w = field.width_m
+    let perimeter = ring(0.0,0.0,l,w,0.0)
+    for i in 0..4u64 { edge(mut wire,perimeter[i],perimeter[(i+1)%4],bgr(0,255,0),2,24) }
+    let x = 0.0
+    while x <= l+1e-6 {
+        edge(mut wire,vision.xyz(x,0.0,0.0),vision.xyz(x,w,0.0),bgr(0,180,0),1,24)
+        x += 2.0
+    }
+    let y = 0.0
+    while y <= w+1e-6 {
+        edge(mut wire,vision.xyz(0.0,y,0.0),vision.xyz(l,y,0.0),bgr(0,180,0),1,24)
+        y += 2.0
+    }
+    if field.season.is_empty() || field.season.starts_with("2026") { field_2026(mut wire,field) }
+    else { glb(mut wire,field.season) }
+    wire
+}
+
+pub fn drawable(camera:vision.Camera,p:vision.XYZ,w:u32,h:u32) -> Option<vision.XY> {
+    let .Some(q) = camera.visible_point(p,.None) else { return .None }
+    if q.x < -10000.0 || q.y < -10000.0 || q.x > w.to_f64()+10000.0 || q.y > h.to_f64()+10000.0 { return .None }
+    .Some(q)
+}
+
+pub fn project_wireframe(wire:Wireframe,camera:vision.Camera,w:u32,h:u32) -> Vec<Stroke> {
+    let strokes:Vec<Stroke> = []
+    for item in wire.edges {
+        let samples = std.num.clamp(item.samples,1u64,24u64)
+        let delta = item.b.sub(item.a)
+        let path:Vec<Point> = []
+        for i in 0..=samples {
+            let p = item.a.add(delta.scale(i.to_f64()/samples.to_f64()))
+            if drawable(camera,p,w,h) is .Some(q) { path.push(project(q)) }
+            else {
+                if path.len() >= 2 { strokes.push(Stroke {points:move path,rgb:item.rgb,width:item.width}) }
+                path = []
+            }
+        }
+        if path.len() >= 2 { strokes.push(Stroke {points:move path,rgb:item.rgb,width:item.width}) }
+    }
+    strokes
+}
+
+pub fn draw_wireframe(mut frame:vision.Frame, strokes:[Stroke]) needs { Draw } {
+    for s in strokes { polyline(mut frame,s.points,s.rgb,s.width,LINE,false) }
+}

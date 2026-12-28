@@ -1,0 +1,98 @@
+namespace vision
+
+@derive(std.Json)
+pub struct FieldKeypoint {
+    index:u64
+    name:str
+    kind:str
+    point:XYZ
+    normal:Option<XYZ> = .None
+    tag_id:Option<u32> = .None
+}
+
+@derive(std.Json)
+pub struct ExtraPoint { name:str, kind:str = "structure", x:f64, y:f64, z:f64 = 0.0 }
+
+@derive(std.Json)
+pub struct ExtraPoints { keypoints:Vec<ExtraPoint> = [] }
+
+priv fn tag_name(id:u32) -> str {
+    if id < 10 { "tag_0$id" } else { "tag_$id" }
+}
+
+priv fn hub_points(field:FieldModel,prefix:str,ids:[u32],mut points:Vec<FieldKeypoint>) fails { Error } {
+    let x0 = std.f64.INFINITY
+    let y0 = std.f64.INFINITY
+    let x1 = -std.f64.INFINITY
+    let y1 = -std.f64.INFINITY
+    let z:f64 = 0.0
+    for id in ids {
+        let tag = field.tags.get(id) ?? fail .InvalidCalibration
+        let p = tag.position
+        x0 = std.num.min(x0,p.x)
+        x1 = std.num.max(x1,p.x)
+        y0 = std.num.min(y0,p.y)
+        y1 = std.num.max(y1,p.y)
+        z += p.z
+    }
+    let corners = [xy(x0,y0),xy(x0,y1),xy(x1,y0),xy(x1,y1)]
+    let suffix = ["bl","tl","br","tr"]
+    for tier in ["base","belt"] {
+        let height = if tier == "base" { 0.0 } else { z/ids.len().to_f64() }
+        for i in 0..4u64 {
+            let name = "${prefix}_${tier}_${suffix[i]}"
+            points.push(FieldKeypoint{index:points.len(),name:move name,kind:"hub_$tier",
+                                      point:xyz(corners[i].x,corners[i].y,height)})
+        }
+    }
+}
+
+pub fn FieldModel.keypoints(field:FieldModel,extras:[ExtraPoint]) -> Vec<FieldKeypoint> fails { Error } {
+    let points:Vec<FieldKeypoint> = []
+    let ids = field.tags.keys()
+    ids.sort()
+    for id in ids {
+        let tag = field.tags.get(id) ?? fail .InvalidCalibration
+        let n = tag.matrix()?.transpose().a
+        points.push(FieldKeypoint{index:points.len(),name:tag_name(id),kind:"tag",point:tag.position,
+                                  normal:.Some(n.scale(1.0/n.dot(n).sqrt())),tag_id:.Some(id)})
+    }
+    let l = field.length_m
+    let w = field.width_m
+    let names = ["corner_blue_right","corner_blue_left","corner_red_right","corner_red_left",
+                 "midline_near","midline_far","field_center"]
+    let coords = [xy(0.0,0.0),xy(0.0,w),xy(l,0.0),xy(l,w),xy(l/2.0,0.0),xy(l/2.0,w),xy(l/2.0,w/2.0)]
+    for i in 0..names.len() {
+        points.push(FieldKeypoint{index:points.len(),name:names[i].clone(),kind:"carpet",point:xyz(coords[i].x,coords[i].y,0.0)})
+    }
+    if field.season == "2026-rebuilt-welded" {
+        hub_points(field,"blue_hub",[18,19,20,21,24,25,26,27],mut points)?
+        hub_points(field,"red_hub",[2,3,4,5,8,9,10,11],mut points)?
+    } else {
+        for extra in extras {
+            points.push(FieldKeypoint{index:points.len(),name:extra.name.clone(),kind:extra.kind.clone(),
+                                      point:xyz(extra.x,extra.y,extra.z)})
+        }
+    }
+    points
+}
+
+pub fn Camera.project_keypoints(cam:Camera,points:[FieldKeypoint],margin:f64,min_depth_m:f64,front_cos:f64)
+        -> Vec<Projection> fails { Error } {
+    let .Some(center) = cam.center else { fail .InvalidCalibration }
+    let .Some(lens) = cam.lens else { fail .InvalidCalibration }
+    let out:Vec<Projection> = []
+    for key in points {
+        let p = cam.to_camera(key.point)
+        let uv = cam.field_to_image(key.point)
+        let ok = p.z >= min_depth_m && p.x.hypot(p.y)/p.z < 0.92*lens.fold_radius &&
+                 uv.x >= margin && uv.y >= margin && uv.x <= cam.width.to_f64()-1.0-margin &&
+                 uv.y <= cam.height.to_f64()-1.0-margin
+        if key.normal is .Some(n) {
+            let ray = center.sub(key.point)
+            ok = ok && ray.dot(n)/std.num.max(1e-9,ray.dot(ray).sqrt()) >= front_cos
+        }
+        out.push(Projection{pixel:uv,visible:ok})
+    }
+    out
+}

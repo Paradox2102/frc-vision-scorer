@@ -1,0 +1,386 @@
+namespace vision
+
+@derive(std.Json)
+pub struct LensLender {
+    camera:str
+    calibration:CameraCalibration
+    version_id:Option<str> = .None
+    kind:str = "version"
+}
+
+pub fn CameraCalibration.transfer_lens(source:CameraCalibration,w:u32,h:u32) -> CameraCalibration fails { Error } {
+    if source.mode != "pinhole" || source.image_size.len() != 2 || source.image_size[1] == 0 || w == 0 || h == 0 {
+        fail .InvalidCalibration
+    }
+    let scale = h.to_f64()/source.image_size[1].to_f64()
+    let lens = source.lens()?
+    let k = Matrix.intrinsics(lens.k.a.x*scale,lens.k.b.y*scale,w.to_f64()/2.0,h.to_f64()/2.0)
+    CameraCalibration {mode:"pinhole",k:.Some(k.rows()),d:source.d.clone(),image_size:[w,h],
+                       crop_region:.Some([0,0,w,h]),field_season:source.field_season.clone()}
+}
+
+pub fn can_lend(borrower:str,lender:str) -> bool {
+    !is_main_camera(borrower) && !is_main_camera(lender) && camera_of(borrower) != camera_of(lender)
+}
+
+pub fn Camera.per_tag_residuals(cam:Camera,rows:[Correspondence]) -> Map<str,Vec<f64>> fails { Error } {
+    let out:Map<str,Vec<f64>> = Map.new()
+    for row in rows {
+        if row.image.len() != row.world.len() { fail .InvalidCalibration }
+        let errors:Vec<f64> = []
+        for i in 0..row.image.len() {
+            let err = cam.field_to_image(row.world[i]).distance(row.image[i])
+            errors.push((err*100.0).round_ties_even()/100.0)
+        }
+        out.insert(row.key.clone(),move errors)
+    }
+    out
+}
+
+@derive(std.Json)
+pub struct AutoRequest {
+    match_key:str
+    camera:str
+    created_at:str
+    epoch:Option<Version> = .None
+    force_resolve:bool = false
+    lens_max_model:Option<str> = .None
+    lenders:Vec<LensLender> = []
+    exclude_tags:Vec<u32> = []
+    masks:Vec<Rect> = []
+    extra_points:Vec<ExtraPoint> = []
+    config:AutoConfig = AutoConfig {}
+}
+
+@derive(std.Json)
+pub struct AutoMetrics {
+    n_tags:u64
+    rms_px:Option<f64> = .None
+    val_best_m:Option<f64> = .None
+    val_median_m:Option<f64> = .None
+    val_worst_m:Option<f64> = .None
+    val_frames:u64 = 0
+    val_gate_best_m:Option<f64> = .None
+    val_gate_tags:u64 = 0
+    val_verify_gate_best_m:Option<f64> = .None
+    val_verify_gate_tags:u64 = 0
+    center_shift_m:Option<f64> = .None
+    rotation_delta_deg:Option<f64> = .None
+    unused_visible_tags:Vec<u32> = []
+    located_tags:Vec<Located> = []
+    fold_ratio:Option<f64> = .None
+    val_source:Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct TagEvidence {
+    seen:u64
+    inliers:u64
+    std_px:Option<f64>
+    excluded:bool = false
+    source:Option<str> = .None
+}
+
+@derive(Copy,std.Json)
+pub struct ManualPoint { id:u32,u:f64,v:f64 }
+
+@derive(std.Json)
+pub struct AutoRecord {
+    status:str
+    method:str
+    reason:str
+    match_key:str
+    created_at:str
+    timestamp:Option<f64>
+    calibration:Option<CameraCalibration> = .None
+    epoch:Option<str> = .None
+    metrics:AutoMetrics
+    per_tag:Map<str,TagEvidence>
+    auto_tags:Map<str,Vec<Vec<f64>>>
+    manual_tags:Vec<ManualPoint> = []
+    excluded_tags:Vec<u32> = []
+    lens_from:Option<str> = .None
+    lens_version_id:Option<str> = .None
+    lens_kind:Option<str> = .None
+    lens_lenders_tried:Vec<str> = []
+    own_lens_reason:Option<str> = .None
+    preview:Option<str> = .None
+    overlay_of:Option<str> = .None
+    resolved_at:Option<str> = .None
+    resolved_version:Option<str> = .None
+}
+
+pub struct AutoResult { record:AutoRecord, overlay:Overlay, candidates:Vec<QuadCandidate> }
+
+priv struct Decision {
+    status:str = "failed"
+    method:str
+    reason:str
+    calibration:Option<CameraCalibration> = .None
+    epoch:Option<str> = .None
+    valid:Validation = Validation {}
+    change:Option<PoseChange> = .None
+    located:Vec<Located> = []
+    candidates:Vec<QuadCandidate> = []
+    rows:Vec<Correspondence> = []
+    lender:Option<LensLender> = .None
+    tried:Vec<str> = []
+    own_reason:Option<str> = .None
+}
+
+priv fn note(mut reason:str,detail:str) { reason = "$reason $detail" }
+
+priv fn grow(mut decision:Decision,prep:Prep,target:Target,rows:[Correspondence],prior:Option<CameraCalibration>,
+             cfg:AutoConfig,cap:Option<str>) needs { Media,TagJudge } {
+    if !cfg.locate_undecoded { return }
+    if prior is .Some(lens) { if lens.mode != "pinhole" { return } }
+    let model = if prior.is_some() { "pose" } else { cfg.locate_init_model.clone() }
+    let config = LocateConfig { init_model:move model,max_model:cap.clone(),jev_verify:cfg.jev_verify,jev_min_p:cfg.jev_min_p }
+    let located = if prep.median is .Some(median) {
+        locate_undecoded(median,prep.stack,rows,target,prior,config) ?? return
+    } else if prep.best_frame is .Some(frame) {
+        locate_undecoded(frame,[],rows,target,prior,config) ?? return
+    } else { return }
+    for message in located.notes { note(mut decision.reason,message) }
+    decision.candidates = located.candidates.clone()
+    if located.located.is_empty() { return }
+    decision.located = located.located.clone()
+    decision.rows = located.rows.clone()
+    let cal = located.calibration.clone()
+    if prior is .Some(p) { cal.image_size = p.image_size.clone() }
+    decision.calibration = .Some(move cal)
+    note(mut decision.reason,"Located ${located.located.len()} additional tags using model ${located.model}.")
+}
+
+priv fn keypoint_solve(prep:Prep,target:Target,rows:[Correspondence],median:[Correspondence],
+                       req:AutoRequest) -> Option<Decision> needs { Media,KeypointDetector } {
+    let cfg = req.config
+    if !cfg.keypoint_fallback { return .None }
+    let .Some(field) = target.field else { return .None }
+    let points = field.keypoints(req.extra_points) ?? return .None
+    let prediction = if prep.median is .Some(frame) {
+        KeypointDetector.predict(frame,field.season,points)
+    } else if prep.best_frame is .Some(frame) {
+        KeypointDetector.predict(frame,field.season,points)
+    } else { return .None }
+    let .Some(pred) = prediction else { return .None }
+    let fit = solve_calibration_from_keypoints(points,pred,rows,target,KeypointConfig{}) ?? return .None
+    if fit.n_inliers < cfg.keypoint_min_inliers || fit.neural_count < 6 || fit.neural_spread_m < cfg.min_full_solve_spread_m {
+        return .None
+    }
+    let cam = fit.calibration.prepare() ?? return .None
+    let valid = cam.validate(prep.validation,median,cfg)
+    let error = if valid.gate_best_m.is_some() { valid.gate_best_m } else { valid.verify_gate_best_m }
+    let status = "ready"
+    let reason = "Fitted ${fit.model} from ${fit.neural_count} visual landmarks and ${rows.len()} decoded tags."
+    if error is .Some(value) {
+        if value >= cfg.drift_max_m { status = "failed"; note(mut reason,"The tag check exceeds the drift limit.") }
+    }
+    .Some(Decision{status:move status,method:"keypoint_solve",reason:move reason,
+                   calibration:.Some(fit.calibration.clone()),valid:move valid})
+}
+
+priv fn own_solve(prep:Prep,target:Target,rows:[Correspondence],median:[Correspondence],req:AutoRequest)
+        -> Decision needs { Media,TagJudge,KeypointDetector } fails { Error } {
+    let cfg = req.config
+    if rows.len() < cfg.min_tags {
+        if keypoint_solve(prep,target,rows,median,req) is .Some(fit) { return move fit }
+        return Decision{method:"full_solve",reason:"Only ${rows.len()} known tags found. Need at least ${cfg.min_tags}."}
+    }
+    let .Some(field) = target.field else { fail .InvalidCalibration }
+    let initial = solve_fresh_lens(rows,target,std.f64.INFINITY,cfg.locate_init_model) ??
+            return Decision{method:"full_solve",reason:"No plausible constrained model could be fitted."}
+    let out = Decision{method:"full_solve",reason:"Solved from ${rows.len()} tags.",calibration:.Some(initial.calibration.clone())}
+    grow(mut out,prep,target,rows,.None,cfg,.None)
+    let spread = if out.located.is_empty() { initial.spread_m } else { field.spread_m(out.rows) }
+    if spread >= cfg.min_full_solve_spread_m && out.located.is_empty() {
+        let relaxed = Fit.relax(move initial,rows,target)
+        out.calibration = .Some(relaxed.calibration.clone())
+    }
+    let .Some(cal) = out.calibration else { fail .NoSolution }
+    out.valid = cal.prepare()?.validate(prep.validation,median,cfg)
+    if spread < cfg.min_full_solve_spread_m {
+        if keypoint_solve(prep,target,rows,median,req) is .Some(fit) { if fit.status == "ready" { return move fit } }
+        note(mut out.reason,"The tags span less than ${cfg.min_full_solve_spread_m} m.")
+    } else if out.valid.accepted(cfg,false) {
+        out.status = "ready"
+        note(mut out.reason,"Review the overlay before confirming.")
+    } else { note(mut out.reason,"No sampled frame passed the alignment check.") }
+    out
+}
+
+priv fn borrowed_solve(move own:Decision,prep:Prep,target:Target,rows:[Correspondence],
+                        median:[Correspondence],req:AutoRequest) -> Decision needs { Media,TagJudge } {
+    if own.status != "failed" || req.lenders.is_empty() || is_main_camera(req.camera) { return own }
+    for lender in req.lenders {
+        if can_lend(req.camera,lender.camera) { own.tried.push(lender.camera.clone()) }
+    }
+    if rows.len() < 2 || own.tried.is_empty() { return own }
+    let first:Option<Decision> = .None
+    for lender in req.lenders {
+        if !can_lend(req.camera,lender.camera) { continue }
+        let lens = lender.calibration.transfer_lens(target.width,target.height) ?? continue
+        let cal = solve_model(rows,target,"pose",.None,.Some(lens.clone())) ?? continue
+        let out = Decision{method:"full_solve",reason:"Borrowed a fixed lens from ${lender.camera}.",
+                           calibration:.Some(move cal),lender:.Some(lender.clone()),tried:own.tried.clone(),
+                           own_reason:.Some(own.reason.clone())}
+        grow(mut out,prep,target,rows,.Some(move lens),req.config,.Some("pose"))
+        let .Some(candidate) = out.calibration else { continue }
+        let cam = candidate.prepare() ?? continue
+        out.valid = cam.validate(prep.validation,median,req.config)
+        if out.valid.accepted(req.config,false) && cam.plausibility(rows,target).is_none() {
+            out.status = "ready"
+            return out
+        }
+        note(mut out.reason,"The borrowed lens did not pass validation.")
+        if first.is_none() { first = .Some(move out) }
+    }
+    if first is .Some(candidate) { return candidate.clone() }
+    own
+}
+
+priv fn epoch_solve(prep:Prep,target:Target,rows:[Correspondence],median:[Correspondence],req:AutoRequest,epoch:Version)
+        -> Decision needs { Media,TagJudge } fails { Error } {
+    let cfg = req.config
+    let base = epoch.calibration.prepare()?
+    let val = base.validate(prep.validation,median,cfg)
+    let id = epoch.version_id
+    if !req.force_resolve && val.accepted(cfg,true) {
+        let reason = if val.gate_best_m.is_some() { "Epoch $id still aligns." }
+                     else { "Epoch $id aligns on ${val.verify_gate_tags} tags. No frame met the full solve threshold." }
+        return Decision{status:"verified",method:"verify",reason:move reason,valid:move val,epoch:.Some(id.clone())}
+    }
+    let out = Decision{method:"pose_resolve",reason:"Rechecked epoch $id.",valid:move val,epoch:.Some(id.clone())}
+    if epoch.calibration.mode == "homography" {
+        note(mut out.reason,"A ground homography has no projective lens to reuse.")
+        return out
+    }
+    if rows.len() < cfg.min_tags {
+        note(mut out.reason,"Only ${rows.len()} tags found. Need at least ${cfg.min_tags}.")
+        return out
+    }
+    let .Some(field) = target.field else { fail .InvalidCalibration }
+    let cal = epoch.calibration.resolve_pose(rows,field) ?? {
+        note(mut out.reason,"No plausible pose could be fitted.")
+        return out
+    }
+    out.calibration = .Some(move cal)
+    grow(mut out,prep,target,rows,.Some(epoch.calibration.clone()),cfg,req.lens_max_model)
+    let .Some(candidate) = out.calibration else { fail .NoSolution }
+    let cam = candidate.prepare()?
+    out.valid = cam.validate(prep.validation,median,cfg)
+    let verdict = evaluate_fix(base,cam,out.valid,cfg)?
+    out.change = .Some(verdict.change)
+    if verdict.passed { out.status = "ready"; note(mut out.reason,"The corrected pose passed validation.") }
+    for reason in verdict.reasons { note(mut out.reason,reason) }
+    out
+}
+
+priv fn rounded_points(pts:[XY]) -> Vec<Vec<f64>> {
+    let out:Vec<Vec<f64>> = []
+    for p in pts { out.push([(p.x*100.0).round_ties_even()/100.0,(p.y*100.0).round_ties_even()/100.0]) }
+    out
+}
+
+priv fn review(move result:Decision,prep:Prep,target:Target,req:AutoRequest,hits:[Detection],rows:[Correspondence])
+        -> AutoResult fails { Error } {
+    let .Some(field) = target.field else { fail .InvalidCalibration }
+    let displayed = result.calibration.clone()
+    let source:Option<str> = .None
+    if result.calibration.is_some() { source = .Some("candidate") }
+    else if req.epoch is .Some(epoch) { displayed = .Some(epoch.calibration.clone()); source = .Some("epoch") }
+    let v = result.valid
+    let metrics = AutoMetrics {
+        n_tags:rows.len(),val_best_m:v.best_m,val_median_m:v.median_m,val_worst_m:v.worst_m,val_frames:v.frames,
+        val_gate_best_m:v.gate_best_m,val_gate_tags:v.gate_tags,val_verify_gate_best_m:v.verify_gate_best_m,
+        val_verify_gate_tags:v.verify_gate_tags,located_tags:result.located.clone(),val_source:v.source.clone()
+    }
+    if result.change is .Some(delta) {
+        metrics.center_shift_m = rounded_number(delta.center_shift_m,1000.0)
+        metrics.rotation_delta_deg = rounded_number(delta.rotation_delta_deg,100.0)
+    }
+    let ids:Vec<u32> = []
+    for hit in hits { ids.push(hit.id) }
+    for found in result.located { ids.push(found.id) }
+    let view:Option<Camera> = .None
+    if displayed is .Some(cal) {
+        let cam = cal.prepare()?
+        if result.status != "failed" && rows.len() > 0 {
+            if cam.plausibility(rows,target) is .Some(warning) {
+                result.status = "failed"
+                note(mut result.reason,"Rejected an implausible pose ($warning).")
+            }
+        }
+        metrics.rms_px = rounded_number(cal.rms_error,100.0)
+        for id in cam.visible_model_tags(field) { if !ids.contains(id) { metrics.unused_visible_tags.push(id) } }
+        let conditioning = if result.rows.is_empty() { cam.fold_conditioning(rows) } else { cam.fold_conditioning(result.rows) }
+        if conditioning is .Some(fold) {
+            metrics.fold_ratio = fold.ratio
+            if fold.near_fold { note(mut result.reason,"The outermost tag is near the lens fold.") }
+        }
+        view = .Some(move cam)
+    }
+    if v.source.is_some() { note(mut result.reason,"Validation used the median frame.") }
+    let time:Option<f64> = if prep.best_t is .Some(t) { rounded_number(t,10.0) } else { .None }
+    let record = AutoRecord { status:result.status.clone(),method:result.method.clone(),reason:result.reason.clone(),
+        match_key:req.match_key.clone(),created_at:req.created_at.clone(),timestamp:time,calibration:result.calibration.clone(),
+        epoch:result.epoch.clone(),metrics:move metrics,per_tag:Map.new(),auto_tags:Map.new(),
+        excluded_tags:req.exclude_tags.clone(),lens_lenders_tried:result.tried.clone(),own_lens_reason:result.own_reason.clone(),
+        overlay_of:move source }
+    record.excluded_tags.sort()
+    for d in prep.aggregate.diagnostics {
+        if !field.tags.contains(d.id) { continue }
+        record.per_tag.insert("${d.id}",TagEvidence{seen:d.seen,inliers:d.inliers,std_px:rounded_number(d.std_px,100.0),
+                                                  excluded:req.exclude_tags.contains(d.id)})
+    }
+    for hit in hits {
+        let key = "${hit.id}"
+        if !record.per_tag.contains(key) {
+            record.per_tag.insert(key.clone(),TagEvidence{seen:0,inliers:0,std_px:.None,source:.Some("median")})
+        }
+        record.auto_tags.insert(move key,rounded_points(hit.corners))
+    }
+    for row in result.rows {
+        let .Some(id) = row.tag_id() else { continue }
+        if row.key.starts_with("r") { record.auto_tags.insert("$id",rounded_points(row.image)) }
+        if row.key.starts_with("m") && !row.image.is_empty() {
+            let p = row.image[0]
+            record.manual_tags.push(ManualPoint{id:id,u:(p.x*100.0).round_ties_even()/100.0,v:(p.y*100.0).round_ties_even()/100.0})
+        }
+    }
+    if result.lender is .Some(lender) {
+        record.lens_from = .Some(lender.camera.clone())
+        record.lens_version_id = lender.version_id.clone()
+        record.lens_kind = .Some(lender.kind.clone())
+    }
+    let drawing = overlay(field,view,hits,ids,result.located,req.masks)?
+    AutoResult {record:move record,overlay:move drawing,candidates:result.candidates.clone()}
+}
+
+pub fn calibrate_prepared(prep:Prep,field:FieldModel,req:AutoRequest) -> AutoResult
+        needs { Media,TagJudge,KeypointDetector } fails { Error } {
+    let target = Target {width:prep.crop.width,height:prep.crop.height,field_season:field.season.clone(),field:.Some(field.clone())}
+    let hits = prep.corners(field,req.exclude_tags)
+    let rows = field.correspondences(hits)?
+    let extra:Vec<Detection> = []
+    for d in prep.median_decodes { if !req.exclude_tags.contains(d.id) { extra.push(d.clone()) } }
+    let median = field.correspondences(extra)?
+    let result = if req.epoch is .Some(epoch) {
+        epoch_solve(prep,target,rows,median,req,epoch)?
+    } else {
+        let own = own_solve(prep,target,rows,median,req)?
+        borrowed_solve(move own,prep,target,rows,median,req)
+    }
+    review(move result,prep,target,req,hits,rows)?
+}
+
+pub struct CameraReview { result:AutoResult, background:Option<Frame> }
+
+pub fn run_camera(video:str,crop:Rect,field:FieldModel,req:AutoRequest) -> CameraReview
+        needs { Media,TagJudge,KeypointDetector } fails { Error } {
+    let prep = prepare_inputs(video,crop,field,req.config)?
+    let result = calibrate_prepared(prep,field,req)?
+    let Prep {median,best_frame,..} = move prep
+    let background = if median.is_some() { move median } else { move best_frame }
+    CameraReview {result:move result,background:move background}
+}

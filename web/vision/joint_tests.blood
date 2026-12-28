@@ -1,0 +1,32 @@
+namespace vision
+
+priv fn joint_test() -> bool needs {Media} fails {Error} {
+    let views:Vec<JointView> = []
+    let target = Target{width:1920,height:1080}
+    let init:Option<Lens> = .None
+    for i in 0..2u64 {
+        let a = i.to_f64()
+        let pose = Pose{rvec:xyz(2.8-0.2*a,0.1+0.22*a,0.3+0.05*a),tvec:xyz(-8.0+2.0*a,3.0+0.5*a,10.0+a)}
+        let name = if i == 0 { "left" } else { "right" }
+        let view = JointView{camera:move name,width:1920/(i.to_u32()+1),height:1080/(i.to_u32()+1),rows:[],initial:.Some(pose)}
+        let cam = Camera.projective(joint_lens(view,1.6,-0.12)?,pose,view.width,view.height)?
+        view.rows = tag_samples(cam)
+        if i == 1 { view.rows[3].image[0].x += 25.0 }
+        else { init = .Some(joint_lens(view,1720.0/1080.0,-0.12)?) }
+        views.push(move view)
+    }
+    assert (try solve_joint_lens(views[0..1],target,init)).is_err()
+    let result = solve_joint_lens(views,target,init)?
+    let stats = result.metrics
+    // SciPy reference with the same multi-start poses and one 25 px outlier.
+    assert result.plausible && stats.n_points == 48
+    assert stats.f_px == 1718.8 && stats.k1 == -0.1155
+    assert stats.rms_px == 3.52 && stats.rms_inlier_px == .Some(0.27)
+    assert stats.outliers.len() == 1
+    let outlier = stats.outliers[0]
+    outlier.camera == "right" && outlier.key == "a3" && outlier.px == 24.31
+}
+
+test "joint lens uses robust residuals for cameras of different sizes" {
+    provide { Media } { assert joint_test() ?? false }
+}

@@ -1,0 +1,197 @@
+namespace scoring
+
+// Legacy YOLO trajectories drive per-robot attribution when launch
+// telemetry is absent. The scoreboard remains authoritative.
+@derive(Copy)
+pub struct Pixel {n:i64,x:f64,y:f64}
+
+pub struct Trajectory {
+    first:Pixel, second:Pixel, last:Pixel
+    count:u64 = 1, missing:f64 = 0.0, alive:bool = true, scored:bool = false
+}
+
+pub struct Goal {p:Pixel,side:str,id:str}
+
+pub struct Tracks {
+    paths:Vec<Trajectory> = []
+    cooldown:Vec<Goal> = [], pending:Vec<Goal> = []
+    history:Map<str,Vec<Pixel>> = Map.new()
+}
+
+priv fn update_hubs(mut hubs:Vec<Hub>,observed:Vec<Hub>) {
+    for b in observed {
+        let found = false
+        for i in 0..hubs.len() {
+            if (hubs[i].x-b.x).abs() >= 100.0 {continue}
+            hubs[i].x = 0.7*hubs[i].x+0.3*b.x
+            hubs[i].y = 0.7*hubs[i].y+0.3*b.y
+            hubs[i].x0 = 0.7*hubs[i].x0+0.3*b.x0
+            hubs[i].y0 = 0.7*hubs[i].y0+0.3*b.y0
+            hubs[i].x1 = 0.7*hubs[i].x1+0.3*b.x1
+            hubs[i].y1 = 0.7*hubs[i].y1+0.3*b.y1
+            found = true
+            break
+        }
+        if !found && hubs.len() < 2 {hubs.push(b.clone())}
+    }
+    if hubs.len() == 2 && hubs[0].x > hubs[1].x {hubs.swap(0,1)}
+}
+
+priv fn assigned_hub(x:f64,width:u32,cfg:Config) -> str {
+    let saved = cfg.settings.get("event_hub_positions") ?? .Null
+    let blue = index_number(saved.get("blue") ?? .Null,0)*width.to_f64()/1920.0
+    let red = index_number(saved.get("red") ?? .Null,0)*width.to_f64()/1920.0
+    if blue.is_finite() && red.is_finite() {return if (x-blue).abs() < (x-red).abs() {"blue"} else {"red"}}
+    let fallback_side = if x < width.to_f64()*0.5 {"red"} else {"blue"}
+    let cal = cfg.calibrations.get("main") ?? return fallback_side
+    let cam = cal.prepare() ?? return fallback_side
+    let b = cam.visible_point(vision.xyz(4.625,8.069*0.5,2.03),.None) ?? return fallback_side
+    let r = cam.visible_point(vision.xyz(16.541-4.625,8.069*0.5,2.03),.None) ?? return fallback_side
+    if (x-b.x).abs() <= (x-r.x).abs() {"blue"} else {"red"}
+}
+
+priv fn add_pixel(mut args:Vec<f64>,p:Pixel) {
+    args.push(p.n.to_f64()); args.push(p.x); args.push(p.y)
+}
+
+priv fn shooter(t:Trajectory,al:str,robots:Vec<Player>,history:Map<str,Vec<Pixel>>) -> str {
+    let args:Vec<f64> = []
+    add_pixel(mut args,t.first)
+    args.push(t.second.x); args.push(t.second.y)
+    for r in robots {
+        let rows = history.get(r.id) ?? []
+        args.push(flag(r.side == al)); args.push(r.x); args.push(r.y); args.push(rows.len().to_f64())
+        for p in rows {add_pixel(mut args,p)}
+    }
+    let out:Vec<f64> = [-1.0]
+    let _ = scorer.origin(args,mut out)
+    if out[0] < 0.0 {return ""}
+    robots[out[0].to_u64()].id.clone()
+}
+
+priv fn join_detections(mut paths:Vec<Trajectory>,balls:std.json.Value,frame:i64) -> bool {
+    let n = paths.len()
+    let args:Vec<f64> = [60.0,3.0,n.to_f64()]
+    for t in paths {
+        for v in [t.last.x,t.last.y,t.missing,flag(t.alive),t.count.to_f64()] {args.push(v)}
+    }
+    let centers:Vec<Pixel> = []
+    for i in 0..balls.len() {
+        let .Some(row) = balls.at_view(i) else {continue}
+        let b = box_values(row)
+        if b.len() < 4 {continue}
+        let p = Pixel {n:frame,x:(b[0]+b[2])*0.5,y:(b[1]+b[3])*0.5}
+        centers.push(p)
+        args.push(p.x); args.push(p.y)
+    }
+    let result = zeros(3*n+centers.len())
+    let _ = scorer.balls(args,mut result)
+    for i in 0..n {
+        paths[i].missing = result[3*i+1]
+        paths[i].alive = result[3*i+2] > 0.0
+        let idx = result[3*i].to_u64()
+        if idx > 0 {
+            let p = centers[idx-1]
+            if paths[i].count == 1 {paths[i].second = p}
+            paths[i].last = p
+            paths[i].count += 1
+        }
+    }
+    for j in 0..centers.len() {
+        if result[3*n+j] > 0.0 {
+            let p = centers[j]
+            paths.push(Trajectory {first:p,second:p,last:p})
+        }
+    }
+    !centers.is_empty()
+}
+
+priv fn goals(mut tracks:Tracks,hubs:Vec<Hub>,width:u32,robots:Vec<Player>) {
+    let mid = if hubs.len() == 2 {(hubs[0].x+hubs[1].x)*0.5} else {width.to_f64()*0.5}
+    let args:Vec<f64> = [mid,8.0,3.0,10.0,25.0,2.0,15.0,hubs.len().to_f64(),tracks.cooldown.len().to_f64()]
+    let sides:Vec<str> = []
+    for h in hubs {
+        let index = add_id(mut sides,h.side)
+        for x in [h.x,h.x0,h.y0,h.x1,h.y1,index.to_f64()] {args.push(x)}
+    }
+    for g in tracks.cooldown {
+        add_pixel(mut args,g.p)
+        let side = if sides.contains(g.side) {add_id(mut sides,g.side).to_f64()} else {-1.0}
+        args.push(side)
+    }
+    let ids:Vec<u64> = []
+    for i in 0..tracks.paths.len() {
+        let t = tracks.paths[i]
+        if t.scored || t.count < 2 {continue}
+        ids.push(i)
+        add_pixel(mut args,t.first)
+        add_pixel(mut args,t.last)
+    }
+    let result = zeros(ids.len())
+    let _ = scorer.goals(args,mut result)
+    for i in 0..ids.len() {
+        if result[i] == 0.0 {continue}
+        let j = ids[i]
+        tracks.paths[j].scored = true
+        tracks.paths[j].alive = false
+        if result[i] < 0.0 {continue}
+        let side = hubs[result[i].to_u64()-1].side
+        let id = shooter(tracks.paths[j],side,robots,tracks.history)
+        let p = tracks.paths[j].last
+        let g = Goal {p:p,side:side.clone(),id:id}
+        let recent:Vec<Goal> = []
+        for row in tracks.cooldown {if p.n-row.p.n < 20 {recent.push(row.clone())}}
+        recent.push(g.clone())
+        tracks.cooldown = recent
+        if g.id != "" {tracks.pending.push(g)}
+    }
+    if tracks.paths.len() > 200 {
+        let active:Vec<Trajectory> = []
+        let dead:Vec<Trajectory> = []
+        for p in tracks.paths {if p.alive {active.push(p.clone())} else {dead.push(p.clone())}}
+        for i in 0..dead.len() {if i+100 >= dead.len() {active.push(dead[i].clone())}}
+        tracks.paths = active
+    }
+}
+
+priv fn track(mut game:Game,frame:i64,width:u32,robots:Vec<Player>,cameras:std.json.Value) {
+    let observed = detect_hubs(cameras,width,game.cfg)
+    update_hubs(mut game.hubs,observed)
+    let limit = if jbool(game.cfg.settings,"frame_knobs_fps_relative") {
+        std.num.max(1.0,(otherwise(jnum(game.cfg.settings,"sam3_track_fps"),5.0)*6.0).round_ties_even()).to_u64()
+    } else {30u64}
+    for r in robots {
+        if !r.visible {continue}
+        let history = game.tracks.history.get(r.id) ?? []
+        history.push(Pixel {n:frame,x:r.x,y:r.y})
+        if history.len() > limit {let _ = history.remove(0) ?? continue}
+        game.tracks.history.insert(r.id.clone(),history)
+    }
+    if join_detections(mut game.tracks.paths,child(cameras,"main","balls"),frame) {
+        goals(mut game.tracks,game.hubs,width,robots)
+    }
+}
+
+priv fn take_goal(mut tracks:Tracks,side:str,n:i64,robots:Vec<Player>) -> Option<u64> {
+    let k = tracks.pending.len()
+    while k > 0 {
+        k -= 1
+        if tracks.pending[k].side != side || (tracks.pending[k].p.n-n).abs() > 60 {continue}
+        let g = tracks.pending.remove(k) ?? return .None
+        for i in 0..robots.len() {if robots[i].id == g.id {return .Some(i)}}
+        break
+    }
+    .None
+}
+
+test "a goal follows its shooter and consumes only one matching OCR point" {
+    let game = start(Config {event_key:"e",match_key:"m",replay_id:"test",year:2026,fps:30.0})
+    let frame = vision.Frame {width:300,height:100,bgr:[]}
+    let robots = std.json.Value.parse(r#"[{"slot":"B1","alliance":"blue","box":[98,40,104,60]},{"slot":"B2","alliance":"blue","box":[40,30,60,70]}]"#) ?? .Null
+    let a = std.json.Value.parse(r#"{"main":{"balls":[[45,45,55,55]],"hubs":[{"alliance":"blue","box":[90,40,110,60]}]}}"#) ?? .Null
+    let b = std.json.Value.parse(r#"{"main":{"balls":[[92,45,102,55]]}}"#) ?? .Null
+    let _ = step(mut game,frame,FrameData {frame_num:0,cameras:a,robots:robots.clone()})
+    let result = step(mut game,frame,FrameData {frame_num:6,cameras:b,robots:robots,blue_score:.Some(2)})
+    assert jstr(result.events[0],"slot") == "B2" && jstr(result.events[0],"confidence") == "high"
+    assert jstr(result.events[1],"slot") == "B1" && jstr(result.events[1],"confidence") == "low"
+}

@@ -1,0 +1,133 @@
+namespace hud
+
+priv const BT601_WARNING:str = "source frames match the recorded thumbnails only as the pre-5.1 OpenCV decoded them (BT.601 colours); frame alignment is confirmed"
+
+priv fn optional_text(value:Option<str>) -> std.json.Value {
+    if value is .Some(v) { return .Str(v.clone()) }
+    .Null
+}
+
+priv fn describe_corrections(frames:std.json.Value,corrections:Map<str,Correction>) -> std.json.Value {
+    let out = std.json.object()
+    let counts = relabel_counts(frames,corrections)
+    for key in counts.keys_view() {
+        let change = corrections.get(key) ?? continue
+        let item = std.json.object()
+        item.push("old",optional_text(change.old))
+        item.push("new",optional_text(change.new_team))
+        item.push("frames_relabelled",std.json.Value.from_u64(counts.get(key) ?? 0))
+        out.push(key.clone(),std.json.ObjectBuilder.finish(move item))
+    }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn describe_render(id:str,dir:str,clock:Deadline,play:Playback,result:Encoding,kept:bool,
+                        changes:std.json.Value,has_history:bool,count:u64,orientation:std.json.Value) -> std.json.Value needs {std.sys.Clock} {
+    let out = std.json.object()
+    let stamp = std.time.format_rfc3339(std.sys.Clock.wall())
+    let date = stamp.split(".")
+    let legacy = result.legacy > result.current
+    out.push("replay_id",.Str(id.clone()))
+    if !orientation.is_null() { out.push("orientation",orientation.clone()) }
+    out.push("rendered_at",.Str(date[0].replace("Z","")))
+    out.push("seconds",std.json.Value.from_f64((elapsed_s(clock)*100.0).round_ties_even()/100.0))
+    out.push("frames",std.json.Value.from_u64(count))
+    out.push("source",.Str(if play.ctx.approx { "approx" } else { "draw_list" }))
+    out.push("decode_checked",std.json.Value.from_u64(result.checked))
+    out.push("decode_mismatches",std.json.Value.from_u64(result.mismatches))
+    out.push("decode_colour",.Str(if legacy { COLOUR_BT601 } else { COLOUR_CURRENT }))
+    out.push("draw_lines_missing",std.json.Value.from_u64(if play.ctx.approx { 0 } else { result.missing }))
+    out.push("phantom_boxes",std.json.Value.from_u64(play.ctx.phantoms))
+    out.push("corrections",changes.clone())
+    out.push("corrections_note",if has_history { .Null } else { .Str("no recorded corrections") })
+    out.push("kept_live_video",.Bool(kept))
+    out.push("width",std.json.Value.from_u64(result.width.to_u64()))
+    out.push("height",std.json.Value.from_u64(result.height.to_u64()))
+    out.push("codec",optional_text(result.codec))
+    out.push("video_path",.Str(std.path.join(dir,"hud.mp4")))
+    out.push("thumb_path",.Str(std.path.join(dir,"thumb.jpg")))
+    let warnings = std.buf.new<std.json.Value>()
+    for warning in play.warnings { warnings.push(.Str(warning.clone())) }
+    if legacy { warnings.push(.Str(BT601_WARNING)) }
+    out.push("warnings",.List(move warnings))
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn render_replay(db:storage.Database,row:Map<str,std.json.Value>,id:str,dir:str,clock:Deadline) -> std.json.Value
+    needs {storage.SQLite,std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Process,vision.Media,Draw} fails {RenderError} {
+    let path = row_string(row,"meta_path")
+    let raw = std.sys.Fs.read(path) ?? fail problem("meta.json missing: $path")
+    let meta = std.json.Value.parse_bytes(raw) ?? fail problem("invalid meta.json")
+    let .Some(frames) = meta.get_view("frames") else { fail problem("replay has no frames") }
+    if frames.len() == 0 || !frames.is_array() { fail problem("replay has no frames") }
+    let summary = field(meta,"summary")
+    let src = row_string(row,"source_video_path")
+    let st = std.sys.Fs.stat(src) ?? fail problem("source video missing: $src")
+    if st.kind != .File || src.is_empty() { fail problem("source video missing: $src") }
+    let history = storage.get_slot_corrections(db,id) ?? fail problem("cannot read replay corrections")
+    let corrections = effective_corrections(history)
+    check_deadline(clock)?
+    let reader = vision.Reader.open(src) ?? fail problem("cannot open source video: $src")
+    defer vision.Reader.close(move reader)
+    let play = prepare_replay(row,dir,summary,frames,reader.info)?
+    let result = encode(mut reader,mut play,dir,frames,corrections,clock)?
+    let kept = publish_video(dir,result.thumb)?
+    let orientation = std.json.Value.Null
+    if flag(field(summary,"hud_static"),"robot_orientation",false) {
+        let status = std.json.object()
+        status.push("status",.Str("unavailable"))
+        status.push("reason",.Str("Orientation needs a calibrated camera and draw list."))
+        orientation = std.json.ObjectBuilder.finish(move status)
+    }
+    let stats = describe_render(id,dir,clock,play,result,kept,describe_corrections(frames,corrections),!history.is_empty(),frames.len(),orientation)
+    let encoded = stats.encode()
+    std.sys.Fs.write_atomic(std.path.join(dir,"render.json"),std.bytes.of_str(encoded)) ?? fail problem("cannot write render.json")
+    stats
+}
+
+priv fn failure(id:str,message:str,code:u8) -> (u8,std.json.Value) {
+    let result = std.json.object()
+    result.push("replay_id",.Str(id.clone()))
+    result.push("error",.Str(message.clone()))
+    (code,std.json.ObjectBuilder.finish(move result))
+}
+
+priv fn record_failure(db:storage.Database,id:str,message:str) -> (u8,std.json.Value) needs {storage.SQLite} {
+    storage.set_render_status(db,id,"render_failed",.Some(message.clone()),Map.new()) ?? ()
+    failure(id,message,1)
+}
+
+pub fn run_with_status(replay_id:str,db_path:str,deadline_s:Option<f64>) -> (u8,std.json.Value)
+    needs {storage.SQLite,std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Process,vision.Media,Draw} {
+    let db = storage.open(db_path) ?? return failure(replay_id,"cannot open replay database",1)
+    defer storage.close(move db)
+    let replay = storage.get_replay(db,replay_id) ?? return failure(replay_id,"cannot read replay",1)
+    let .Some(row) = replay else { return failure(replay_id,"replay not found",1) }
+    let path = row_string(row,"meta_path")
+    if path.is_empty() { return record_failure(db,replay_id,"meta.json missing") }
+    let dir = std.path.parent(path) ?? "."
+    if dir.is_empty() { dir = "." }
+    let st = std.sys.Fs.stat(dir) ?? return record_failure(db,replay_id,"replay directory missing")
+    if st.kind != .Dir { return record_failure(db,replay_id,"replay directory missing") }
+    let lease = acquire_lock(dir) catch { RenderError {message} => return record_failure(db,replay_id,message) }
+    let .Some(lock) = move lease else {
+        let holder = lock_holder(dir) ?? -1
+        return failure(replay_id,"locked by pid $holder",3)
+    }
+    defer release_lock(move lock)
+    remove_leftovers(dir)
+    defer remove_leftovers(dir)
+    storage.set_render_status(db,replay_id,"rendering",.None,Map.new()) ?? return failure(replay_id,"cannot record render start",1)
+    let clock = Deadline {start:std.sys.Clock.now(),seconds:deadline_s}
+    let stats = render_replay(db,row,replay_id,dir,clock) catch { RenderError {message} => return record_failure(db,replay_id,message) }
+    let artifacts = Map.new<str,std.json.Value>()
+    for key in ["width","height","codec","video_path","thumb_path"] { artifacts.insert(key.clone(),field(stats,key)) }
+    storage.set_render_status(db,replay_id,"rendered",.None,artifacts) ?? return failure(replay_id,"cannot record render completion",1)
+    (0,move stats)
+}
+
+pub fn run(replay_id:str,db_path:str,deadline_s:Option<f64>) -> std.json.Value
+    needs {storage.SQLite,std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Process,vision.Media,Draw} {
+    let (_,result) = run_with_status(replay_id,db_path,deadline_s)
+    result
+}

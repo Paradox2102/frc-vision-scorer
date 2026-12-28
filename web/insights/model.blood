@@ -96,6 +96,7 @@ priv struct Match {
     defense_exclusions:Map<i64,str> = Map.new()
     fuel:std.json.Value = .Null, floor:std.json.Value = .Null
     announcer:std.json.Value = .Null, height:std.json.Value = .Null
+    stream_camera:Option<vision.Camera> = .None, observations:std.json.Value = .Null
     floor_path:str = ""
     excluded:Vec<i64> = []
 }

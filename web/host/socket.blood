@@ -206,7 +206,9 @@ priv fn drop_peer(mut jobs:Jobs,index:u64) needs {std.sys.Net} {
     }
 }
 
-priv fn tick(mut jobs:Jobs,ms:u64) needs {std.sys.Net} {
+priv fn tick(mut jobs:Jobs,ms:u64) needs {std.sys.Net,std.sys.Clock} {
+    let t = std.sys.Clock.now()
+    for i in 0..jobs.items.len() { queued(mut jobs.items[i],t) }
     let index = jobs.peers.len()
     while index > 0 {
         index -= 1
@@ -214,7 +216,7 @@ priv fn tick(mut jobs:Jobs,ms:u64) needs {std.sys.Net} {
     }
 }
 
-priv layer SocketPoll(move shared:std.sync.Shared<std.sync.Mutex<Jobs>>): http.Ticker needs {std.sys.Net} {
+priv layer SocketPoll(move shared:std.sync.Shared<std.sync.Mutex<Jobs>>): http.Ticker needs {std.sys.Net,std.sys.Clock} {
     let jobs:std.sync.Shared<std.sync.Mutex<Jobs>> = job_queue(move shared)
     fn on_tick(ms:u64) -> http.TickAction {
         jobs.with_mutex { mut state => tick(mut state,ms) }

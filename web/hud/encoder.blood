@@ -1,0 +1,136 @@
+namespace hud
+
+priv struct Deadline { start:u64,seconds:Option<f64> }
+
+priv fn elapsed_s(clock:Deadline) -> f64 needs {std.sys.Clock} {
+    let now = std.sys.Clock.now()
+    if now < clock.start { return 0.0 }
+    (now-clock.start).to_f64()/1e9
+}
+
+priv fn check_deadline(clock:Deadline) needs {std.sys.Clock} fails {RenderError} {
+    if clock.seconds is .Some(limit) && elapsed_s(clock) >= limit {
+        fail problem("timeout after $limit s")
+    }
+}
+
+priv struct Encoding {
+    width:u32, height:u32, codec:Option<str> = .None, thumb:Vec<u8> = [],
+    checked:u64 = 0, mismatches:u64 = 0, hashed:u64 = 0, missing:u64 = 0,
+    legacy:u64 = 0, current:u64 = 0, prefer_legacy:bool = false
+}
+
+priv fn verify_thumb(mut result:Encoding,img:vision.Frame,height:u32,line:std.json.Value) needs {Draw} fails {RenderError} {
+    if line.is_null() { result.missing += 1; return }
+    let recorded = string(line,"main_thumb")
+    if recorded.is_empty() { return }
+    result.checked += 1
+    let main = img.crop(vision.Rect {x:0,y:0,width:img.width,height:height}) ?? fail problem("invalid overhead dimensions")
+    if match_thumb(main,recorded,result.prefer_legacy) is .Some(kind) {
+        result.prefer_legacy = kind == COLOUR_BT601
+        if result.prefer_legacy { result.legacy += 1 } else { result.current += 1 }
+    } else {
+        result.mismatches += 1
+        if result.mismatches > (result.hashed.to_f64()*MISALIGNED_FRAC).to_u64() {
+            fail problem("decode misaligned: ${result.mismatches} of ${result.hashed} frames fail the main-view thumbnail check")
+        }
+    }
+}
+
+priv fn decode_frame(mut reader:vision.Reader,mf:std.json.Value,index:u64,clock:Deadline) -> vision.Frame
+    needs {vision.Media,std.sys.Clock} fails {RenderError} {
+    let cursor = reader.position()
+    let target = integer(mf,"frame_num",-1)
+    if target < 0 || target.to_u64() < cursor {
+        let t = if opt_number(mf,"frame_num").is_none() { "None" } else { "$target" }
+        fail problem("decode misaligned: meta frame $index has frame_num $t but the decoder is at $cursor")
+    }
+    while reader.position() < target.to_u64() {
+        check_deadline(clock)?
+        if !(reader.grab() ?? false) { fail problem("source video ended at frame ${reader.position()}, before $target") }
+    }
+    let frame = reader.read() ?? fail problem("source video ended at frame $target")
+    frame ?? fail problem("source video ended at frame $target")
+}
+
+priv fn make_frame(mut play:Playback,mut result:Encoding,img:vision.Frame,mf:std.json.Value,index:u64,corrections:Map<str,Correction>) -> vision.Frame
+    needs {vision.Media,Draw} fails {RenderError} {
+    let target = integer(mf,"frame_num",-1)
+    let key = integer(mf,"i",index.to_i64())
+    let rows = labels_for_frame(mf,corrections,play.roster)
+    if play.lines.get_view(key) is .Some(line) && integer(line,"frame_num",target) == target {
+        verify_thumb(mut result,img,play.ctx.overhead_height,line)?
+        return draw_frame(mut play.ctx,img,line,rows,target) ?? fail problem("cannot compose frame $target")
+    }
+    result.missing += 1
+    draw_frame(mut play.ctx,img,.Null,rows,target) ?? fail problem("cannot compose frame $target")
+}
+
+priv fn encode_frames(mut reader:vision.Reader,mut rec:vision.Recorder,mut play:Playback,
+                      frames:std.json.Value,corrections:Map<str,Correction>,clock:Deadline) -> Encoding
+    needs {std.sys.Clock,std.sys.Process,vision.Media,Draw} fails {RenderError} {
+    let result = Encoding {width:rec.replay.width,height:rec.replay.height}
+    for key in play.lines.keys_view() {
+        let .Some(item) = play.lines.get_view(key) else { continue }
+        if !string(item,"main_thumb").is_empty() { result.hashed += 1 }
+    }
+    reader.seek(play.first) ?? fail problem("cannot seek to first processing range")
+    for i in 0..frames.len() {
+        check_deadline(clock)?
+        let .Some(mf) = frames.at_view(i) else { fail problem("malformed replay metadata") }
+        let img = decode_frame(mut reader,mf,i,clock)?
+        for view in play.mirrors { img.orient(view) ?? fail problem("cannot orient frame $i") }
+        let composed = make_frame(mut play,mut result,img,mf,i,corrections)?
+        rec.add_frame(composed,Map.new<str,std.json.Value>(),.None) ?? fail problem("encoder failed at frame $i")
+        if i == frames.len()/2 {
+            if composed.width != result.width || composed.height != result.height {
+                let scaled = composed.resize(result.width,result.height) ?? fail problem("cannot resize thumbnail")
+                result.thumb = scaled.jpeg(80) ?? fail problem("cannot encode thumbnail")
+            } else { result.thumb = composed.jpeg(80) ?? fail problem("cannot encode thumbnail") }
+        }
+    }
+    result
+}
+
+priv fn check_video(path:str,expected:u64) needs {std.sys.Fs,vision.Media} fails {RenderError} {
+    let st = std.sys.Fs.stat(path) ?? fail problem("encoder produced no video")
+    if st.kind != .File || st.len == 0 { fail problem("encoder produced no video") }
+    let video = vision.probe(path) ?? fail problem("encoder produced unreadable video")
+    if video.frames != expected { fail problem("encoded video has ${video.frames} frames, expected $expected") }
+}
+
+priv fn encode(mut reader:vision.Reader,mut play:Playback,dir:str,frames:std.json.Value,corrections:Map<str,Correction>,clock:Deadline) -> Encoding
+    needs {std.sys.Clock,std.sys.Process,std.sys.Fs,std.sys.Env,vision.Media,Draw} fails {RenderError} {
+    let w = reader.info.width
+    let h = play.ctx.overhead_height
+    let layout = dashboard_layout(w,h,pt(0,0),[])
+    let blank = vision.Frame.black(w,h+layout.height.to_u32()) ?? fail problem("invalid frame size")
+    let rec = vision.Recorder.open(dir,"hud.render.mp4",blank,play.fps,true) ?? fail problem("cannot open video encoder")
+    let result = encode_frames(mut reader,mut rec,mut play,frames,corrections,clock) catch {
+        RenderError {message} => { vision.Recorder.abort(move rec); fail problem(message) }
+    }
+    let finished = vision.Recorder.close_video(move rec) ?? fail problem("cannot close video encoder")
+    let code = finished.encoder_returncode ?? 0
+    if code != 0 { fail problem("encoder exited $code") }
+    result.codec = finished.codec.clone()
+    check_video(std.path.join(dir,"hud.render.mp4"),frames.len())?
+    check_deadline(clock)?
+    result
+}
+
+priv fn publish_video(dir:str,thumb:[u8]) -> bool needs {std.sys.Fs} fails {RenderError} {
+    let final = std.path.join(dir,"hud.mp4")
+    let live = std.path.join(dir,"hud.live.mp4")
+    let stats = std.path.join(dir,"render.json")
+    let keep = (std.sys.Fs.exists(final) ?? false) && !(std.sys.Fs.exists(live) ?? false) && !(std.sys.Fs.exists(stats) ?? false)
+    if keep {
+        if (try std.sys.Fs.link_os(std.path.OsPath.from_str(final),std.path.OsPath.from_str(live))).is_err() {
+            let _ = std.sys.Fs.copy_file_with(final,live,std.sys.CopyOptions {overwrite:.FailIfExists}) ?? fail problem("cannot save live video")
+        }
+    }
+    std.sys.Fs.rename(std.path.join(dir,"hud.render.mp4"),final) ?? fail problem("cannot replace hud.mp4")
+    if !thumb.is_empty() {
+        std.sys.Fs.write_atomic(std.path.join(dir,"thumb.jpg"),thumb) ?? fail problem("cannot write thumb.jpg")
+    }
+    keep
+}

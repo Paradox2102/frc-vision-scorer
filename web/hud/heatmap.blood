@@ -1,0 +1,111 @@
+namespace hud
+
+priv fn map_rect(r:Radar) -> Option<vision.Rect> {
+    let a = r.field_to_pixel(0.0,r.width)
+    let b = r.field_to_pixel(r.length,0.0)
+    let x = std.num.max(0.0,a.x.round_ties_even()).to_u32()
+    let y = std.num.max(0.0,a.y.round_ties_even()).to_u32()
+    let u = std.num.clamp(b.x.round_ties_even(),0.0,r.base.width.to_f64()).to_u32()
+    let v = std.num.clamp(b.y.round_ties_even(),0.0,r.base.height.to_f64()).to_u32()
+    if x+2 >= u || y+2 >= v { return .None }
+    .Some(vision.Rect {x:x,y:y,width:u-x,height:v-y})
+}
+
+priv fn median_bin(bins:[u64],channel:u64,count:u64) -> u8 {
+    if count == 0 { return 128 }
+    let total:u64 = 0
+    let low:u64 = 256
+    for i in 0..256u64 {
+        total += bins[256*channel+i]
+        if total > (count-1)/2 && low == 256 { low = i }
+        if total > count/2 { return ((low+i)/2).to_u8() }
+    }
+    128
+}
+
+// Neutralize the printed starting fuel before compositing an observed grid.
+pub fn prepare_fuel_base(mut r:Radar) needs {Draw} {
+    if r.image.is_empty() || r.clean.is_some() { return }
+    let area = map_rect(r) ?? return
+    let roi = r.base.crop(area) ?? return
+    let hsv = Vec.filled<u8>(roi.bgr.len(),0)
+    Draw.hsv(roi.bgr,roi.width,roi.height,mut hsv)
+    let bins = Vec.filled<u64>(768,0)
+    let mask = Vec.filled<u8>(roi.bgr.len()/3,0)
+    let count:u64 = 0
+    let yellow = false
+    for i in 0..mask.len() {
+        let h = hsv[3*i]
+        let s = hsv[3*i+1]
+        let v = hsv[3*i+2]
+        if h >= 15 && h <= 38 && s >= 70 && v >= 70 { mask[i] = 1; yellow = true }
+        if s < 25 && v > 60 && v < 170 {
+            for k in 0..3u64 { bins[k*256+roi.bgr[i*3+k].to_u64()] += 1 }
+            count += 1
+        }
+    }
+    if !yellow { return }
+    let carpet = [median_bin(bins,0,count),median_bin(bins,1,count),median_bin(bins,2,count)]
+    Draw.dilate(mut mask,roi.width,roi.height,5)
+    for i in 0..mask.len() {
+        if mask[i] != 0 { for k in 0..3u64 { roi.bgr[3*i+k] = carpet[k] } }
+    }
+    let img = r.base.clone()
+    paste(mut img,roi,area.x,area.y)
+    r.clean = .Some(move img)
+}
+
+priv fn smooth_density(data:[f32],nx:u32,ny:u32,blur:f64,area:vision.Rect) -> Vec<f32> needs {Draw} {
+    let out = Vec.filled<f32>(area.width.to_u64()*area.height.to_u64(),0.0)
+    Draw.density(data,nx,ny,blur,mut out,area.width,area.height)
+    out
+}
+
+priv fn unit(v:f64) -> f64 { std.num.clamp(v,0.0,1.0) }
+
+priv fn mix_channel(background:u8,heat:f64,alpha:f64) -> u8 {
+    std.num.clamp(background.to_f64()*(1.0-alpha)+heat*alpha,0.0,255.0).to_u8()
+}
+
+pub fn draw_floor_density(mut img:vision.Frame,r:Radar,density:[f32],nx:u32,ny:u32) needs {Draw} {
+    if nx == 0 || ny == 0 || nx.to_u64()*ny.to_u64() != density.len() || img.width != r.base.width || img.height != r.base.height { return }
+    let area = map_rect(r) ?? return
+    let cell = std.num.max(0.05,r.length/nx.to_f64())
+    let capped = Vec.filled<f32>(density.len(),0.0)
+    for i in 0..density.len() { capped[i] = std.num.min(0.25f32,density[i]) }
+    let sparse = smooth_density(capped,nx,ny,0.50/cell,area)
+    let dense = smooth_density(density,nx,ny,0.22/cell,area)
+    let dots = smooth_density(density,nx,ny,0.0,area)
+    let w = area.width.to_u64()
+    for i in 0..sparse.len() {
+        let s = sparse[i].to_f64()
+        let d = dense[i].to_f64()
+        let dot = dots[i].to_f64()
+        if s < 0.015 && d < 0.09 && dot < 0.06 { continue }
+        let wash = unit((s-0.015)/0.11).pow(0.70)*0.45
+        let hot = if d >= 0.09 { 0.38+0.62*unit((d-0.09)/0.65).pow(0.80) } else { 0.0 }
+        let speck = unit((dot-0.06)/0.55).pow(0.75)*0.65
+        let t = std.num.max(std.num.max(wash,hot),speck)
+        if t <= 0.01 { continue }
+        let lo = unit(2.0*t)
+        let hi = unit(2.0*t-1.0)
+        let alpha = 0.16+0.56*t.pow(0.75)
+        let offset = ((area.y.to_u64()+i/w)*img.width.to_u64()+area.x.to_u64()+i%w)*3
+        img.bgr[offset] = mix_channel(img.bgr[offset],if t <= 0.5 {45.0-25.0*lo} else {20.0*(1.0-hi)},alpha)
+        img.bgr[offset+1] = mix_channel(img.bgr[offset+1],if t <= 0.5 {195.0+35.0*lo} else {230.0-35.0*hi},alpha)
+        img.bgr[offset+2] = mix_channel(img.bgr[offset+2],if t <= 0.5 {170.0+75.0*lo} else {245.0+10.0*hi},alpha)
+    }
+}
+
+priv fn draw_clusters(mut img:vision.Frame,r:Radar,clusters:std.json.Value) needs {Draw} {
+    for i in 0..clusters.len() {
+        let .Some(c) = clusters.at_view(i) else { continue }
+        let .Some(points) = c.get_view("contour_m") else { continue }
+        if points.len() < 3 { continue }
+        let poly:Vec<Point> = []
+        for j in 0..points.len() { poly.push(project(map_point(r,points.at(j) ?? .Null))) }
+        if string(c,"tier") == "sparse" {
+            for j in 0..poly.len() { dashed(mut img,poly[j],poly[(j+1)%poly.len()],bgr(50,210,220),1,6.0,5.0) }
+        } else { polyline(mut img,poly,bgr(25,240,255),2,AA,true) }
+    }
+}

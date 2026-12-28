@@ -31,13 +31,13 @@ pub fn match_rank(data: [u8], mut buf: [u8]) -> u64 {
 }
 
 @derive(std.Json)
-priv struct Epoch {
+pub struct Epoch {
     start: Option<str>, created: str, version: str,
     method: str, adopted: str
 }
 
 @derive(std.Json)
-priv struct SelectEpoch { epochs: Vec<Epoch>, key: Option<str>, at_start: bool }
+pub struct SelectEpoch { epochs: Vec<Epoch>, key: Option<str>, at_start: bool }
 
 priv fn before(a: Vec<i64>, b: Vec<i64>) -> bool {
     for i in 0..3u64 { if a[i] != b[i] { return a[i] < b[i] } }
@@ -82,9 +82,13 @@ priv fn choose(r: SelectEpoch, at_start: bool) -> u64 {
 @export("px_epoch")
 pub fn epoch(data: [u8], mut buf: [u8]) -> u64 {
     let req = decode<SelectEpoch>(data) ?? return 0
+    write_json(select_epoch(req),mut buf)
+}
+
+pub fn select_epoch(req:SelectEpoch) -> u64 {
     let pos = choose(req,req.at_start)
     if req.at_start && pos == req.epochs.len() { pos = choose(req,false) }
-    write_json(pos,mut buf)
+    pos
 }
 
 @derive(std.Json)

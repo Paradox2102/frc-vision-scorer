@@ -1,0 +1,59 @@
+namespace hud
+
+priv fn tag_outline(mut frame:vision.Frame,corners:[vision.XY],color:u32,width:i32) needs { Draw } {
+    let path:Vec<Point> = []
+    for p in corners { path.push(project(p)) }
+    polyline(mut frame,path,color,width,LINE,true)
+}
+
+pub fn render_overlay(mut frame:vision.Frame,data:vision.Overlay) needs { Draw,std.sys.Fs } {
+    for mask in data.masks { frame.mask(mask) ?? () }
+    if data.camera is .Some(cam) {
+        let wire = wireframe(data.field)
+        let projected = project_wireframe(wire,cam,frame.width,frame.height)
+        draw_wireframe(mut frame,projected)
+    }
+    let green = bgr(0,255,0)
+    let yellow = bgr(0,255,255)
+    for corners in data.detected { tag_outline(mut frame,corners,green,2) }
+    if data.camera.is_none() { return }
+    for corners in data.projected { tag_outline(mut frame,corners,bgr(255,255,0),1) }
+    for item in data.labels {
+        let pos = project(item.point)
+        let rgb = if item.used { green } else { bgr(0,165,255) }
+        let label = "${item.id}"
+        if item.located is .Some(p) {
+            pos = project(p)
+            rgb = yellow
+            label.push("*")
+            line(mut frame,pt(pos.x-5,pos.y-5),pt(pos.x+5,pos.y+5),rgb,2,LINE)
+            line(mut frame,pt(pos.x-5,pos.y+5),pt(pos.x+5,pos.y-5),rgb,2,LINE)
+            if item.projected is .Some(q) { circle(mut frame,project(q),4,rgb,1,LINE) }
+        } else { circle(mut frame,pos,5,rgb,-1,LINE) }
+        let anchor = pt(pos.x+6,pos.y-6)
+        text(mut frame,label,anchor,0.55,BLACK,3,AA)
+        text(mut frame,label,anchor,0.55,rgb,1,AA)
+    }
+}
+
+test "wireframe projection and calibration review draw on the camera crop" {
+    provide { Draw,std.sys.MemFs } {
+        let field = vision.FieldModel {length_m:16.54,width_m:8.2,season:"2026-rebuilt-welded",source_frame:"wpilib",
+                                       tag_size_m:0.165,tag_family:"tag36h11",tags:Map.new()}
+        let img = vision.Frame.black(640,360) ?? fail std.NotFound {}
+        let cam = vision.Camera.ground(vision.Matrix.identity(),640,360) ?? fail std.NotFound {}
+        let overlay = vision.Overlay {field:field.clone(),camera:.Some(cam.clone()),
+            labels:[vision.OverlayLabel {id:1,used:true,point:vision.xy(45.0,45.0)}]}
+        render_overlay(mut img,overlay)
+        assert img.bgr[(45*640+45)*3+1] == 255
+        let shape = wireframe(field)
+        assert shape.legend.len() == 5 && shape.legend[1].color == "#00dcff"
+        field.season = "2024-crescendo"
+        std.sys.Fs.make_dir_all("data/field/wireframes")?
+        std.sys.write_text("data/field/wireframes/2024-crescendo.json",r#"{"groups":{"stage":[[0,0,0,3,0,0]],"floor":[]}}"#)?
+        let old = wireframe(field)
+        assert old.legend.len() == 2 && old.legend[1].label == "stage"
+        assert old.edges.len() == shape.edges.len()+1
+        assert drawable(cam,vision.xyz(1e9,0.0,0.0),640,360).is_none()
+    }
+}

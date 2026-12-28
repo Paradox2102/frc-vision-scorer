@@ -13,6 +13,12 @@ pub struct AutoConfig {
     drift_max_m:f64 = 0.5
     max_center_shift_m:f64 = 1.0
     median_frames:u64 = 31
+    flip:Option<CameraLayout> = .None
+    locate_undecoded:bool = true
+    jev_verify:bool = true
+    jev_min_p:f64 = 0.6
+    keypoint_fallback:bool = true
+    keypoint_min_inliers:u64 = 10
     locate_init_model:str = "pp_k1"
     min_full_solve_spread_m:f64 = 2.0
 }
@@ -64,7 +70,7 @@ pub fn Frame.median_decodes(image:Frame,family:str) -> Vec<Detection> needs { Me
     let seen:Set<u32> = Set.new()
     for hit in out { seen.insert(hit.id) }
     for scale in [2u32,3] {
-        let scaled = render(image,image.width*scale,image.height*scale,2)?
+        let scaled = image.resize_cubic(image.width*scale,image.height*scale)?
         let hits = scaled.detect_tags(family)?
         for hit in hits {
             if !seen.insert(hit.id) { continue }
@@ -117,6 +123,7 @@ pub fn prepare_inputs(path:str,crop:Rect,field:FieldModel,cfg:AutoConfig) -> Pre
     let best_n:u64 = 0
     for index in requests {
         let frame = reader.at(index) ?? continue
+        if cfg.flip is .Some(panel) { frame.orient(panel)? }
         let sub = frame.crop(crop)?
         let t = index.to_f64()/info.fps
         let sample = index%stride == 0 && t >= cfg.t_lo && t <= cfg.t_hi

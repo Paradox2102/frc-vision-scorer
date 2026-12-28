@@ -1,0 +1,135 @@
+namespace insights
+
+priv struct TightBox {slot:str,x0:f64,y0:f64,x1:f64,y1:f64}
+
+priv fn separated(boxes:Vec<TightBox>,idx:u64,camera:vision.Camera) -> bool {
+    let b = boxes[idx]
+    if b.x0 < 8.0 || b.y0 < 8.0 || b.x1 > camera.width.to_f64()-8.0 || b.y1 > camera.height.to_f64()-8.0 {return false}
+    for i in 0..boxes.len() {
+        if i == idx {continue}
+        let q = boxes[i]
+        if std.num.min(q.x1,b.x1)-std.num.max(q.x0,b.x0) > -6.0 &&
+           std.num.min(q.y1,b.y1)-std.num.max(q.y0,b.y0) > -6.0 {return false}
+    }
+    true
+}
+
+// Project the near bumper to the floor. Two intersections of the top
+// ray give its slope in height versus distance from the camera.
+priv fn observe_height(camera:vision.Camera,b:TightBox,frame:i64,confidence:f64) -> Option<Vec<f64>> {
+    let .Some(c) = camera.center else {return .None}
+    let center = vision.xy(c.x,c.y)
+    let u = (b.x0+b.x1)*0.5
+    let .Some(near) = camera.image_to_field(vision.xy(u,b.y1),0.0) else {return .None}
+    let .Some(left) = camera.image_to_field(vision.xy(b.x0,b.y1),0.0) else {return .None}
+    let .Some(right) = camera.image_to_field(vision.xy(b.x1,b.y1),0.0) else {return .None}
+    let .Some(low) = camera.image_to_field(vision.xy(u,b.y0),0.2) else {return .None}
+    let .Some(high) = camera.image_to_field(vision.xy(u,b.y0),1.0) else {return .None}
+    let d1 = low.distance(center)
+    let d2 = high.distance(center)
+    if d2-d1 >= -1e-6 {return .None}
+    let z = 0.2+(near.distance(center)-d1)*0.8/(d2-d1)
+    .Some([frame.to_f64(),rounded(b.x0,1),rounded(b.y0,1),rounded(b.x1,1),rounded(b.y1,1),rounded(confidence,3),
+           rounded(z,4),rounded(-0.8/(d2-d1),4),rounded(left.distance(right),4),rounded(near.x,4),rounded(near.y,4)])
+}
+
+priv fn frame_labels(frames:std.json.Value,step:i64) -> Map<i64,Map<str,i64>> {
+    let want:Map<i64,Map<str,i64>> = Map.new()
+    let last:i64 = -1000000000
+    for i in 0..frames.len() {
+        let .Some(row) = frames.at_view(i) else {continue}
+        let frame = jint(row,"frame_num")
+        if frame < last+step {continue}
+        let .Some(robots) = row.get_view("robots") else {continue}
+        let labels:Map<str,i64> = Map.new()
+        for j in 0..robots.len() {
+            let .Some(r) = robots.at_view(j) else {continue}
+            let id = jint(r,"team_number")
+            let state = jstr(r,"state")
+            if id <= 0 || (state != "" && state != "visible") {continue}
+            let .Some(xy) = r.get_view("field_pos") else {continue}
+            if xy.len() < 2 {continue}
+            labels.insert(jstr(r,"slot"),id)
+        }
+        if labels.len() > 0 {want.insert(frame,move labels);last = frame}
+    }
+    want
+}
+
+priv struct Observations {
+    aspects:Vec<f64> = [], rows:Map<str,Vec<Vec<f64>>> = Map.new(), n:u64 = 0
+}
+
+priv fn observe_frame(line:[u8],wanted:Map<i64,Map<str,i64>>,camera:vision.Camera,mut out:Observations) {
+    let doc = std.json.Doc.parse_bytes(line) ?? return
+    let .Some(frame) = integer_at(doc.root(),"frame_num") else {return}
+    let .Some(items) = doc.root().get("main") else {return}
+    let boxes:Vec<TightBox> = []
+    let it = items.elems()
+    while it.next(items) is .Some(item) {
+        if truthy(item,"ghost") {continue}
+        let .Some(raw) = item.get("box") else {continue}
+        let nums = numbers(raw.to_value())
+        if nums.len() < 4 {continue}
+        let b = TightBox {slot:text_at(item,"slot"),x0:nums[0],y0:nums[1],x1:nums[2],y1:nums[3]}
+        if b.x1 > b.x0 {out.aspects.push((b.y1-b.y0)/(b.x1-b.x0))}
+        boxes.push(move b)
+    }
+    let .Some(labels) = wanted.get_view(frame) else {return}
+    for i in 0..boxes.len() {
+        if boxes[i].slot.is_empty() || !separated(boxes,i,camera) {continue}
+        let id = labels.get(boxes[i].slot) ?? continue
+        let .Some(row) = observe_height(camera,boxes[i],frame,1.0) else {continue}
+        out.rows.push_entry(std.text.show(id),move row)
+        out.n += 1
+    }
+}
+
+pub struct HeightSource {
+    event_key:str, match_key:str, replay_id:str
+    directory:str, calibration_version:str
+}
+
+/// Build the loadable robot-height sidecar from a complete replay. Call
+/// after closing draw.jsonl.gz. A skipped sidecar does not fail the job.
+pub fn write_robot_heights(source:HeightSource,frames:std.json.Value,camera:vision.Camera) -> Result<str,str> needs {std.sys.Fs} {
+    let event = source.event_key
+    let key = source.match_key
+    let id = source.replay_id
+    let dir = source.directory
+    let version = source.calibration_version
+    if !plain_component(event) || !plain_component(key) {return .Err("no event/match key")}
+    if version.is_empty() {return .Err("no calibration version")}
+    if camera.center.is_none() {return .Err("calibration $version has no camera pose")}
+    let wanted = frame_labels(frames,30)
+    if wanted.len() == 0 {return .Err("no labelled frames")}
+    let raw = std.sys.Fs.read(std.path.join(dir,"draw.jsonl.gz")) ?? return .Err("no draw-log boxes")
+    let data = std.compress.gzip.decompress(raw,1073741824) ?? return .Err("unreadable draw log")
+    let out = Observations {}
+    let start:u64 = 0
+    for i in 0..(data.len()+1) {
+        if i == data.len() || data[i] == 10 {
+            if i > start {observe_frame(data.view_of()[start..i],wanted,camera,mut out)}
+            start = i+1
+        }
+    }
+    if out.aspects.len() == 0 {return .Err("no draw-log boxes")}
+    let height = median(out.aspects)
+    if height > 1.1 {return .Err("draw boxes not tight (median h/w ${fixed(height,2)})")}
+    let doc:Map<str,std.json.Value> = Map.new()
+    put(mut doc,"schema_version",1u64)
+    put(mut doc,"event_key",event)
+    put(mut doc,"match_key",key)
+    put(mut doc,"replay_id",id)
+    put(mut doc,"calibration_version",version)
+    put(mut doc,"source","draw")
+    doc.insert("model",.Null)
+    put(mut doc,"step_frames",30u64)
+    let size:Vec<u32> = [camera.width,camera.height]
+    put(mut doc,"image_size",size)
+    put(mut doc,"teams",out.rows)
+    let destination = "data/robot_height/$event/$key.json"
+    std.sys.Fs.make_dir_all("data/robot_height/$event") ?? return .Err("cannot create robot-height directory")
+    std.sys.Fs.write_atomic(destination,std.bytes.of_str(std.json.encode(doc))) ?? return .Err("cannot write robot-height sidecar")
+    .Ok("$destination: ${out.n} boxes, ${out.rows.len()} teams")
+}

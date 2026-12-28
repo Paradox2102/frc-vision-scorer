@@ -1,0 +1,123 @@
+namespace scoring
+
+priv struct Label {team:str,side:str,x:f64,y:f64}
+priv struct LabeledFrame {t:f64,labels:Vec<Label> = []}
+priv struct Hit {id:str = "",distance:f64 = 0.0}
+
+priv fn enabled(settings:std.json.Value,key:str,default_value:bool) -> bool {
+    if settings.get_view(key) is .Some(_) {jbool(settings,key)} else {default_value}
+}
+
+priv fn norm_team(v:std.json.Value) -> str {
+    let s = text(v).trim()
+    if s == "AMBIGUOUS" {""} else {s.clone()}
+}
+
+priv fn final_labels(frames:std.json.Value,cfg:Config) -> Vec<LabeledFrame> {
+    let roster:Map<str,str> = Map.new()
+    for side in ["blue","red"] {
+        if cfg.alliances.get_view(side) is .Some(team) {
+            for i in 0..team.len() {
+                let id = norm_team(team.at(i) ?? .Null)
+                if !id.is_empty() {roster.insert(id,side.clone())}
+            }
+        }
+    }
+    let out:Vec<LabeledFrame> = []
+    let fps = if cfg.fps > 0.0 {cfg.fps} else {30.0}
+    for i in 0..frames.len() {
+        let .Some(f) = frames.at_view(i) else {continue}
+        let n = jnum(f,"frame_num")
+        if !n.is_finite() {continue}
+        let row = LabeledFrame {t:n/fps}
+        if f.get_view("robots") is .Some(robots) {
+            for j in 0..robots.len() {
+                let .Some(r) = robots.at_view(j) else {continue}
+                let .Some(pos) = r.get_view("field_pos") else {continue}
+                let x = index_number(pos,0)
+                let y = index_number(pos,1)
+                if !x.is_finite() || !y.is_finite() {continue}
+                let team = norm_team(r.get("team_number") ?? .Null)
+                if roster.len() > 0 && !roster.contains(team) {team = ""}
+                let side = fallback(jstr(r,"alliance"),roster.get(team) ?? "")
+                row.labels.push(Label {team:team,side:side,x:x,y:y})
+            }
+        }
+        out.push(row)
+    }
+    out
+}
+
+priv fn team_at(labels:Vec<LabeledFrame>,t:f64,x:f64,y:f64,side:str) -> Hit {
+    let lo:u64 = 0
+    let hi = labels.len()
+    while lo < hi {
+        let mid = (lo+hi)/2
+        if labels[mid].t < t {lo = mid+1} else {hi = mid}
+    }
+    let start = if lo == 0 {0u64} else {lo-1}
+    let best = Hit {}
+    let found = false
+    for i in start..(lo+1) {
+        if i >= labels.len() || (labels[i].t-t).abs() > 0.25 {continue}
+        for r in labels[i].labels {
+            if side != "" && r.side != "" && r.side != side {continue}
+            let d = (r.x-x).hypot(r.y-y)
+            if d <= 0.6 && (!found || d < best.distance) {
+                best = Hit {id:r.team.clone(),distance:d}
+                found = true
+            }
+        }
+    }
+    best
+}
+
+priv struct Candidate {key:str,state:std.json.Value,hit:Hit}
+
+priv fn closer(a:Candidate,b:Candidate) -> std.Ordering {
+    if a.hit.id.is_empty() != b.hit.id.is_empty() {return if a.hit.id.is_empty() {.Greater} else {.Less}}
+    compare_float(a.hit.distance,b.hit.distance)
+}
+
+// Resolve a slot and team collision in favor of the nearer observation.
+// The same remapping applies to both match-time and video-time rows.
+priv fn remap(mut video:Vec<Launch>,mut synced:Vec<Launch>,labels:Vec<LabeledFrame>) -> i64 {
+    let changed:i64 = 0
+    if video.len() != synced.len() {return 0}
+    for i in 0..video.len() {
+        let hits:Vec<Candidate> = []
+        if video[i].robots is .Object {keys,values} {
+            for j in 0..keys.len() {
+                let r = values.get(j)
+                let h = team_at(labels,video[i].t,jnum(r,"x"),jnum(r,"y"),jstr(r,"alliance"))
+                hits.push(Candidate {key:keys.get(j).clone(),state:r.clone(),hit:h})
+            }
+        }
+        hits.sort_by(closer)
+        let row:Map<str,std.json.Value> = Map.new()
+        for c in hits {
+            let id = if c.hit.id == "" || row.contains(c.hit.id) {c.key.clone()} else {c.hit.id.clone()}
+            if row.contains(id) {continue}
+            if id != c.key {changed += 1}
+            row.insert(id,c.state.clone())
+        }
+        let value = json(row)
+        video[i].robots = value.clone()
+        synced[i].robots = value
+    }
+    changed
+}
+
+test "final labels resolve the nearest same-alliance row within the time and distance gate" {
+    let cfg = Config {event_key:"e",match_key:"m",replay_id:"r",fps:30.0,year:2026}
+    let frames = std.json.Value.parse(r#"[{"frame_num":30,"robots":[{"team_number":"11","alliance":"red","field_pos":[1,2]},{"team_number":22,"alliance":"blue","field_pos":[1.1,2]}]}]"#) ?? .Null
+    let labels = final_labels(frames,cfg)
+    let states = std.json.Value.parse(r#"{"B1":{"x":1.4,"y":2,"alliance":"blue"},"B2":{"x":1,"y":2,"alliance":"blue"}}"#) ?? .Null
+    let video:Vec<Launch> = [Launch {t:1.2,robots:states.clone()},Launch {t:1.3,robots:states}]
+    let synced = video.clone()
+    synced[0].t = 0.2
+    assert remap(mut video,mut synced,labels) == 1
+    assert value_number(child(synced[0].robots,"22","x")) == 1.0
+    assert value_number(child(video[0].robots,"B1","x")) == 1.4
+    assert value_number(child(video[1].robots,"B2","x")) == 1.0
+}

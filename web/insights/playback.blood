@@ -1,0 +1,157 @@
+namespace insights
+
+priv fn grid_output(g:FloorGrid) -> Map<str,std.json.Value> {
+    let row = grid_meta(g)
+    let dims:Vec<f64> = [rounded(g.length,3),rounded(g.width,3)]
+    put(mut row,"field_m",dims)
+    num(mut row,"alliance_zone_x",HUB_NEAR,4)
+    row
+}
+
+priv fn harvest_rates(mut row:Map<str,std.json.Value>,r:Harvester,ball:f64) {
+    let balls = r.intake/ball
+    num(mut row,"density_targeting",ratio(r.percentile,r.weight),3)
+    num(mut row,"dense_share",ratio(r.dense,r.intake),3)
+    num(mut row,"balls_per_10m",if r.path > 1.0 {10.0*balls/r.path} else {std.f64.NAN},2)
+    num(mut row,"balls_per_min",if r.tracked > 10.0 {balls/(r.tracked/60.0)} else {std.f64.NAN},2)
+}
+
+priv fn harvest_totals(mut row:Map<str,std.json.Value>,r:Harvester,ball:f64,suffix:str,count:f64) {
+    num(mut row,"intake_balls$suffix",ratio(r.intake/ball,count),1)
+    num(mut row,"auto_balls$suffix",ratio(r.auto/ball,count),1)
+    num(mut row,"teleop_balls$suffix",ratio(r.tele/ball,count),1)
+    num(mut row,"neutral_balls$suffix",ratio(r.neutral/ball,count),1)
+    num(mut row,"own_balls$suffix",ratio(r.own/ball,count),1)
+    num(mut row,"steal_balls$suffix",ratio(r.steal/ball,count),1)
+    num(mut row,"path_m$suffix",ratio(r.path,count),1)
+    num(mut row,"n_pickups$suffix",ratio(r.count.to_f64(),count),1)
+    harvest_rates(mut row,r,ball)
+}
+
+priv fn zone_mass(fr:std.json.Value,zero:bool) -> Map<str,std.json.Value> {
+    let out:Map<str,std.json.Value> = Map.new()
+    for j in 0..3u64 {
+        let name = zone_name(j)
+        let value = jnum(child(fr,"zones",name),"mass")
+        num(mut out,name,if zero {otherwise(value,0.0)} else {value},3)
+    }
+    out
+}
+
+priv fn clusters(fr:std.json.Value) -> Vec<Map<str,std.json.Value>> {
+    let result:Vec<Map<str,std.json.Value>> = []
+    let .Some(items) = fr.get_view("clusters") else {return result}
+    for i in 0..items.len() {
+        let .Some(cl) = items.at_view(i) else {continue}
+        let row:Map<str,std.json.Value> = Map.new()
+        for name in ["id","cx","cy","tier","mass","zone"] {row.insert(name.clone(),cl.get(name) ?? .Null)}
+        if jbool(cl,"contour_m") {row.insert("contour_m",cl.get("contour_m") ?? .Null)}
+        else {let empty:Vec<f64> = [];put(mut row,"contour_m",empty)}
+        result.push(move row)
+    }
+    result
+}
+
+priv fn pieces(fr:std.json.Value) -> Vec<Vec<f64>> {
+    let result:Vec<Vec<f64>> = []
+    let .Some(items) = fr.get_view("pieces") else {return result}
+    for i in 0..items.len() {
+        let .Some(pc) = items.at_view(i) else {continue}
+        let x = jnum(pc,"x")
+        let y = jnum(pc,"y")
+        if x.is_finite() && y.is_finite() {result.push([rounded(x,2),rounded(y,2)])}
+    }
+    result
+}
+
+priv fn play_frame(fr:std.json.Value,k:u64,h:Harvest) -> Map<str,std.json.Value> {
+    let sample = h.frames[k]
+    let row:Map<str,std.json.Value> = Map.new()
+    num(mut row,"t",sample.t,2)
+    put(mut row,"period",if sample.tele {"teleop"} else {"auto"})
+    row.insert("remaining",fr.get("remaining") ?? .Null)
+    put(mut row,"zones",zone_mass(fr,false))
+    put(mut row,"d",std.enc.base64_str(sample.density,.Standard))
+    put(mut row,"clusters",clusters(fr))
+    put(mut row,"pieces",pieces(fr))
+    let robots:Vec<Map<str,std.json.Value>> = []
+    for r in h.robots {
+        let pos = r.pos[k]
+        if !pos.x.is_finite() || !pos.y.is_finite() {continue}
+        let bot:Map<str,std.json.Value> = Map.new()
+        put(mut bot,"team",r.id)
+        put(mut bot,"alliance",side(r.red))
+        num(mut bot,"x",pos.x,2)
+        num(mut bot,"y",pos.y,2)
+        robots.push(move bot)
+    }
+    put(mut row,"robots",robots)
+    row
+}
+
+priv fn playback(md:Match,p:Map<str,std.json.Value>) -> Reply {
+    let .Some(h) = harvest(md,p) else {return problem(404,"no floor-fuel data for ${md.source.match_key}")}
+    let .Some(raw) = md.floor.get_view("frames") else {return problem(404,"no floor-fuel data for ${md.source.match_key}")}
+    let frames:Vec<Map<str,std.json.Value>> = []
+    let phases:Vec<Map<str,std.json.Value>> = []
+    let previous:u64 = 999
+    for k in 0..h.frames.len() {
+        let sample = h.frames[k]
+        let .Some(fr) = raw.at_view(sample.idx) else {continue}
+        frames.push(play_frame(fr,k,h))
+        if sample.tele && !jnum(fr,"remaining").is_finite() {continue}
+        if previous != sample.phase {
+            let ph:Map<str,std.json.Value> = Map.new()
+            put(mut ph,"name",phase_name(sample.phase))
+            num(mut ph,"t0",sample.t,2)
+            phases.push(move ph)
+            previous = sample.phase
+        }
+        let last = phases.len()-1
+        num(mut phases[last],"t1",sample.t,2)
+    }
+    let teams:Map<str,std.json.Value> = Map.new()
+    for r in h.robots {
+        let .Some(id) = r.id else {continue}
+        let row:Map<str,std.json.Value> = Map.new()
+        harvest_totals(mut row,r,h.ball,"",1.0)
+        put(mut teams,std.text.show(id),row)
+    }
+    let grid = grid_output(h.grid)
+    put(mut grid,"density_scale",h.grid.scale.to_i64())
+    put(mut grid,"encoding","base64 uint8, ny*nx row-major (iy then ix)")
+    let alliances:Map<str,std.json.Value> = Map.new()
+    put(mut alliances,"red",md.replay.lineup.red)
+    put(mut alliances,"blue",md.replay.lineup.blue)
+    let src:Map<str,std.json.Value> = Map.new()
+    put(mut src,"floor_fuel_path",md.floor_path)
+    put(mut src,"replay_id",md.source.replay_id)
+    let out:Map<str,std.json.Value> = Map.new()
+    put(mut out,"event_key",md.event)
+    put(mut out,"match_key",md.source.match_key)
+    put(mut out,"grid",grid)
+    out.insert("sample_hz",md.floor.get("sample_hz") ?? .Null)
+    put(mut out,"ball_area_m2",h.ball)
+    put(mut out,"alliances",alliances)
+    put(mut out,"phases",phases)
+    put(mut out,"frames",frames)
+    put(mut out,"pickups",h.pickups)
+    put(mut out,"team_totals",teams)
+    put(mut out,"source",src)
+    ok(out)
+}
+
+priv fn fuel_reply(req:Request,event:Event) -> Reply {
+    for m in registry() {
+        if m.key != "fuel_harvest" {continue}
+        if req.year != 2026 {return problem(400,"metric 'fuel_harvest' does not apply to ${req.year}")}
+        match parameters(m,req.query) {
+            .Err(msg) => return problem(400,msg),
+            .Ok(p) => {
+                if event.matches.len() == 0 {return missing_match(req,event)}
+                return playback(event.matches[0],p)
+            }
+        }
+    }
+    problem(404,"unknown metric 'fuel_harvest'")
+}

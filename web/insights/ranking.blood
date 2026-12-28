@@ -51,7 +51,7 @@ priv fn team_head(id:i64, matches:Vec<Map<str,std.json.Value>>, n:u64, p:Map<str
 }
 
 priv struct Ranked {
-    id:i64, row:Map<str,std.json.Value>, score:f64, secondary:f64 = 0.0
+    id:i64, row:Map<str,std.json.Value>, score:f64, secondary:f64 = 0.0, tertiary:f64 = 0.0
 }
 
 priv fn descending(a:Ranked,b:Ranked) -> std.Ordering {
@@ -62,6 +62,8 @@ priv fn descending(a:Ranked,b:Ranked) -> std.Ordering {
     if a.score.is_finite() {
         if a.secondary > b.secondary {return .Less}
         if a.secondary < b.secondary {return .Greater}
+        if a.tertiary > b.tertiary {return .Less}
+        if a.tertiary < b.tertiary {return .Greater}
     }
     if a.id < b.id {return .Less}
     if a.id > b.id {return .Greater}

@@ -1,0 +1,208 @@
+namespace hud
+
+pub fn slot_label(id:i64) -> str {
+    let prefix = if id < 3 { "B" } else { "R" }
+    "$prefix${id%3+1}"
+}
+
+pub fn slot_id_from_label(label:str) -> Option<i64> {
+    if label.len() != 2 || (label.byte(0) != 'B' && label.byte(0) != 'R') ||
+        label.byte(1) < '1' || label.byte(1) > '3' { return .None }
+    let base:i64 = if label.byte(0) == 'R' { 3 } else { 0 }
+    .Some(base+label.byte(1).to_i64()-49)
+}
+
+priv fn field(data:std.json.Value,key:str) -> std.json.Value { data.get(key) ?? .Null }
+priv fn string(data:std.json.Value,key:str) -> str { field(data,key).as_str() ?? "" }
+priv fn flag(data:std.json.Value,key:str,fallback:bool) -> bool {
+    let item = data.get(key) ?? return fallback
+    if item.as_bool() is .Some(b) { return b }
+    if item.as_f64() is .Some(n) { return n != 0.0 }
+    if item.as_str() is .Some(s) { return !s.is_empty() }
+    item.len() != 0
+}
+priv fn numeric(v:std.json.Value,fallback:f64) -> f64 {
+    if v.as_f64() is .Some(x) { return x }
+    if v.as_str() is .Some(s) { return std.num.parse_f64(s) ?? fallback }
+    fallback
+}
+priv fn real(data:std.json.Value,key:str,fallback:f64) -> f64 { numeric(field(data,key),fallback) }
+priv fn num(data:std.json.Value,index:u64) -> f64 { numeric(data.at(index) ?? .Null,0.0) }
+priv fn opt_number(data:std.json.Value,key:str) -> Option<i64> {
+    let value = data.get(key) ?? return .None
+    if value.as_i64() is .Some(n) { return .Some(n) }
+    if value.as_str() is .Some(s) { return .Some(std.num.parse_i64(s.trim()) ?? return .None) }
+    if value.as_f64() is .Some(n) {
+        if n >= -9e18 && n <= 9e18 { return .Some(n.to_i64()) }
+    }
+    .None
+}
+priv fn integer(data:std.json.Value,key:str,fallback:i64) -> i64 { opt_number(data,key).unwrap_or(fallback) }
+priv fn row_string(row:Map<str,std.json.Value>,key:str) -> str { (row.get(key) ?? .Null).as_str() ?? "" }
+
+pub fn norm_team(value:std.json.Value) -> Option<str> {
+    if value.is_null() { return .None }
+    let team = (value.as_str() ?? value.encode()).trim()
+    if team.is_empty() || team == "AMBIGUOUS" { return .None }
+    .Some(move team)
+}
+
+priv fn add_roster(mut teams:Map<str,str>,alliance:str,value:std.json.Value) {
+    if value.as_str() is .Some(raw) {
+        if raw.trim().is_empty() { return }
+        let list = std.json.Value.parse(raw) ?? .Null
+        if !list.is_null() {
+            if list.is_array() { add_roster(mut teams,alliance,list) }
+            return
+        }
+        for part in raw.split(",") {
+            if norm_team(.Str(part.clone())) is .Some(team) { teams.insert(team.clone(),alliance.clone()) }
+        }
+    } else if value.is_array() {
+        for i in 0..value.len() {
+            if norm_team(value.at(i) ?? .Null) is .Some(team) { teams.insert(team.clone(),alliance.clone()) }
+        }
+    }
+}
+
+pub fn roster_alliance_map(blue:std.json.Value,red:std.json.Value) -> Map<str,str> {
+    let result = Map.new<str,str>()
+    add_roster(mut result,"blue",blue)
+    add_roster(mut result,"red",red)
+    result
+}
+
+pub struct Correction { old:Option<str>, new_team:Option<str> }
+pub struct Label {
+    team:Option<str> = .None,confirmed:bool = false,relabelled:bool = false,alliance:str = ""
+}
+
+pub fn effective_corrections(rows:Vec<Map<str,std.json.Value>>) -> Map<str,Correction> {
+    let latest = Map.new<str,Correction>()
+    for row in rows {
+        let id = (row.get("slot") ?? .Null).as_i64() ?? continue
+        if id < 0 || id > 5 { continue }
+        let key = slot_label(id)
+        let old = if latest.get_view(key) is .Some(prev) { prev.old.clone() } else { norm_team(row.get("old_team") ?? .Null) }
+        latest.insert(move key,Correction {old:move old,new_team:norm_team(row.get("new_team") ?? .Null)})
+    }
+    let result = Map.new<str,Correction>()
+    for key in latest.keys_view() {
+        let change = latest.get(key) ?? continue
+        if change.old != change.new_team { result.insert(key.clone(),move change) }
+    }
+    result
+}
+
+pub fn final_label(team:std.json.Value,confirmed:bool,correction:Option<Correction>) -> Label {
+    let raw = norm_team(team)
+    if correction is .Some(change) {
+        if raw == change.old { return Label {team:change.new_team.clone(),confirmed:true,relabelled:true} }
+    }
+    Label {confirmed:confirmed && raw.is_some(),team:move raw}
+}
+
+pub fn labels_for_frame(frame:std.json.Value,corrections:Map<str,Correction>,roster:Map<str,str>) -> Map<str,Label> {
+    let rows = Map.new<str,Label>()
+    let .Some(robots) = frame.get_view("robots") else { return rows }
+    for i in 0..robots.len() {
+        let .Some(row) = robots.at_view(i) else { continue }
+        let slot = string(row,"slot")
+        if slot.is_empty() { continue }
+        let label = final_label(field(row,"team_number"),flag(row,"confirmed",false),corrections.lookup(slot))
+        let recorded = string(row,"alliance")
+        if recorded == "blue" || recorded == "red" { label.alliance = recorded.clone() }
+        if label.team is .Some(t) {
+            if roster.lookup(t) is .Some(side) { label.alliance = side.clone() }
+        }
+        rows.insert(move slot,move label)
+    }
+    rows
+}
+
+pub fn final_tag(label:Label,score:Option<i64>) -> str {
+    let suffix = if score is .Some(n) { " S$n" } else { "" }
+    let .Some(team) = label.team else { return "no #$suffix" }
+    if label.confirmed { "$team$suffix" } else { "$team?$suffix" }
+}
+
+pub struct Tag { kind:str, text:str, alliance:str, slot_id:Option<i64> = .None }
+
+pub fn effective_slot_id(slot:Option<i64>,alliance:str) -> Option<i64> {
+    if slot is .Some(s) {
+        if (s < 3 && alliance == "red") || (s >= 3 && alliance == "blue") { return .None }
+    }
+    slot
+}
+
+pub fn resolved_alliance(item:std.json.Value,rows:Map<str,Label>) -> str {
+    if rows.get_view(string(item,"slot")) is .Some(row) {
+        if !row.alliance.is_empty() { return row.alliance.clone() }
+    }
+    string(item,"alliance")
+}
+
+pub fn entry_text(item:std.json.Value,rows:Map<str,Label>) -> Tag {
+    let slot = string(item,"slot")
+    let side = resolved_alliance(item,rows)
+    if slot.is_empty() { return Tag {kind:"live",text:string(item,"live_text"),alliance:move side} }
+    let .Some(row) = rows.get_view(slot) else { return Tag {kind:"phantom",text:slot.clone(),alliance:move side} }
+    let label = final_tag(row,opt_number(item,"score"))
+    if flag(item,"ghost",false) { return Tag {kind:"ghost",text:"$slot $label",alliance:move side} }
+    let id = opt_number(item,"slot_id")
+    if id.is_none() { id = slot_id_from_label(slot) }
+    Tag {kind:"robot",text:move label,slot_id:effective_slot_id(id,side),alliance:move side}
+}
+
+pub fn radar_text(item:std.json.Value,rows:Map<str,Label>) -> (bool,str) {
+    let slot = string(item,"slot")
+    let .Some(row) = rows.get_view(slot) else { return (false,slot.clone()) }
+    (true,row.team.clone().unwrap_or(slot.clone()))
+}
+
+pub fn relabel_counts(frames:std.json.Value,corrections:Map<str,Correction>) -> Map<str,u64> {
+    let counts = Map.new<str,u64>()
+    for key in corrections.keys_view() { counts.insert(key.clone(),0) }
+    if counts.len() == 0 { return counts }
+    for i in 0..frames.len() {
+        let .Some(frame) = frames.at_view(i) else { continue }
+        let .Some(robots) = frame.get_view("robots") else { continue }
+        for j in 0..robots.len() {
+            let .Some(row) = robots.at_view(j) else { continue }
+            let slot = string(row,"slot")
+            let .Some(change) = corrections.get_view(slot) else { continue }
+            if norm_team(field(row,"team_number")) == change.old {
+                let current = counts.get(slot) ?? 0
+                counts.insert(move slot,current+1)
+            }
+        }
+    }
+    counts
+}
+
+test "HUD applies only effective chronological corrections and honors roster colors" {
+    let rows = std.json.decode<Vec<Map<str,std.json.Value>>>(r#"[
+        {"slot":0,"old_team":"AMBIGUOUS","new_team":"3128"},
+        {"slot":1,"old_team":"1","new_team":"2"},
+        {"slot":0,"old_team":"3128","new_team":"2102"},
+        {"slot":1,"old_team":"2","new_team":"1"}
+    ]"#)?
+    let corrections = effective_corrections(rows)
+    assert corrections.len() == 1 && corrections.get("B1")?.old.is_none()
+    let teams = roster_alliance_map(.Str("[3128,1234]"),.Str("2102, 3"))
+    let frames = std.json.Value.parse(r#"[
+        {"robots":[{"slot":"B1","alliance":"blue","team_number":"AMBIGUOUS"}]},
+        {"robots":[{"slot":"B1","team_number":"3128","confirmed":false}]}
+    ]"#)?
+    assert relabel_counts(frames,corrections).get("B1")? == 1
+    let first = labels_for_frame(frames.at(0)?,corrections,teams)
+    let second = labels_for_frame(frames.at(1)?,corrections,teams)
+    let item = std.json.Value.parse(r#"{"slot":"B1","score":7,"alliance":"blue"}"#)?
+    let tag = entry_text(item,first)
+    assert tag.kind == "robot" && tag.alliance == "red" && tag.text == "2102 S7" && tag.slot_id.is_none()
+    assert entry_text(item,second).text == "3128? S7"
+    assert entry_text(item,Map.new()).kind == "phantom"
+    let (found,number) = radar_text(item,second)
+    assert found && number == "3128"
+    assert slot_id_from_label("R3") == .Some(5) && slot_id_from_label("X4").is_none()
+}

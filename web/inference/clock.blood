@@ -1,0 +1,216 @@
+namespace inference
+
+pub struct Regions { clock:vision.Rect, red:vision.Rect, blue:vision.Rect }
+
+pub fn regions(custom:Option<std.json.Value>) -> Regions {
+    let items = std.json.decode<Map<str,Vec<u32>>>((custom.clone() ?? .Null).encode()) ?? Map.new()
+    let timer:Vec<u32> = items.get("match_clock") ?? []
+    let red:Vec<u32> = items.get("red_center") ?? []
+    let blue:Vec<u32> = items.get("blue_center") ?? []
+    Regions {
+        clock:vision.Rect.from_array(timer) ?? vision.Rect{x:905,y:68,width:118,height:56},
+        red:vision.Rect.from_array(red) ?? vision.Rect{x:1015,y:59,width:124,height:68},
+        blue:vision.Rect.from_array(blue) ?? vision.Rect{x:775,y:63,width:120,height:66}
+    }
+}
+
+priv fn digits(s:str) -> Option<i64> {
+    if s.is_empty() { return .None }
+    for c in s.chars() { if c < '0' || c > '9' { return .None } }
+    .Some(std.num.parse_i64(s) ?? return .None)
+}
+
+pub fn parse_clock(s:str) -> Option<i64> {
+    let clean = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c>32 && c<128 { std.text.push_byte(mut clean,c) }
+    }
+    let parts = clean.split(":")
+    let total:i64 = 0
+    if parts.len()==1 && clean.len()<=3 {
+        total = digits(clean) ?? return .None
+    } else if parts.len()==2 && parts[0].len()<=2 && parts[1].len()==2 {
+        let seconds = digits(parts[1]) ?? return .None
+        if seconds>=60 { return .None }
+        total = (digits(parts[0]) ?? return .None)*60+seconds
+    } else { return .None }
+    if total>180 { return .None }
+    .Some(total)
+}
+
+pub fn read_number(frame:vision.Frame,rect:vision.Rect,clock:bool) -> Option<i64>
+    needs {vision.Media,std.sys.Process} {
+    if rect.x>=frame.width || rect.y>=frame.height || rect.width>frame.width-rect.x || rect.height>frame.height-rect.y {
+        return .None
+    }
+    let crop = frame.crop(rect) ?? return .None
+    let w = rect.width*4
+    let h = rect.height*4
+    let big = crop.resize_cubic(w,h) ?? return .None
+    let gray = big.gray() ?? return .None
+    let pgm = std.bytes.Bytes.with_capacity(gray.len()+32)
+    pgm.push_str("P5\n$w $h\n255\n")
+    for p in gray { pgm.push_byte(if p>150 {255} else {0}) }
+    let chars = if clock { "0123456789:" } else { "0123456789" }
+    let cmd = std.sys.argv_command(["tesseract","stdin","stdout","--psm","7","-c","tessedit_char_whitelist=$chars"])
+    let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped()) ?? return .None
+    if (try child.write_all(pgm.view_of())).is_err() {
+        std.sys.IoChild.abort(move child)
+        return .None
+    }
+    let output = std.sys.IoChild.close(move child) ?? return .None
+    if clock { return parse_clock(output.stdout) }
+    let n = digits(output.stdout.trim()) ?? return .None
+    if n>999 { .None } else { .Some(n) }
+}
+
+pub fn clock_cache(video:str,step:u64,height:u64) -> Option<str> needs {std.sys.Fs} {
+    let file = std.sys.Fs.open(video,.Read) ?? return .None
+    defer std.sys.Fs.close_quiet(move file)
+    let st = std.sys.Fs.stat_fd(file) ?? return .None
+    let head = std.sys.Fs.read_exact_at(file,0,std.num.min(1048576u64,st.len)) ?? return .None
+    let bytes = std.bytes.Bytes.with_capacity(head.len()+64)
+    bytes.push_bytes(head)
+    bytes.push_str("${st.len}:$step:$height")
+    let hash = std.crypto.md5(bytes.view_of())
+    let name = "web/uploads/clockscan_"
+    std.enc.push_hex(mut name,hash,16)
+    name.push(".json")
+    .Some(move name)
+}
+
+@derive(std.Json)
+pub struct Period {
+    label:str,start_frame:i64,end_frame:i64,start_seconds:i64,end_seconds:i64,
+    clock_first_frame:i64,processing_start_frame:i64,processing_end_frame:i64,
+    true_start_frame:Option<i64> = .None,start_method:Option<str> = .None
+}
+
+pub struct Span {first:u64,last:u64}
+pub struct Windows { periods:Vec<Period> = [], ranges:Vec<Span> = [], fallback:Option<str> = .None }
+pub struct Sample { frame:u64, value:Option<i64> }
+
+pub fn cached_clock(path:str) -> Option<Vec<Sample>> needs {std.sys.Fs} {
+    let raw = std.sys.Fs.read(path) ?? return .None
+    let pairs = std.json.decode_bytes<Vec<Vec<Option<i64>>>>(raw) ?? return .None
+    let samples:Vec<Sample> = []
+    for pair in pairs {
+        if pair.len()!=2 { return .None }
+        let index = pair[0] ?? return .None
+        if index<0 { return .None }
+        samples.push(Sample {frame:index.to_u64(),value:pair[1]})
+    }
+    .Some(move samples)
+}
+
+pub fn save_clock(path:str,samples:Vec<Sample>) needs {std.sys.Fs} {
+    let pairs:Vec<Vec<Option<i64>>> = []
+    for item in samples { pairs.push([.Some(item.frame.to_i64()),item.value]) }
+    std.sys.Fs.write_atomic(path,std.json.encode(pairs)) ?? ()
+}
+
+pub fn windows(info:vision.VideoInfo,season:domain.Season,samples:Vec<Sample>,auto_only:bool,gap:f64,lead:f64 = 2.5) -> Windows {
+    let args:Vec<f64> = [
+        info.fps,info.frames.to_f64(),0.5,3.0,lead,if auto_only {1.0} else {0.0},season.auto_s,season.teleop_s,gap
+    ]
+    for item in samples {
+        args.push(item.frame.to_f64())
+        args.push(if item.value.is_some() {1.0} else {0.0})
+        args.push((item.value ?? 0).to_f64())
+    }
+    let result = Vec.filled<f64>(21,0.0)
+    let _ = scorer.active_windows(args,mut result)
+    let plan = Windows {}
+    let errors = ["","missing clock samples or video metadata","autonomous countdown was not found","teleop countdown was not found"]
+    if result[0]>0.0 { plan.fallback = .Some(errors[result[0].to_u64()].clone()) }
+    for i in 0..result[2].to_u64() {
+        plan.ranges.push(Span {first:result[3+2*i].to_u64(),last:result[4+2*i].to_u64()})
+    }
+    for i in 0..result[1].to_u64() {
+        let k = 7+7*i
+        plan.periods.push(Period {
+            label:if i==0 {"auto"} else {"teleop"},start_frame:result[k].to_i64(),end_frame:result[k+1].to_i64(),
+            start_seconds:result[k+2].to_i64(),end_seconds:result[k+3].to_i64(),clock_first_frame:result[k+4].to_i64(),
+            processing_start_frame:result[k+5].to_i64(),processing_end_frame:result[k+6].to_i64()
+        })
+    }
+    plan
+}
+
+test "clock rejects invalid seconds and accepts padded timer text" {
+    assert parse_clock(" 2 : 1 7 \n") == .Some(137)
+    assert parse_clock("020") == .Some(20)
+    for bad in ["",":","100:01","1:2","0:60","3:01","-5","02a"] { assert parse_clock(bad).is_none() }
+}
+
+// The yellow onset appears in two small arrow boxes on the full 1080p
+// broadcast, independent of the main camera crop. OpenCV scales hue to 180.
+priv fn yellow(frame:vision.Frame,left:u64) -> f64 {
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    let x0 = left*w/1920
+    let x1 = (left+60)*w/1920
+    let y0 = 45*h/1080
+    let y1 = 95*h/1080
+    let total = (y1-y0)*(x1-x0)
+    if total==0 { return 0.0 }
+    let lit:u64=0
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let k = (y*w+x)*3
+            let b = frame.bgr[k].to_i64()
+            let g = frame.bgr[k+1].to_i64()
+            let r = frame.bgr[k+2].to_i64()
+            if b>=g || b>=r { continue }
+            let v = std.num.max(g,r)
+            let delta = v-b
+            if v<=150 { continue }
+            let sat = (delta*(255.0*4096.0/v.to_f64()).round_ties_even().to_i64()+2048)/4096
+            if sat<=150 { continue }
+            let shift = if r==v { g-b } else { 2*delta+b-r }
+            let hue = (shift*(30.0*4096.0/delta.to_f64()).round_ties_even().to_i64()+2048)/4096
+            if hue>20 && hue<35 { lit+=1 }
+        }
+    }
+    lit.to_f64()/total.to_f64()
+}
+
+pub fn refine_start(mut plan:Windows,mut source:vision.Reader) needs {vision.Media} {
+    if plan.fallback.is_some() || plan.periods.is_empty() { return }
+    let start = plan.periods[0].start_frame
+    let first = plan.periods[0].clock_first_frame
+    let fps = source.info.fps
+    let lo = std.num.max(first,start-(fps*3.0).round_ties_even().to_i64())
+    let hi = std.num.min(source.info.frames.to_i64()-1,start+fps.round_ties_even().to_i64())
+    let values:Vec<f64> = [0.15,3.0]
+    for i in lo..(hi+1) {
+        let frame = source.at(i.to_u64()) ?? break
+        values.push(i.to_f64())
+        values.push(yellow(frame,290))
+        values.push(yellow(frame,1570))
+    }
+    let out = [-1.0f64]
+    let _ = scorer.indicator(values,mut out)
+    let at = out[0].to_i64()
+    if at>=0 && lo+at<=start+(0.5*fps).round_ties_even().to_i64() {
+        plan.periods[0].true_start_frame = .Some(lo+at)
+        plan.periods[0].start_method = .Some("indicator")
+    } else {
+        plan.periods[0].true_start_frame = .Some(std.num.max(first,start-fps.round_ties_even().to_i64()))
+        plan.periods[0].start_method = .Some("clock_offset")
+    }
+}
+
+pub fn Windows.index_of(plan:Windows,frame:i64) -> Option<u64> {
+    for i in 0..plan.periods.len() {
+        if frame>=plan.periods[i].start_frame && frame<=plan.periods[i].end_frame { return .Some(i) }
+    }
+    .None
+}
+
+pub fn stride(fps:f64,config:Map<str,std.json.Value>) -> u64 {
+    let rate = (config.get("sam3_track_fps") ?? .Null).as_f64() ?? 10.0
+    if fps<=0.0 || rate<=0.0 { return 1 }
+    std.num.max(1u64,(fps/rate).round_ties_even().to_u64())
+}

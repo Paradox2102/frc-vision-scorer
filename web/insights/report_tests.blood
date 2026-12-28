@@ -87,3 +87,37 @@ test "pinhole camera pose and zero distortion are exported in field units" {
     assert index_number(pose.get("position_m")?,2) == -1.0
     assert max_shift(cal,true) < 1e-7
 }
+
+test "simultaneous balls moving side by side are distinguished from single file" {
+    let pair = Flight {u:100.0,v:120.0,du:1.0,dv:0.0,young:true,diameter:8.0}
+    let side = Flight {u:100.0,v:130.0,du:1.0,dv:0.0,young:true,diameter:8.0}
+    let behind = Flight {u:90.0,v:120.0,du:1.0,dv:0.0,young:true,diameter:8.0}
+    let stats = BallStats {}
+    count_neighbors(mut stats,[pair,side])
+    count_neighbors(mut stats,[pair,behind])
+    assert stats.n == 4.0 && stats.beside == 2.0
+}
+
+test "fuel runs cancel flicker, distinguish intake from landing and agree with playback" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        let meta = r#"{"summary":{"periods":[{"label":"auto","start_frame":10,"end_frame":210,"start_seconds":20,"end_seconds":0}]},"frames":[{"frame_num":0,"robots":[{"team_number":1,"field_pos":[0.5,0.5]}]},{"frame_num":5,"robots":[{"team_number":1,"field_pos":[0.5,0.5]}]},{"frame_num":10,"robots":[{"team_number":1,"field_pos":[0.5,0.5]}]}]}"#
+        let raw = r#"{"grid":{"nx":3,"ny":1,"cell_m":1},"frames":[{"t_match":0,"period":"auto","cells":[[0,0,255,255]]},{"t_match":0.5,"period":"auto","cells":[[0,0,100,255]]},{"t_match":1.0,"period":"auto","cells":[[2,0,255,255]]}]}"#
+        std.sys.Fs.make_dir_all("replay")?
+        std.sys.write_text("replay/meta.json",meta)?
+        std.sys.Fs.write("replay/floor_fuel.json.gz",std.compress.gzip.compress(std.bytes.of_str(raw)))?
+        let src = Source {match_key:"2026test_qm1",id:"r",meta_path:"replay/meta.json",lineup:Lineup {blue:[.Some(1)]}}
+        let req = Request {operation:"fuel",year:2026,event_key:"2026test",match_key:"2026test_qm1",sources:[src]}
+        let played = std.json.Value.parse(handle(req).body)?
+        assert played.get("pickups")?.len() == 1
+        assert played.get("frames")?.at(0)?.get("d")?.as_str() == .Some("/wAA")
+        req.operation = "export"
+        req.query.insert("paths","false")
+        let result = std.json.Value.parse(handle(req).body)?
+        let envelopes = result.get("envelopes")?
+        assert envelopes.len() == 11
+        let h = envelopes.at(7)?
+        assert jstr(h,"metric") == "fuel_harvest"
+        assert h.get("event_maps")?.get("landings")?.len() == 1
+        assert jnum(h.get("teams")?.get("1")?,"intake_balls_per_match") == jnum(played.get("team_totals")?.get("1")?,"intake_balls")
+    }
+}

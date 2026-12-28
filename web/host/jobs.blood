@@ -28,6 +28,8 @@ priv struct Job {
     stopped:bool = false
     claimed:bool = false
     ready_at:u64 = 0
+    running:bool = false
+    heartbeat:u64 = 0
     client:Option<u64> = .None
     messages:Vec<str> = []
 }
@@ -35,6 +37,7 @@ priv struct Job {
 priv struct Jobs {
     items:Vec<Job> = []
     closing:bool = false
+    classes:std.json.Value = .Null
     upgrades:Map<u64,str> = Map.new()
     peers:Vec<Peer> = []
     drive:events.DriveQueue = events.drive_queue()

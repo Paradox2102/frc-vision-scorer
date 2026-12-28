@@ -1,0 +1,10 @@
+Package {
+    name: "scoring"
+    version: "0.1.0"
+    deps: [
+        Dep { name:"vision", allow_ffi:true },
+        Dep { name:"domain", allow_ffi:true },
+        Dep { name:"insights", allow_ffi:true },
+        Dep { name:"scorer", allow_ffi:true }
+    ]
+}

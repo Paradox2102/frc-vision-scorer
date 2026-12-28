@@ -1,0 +1,128 @@
+namespace vision
+
+@derive(std.Json)
+pub struct Orientation {
+    status:str
+    method:str
+    crop:Vec<u32>
+    masks:Vec<Vec<u32>>
+    normal_votes:u64
+    mirrored_votes:u64
+    enhanced_frames:u64
+    tag_ids:Vec<u32>
+}
+
+pub fn Frame.mirror(mut frame:Frame) needs { Media } fails { Error } {
+    if Media.flip(mut frame.bgr,frame.width,frame.height) != 1 { fail .InvalidImage }
+}
+
+pub fn Frame.paste(mut frame:Frame,part:Frame,x:u32,y:u32) fails { Error } {
+    if !frame.valid() || !part.valid() || x >= frame.width || y >= frame.height { fail .Dimensions }
+    let w = std.num.min(part.width,frame.width-x).to_u64()
+    let h = std.num.min(part.height,frame.height-y).to_u64()
+    for row in 0..h {
+        let offset = ((y.to_u64()+row)*frame.width.to_u64()+x.to_u64())*3
+        frame.bgr.copy_from_slice(offset,part.bgr,row*part.width.to_u64()*3,w*3)
+    }
+}
+
+pub fn Frame.orient(mut frame:Frame,layout:CameraLayout) needs { Media } fails { Error } {
+    let rect = layout.crop
+    if rect.x >= frame.width || rect.y >= frame.height ||
+       rect.width > frame.width-rect.x || rect.height > frame.height-rect.y { return }
+    let patch = frame.extract(rect,layout.masks)?
+    patch.mirror()?
+    for mask in layout.masks {
+        if mask.x >= rect.width || mask.y >= rect.height { continue }
+        let source = Rect{x:rect.x+mask.x,y:rect.y+mask.y,width:std.num.min(mask.width,rect.width-mask.x),
+                          height:std.num.min(mask.height,rect.height-mask.y)}
+        patch.paste(frame.crop(source)?,mask.x,mask.y)?
+    }
+    frame.paste(patch,rect.x,rect.y)?
+}
+
+priv fn enhanced_sample(frame:Frame,main:bool) -> Frame needs { Media } fails { Error } {
+    let gray = frame.gray()?
+    let out = Frame.black(frame.width,frame.height)?
+    for i in 0..gray.len() {
+        let x = gray[i].to_f64()/255.0
+        let v = if main { gray[i] } else { (x*x*x*255.0).to_u8() }
+        out.bgr[i*3] = v
+        out.bgr[i*3+1] = v
+        out.bgr[i*3+2] = v
+    }
+    if main && Media.unsharp(mut out.bgr,out.width,out.height,7,1.8,1.8) == 0 { fail .InvalidImage }
+    out
+}
+
+priv fn orientation_votes(move image:Frame,field:FieldModel,mut ids:Vec<u32>) -> (u64,u64) needs { Media } fails { Error } {
+    let votes:Vec<u64> = []
+    for side in 0..2u64 {
+        if side == 1 { image.mirror()? }
+        let hits = image.detect_tags(field.tag_family)?
+        let valid:u64 = 0
+        for hit in hits {
+            if !field.tags.contains(hit.id) { continue }
+            if !ids.contains(hit.id) { ids.push(hit.id) }
+            valid = 1
+        }
+        votes.push(valid)
+    }
+    (votes[0],votes[1])
+}
+
+pub fn inspect_frames(frames:[Frame],layout:CameraLayout,field:FieldModel) -> Orientation needs { Media } fails { Error } {
+    let crop = layout.crop
+    let stats = Orientation {status:"unknown",method:"apriltag",crop:crop.as_vec(),masks:[],
+                             normal_votes:0,mirrored_votes:0,enhanced_frames:0,tag_ids:[]}
+    for r in layout.masks { stats.masks.push(r.as_vec()) }
+    for frame in frames {
+        let panel = frame.extract(crop,layout.masks) ?? continue
+        if panel.width != crop.width || panel.height != crop.height { continue }
+        let (a,b) = orientation_votes(panel.clone(),field,mut stats.tag_ids)?
+        stats.normal_votes += a
+        stats.mirrored_votes += b
+        if a+b > 0 || field.tag_family != "tag36h11" { continue }
+        let retry = enhanced_sample(panel,layout.name == "main")?
+        let (c,d) = orientation_votes(move retry,field,mut stats.tag_ids)?
+        stats.normal_votes += c
+        stats.mirrored_votes += d
+        if c+d > 0 { stats.enhanced_frames += 1 }
+    }
+    if stats.normal_votes > 0 && stats.mirrored_votes > 0 { stats.status = "conflict" }
+    else if stats.normal_votes >= 2 { stats.status = "normal" }
+    else if stats.mirrored_votes >= 2 { stats.status = "mirrored" }
+    stats.tag_ids.sort()
+    stats
+}
+
+pub fn video_samples(path:str) -> Vec<Frame> needs { Media } fails { Error } {
+    let reader = Reader.open(path)?
+    defer Reader.close(move reader)
+    let seen:Set<u64> = Set.new()
+    let frames:Vec<Frame> = []
+    for ratio in [0.18f64,0.30,0.42,0.54,0.66] {
+        let index = (ratio*reader.info.frames.to_f64()).to_u64()
+        if !seen.insert(index) { continue }
+        let frame = reader.at(index) ?? continue
+        frames.push(move frame)
+    }
+    frames
+}
+
+pub fn nearby_median(path:str,ts:f64,half:f64) -> Frame needs { Media } fails { Error } {
+    if !(ts >= 0.0 && ts <= 1e9 && half >= 0.0 && half <= 120.0) { fail .Dimensions }
+    let reader = Reader.open(path)?
+    defer Reader.close(move reader)
+    let frames:Vec<Frame> = []
+    let rate = if reader.info.fps > 0.0 { reader.info.fps } else { 30.0 }
+    let end = if reader.info.frames > 0 { reader.info.frames.to_f64()/rate } else { ts }
+    let t = std.num.max(0.0,ts-half)
+    while t <= std.num.min(end,ts+half)+1e-6 {
+        let index = (t*rate).to_u64()
+        t += 1.0
+        let frame = reader.at(index) ?? continue
+        frames.push(move frame)
+    }
+    median_of_frames(frames)?
+}

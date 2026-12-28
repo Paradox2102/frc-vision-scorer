@@ -1,0 +1,360 @@
+namespace host
+
+@derive(std.Json)
+priv struct CalClick { id:u32,u:f64,v:f64 }
+
+priv struct CalTags {
+    corners:Map<str,Vec<Vec<f64>>>
+    manual:Vec<CalClick>
+    held:Vec<u32>
+    used:Vec<u32>
+}
+
+priv struct CalRows {
+    train:Vec<vision.Correspondence>
+    held:Vec<vision.Correspondence>
+    points:u64
+}
+
+priv fn cal_tags(src:Map<str,std.json.Value>) -> CalTags {
+    let corners = std.json.decode<Map<str,Vec<Vec<f64>>>>(c_item(src,"auto_tags").encode()) ?? Map.new()
+    let manual = std.json.decode<Vec<CalClick>>(c_item(src,"manual_tags").encode()) ?? []
+    let held = std.json.decode<Vec<u32>>(c_item(src,"holdout_ids").encode()) ?? []
+    held.sort()
+    let ids:Set<u32> = Set.new()
+    for key in corners.keys_view() {
+        let id = std.num.parse_u32(key) ?? continue
+        let _ = ids.insert(id)
+    }
+    for click in manual { let _ = ids.insert(click.id) }
+    let used:Vec<u32> = []
+    for id in ids.items_view() { used.push(id) }
+    used.sort()
+    CalTags{corners:move corners,manual:move manual,held:move held,used:move used}
+}
+
+priv fn cal_rows(field:vision.FieldModel,tags:CalTags) -> CalRows {
+    let train:Vec<vision.Correspondence> = []
+    let held:Vec<vision.Correspondence> = []
+    let count:u64 = 0
+    for id in tags.used {
+        let tag = field.tags.get(id) ?? continue
+        if (try tags.corners.get("$id")) is .Ok(corners) {
+            let image:Vec<vision.XY> = []
+            for p in corners { if p.len() == 2 { image.push(vision.xy(p[0],p[1])) } }
+            if image.len() == 4 {
+                let world = field.tag_corners_3d(id) ?? continue
+                let row = vision.Correspondence{key:"a$id",image:move image,world:move world}
+                if tags.held.contains(id) { held.push(move row) } else { train.push(move row) }
+                count += 4
+            }
+        }
+        let chosen:Option<CalClick> = .None
+        for m in tags.manual { if m.id == id { chosen = .Some(m.clone()) } }
+        if chosen is .Some(m) {
+            let row = vision.Correspondence{key:"m$id",image:[vision.xy(m.u,m.v)],world:[tag.position]}
+            if tags.held.contains(id) { held.push(move row) } else { train.push(move row) }
+            count += 1
+        }
+    }
+    CalRows{train:move train,held:move held,points:count}
+}
+
+priv struct OptionRow { name:str, id:str, rms:f64, joint:bool }
+
+priv fn cal_options(ctx:CalContext,key:str) -> Map<str,std.json.Value> needs {std.sys.Fs} {
+    let options:Vec<Map<str,std.json.Value>> = []
+    let own:Map<str,std.json.Value> = Map.new()
+    own.insert("kind",.Str("own"))
+    own.insert("label",.Str("solve own lens"))
+    own.insert("value",.Str(""))
+    options.push(move own)
+    let candidates:Vec<OptionRow> = []
+    for name in camera_list(ctx.event,true) {
+        if !vision.can_lend(ctx.camera,name) { continue }
+        let .Some(ep) = vision.select_epoch(c_versions(ctx.event,name),key,false) else { continue }
+        if ep.calibration.mode != "pinhole" || ep.calibration.k.is_none() { continue }
+        let tags = cal_tags(c_map(ep.source.clone() ?? .Null))
+        let n:u64 = 0
+        for id in tags.used { if !tags.held.contains(id) { n += 1 } }
+        let rms = (ep.calibration.rms_error*100.0).round_ties_even()/100.0
+        candidates.push(OptionRow{name:name.clone(),id:ep.version_id.clone(),rms:rms,joint:n >= 2})
+    }
+    candidates.sort_by { a,b => if a.rms < b.rms { .Less } else if a.rms > b.rms { .Greater } else { .Equal } }
+    let value = ""
+    let hint:Option<str> = .None
+    for joint in [true,false] {
+        for item in candidates {
+            if joint && !item.joint { continue }
+            let row:Map<str,std.json.Value> = Map.new()
+            let name = item.name
+            let v = if joint { "joint:$name" } else { name.clone() }
+            if value.is_empty() {
+                value = v.clone()
+                hint = .Some(if joint { "Use one lens fitted to this camera and $name together." }
+                             else { "Borrow the lens from $name. It has no stored tags for a joint fit." })
+            }
+            cp_field(mut row,"camera",name)
+            cp_field(mut row,"version_id",item.id)
+            cp_field(mut row,"rms_error",item.rms)
+            row.insert("kind",.Str(if joint { "joint" } else { "borrow" }))
+            row.insert("label",.Str(if joint { "joint with $name" } else { "borrow from $name" }))
+            row.insert("value",.Str(move v))
+            options.push(move row)
+        }
+    }
+    if ctx.camera != "main" && value.is_empty() { hint = .Some("No other corner camera has a calibration for this match. Solve this camera's own lens.") }
+    let out:Map<str,std.json.Value> = Map.new()
+    cp_field(mut out,"options",options)
+    cp_field(mut out,"hint",hint)
+    out.insert("default",.Str(move value))
+    out
+}
+
+priv fn cal_mark_manual(event:str,camera:str,id:str) needs {std.sys.Fs,std.sys.Clock} {
+    let path = auto_path(event,camera)
+    let rec = c_read(path)
+    let status = text_field(rec,"status")
+    if status == "ready" || status == "failed" || text_field(rec,"method") == "operator_confirm" {
+        rec.insert("status",.Str("confirmed"))
+        rec.insert("reason",.Str("corrected manually"))
+        rec.insert("resolved_version",.Str(id.clone()))
+        rec.insert("resolved_at",.Str(now()))
+        c_save(path,rec) ?? ()
+    }
+}
+
+priv struct CalShare {
+    camera:str
+    version:vision.Version
+    fixed:vision.CameraCalibration
+    joint:bool
+    tags:CalTags
+    rows:CalRows
+}
+
+priv fn cal_share(ctx:CalContext,start:str,w:u32,h:u32,field:vision.FieldModel)
+        -> Option<CalShare> needs {std.sys.Fs} fails {events.Error} {
+    let name = text_field(ctx.body,"joint_with")
+    let joint = !name.is_empty()
+    if !joint { name = text_field(ctx.body,"lens_from") }
+    if name.is_empty() { return .None }
+    if !valid_match(name) || !vision.can_lend(ctx.camera,name) {
+        fail events.Error{message:"Only distinct corner cameras can share a lens."}
+    }
+    let vid = text_field(ctx.body,if joint { "joint_version_id" } else { "lens_version_id" })
+    let versions = c_versions(ctx.event,name)
+    let selected = vision.select_epoch(versions,start,false)
+    if !vid.is_empty() {
+        selected = .None
+        for v in versions { if v.version_id == vid { selected = .Some(v.clone()); break } }
+    }
+    let .Some(ep) = selected else { fail events.Error{message:"$name has no such calibration version."} }
+    let fixed = ep.calibration.transfer_lens(w,h) ?? fail events.Error{message:"$name has no transferable pinhole lens."}
+    let tags = cal_tags(c_map(ep.source.clone() ?? .Null))
+    let rows = cal_rows(field,tags)
+    if joint && rows.train.len() < 2 { fail events.Error{message:"$name has too few stored tags. Borrow its lens instead."} }
+    .Some(CalShare{camera:move name,version:move ep,fixed:move fixed,joint:joint,tags:move tags,rows:move rows})
+}
+
+priv struct CalFit {
+    model:str
+    cal:vision.CameraCalibration
+    joint:Option<vision.JointLens> = .None
+}
+
+priv fn cal_fit(ctx:CalContext,rows:CalRows,target:vision.Target,prior:Option<vision.Version>,
+                shared:Option<CalShare>,k1:Option<f64>) -> CalFit needs {vision.Media} fails {vision.Error} {
+    if shared is .Some(s) {
+        if !s.joint {
+            let cal = vision.solve_model(rows.train,target,"pose",.None,.Some(s.fixed.clone()))?
+            return CalFit{model:"pose",cal:move cal}
+        }
+        let pose:Option<vision.Pose> = .None
+        if prior is .Some(v) {
+            let c = v.calibration
+            if c.mode == "pinhole" && c.image_size.len() == 2 &&
+               c.image_size[0] == target.width && c.image_size[1] == target.height { pose = c.pose() }
+        }
+        let partner = s.version.calibration
+        let views = [vision.JointView{camera:ctx.camera.clone(),width:target.width,height:target.height,
+                                       rows:rows.train.clone(),initial:pose},
+                     vision.JointView{camera:s.camera.clone(),width:partner.image_size[0],height:partner.image_size[1],
+                                       rows:s.rows.train.clone(),initial:partner.pose()}]
+        let fit = vision.solve_joint_lens(views,target,.Some(s.fixed.lens()?))?
+        let cal = fit.calibrations.get(ctx.camera) ?? fail vision.Error.NoSolution
+        if !fit.plausible && target.check_plausible { fail vision.Error.Implausible }
+        return CalFit{model:"joint",cal:move cal,joint:.Some(move fit)}
+    }
+    if k1 is .Some(k) {
+        let cal = vision.solve_model_fixed_k1(rows.train,target,k)?
+        return CalFit{model:"pp_k1_manual",cal:move cal}
+    }
+    let fit = vision.solve_fresh_lens(rows.train,target,2.0,"pp_k1")?
+    CalFit{cal:move fit.calibration,model:move fit.model}
+}
+
+priv fn cal_fold_warning(ctx:CalContext,key:str,fold:Option<vision.FoldConditioning>,model:str)
+        -> Option<str> needs {std.sys.Fs} {
+    let .Some(f) = fold else { return .None }
+    if !f.near_fold { return .None }
+    let point = if f.tag is .Some(id) { "Tag $id" } else { "A point" }
+    if f.r_max.is_none() { return .Some("$point is behind this camera. Check the pose.") }
+    let warning = "$point reaches the distortion limit of this lens. Its projection may be unreliable."
+    if model != "joint" {
+        let other = text_field(cal_options(ctx,key),"default")
+        if other.starts_with("joint:") { warning = "$warning Try a joint lens with ${other[6..other.len()]}." }
+        else if !other.is_empty() && model != "pose" { warning = "$warning Try borrowing from $other." }
+    }
+    .Some(move warning)
+}
+
+priv fn cal_joint_version(ctx:CalContext,share:CalShare,joint:vision.JointLens,
+                          data:Map<str,std.json.Value>,mut source:Map<str,std.json.Value>,save:bool)
+        -> Map<str,std.json.Value> needs {std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Process,std.sys.Random,vision.Media,hud.Draw}
+        fails {vision.Error,std.sys.IoError,std.os.Errno} {
+    let partner = share.camera
+    let version = share.version
+    let prior = c_map(version.source.clone() ?? .Null)
+    let cal = joint.calibrations.get(partner) ?? fail vision.Error.InvalidCalibration
+    let cam = cal.prepare()?
+    let info = c_map(cj(joint.metrics))
+    cp_field(mut info,"partner",partner)
+    cp_field(mut info,"partner_input_version_id",version.version_id)
+    cp_field(mut info,"partner_start_match",version.start_match)
+    info.insert("partner_version_id",.Null)
+    let fold = cam.fold_conditioning(share.rows.train)
+    info.insert("partner_fold_ratio",c_item(c_map(cj(fold)),"ratio"))
+    if save {
+        let stamp = now()
+        let compact = stamp[0..19].clone().replace("-","").replace(":","").replace("T","-")
+        let jid = "joint-$compact-${ctx.camera}-$partner"
+        let meta:Map<str,std.json.Value> = Map.new()
+        for key in ["f_px","k1","rms_px","rms_inlier_px","outliers"] { meta.insert(key.clone(),c_item(info,key)) }
+        let psrc = c_source(ctx.event,partner,"")
+        let discard:Vec<str> = ["lens_from","lens_version_id","lens_kind","lens_partner","lens_partner_version_id",
+                       "joint_id","joint","method","metrics"]
+        for key in prior.keys_view() {
+            if !discard.contains(key) { psrc.insert(key.clone(),c_item(prior,key)) }
+        }
+        cp_field(mut source,"lens_kind","joint")
+        cp_field(mut source,"lens_partner_input_version_id",version.version_id)
+        cp_field(mut source,"joint_id",jid)
+        cp_field(mut source,"joint",meta)
+        cp_field(mut source,"lens_partner",partner)
+        for key in ["lens_kind","lens_partner_input_version_id","joint_id","joint","implausible_override"] {
+            if source.contains(key) { psrc.insert(key.clone(),c_item(source,key)) }
+        }
+        cp_field(mut psrc,"lens_partner",ctx.camera)
+        preserve_settings(mut cal,.Some(version.clone()))
+        let id = cal_save_version(ctx.event,partner,cal.clone(),version.start_match,.Some("joint lens with ${ctx.camera}"),psrc)?
+        cp_field(mut info,"partner_version_id",id)
+        cp_field(mut source,"lens_partner_version_id",id)
+    }
+    let key = text_field(prior,"match_key")
+    let pctx = CalContext{id:ctx.id,camera:partner.clone(),event:ctx.event.clone(),key:move key,body:move prior}
+    let field = cal_field(cal.field_season)
+    if field is .Some(fm) { cp_field(mut info,"partner_overlay",c_overlay(pctx,data,cal,fm,share.tags.used,[],true)) }
+    else { info.insert("partner_overlay",.Null) }
+    info
+}
+
+priv fn solve_tags(ctx:CalContext,data:Map<str,std.json.Value>) -> http.Response
+        needs {std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Process,std.sys.Random,vision.Media,hud.Draw} {
+    let season = text_field(ctx.body,"season")
+    if season.is_empty() { season = cal_season(ctx.event) }
+    let .Some(field) = cal_field(season) else { return bad("No field model for this season.") }
+    let (w,h) = c_size(ctx.body,648)
+    if w == 0 || h == 0 { return bad("Invalid camera size") }
+    let target = vision.Target{width:w,height:h,field_season:season.clone(),field:.Some(field.clone())}
+    let tags = cal_tags(ctx.body)
+    let rows = cal_rows(field,tags)
+    if rows.train.len() < 2 { return bad("At least two usable tags are required.") }
+    let start = text_field(ctx.body,"start_match")
+    let prior = vision.select_epoch(c_versions(ctx.event,ctx.camera),start,false)
+    let shared = cal_share(ctx,start,w,h,field) catch { events.Error{message} => return bad(message) }
+    let k1:Option<f64> = .None
+    if shared.is_none() && !c_item(ctx.body,"k1").is_null() {
+        let k = c_num(ctx.body,"k1",std.num.parse_f64(text_field(ctx.body,"k1")) ?? 3.0)
+        if !k.is_finite() || k.abs() > 2.0 { return bad("k1 must be a number between -2 and 2") }
+        k1 = .Some(k)
+    }
+    let issues:Vec<str> = []
+    let r = cal_fit(ctx,rows,target,prior,shared,k1) ?? {
+        target.check_plausible = false
+        cal_fit(ctx,rows,target,prior,shared,k1) ?? return bad("Could not solve a camera model for the supplied tags.")
+    }
+    preserve_settings(mut r.cal,prior)
+    let cam = r.cal.prepare() ?? return bad("Invalid fitted camera")
+    let lens = r.cal.lens() ?? return bad("Invalid fitted lens")
+    if r.joint is .Some(j) {
+        for name in j.metrics.plausibility.keys_view() {
+            let issue = j.metrics.plausibility.get(name) ?? continue
+            if issue is .Some(why) { issues.push("$name: $why") }
+        }
+    } else if cam.plausibility(rows.train,target) is .Some(why) { issues.push("${ctx.camera}: $why") }
+    let confirm = !issues.is_empty() && !c_flag(ctx.body,"allow_implausible")
+    let save = !confirm && !c_flag(ctx.body,"dry_run")
+    let out = c_success()
+    let source = c_source(ctx.event,ctx.camera,"")
+    out.insert("implausible",.Null)
+    if !issues.is_empty() {
+        cp_field(mut out,"implausible",issues)
+        cp_field(mut source,"implausible_override",issues)
+    }
+    cp_field(mut source,"auto_tags",tags.corners)
+    cp_field(mut source,"manual_tags",tags.manual)
+    cp_field(mut source,"holdout_ids",tags.held)
+    cp_field(mut source,"timestamp",c_num(ctx.body,"timestamp",75.0))
+    source.insert("match_key",c_item(ctx.body,"match_key"))
+    if !text_field(ctx.body,"video_path").is_empty() { source.insert("video_path",c_item(ctx.body,"video_path")) }
+    if k1.is_some() { cp_field(mut source,"lens_k1_manual",k1) }
+    out.insert("joint",.Null)
+    out.insert("lens_from",.Null)
+    if shared is .Some(s) {
+        if r.joint is .Some(j) {
+            let info = cal_joint_version(ctx,s,j,data,mut source,save) ?? return c_error("Failed to save the joint calibration.")
+            cp_field(mut out,"joint",info)
+        } else {
+            let lender:Map<str,str> = Map.new()
+            lender.insert("camera",s.camera.clone())
+            lender.insert("version_id",s.version.version_id.clone())
+            cp_field(mut out,"lens_from",lender)
+            cp_field(mut source,"lens_from",s.camera)
+            cp_field(mut source,"lens_version_id",s.version.version_id)
+            cp_field(mut source,"lens_kind","version")
+        }
+    }
+    if save {
+        let vid = cal_save_version(ctx.event,ctx.camera,r.cal.clone(),c_optional(start),optional_text(ctx.body,"label"),source) ?? {
+            let partner = text_field(source,"lens_partner")
+            let pid = text_field(source,"lens_partner_version_id")
+            if !partner.is_empty() && !pid.is_empty() { std.sys.Fs.remove(cal_version_path(ctx.event,partner,pid)) ?? () }
+            return c_error("Failed to persist calibration")
+        }
+        cal_mark_manual(ctx.event,ctx.camera,vid)
+        if source.contains("lens_partner_version_id") {
+            cal_mark_manual(ctx.event,text_field(source,"lens_partner"),text_field(source,"lens_partner_version_id"))
+        }
+    }
+    let fold = cam.fold_conditioning(rows.train)
+    cp_field(mut out,"rms_error",r.cal.rms_error)
+    cp_field(mut out,"n_tags",rows.train.len()+rows.held.len())
+    cp_field(mut out,"n_points",rows.points)
+    cp_field(mut out,"overlay",c_overlay(ctx,data,r.cal,field,tags.used,[],true))
+    let holdout = cam.holdout_field_error(rows.held)
+    if holdout.is_finite() { cp_field(mut out,"holdout_error_m",holdout) }
+    else { out.insert("holdout_error_m",.Null) }
+    cp_field(mut out,"model",r.model)
+    cp_field(mut out,"k1",lens.coefficients()[0])
+    cp_field(mut out,"f_px",lens.k.a.x)
+    cp_field(mut out,"k1_manual",k1.is_some())
+    cp_field(mut out,"fold",fold)
+    out.insert("fold_ratio",c_item(c_map(cj(fold)),"ratio"))
+    cp_field(mut out,"warning",cal_fold_warning(ctx,start,fold,r.model))
+    cp_field(mut out,"needs_confirm",confirm)
+    cp_field(mut out,"saved",save)
+    cp_field(mut out,"tag_spread_m",(field.spread_m(rows.train)*100.0).round_ties_even()/100.0)
+    cp_field(mut out,"predicted_tags",c_projection(cam,field))
+    http.Response.json(200,out)
+}

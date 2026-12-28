@@ -119,3 +119,44 @@ priv fn tracker_picker(orientation:bool) -> http.Response needs {std.sys.Fs,std.
         ]
     })
 }
+
+@derive(std.Json)
+priv struct DetectorNames { fuel_hub_model:std.json.Value, bumper_model:std.json.Value }
+@derive(std.Json)
+priv struct HostStatus {
+    model:str, model_path:inference.Detectors, model_classes:DetectorNames, status:str = "ready",
+    has_event:bool,event_key:Option<str>,event_name:Option<str>
+}
+
+priv fn host_status(data:Map<str,std.json.Value>,classes:std.json.Value) -> http.Response needs {std.sys.Env,std.sys.Fs} {
+    let models = inference.detectors()
+    let names = std.json.Value.parse(r#"{"0":"fuel_ball","1":"robot","2":"hub_opening"}"#) ?? .Null
+    http.Response.json(200,HostStatus {
+        model:models.label(),model_path:move models,
+        model_classes:DetectorNames {fuel_hub_model:move names,bumper_model:classes.clone()},
+        has_event:!data.is_empty(),event_key:optional_text(data,"event_key"),event_name:optional_text(data,"event_name")
+    })
+}
+
+priv fn detect_robots(req:http.Request) -> http.Response needs {std.sys.Fs,std.sys.Process,std.sys.Env,vision.Media} {
+    let body = std.json.Value.parse_bytes(req.body_bytes()) ?? return bad("Invalid calibration frames")
+    let items = body.get("frames") ?? .Null
+    let frames:Vec<str> = []
+    if items.is_array() {
+        for i in 0..items.len() {
+            let item = items.at(i) ?? continue
+            frames.push(item.as_str() ?? continue)
+        }
+    }
+    if frames.is_empty() {
+        let image = body.get("frame") ?? .Null
+        let value = image.as_str() ?? ""
+        if value.is_empty() { return bad("No frames provided") }
+        frames.push(move value)
+    }
+    let result = inference.calibrate_robots(frames,team_numbers(body,"match_teams"),
+        team_numbers(body,"blue_teams"),team_numbers(body,"red_teams")) catch {
+        inference.Error {message} => return http.Response.json(500,BadRequest {error:message.clone()})
+    }
+    http.Response.json(200,result)
+}

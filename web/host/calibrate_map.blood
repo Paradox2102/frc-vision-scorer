@@ -1,0 +1,92 @@
+namespace host
+
+priv fn marker_groups(field:vision.FieldModel,year:i64) -> Vec<Vec<str>> {
+    if year == 2026 {
+        return [["2","3","4","5","8","9","10","11"],["18","19","20","21","24","25","26","27"],
+                ["1","12"],["6","7"],["17","28"],["22","23"],["13","14"],["15","16"],["29","30"],["31","32"]]
+    }
+    if year == 2025 {
+        return [["17","18","19","20","21","22"],["6","7","8","9","10","11"],["14","15"],["4","5"],["12","13"],["1","2"]]
+    }
+    let ids = field.tags.keys()
+    ids.sort()
+    let seen:Set<u32> = Set.new()
+    let out:Vec<Vec<str>> = []
+    for id in ids {
+        if !seen.insert(id) { continue }
+        let group:Vec<u32> = [id]
+        let i:u64 = 0
+        while i < group.len() {
+            let t = field.tags.get(group[i]) ?? break
+            i += 1
+            for j in ids {
+                if seen.contains(j) { continue }
+                let other = field.tags.get(j) ?? continue
+                if (t.position.x-other.position.x).hypot(t.position.y-other.position.y) <= 1.0 {
+                    seen.insert(j)
+                    group.push(j)
+                }
+            }
+        }
+        if group.len() < 2 { continue }
+        group.sort()
+        let values:Vec<str> = []
+        for item in group { values.push("$item") }
+        out.push(move values)
+    }
+    out
+}
+
+priv fn field_drawing(year:i64,layout:str) -> std.json.Value needs {std.sys.Fs} {
+    let root = "data/field/advantagescope"
+    let name = "${year}_field2d"
+    if layout.contains("andymark") && exists("$root/${year}_andymark_field2d.jpg") &&
+       exists("$root/${year}_andymark_field2d.json") { name = "${year}_andymark_field2d" }
+    if !exists("$root/$name.jpg") { return .Null }
+    let data = c_read("$root/$name.json")
+    if data.is_empty() { return .Null }
+    let info:Map<str,std.json.Value> = Map.new()
+    for key in ["image_size","field_top_left_px","field_bottom_right_px"] { info.insert(key.clone(),c_item(data,key)) }
+    let dims:Vec<f64> = [c_num(data,"field_length_m",0.0),c_num(data,"field_width_m",0.0)]
+    cp_field(mut info,"field_m",dims)
+    info.insert("name",.Str(name.clone()))
+    info.insert("url",.Str("/api/field2d/$name.jpg"))
+    cj(info)
+}
+
+priv fn field_map(ctx:CalContext,layout:str) -> http.Response needs {std.sys.Fs} {
+    if ctx.id == 134 {
+        let result = load_object("data/field/2026_landmarks.json") ?? return missing()
+        return http.Response.json(200,result)
+    }
+    let info = event_season(ctx.event)
+    let season = if layout.is_empty() { info.tag_layout.clone() ?? "" } else { layout.clone() }
+    if !layout.is_empty() {
+        if domain.year_of(layout) is .Some(y) {
+            let explicit = domain.season(y,layout.contains("andymark"))
+            if explicit.tag_layout == .Some(layout.clone()) { info = move explicit }
+        }
+    }
+    let out:Map<str,std.json.Value> = Map.new()
+    out.insert("season_info",info.public_fields())
+    if season.is_empty() {
+        out.insert("error",.Str("No AprilTag layout is available for ${info.year}."))
+        return http.Response.json(400,out)
+    }
+    let .Some(field) = cal_field(season) else { return not_found("unknown season '$season'") }
+    let tags:Map<str,vision.XYZ> = Map.new()
+    for id in field.tags.keys_view() {
+        let tag = field.tags.get(id) ?? continue
+        tags.insert("$id",tag.position)
+    }
+    let dims:Map<str,f64> = Map.new()
+    dims.insert("length",field.length_m)
+    dims.insert("width",field.width_m)
+    cp_field(mut out,"tags",tags)
+    cp_field(mut out,"field",dims)
+    cp_field(mut out,"season",season)
+    cp_field(mut out,"marker_groups",marker_groups(field,info.year))
+    cp_field(mut out,"wireframe_legend",hud.wireframe(field).legend)
+    out.insert("field2d",field_drawing(info.year,season))
+    http.Response.json(200,out)
+}

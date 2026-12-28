@@ -1,0 +1,278 @@
+namespace vision
+
+// Corner cameras with different crops share a focal length in units of
+// crop height and one radial coefficient. Each has its own rigid pose.
+pub struct JointView {
+    camera:str
+    width:u32
+    height:u32
+    rows:Vec<Correspondence>
+    initial:Option<Pose> = .None
+}
+
+@derive(std.Json)
+pub struct JointOutlier { camera:str, key:str, px:f64 }
+
+@derive(std.Json)
+pub struct JointResiduals {
+    rms_px:f64
+    f_px:f64
+    center:Vec<f64>
+    residuals:Map<str,Vec<f64>>
+}
+
+@derive(std.Json)
+pub struct JointMetrics {
+    reference:str
+    f_px:f64
+    k1:f64
+    rms_px:f64
+    rms_inlier_px:Option<f64>
+    n_points:u64
+    outliers:Vec<JointOutlier>
+    plausibility:Map<str,Option<str>>
+    cameras:Map<str,JointResiduals>
+}
+
+pub struct JointLens {
+    calibrations:Map<str,CameraCalibration>
+    plausible:bool
+    metrics:JointMetrics
+    starts_tried:u64
+}
+
+priv fn joint_lens(view:JointView,fph:f64,k1:f64) -> Lens fails { Error } {
+    let f = view.height.to_f64()*fph
+    let k = Matrix.intrinsics(f,f,view.width.to_f64()*0.5,view.height.to_f64()*0.5)
+    Lens.new(k,[k1,0.0,0.0,0.0,0.0],false)?
+}
+
+priv fn joint_start(views:[JointView],target:Target,start:XY,warm:bool)
+        -> Vec<f64> needs {Media} fails {Error} {
+    let params:Vec<f64> = [start.x.clamp(0.5,12.0),start.y.clamp(-1.5,1.0)]
+    for view in views {
+        let pose:Option<Pose> = if warm { view.initial.clone() } else { .None }
+        if pose.is_none() {
+            let lens = joint_lens(view,params[0],params[1])?
+            pose = solve_pose(view.rows,lens,target,.None)?.pose()
+        }
+        let .Some(value) = pose else { fail .NoSolution }
+        for x in value.rvec.as_vec() { params.push(x) }
+        for x in value.tvec.as_vec() { params.push(x) }
+    }
+    params
+}
+
+priv fn joint_pose(x:[f64],i:u64) -> Pose {
+    let offset = 2+6*i
+    Pose{rvec:xyz(x[offset],x[offset+1],x[offset+2]),tvec:xyz(x[offset+3],x[offset+4],x[offset+5])}
+}
+
+priv fn joint_errors(views:[JointView],x:[f64]) -> Vec<f64> {
+    let errors:Vec<f64> = []
+    for i in 0..views.len() {
+        let view = views[i]
+        let pose = joint_pose(x,i)
+        let rot = Matrix.rodrigues(pose.rvec)
+        let f = x[0]*view.height.to_f64()
+        let cu = view.width.to_f64()*0.5
+        let cv = view.height.to_f64()*0.5
+        for row in view.rows {
+            for j in 0..row.image.len() {
+                let q = rot.apply(row.world[j]).add(pose.tvec)
+                let d = if q.z == 0.0 { 1.0 } else { q.z }
+                let a = q.x/d
+                let b = q.y/d
+                let k = f*(1.0+x[1]*(a*a+b*b))
+                let dx = k*a+cu-row.image[j].x
+                let dy = k*b+cv-row.image[j].y
+                errors.push(if dx.is_finite() { dx } else { 1e6 })
+                errors.push(if dy.is_finite() { dy } else { 1e6 })
+            }
+        }
+    }
+    errors
+}
+
+// The soft L1 loss has a five pixel transition. Rationalizing the cost
+// avoids losing differences between very good sub-pixel fits.
+priv fn joint_cost(errors:[f64]) -> f64 {
+    let cost = 0.0
+    for e in errors { cost += e*e/((1.0+e*e/25.0).sqrt()+1.0) }
+    cost
+}
+
+// A normal matrix with a positive damping diagonal is positive definite.
+// Store the lower triangular Cholesky factor in place.
+priv fn joint_step(h:[f64],g:[f64],lambda:f64) -> Option<Vec<f64>> {
+    let n = g.len()
+    let a = Vec.filled<f64>(n*n,0.0)
+    let step = Vec.filled<f64>(n,0.0)
+    for i in 0..n {
+        let rhs = -g[i]
+        for j in 0..(i+1) {
+            let s = h[i*n+j]
+            if i == j { s += lambda*std.num.max(1e-12,s) }
+            for k in 0..j { s -= a[i*n+k]*a[j*n+k] }
+            if i == j {
+                if s <= 0.0 || !s.is_finite() { return .None }
+                a[i*n+i] = s.sqrt()
+            } else {
+                a[i*n+j] = s/a[j*n+j]
+                rhs -= a[i*n+j]*step[j]
+            }
+        }
+        step[i] = rhs/a[i*n+i]
+    }
+    for k in 0..n {
+        let i = n-1-k
+        let rhs = step[i]
+        for j in (i+1)..n { rhs -= a[j*n+i]*step[j] }
+        step[i] = rhs/a[i*n+i]
+        if !step[i].is_finite() { return .None }
+    }
+    .Some(move step)
+}
+
+priv fn joint_fit(views:[JointView],move x:Vec<f64>) -> (Vec<f64>,f64) {
+    let residual = joint_errors(views,x)
+    let cost = joint_cost(residual)
+    let n = x.len()
+    let m = residual.len()
+    let lambda = 0.001
+    let jac = Vec.filled<f64>(n*m,0.0)
+    for _ in 0..200u64 {
+        if cost < 1e-20 { break }
+        for j in 0..n {
+            let prev = x[j]
+            let dx = 1e-7*std.num.max(1.0,prev.abs())
+            x[j] = prev+dx
+            let shifted = joint_errors(views,x)
+            x[j] = prev
+            for k in 0..m { jac[k*n+j] = (shifted[k]-residual[k])/dx }
+        }
+        let h = Vec.filled<f64>(n*n,0.0)
+        let g = Vec.filled<f64>(n,0.0)
+        for k in 0..m {
+            let e = residual[k]
+            let weight = 1.0/(1.0+e*e/25.0).sqrt()
+            for i in 0..n {
+                let wi = weight*jac[k*n+i]
+                g[i] += wi*e
+                for j in 0..(i+1) { h[i*n+j] += wi*jac[k*n+j] }
+            }
+        }
+        let previous = cost
+        for _ in 0..10u64 {
+            let step = joint_step(h,g,lambda)
+            lambda *= 10.0
+            let .Some(d) = step else { continue }
+            let candidate = x.clone()
+            for j in 0..n { candidate[j] += d[j] }
+            candidate[0] = candidate[0].clamp(0.5,12.0)
+            candidate[1] = candidate[1].clamp(-1.5,1.0)
+            let trial = joint_errors(views,candidate)
+            let value = joint_cost(trial)
+            if value >= previous || !value.is_finite() { continue }
+            x = move candidate
+            residual = move trial
+            cost = value
+            lambda = std.num.max(1e-14,lambda/30.0)
+            break
+        }
+        if previous-cost <= 1e-11*std.num.max(1.0,previous) { break }
+    }
+    (move x,cost)
+}
+
+priv fn joint_round(n:f64,s:f64) -> f64 { (n*s).round_ties_even()/s }
+
+priv fn joint_result(views:[JointView],target:Target,x:[f64]) -> JointLens fails {Error} {
+    let errors = joint_errors(views,x)
+    let sum = 0.0
+    let inside = 0.0
+    let m:u64 = 0
+    let n:u64 = 0
+    let ok = true
+    let cals:Map<str,CameraCalibration> = Map.new()
+    let stats:Map<str,JointResiduals> = Map.new()
+    let plaus:Map<str,Option<str>> = Map.new()
+    let outliers:Vec<JointOutlier> = []
+    for i in 0..views.len() {
+        let view = views[i]
+        let start = n
+        let per:Map<str,Vec<f64>> = Map.new()
+        let rounded_sum = 0.0
+        let camera_sum = 0.0
+        for row in view.rows {
+            let residuals:Vec<f64> = []
+            let worst = 0.0
+            for _ in row.image {
+                let e = errors[2*n].hypot(errors[2*n+1])
+                let px = joint_round(e,100.0)
+                n += 1
+                sum += e*e
+                camera_sum += e*e
+                rounded_sum += px*px
+                if e < 10.0 { inside += e*e; m += 1 }
+                residuals.push(px)
+                worst = std.num.max(worst,px)
+            }
+            if worst >= 10.0 { outliers.push(JointOutlier{camera:view.camera.clone(),key:row.key.clone(),px:worst}) }
+            per.insert(row.key.clone(),move residuals)
+        }
+        let t = Target{width:view.width,height:view.height,field_season:target.field_season.clone()}
+        let lens = joint_lens(view,x[0],x[1])?
+        let count = (n-start).to_f64()
+        let cal = camera_record(t,lens,joint_pose(x,i),(camera_sum/count).sqrt())
+        cal.crop_region = .Some([0,0,view.width,view.height])
+        let cam = cal.prepare()?
+        let why = cam.plausibility(view.rows,target)
+        if why.is_some() { ok = false }
+        let .Some(center) = cam.center else { fail .NoSolution }
+        let location:Vec<f64> = []
+        for v in center.as_vec() { location.push(joint_round(v,1000.0)) }
+        stats.insert(view.camera.clone(),JointResiduals{rms_px:joint_round((rounded_sum/count).sqrt(),100.0),
+                     f_px:joint_round(lens.k.a.x,10.0),center:move location,residuals:move per})
+        plaus.insert(view.camera.clone(),move why)
+        cals.insert(view.camera.clone(),move cal)
+    }
+    outliers.sort_by { a,b => if a.px > b.px { .Less } else if a.px < b.px { .Greater } else { .Equal } }
+    let inlier:Option<f64> = if m != 0 { .Some(joint_round((inside/m.to_f64()).sqrt(),100.0)) } else { .None }
+    let result = JointMetrics{reference:views[0].camera.clone(),f_px:joint_round(x[0]*views[0].height.to_f64(),10.0),
+                k1:joint_round(x[1],10000.0),rms_px:joint_round((sum/n.to_f64()).sqrt(),100.0),rms_inlier_px:inlier,
+                n_points:n,outliers:move outliers,plausibility:move plaus,cameras:move stats}
+    JointLens{calibrations:move cals,plausible:ok,metrics:move result,starts_tried:0}
+}
+
+pub fn solve_joint_lens(views:[JointView],target:Target,init:Option<Lens>) -> JointLens
+        needs {Media} fails {Error} {
+    if views.len() < 2 { fail .InvalidCalibration }
+    let names:Set<str> = Set.new()
+    for view in views {
+        if view.rows.len() < 2 || view.width == 0 || view.height == 0 || !names.insert(view.camera.clone()) {
+            fail .InvalidCalibration
+        }
+        let _ = pack(view.rows)?
+    }
+    let starts:Vec<XY> = []
+    if init is .Some(lens) { starts.push(xy(lens.k.b.y/views[0].height.to_f64(),lens.d[0])) }
+    for pair in [xy(2.0,0.0),xy(2.0,-0.3),xy(1.4,-0.2),xy(3.0,0.0)] { starts.push(pair) }
+    let best:Option<JointLens> = .None
+    let plausible = false
+    let lowest = std.f64.INFINITY
+    let tried:u64 = 0
+    for i in 0..starts.len() {
+        let p = joint_start(views,target,starts[i],i == 0 && init.is_some()) ?? continue
+        tried += 1
+        let (x,cost) = joint_fit(views,move p)
+        let r = joint_result(views,target,x) ?? continue
+        if plausible && !r.plausible || plausible == r.plausible && cost >= lowest { continue }
+        plausible = r.plausible
+        lowest = cost
+        best = .Some(move r)
+    }
+    let .Some(result) = best else { fail .NoSolution }
+    result.starts_tried = tried
+    result
+}

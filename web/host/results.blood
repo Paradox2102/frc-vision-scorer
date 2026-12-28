@@ -1,0 +1,129 @@
+namespace host
+
+@derive(std.Json)
+priv struct PathPoint {
+    frame_num:i64,timestamp:f64,field_pos:Vec<f64>,corner_only:bool,
+    tracker_prob:Option<f64>,det_conf:Option<f64>,occluded:Option<str>=.None
+}
+priv fn precision(v:f64) -> f64 {(v*10000.0).round_ties_even()/10000.0}
+
+priv fn auto_paths(replay:vision.Replay,plan:inference.Windows,fps:f64) -> Map<str,Vec<PathPoint>> {
+    let result:Map<str,Vec<PathPoint>>=Map.new()
+    if plan.periods.is_empty() {return result}
+    let auto=plan.periods[0].clone()
+    let start=auto.true_start_frame ?? auto.start_frame
+    for row in replay.metadata.frames {
+        let index=optional_int(row,"frame_num") ?? continue
+        if index<start || index>auto.end_frame {continue}
+        let robots=c_item(row,"robots")
+        for i in 0..robots.len() {
+            let item=robots.at_view(i) ?? continue
+            if (item.get("state") ?? .Null).as_str()!=.Some("visible") {continue}
+            let label=(item.get("slot") ?? .Null).as_str() ?? continue
+            let pos=item.get("field_pos") ?? continue
+            let x=(pos.at(0) ?? .Null).as_f64() ?? continue
+            let y=(pos.at(1) ?? .Null).as_f64() ?? continue
+            let points=result.get(label) ?? Vec.new<PathPoint>()
+            points.push(PathPoint{frame_num:index,timestamp:precision(index.to_f64()/fps),
+                field_pos:[precision(x),precision(y)],corner_only:(item.get("box") ?? .Null).is_null(),
+                tracker_prob:(item.get("tracker_prob") ?? .Null).as_f64(),det_conf:(item.get("det_conf") ?? .Null).as_f64()})
+            result.insert(label.clone(),move points)
+        }
+    }
+    result
+}
+
+priv fn save_row(job:Job,a:Analysis,files:vision.ReplayResult,db_path:str)
+    needs {storage.SQLite,std.sys.Clock,std.sys.Fs} fails {inference.Error} {
+    let row=c_map(cj(files))
+    row.insert("id",.Str(job.id.clone()))
+    row.insert("created_at",.Str(now()))
+    let file=std.path.file_name(job.input.video) ?? job.input.key.clone()
+    row.insert("label",.Str(file.clone()))
+    row.insert("event_key",.Str(a.event.clone()))
+    row.insert("match_key",.Str(job.input.key.clone()))
+    row.insert("comp_level",.Null)
+    cp_field(mut row,"blue_score",a.scores.blue)
+    cp_field(mut row,"red_score",a.scores.red)
+    row.insert("blue_teams",.Str(std.json.encode(job.roster.blue)))
+    row.insert("red_teams",.Str(std.json.encode(job.roster.red)))
+    row.insert("source_video_path",.Str(std.sys.Fs.resolve(job.input.video) ?? job.input.video.clone()))
+    for key in ["video_path","meta_path","thumb_path"] {
+        let path=text_field(row,key)
+        row.insert(key.clone(),.Str(std.sys.Fs.resolve(path) ?? path.clone()))
+    }
+    cp_field(mut row,"processing_sec",a.times.get("total") ?? 0.0)
+    row.insert("timings",.Str(std.json.encode(a.times)))
+    row.insert("render_status",if a.post {.Str("queued")}else{.Null})
+    row.insert("render_error",.Null)
+    let db=storage.open(db_path) ?? fail inference.Error{message:"Cannot open replay database"}
+    defer storage.close(move db)
+    storage.insert_replay(db,row) ?? fail inference.Error{message:"Cannot save replay to database"}
+}
+
+priv fn save_results(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut replay:vision.Replay,
+                     mut a:Analysis,db_path:str,info:vision.VideoInfo,start:u64)
+    needs {std.sys.Clock,std.sys.Process,std.sys.Env,std.sys.Fs,vision.Media,storage.SQLite,hud.Draw} fails {inference.Error} {
+    let status=if a.stopped {"partial"}else{"complete"}
+    let metadata:Map<str,std.json.Value>=Map.new()
+    metadata.insert("status",.Str(status.clone()))
+    cp_field(mut metadata,"frames",replay.metadata.frames)
+    let summary=c_map(scoring.finish(mut a.game,cj(metadata)))
+    let label=std.path.file_name(job.input.video) ?? job.input.key.clone()
+    let config=job_config(job.input.config)
+    let spans:Vec<Vec<u64>>=[]
+    for r in a.plan.ranges {spans.push([r.first,r.last])}
+    let paths=auto_paths(replay,a.plan,info.fps)
+    a.times.insert("total",precision(elapsed_s(start)))
+    let warnings:Vec<Map<str,str>>=[]
+    for msg in a.messages {
+        let issue:Map<str,str>=Map.new()
+        issue.insert("stage","tracking")
+        issue.insert("message",msg.clone())
+        warnings.push(move issue)
+    }
+    let engine:Map<str,str>=Map.new()
+    engine.insert("name","blood")
+    cp_field(mut summary,"engine",engine)
+    cp_field(mut summary,"match_label",label)
+    cp_field(mut summary,"blue_score",a.scores.blue)
+    cp_field(mut summary,"red_score",a.scores.red)
+    cp_field(mut summary,"robots",robot_rows(a.tr))
+    cp_field(mut summary,"timings",a.times)
+    cp_field(mut summary,"processing_sec",a.times.get("total") ?? 0.0)
+    cp_field(mut summary,"periods",a.plan.periods)
+    cp_field(mut summary,"processing_ranges",spans)
+    cp_field(mut summary,"timer_gate_fallback",a.plan.fallback.is_some())
+    cp_field(mut summary,"timer_gate_fallback_reason",a.plan.fallback)
+    cp_field(mut summary,"stopped",a.stopped)
+    cp_field(mut summary,"tracking_backend_used",a.backend)
+    cp_field(mut summary,"config",config)
+    cp_field(mut summary,"degradation_warnings",warnings)
+    cp_field(mut summary,"autonomous_paths",paths)
+    if a.post {
+        let layout=c_map(cj(a.layout))
+        layout.insert("field_season",.Str(cal_season(a.event)))
+        cp_field(mut summary,"hud_static",layout)
+    }
+    let files=replay.finalize(status,move summary,.None) ?? fail inference.Error{message:"Failed to write replay metadata"}
+    scoring.write_sidecars(a.game,replay.dir)
+    save_row(job,a,files,db_path)?
+    if a.post {
+        update_progress(queue,job.id,"Rendering replay",99.5)
+        let (code,stats)=hud.run_with_status(job.id,db_path,.None)
+        if code!=0 {fail inference.Error{message:"Replay saved but rendering failed: ${stats.encode()}"}}
+    }
+    let complete:Map<str,std.json.Value>=Map.new()
+    complete.insert("type",.Str("complete"))
+    cp_field(mut complete,"total_frames",info.frames)
+    cp_field(mut complete,"robots",live_rows(a.tr,a.points))
+    cp_field(mut complete,"scoring_events",replay.metadata.events)
+    cp_field(mut complete,"final_scores",a.scores)
+    cp_field(mut complete,"periods",a.plan.periods)
+    cp_field(mut complete,"autonomous_paths",paths)
+    cp_field(mut complete,"timings",a.times)
+    cp_field(mut complete,"processing_sec",a.times.get("total") ?? 0.0)
+    cp_field(mut complete,"config",config)
+    cp_field(mut complete,"degradation_warnings",warnings)
+    send_job(queue,job.id,std.json.encode(complete))
+}

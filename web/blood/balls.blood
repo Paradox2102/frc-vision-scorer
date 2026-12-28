@@ -4,6 +4,10 @@ namespace scorer
 // a detection id (one-based), missed count, alive flag for every track,
 // then the unclaimed detections to seed in their original order.
 @export("px_balls")
+pub fn abi_balls(p: [f64], mut out: [f64]) -> u32 {
+    balls(p,mut out)
+}
+
 pub fn balls(p: [f64], mut out: [f64]) -> u32 {
     if p.len() < 3 { return 0 }
     let n = p[2].to_u64()
@@ -48,6 +52,10 @@ pub fn balls(p: [f64], mut out: [f64]) -> u32 {
 // earlier accepted trajectories on this same frame. A negative result
 // denotes a spent duplicate. A positive result is the one-based hub id.
 @export("px_goals")
+pub fn abi_goals(p: [f64], mut out: [f64]) -> u32 {
+    goals(p,mut out)
+}
+
 pub fn goals(p: [f64], mut out: [f64]) -> u32 {
     if p.len() < 9 { return 0 }
     let n = out.len()
@@ -105,6 +113,10 @@ pub fn goals(p: [f64], mut out: [f64]) -> u32 {
 }
 
 @export("px_origin")
+pub fn abi_origin(p: [f64], mut out: [f64]) -> u32 {
+    origin(p,mut out)
+}
+
 pub fn origin(p: [f64], mut out: [f64]) -> u32 {
     if p.len() < 5 || out.len() != 1 { return 0 }
     let x = (p[1]+p[3])*0.5
@@ -142,6 +154,10 @@ pub fn origin(p: [f64], mut out: [f64]) -> u32 {
 }
 
 @export("px_correct")
+pub fn abi_correct(p: [f64], mut out: [f64]) -> u32 {
+    correct(p,mut out)
+}
+
 pub fn correct(p: [f64], mut out: [f64]) -> u32 {
     if p.len() != out.len()+1 || out.len() == 0 { return 0 }
     let sum: f64 = 0.0

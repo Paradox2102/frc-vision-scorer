@@ -86,3 +86,31 @@ priv fn sidecars(mut md:Match,req:Request) needs {std.sys.Fs} {
     }
     if have {md.fuel = md.floor.clone()}
 }
+
+priv fn observation_events(doc:std.json.Value) -> std.json.Value {
+    let .Some(bt) = doc.get_view("ball_tracking") else {return .Null}
+    let .Some(events) = bt.get_view("events") else {return .Null}
+    for i in 0..events.len() {
+        if events.at_view(i) is .Some(e) {if jbool(e,"obs") {return events.to_owned()}}
+    }
+    .Null
+}
+
+priv fn load_stream(mut md:Match) needs {std.sys.Fs} {
+    if md.fuel.is_null() {return}
+    let id = jstr(md.cameras.get("main") ?? .Null,"version_id")
+    if id.is_empty() {return}
+    let doc = read_json(version_path(md.event,"main",id))
+    let data = if id == "legacy" {doc.clone()} else {doc.get("calibration") ?? .Null}
+    let camera = vision.Camera.from_json(data.encode()) ?? return
+    if camera.center.is_none() {return}
+    let events = observation_events(md.fuel)
+    if events.is_null() {events = observation_events(md.floor)}
+    if events.is_null() {
+        let path = "data/fuel_attribution/${md.event}/matches/${md.source.match_key}.json"
+        events = observation_events(read_json(path))
+    }
+    if events.is_null() {return}
+    md.stream_camera = .Some(move camera)
+    md.observations = move events
+}

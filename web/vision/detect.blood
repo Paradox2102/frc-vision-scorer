@@ -56,7 +56,7 @@ pub fn Frame.decode_in_roi(frame:Frame, point:XY, half:u32, upscale:u32, family:
     let .Some(rect) = crop_box(frame,point,half) else { return [] }
     if upscale < 1 || upscale > 32768 || !frame.valid() { fail .Dimensions }
     let patch = frame.crop(rect)?
-    let up = render(patch,patch.width*upscale,patch.height*upscale,2)?
+    let up = patch.resize_cubic(patch.width*upscale,patch.height*upscale)?
     let hits = up.detect_tags(family)?
     for i in 0..hits.len() {
         for j in 0..hits[i].corners.len() {

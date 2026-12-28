@@ -8,7 +8,7 @@ pub struct Connection { priv raw:u64 }
 @derive(Copy)
 pub struct Statement { priv raw:u64 }
 
-pub extern service SQLite {
+pub shareable extern service SQLite {
     fn connect(path:[u8], readonly:i32) -> Option<Connection> = "pxdb_open"
     fn disconnect(c:Connection) -> i32 = "sqlite3_close_v2"
     fn prepare(c:Connection, sql:[u8]) -> Option<Statement> = "pxdb_prepare"

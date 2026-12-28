@@ -1,0 +1,116 @@
+namespace vision
+
+priv struct ReferenceView { field:FieldModel, prep:Prep, truth:CameraCalibration, rows:Vec<Correspondence> }
+
+priv fn reference_view() -> ReferenceView fails { Error } {
+    let width:u32 = 1920
+    let height:u32 = 1080
+    let target = Target{width:width,height:height,field_season:"synthetic"}
+    let lens = Lens.new(Matrix.intrinsics(1260.0,1260.0,960.0,540.0),[-0.04,0.0,0.0,0.0,0.0],false)?
+    let pose = Pose {rvec:xyz(2.8,0.1,0.3),tvec:xyz(-8.0,3.0,10.0)}
+    let truth = camera_record(target,lens,pose,0.0)
+    let cam = truth.prepare()?
+    let field = FieldModel{length_m:16.0,width_m:8.0,season:"synthetic",source_frame:"blue-corner",
+                           tag_size_m:0.1651,tag_family:"tag36h11",tags:Map.new()}
+    let hits:Vec<Detection> = []
+    for id in 0..12u64 {
+        let x = 3.5+2.5*(id%4).to_f64()
+        let y = 1.0+2.4*(id/4).to_f64()
+        let z = 0.45+0.75*(id%2).to_f64()
+        let rot = if x < 5.55 { Quaternion{w:1.0,x:0.0,y:0.0,z:0.0} } else { Quaternion{w:0.0,x:0.0,y:0.0,z:1.0} }
+        let t = id.to_u32()+1
+        field.tags.insert(t,Tag{position:xyz(x,y,z),rotation:rot})
+        let world = field.tag_corners_3d(t)?
+        let corners:Vec<XY> = []
+        for p in world { corners.push(cam.field_to_image(p)) }
+        hits.push(Detection{id:t,corners:move corners})
+    }
+    let rows = field.correspondences(hits)?
+    let aggregate = aggregate_tag_corners(hits,5.0)?
+    let prep = Prep{crop:Rect{x:0,y:0,width:width,height:height},
+                    info:VideoInfo{width:width,height:height,fps:30.0,frames:240},
+                    best_frame:.None,best_n:12,best_t:.Some(1.0),aggregate:move aggregate,
+                    median:.None,stack:[],median_decodes:[],validation:[rows.clone(),rows.clone()]}
+    ReferenceView{field:move field,prep:move prep,truth:move truth,rows:move rows}
+}
+
+priv fn test_auto() -> bool needs { Media,TagJudge,KeypointDetector } fails { Error } {
+    let reference = reference_view()?
+    let req = AutoRequest{match_key:"2026xyz_qm3",camera:"corner_right",created_at:"2026-04-01T12:00:00"}
+    let field = reference.field
+    let prep = reference.prep
+    let result = calibrate_prepared(prep,field,req)?
+    let r = result.record
+    assert r.method == "full_solve" && r.status == "ready" && r.metrics.n_tags == 12
+    assert r.per_tag.len() == 12 && r.auto_tags.len() == 12 && r.metrics.val_frames == 2
+    assert result.overlay.projected.len() == 12 && result.overlay.detected.len() == 12
+    let serialized = std.json.encode(r)
+    assert (try std.json.decode<AutoRecord>(serialized)).is_ok()
+    let epoch = Version{version_id:"prior",calibration:reference.truth.clone()}
+    req.epoch = .Some(move epoch)
+    let verified = calibrate_prepared(prep,field,req)?
+    assert verified.record.status == "verified" && verified.record.calibration.is_none()
+    assert verified.record.metrics.val_gate_best_m == .Some(0.0)
+    req.force_resolve = true
+    let adjusted = calibrate_prepared(prep,field,req)?
+    assert adjusted.record.method == "pose_resolve" && adjusted.record.status == "ready"
+    assert adjusted.record.metrics.center_shift_m == .Some(0.0)
+    let prior = reference.truth.transfer_lens(960,540)?
+    let transferred = prior.lens()?
+    assert transferred.k.a.x == 630.0 && transferred.k.a.z == 480.0 && prior.rvec.is_none()
+    assert !can_lend("main","corner_left") && !can_lend("corner_right","corner_right")
+    req.force_resolve = false
+    req.epoch = .None
+    req.config.min_full_solve_spread_m = 20.0
+    let blocked = calibrate_prepared(prep,field,req)?
+    assert blocked.record.status == "failed"
+    req.lenders = [LensLender{camera:"corner_left",calibration:reference.truth.clone()}]
+    let borrowed = calibrate_prepared(prep,field,req)?
+    assert borrowed.record.status == "ready" && borrowed.record.lens_from == .Some("corner_left")
+    let cam = reference.truth.prepare()?
+    let pair:Vec<Correspondence> = [reference.rows[0].clone(),reference.rows[1].clone()]
+    let weak = cam.validate([],pair,req.config)
+    assert weak.accepted(req.config,true) && !weak.accepted(req.config,false)
+    let strong = cam.validate([],reference.rows,req.config)
+    strong.accepted(req.config,false) && strong.source == .Some("median")
+}
+
+test "automatic full solve, verify, pose correction, weak evidence and a borrowed fixed lens" {
+    provide { Media,TagJudge.Disabled,KeypointDetector.Disabled } { assert test_auto() ?? false }
+}
+
+priv fn test_keypoints() -> bool needs { Media } fails { Error } {
+    let reference = reference_view()?
+    let cam = reference.truth.prepare()?
+    let points = reference.field.keypoints([])?
+    let target = Target{width:1920,height:1080,field:.Some(reference.field.clone()),field_season:"synthetic"}
+    assert points.len() == 19 && points[0].name == "tag_01" && points[18].name == "field_center"
+    let projected = cam.project_keypoints(points,2.0,0.4,0.2)?
+    let pred = PredictionSet{uv:[],vis_prob:[]}
+    for p in projected { pred.uv.push(p.pixel); pred.vis_prob.push(0.99) }
+    pred.uv[9] = xy(700.0,880.0)
+    let fit = solve_calibration_from_keypoints(points,pred,reference.rows[0..3],target,KeypointConfig{})?
+    assert fit.n_candidates == 28 && fit.n_inliers == 27
+    assert !fit.inlier_names.contains("tag_10")
+    assert (fit.rms_px-0.000024011243254).abs() < 1e-7
+    assert fit.neural_count >= 6
+    fit.neural_spread_m > 2.0
+}
+
+test "keypoint calibration excludes an outlier and weights decoded corners" {
+    provide { Media } { assert test_keypoints()? }
+}
+
+priv fn test_locator() -> bool needs { Media,TagJudge } fails { Error } {
+    let reference = reference_view()?
+    let target = Target{width:1920,height:1080,field:.Some(reference.field.clone()),field_season:"synthetic"}
+    let frame = Frame.black(1920,1080)?
+    let result = locate_undecoded(frame,[],reference.rows,target,.None,LocateConfig{})?
+    assert result.located.is_empty() && result.rows.len() == 12 && !result.notes.is_empty()
+    let votes = TagVotes{single_apriltag:0.65,pair_of_apriltags:0.25}
+    votes.acceptance(true) == 0.25 && votes.acceptance(false) == 0.90
+}
+
+test "the locator preserves decoded constraints without an enabled judge" {
+    provide { Media,TagJudge.Disabled } { assert test_locator() ?? false }
+}

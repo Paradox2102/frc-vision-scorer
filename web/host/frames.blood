@@ -1,0 +1,141 @@
+namespace host
+
+@derive(std.Json)
+priv struct Panel { name:str,crop:Vec<u32>,masks:Vec<Vec<u32>>=[] }
+@derive(std.Json)
+priv struct Layout {
+    flags:hud.HudFlags, ocr_regions:Map<str,Vec<u32>>, overhead_height:u32
+    main_crop:Vec<u32>, views:Vec<Panel>, panel_max_width:u32=720
+    event_key:str, camera:str="main", field_wireframe_overlay:bool=false
+}
+
+priv fn hud_layout(event:str,views:Vec<inference.View>,roi:inference.Regions,height:u32) -> Layout needs {std.sys.Env} {
+    let areas:Map<str,Vec<u32>>=Map.new()
+    areas.insert("blue_center",roi.blue.as_vec())
+    areas.insert("red_center",roi.red.as_vec())
+    areas.insert("match_clock",roi.clock.as_vec())
+    let panels:Vec<Panel>=[]
+    let main:Vec<u32>=[]
+    let top=(height.to_f64()*0.67).to_u32()
+    for v in views {
+        if vision.is_main_camera(v.view.name) {
+            main=v.view.crop.as_vec()
+            top=std.num.max(top,v.view.crop.height+v.view.crop.y)
+            continue
+        }
+        let panel=Panel{name:v.view.name.clone(),crop:v.view.crop.as_vec()}
+        for m in v.view.masks {panel.masks.push(m.as_vec())}
+        panels.push(move panel)
+    }
+    Layout{flags:hud.draw_flags(),views:move panels,event_key:event.clone(),ocr_regions:move areas,
+           overhead_height:top,main_crop:move main}
+}
+
+@derive(std.Json)
+priv struct RobotRow {
+    slot:str, alliance:str, team_number:Option<str>=.None, confirmed:bool=false,
+    field_pos:Vec<f64>, state:str, tracker_prob:Option<f64>,det_conf:f64,box:Option<Vec<f64>>=.None
+}
+@derive(std.Json)
+priv struct LiveRow {
+    id:Option<i64>=.None,slot:str,slot_id:u64,alliance:str,
+    team_number:Option<str>=.None,confirmed:bool=false,team_candidate:Option<str>=.None,
+    team_candidate_votes:f64=0.0,scores:i64=0,position:Option<Vec<f64>>=.None
+}
+@derive(std.Json)
+priv struct DrawBox {
+    slot:str,slot_id:u64,alliance:str,box:Vec<f64>,score:i64,ghost:bool=false
+}
+@derive(std.Json)
+priv struct RadarPoint {
+    slot:str,alliance:str,pos:Vec<f64>,state:str,corner_only:bool,trail:Vec<Vec<f64>>
+}
+@derive(std.Json)
+priv struct DrawList {
+    frame_num:i64,main:Vec<DrawBox>=[],radar:Vec<RadarPoint>=[],corners:Map<str,Vec<DrawBox>>=Map.new(),
+    ball_boxes:Vec<Vec<f64>>=[],hub_boxes:Vec<Vec<f64>>=[]
+}
+@derive(std.Json)
+priv struct ScorePair {blue:i64=0,red:i64=0}
+@derive(std.Json)
+priv struct WsFrame {
+    type:str="frame",frame_num:i64,processed_frame_num:u64,total_frames:u64,fps:f64,
+    frame_data:str,backend:str,scores:ScorePair,robots:Vec<LiveRow>,scoring_events:Vec<std.json.Value>,
+    ocr_crops:std.json.Value=.Null,vlm_status:str=""
+}
+
+priv fn robot_rows(tr:inference.Tracker) -> Vec<RobotRow> {
+    let rows:Vec<RobotRow>=[]
+    for t in tr.slots {
+        if t.vector.is_empty() {continue}
+        let row=RobotRow{slot:hud.slot_label(t.id.to_i64()),alliance:t.alliance.clone(),
+            field_pos:[t.vector[0],t.vector[1]],state:if t.missed>0 {"coasting"}else{"visible"},
+            tracker_prob:t.probability,det_conf:(t.confidence*10000.0).round_ties_even()/10000.0}
+        if t.box is .Some(b) {row.box=.Some(b.coords())}
+        rows.push(move row)
+    }
+    rows
+}
+
+priv fn live_rows(tr:inference.Tracker,points:Map<str,i64>) -> Vec<LiveRow> {
+    let rows:Vec<LiveRow>=[]
+    for t in tr.slots {
+        let slot=hud.slot_label(t.id.to_i64())
+        let row=LiveRow{slot:slot.clone(),slot_id:t.id,alliance:t.alliance.clone(),scores:points.get(slot) ?? 0}
+        if !t.vector.is_empty() {
+            row.position=.Some([t.vector[0],t.vector[1]])
+            row.id=.Some(t.id.to_i64())
+        }
+        rows.push(move row)
+    }
+    rows
+}
+
+priv fn draw_list(tr:inference.Tracker,fused:Vec<inference.Fused>,scene:inference.Scene,index:i64,points:Map<str,i64>,
+                  mut trails:Map<str,Vec<Vec<f64>>>) -> DrawList {
+    let draw=DrawList{frame_num:index}
+    if scene.cameras.get_view("main") is .Some(big) {
+        for ball in big.balls {draw.ball_boxes.push(ball.box.clone())}
+        for hub in big.hubs {draw.hub_boxes.push(hub.box.clone())}
+    }
+    for t in tr.slots {
+        let slot=hud.slot_label(t.id.to_i64())
+        if t.vector.is_empty() {trails.remove(slot);continue}
+        let trail=trails.get(slot) ?? Vec.new<Vec<f64>>()
+        trail.push([t.vector[0],t.vector[1]])
+        if trail.len()>40 {let _=trail.remove(0) ?? []}
+        trails.insert(slot.clone(),trail.clone())
+        draw.radar.push(RadarPoint{slot:slot.clone(),alliance:t.alliance.clone(),pos:[t.vector[0],t.vector[1]],
+            state:if t.missed>0 {"coasting"}else{"visible"},corner_only:t.corner,trail:move trail})
+        let score=points.get(slot) ?? 0
+        if t.box is .Some(b) {
+            draw.main.push(DrawBox{slot:slot.clone(),slot_id:t.id,alliance:t.alliance.clone(),
+                box:b.coords(),score:score,ghost:t.missed>0})
+        }
+        let col=t.detection ?? continue
+        for item in fused[col].members {
+            if vision.is_main_camera(item.camera) {continue}
+            let box=item.box ?? continue
+            let boxes=draw.corners.get(item.camera) ?? Vec.new<DrawBox>()
+            boxes.push(DrawBox{slot:slot.clone(),slot_id:t.id,alliance:t.alliance.clone(),box:box.coords(),score:score})
+            draw.corners.insert(item.camera.clone(),move boxes)
+        }
+    }
+    draw
+}
+
+priv fn job_config(raw:Map<str,std.json.Value>) -> Map<str,std.json.Value> {
+    let result:Map<str,std.json.Value>=Map.new()
+    for k in domain.registry(domain.model_defaults()) {
+        let v=raw.get(k.name) ?? continue
+        let base=convert(k.kind,.Str(k.initial.clone())) ?? .Null
+        if v.encode()!=base.encode() {result.insert(k.name.clone(),v.clone())}
+    }
+    result
+}
+
+priv fn send_job(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,id:str,line:str) {
+    queue.with_mutex {mut jobs =>
+        if locate(jobs,id) is .Some(i) {push_message(mut jobs.items[i],line)}
+    }
+}

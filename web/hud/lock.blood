@@ -1,0 +1,66 @@
+namespace hud
+
+pub fn render_timeout_s(row:Map<str,std.json.Value>) -> f64 {
+    let n = numeric(row.get("frame_count") ?? .Null,0.0)
+    if !n.is_finite() || n <= 0.0 { return 1800.0 }
+    std.num.clamp(0.5*n,600.0,3600.0)
+}
+
+pub linear struct RenderLock { priv fd:std.os.Fd,priv path:str }
+
+pub fn lock_holder(dir:str) -> Option<i64> needs {std.sys.Fs} {
+    let path = std.path.join(dir,"render.lock")
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    if (try std.sys.Fs.lock(fd,.SharedNonBlocking)).is_ok() { return .None }
+    let raw = std.sys.Fs.read_regular_bounded_fd(fd,64) ?? return .Some(-1)
+    let text = std.text.from_utf8_slice(raw) ?? return .Some(-1)
+    .Some(std.num.parse_i64(text.trim()) ?? -1)
+}
+
+priv fn same_inode(fd:std.os.Fd,path:str) -> bool needs {std.sys.Fs} {
+    let a = std.sys.Fs.stat_fd(fd) ?? return false
+    let b = std.sys.Fs.lstat(path) ?? return false
+    a.kind == .File && b.kind == .File && a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi && a.nlink <= 1
+}
+
+// The PID is advisory. The kernel owns the exclusive lease and releases it
+// on process death. Verify the filename again after racing a prior release.
+pub fn acquire_lock(dir:str) -> Option<RenderLock> needs {std.sys.Fs,std.sys.Process} fails {RenderError} {
+    let path = std.path.join(dir,"render.lock")
+    for _ in 0..5 {
+        let fd = std.sys.Fs.open(path,.ReadWriteCreateNoFollow) ?? fail problem("cannot open render.lock")
+        if (try std.sys.Fs.lock(fd,.ExclusiveNonBlocking)).is_err() {
+            std.sys.Fs.close_quiet(move fd)
+            return .None
+        }
+        if !same_inode(fd,path) {
+            std.sys.Fs.close_quiet(move fd)
+            continue
+        }
+        let pid = std.sys.Process.pid()
+        if (try std.sys.Fs.truncate(fd,0)).is_err() || (try std.sys.Fs.write_all(fd,std.bytes.of_str("$pid"))).is_err() {
+            std.sys.Fs.close_quiet(move fd)
+            fail problem("cannot write render.lock")
+        }
+        return .Some(RenderLock {fd:move fd,path:path.clone()})
+    }
+    .None
+}
+
+pub fn release_lock(move lock:RenderLock) needs {std.sys.Fs} {
+    let RenderLock {fd,path} = move lock
+    if same_inode(fd,path) { std.sys.Fs.remove(path) ?? () }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn remove_leftovers(dir:str) needs {std.sys.Fs} {
+    for name in ["hud.render.mp4","thumb.render.jpg","render.json.tmp","hud.orientation.render.mp4","orientation.json.tmp"] {
+        std.sys.Fs.remove(std.path.join(dir,name)) ?? ()
+    }
+}
+
+pub fn read_stats(dir:str) -> Option<std.json.Value> needs {std.sys.Fs} {
+    let raw = std.sys.Fs.read(std.path.join(dir,"render.json")) ?? return .None
+    .Some(std.json.Value.parse_bytes(raw) ?? return .None)
+}

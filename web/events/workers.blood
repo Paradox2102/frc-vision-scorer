@@ -1,0 +1,108 @@
+namespace events
+
+priv fn timestamp() -> str needs { std.sys.Clock } {
+    let stamp = std.time.format_rfc3339(std.sys.Clock.wall())
+    if stamp.len() < 19 { return stamp }
+    "${stamp[0..19]}+00:00"
+}
+
+priv fn elapsed(start:u64) -> std.json.Value needs { std.sys.Clock } {
+    let end = std.sys.Clock.now()
+    let seconds = if end >= start { (end-start).to_f64()/1e9 } else { 0.0 }
+    std.json.Value.from_f64((seconds*10.0).round()/10.0)
+}
+
+pub fn run_push(job:PushJob,envelopes:Vec<std.json.Value>) -> std.json.Value
+    needs { std.sys.Clock,std.sys.Env,std.sys.Fs,std.sys.Process } {
+    let result = std.json.object()
+    let start = std.sys.Clock.now()
+    result.push("at",.Str(timestamp()))
+    result.push("metrics",list_of(job.metrics))
+    let response = push_event(job.event_key,job.metrics,envelopes) catch { Error {message} => {
+        result.push("ok",.Bool(false))
+        result.push("error",.Str(move message))
+        return std.json.ObjectBuilder.finish(move result)
+    } }
+    for key in ["ok","stored","rejected"] { result.push(key,response.get(key) ?? .Null) }
+    result.push("seconds",elapsed(start))
+    if integer(response,"rejected",0) > 0 {
+        let failures:Vec<std.json.Value> = []
+        let rows = response.get("results") ?? .Null
+        for i in 0..rows.len() {
+            let row = rows.at(i) ?? continue
+            if (row.get("status") ?? .Null).as_str() == .Some("stored") { continue }
+            let errors = row.get("errors") ?? .Null
+            for j in 0..errors.len() {
+                if failures.len() >= 5 { break }
+                failures.push(errors.at(j) ?? .Null)
+            }
+        }
+        result.push("errors",value_list(failures))
+    }
+    std.json.ObjectBuilder.finish(move result)
+}
+
+pub fn upload_batch(job:DriveJob,matches:Map<str,std.json.Value>,export_body:[u8]) -> std.json.Value
+    needs { std.sys.Clock,std.sys.Env,std.sys.Fs,std.sys.Process } {
+    let result = std.json.object()
+    let start = std.sys.Clock.now()
+    result.push("at",.Str(timestamp()))
+    let done:Vec<str> = []
+    let errors = Map.new<str,std.json.Value>()
+    for key in job.matches {
+        let .Some(data) = matches.get_view(key) else {
+            errors.insert(key.clone(),.Str("match export unavailable"))
+            continue
+        }
+        let _ = upload_match(job.event_key,key,data) catch { Error {message} => {
+            errors.insert(key.clone(),.Str(move message))
+            continue
+        } }
+        done.push(key.clone())
+    }
+    let export_summary = if export_body.len() == 0 {
+        errors.insert("event_export",.Str("event export unavailable"))
+        std.json.Value.Null
+    } else {
+        upload_event_export(job.event_key,export_body) catch { Error {message} => {
+            errors.insert("event_export",.Str(move message))
+            std.json.Value.Null
+        } }
+    }
+    result.push("ok",.Bool(errors.len() == 0))
+    result.push("matches",list_of(done))
+    result.push("event_export",export_summary)
+    result.push("errors",as_object(errors))
+    result.push("seconds",elapsed(start))
+    std.json.ObjectBuilder.finish(move result)
+}
+
+pub fn run_video(job:DriveVideo) -> std.json.Value needs { std.sys.Clock,std.sys.Env,std.sys.Fs,std.sys.Process } {
+    let result = std.json.object()
+    result.push("at",.Str(timestamp()))
+    result.push("match_key",.Str(job.match_key.clone()))
+    let uploaded = upload_video(job.event_key,job.match_key,job.local) catch { Error {message} => {
+        result.push("ok",.Bool(false))
+        result.push("error",.Str(move message))
+        return std.json.ObjectBuilder.finish(move result)
+    } }
+    result.push("ok",.Bool(true))
+    for name in ["remote","bytes","seconds"] { result.push(name,uploaded.get(name) ?? .Null) }
+    std.json.ObjectBuilder.finish(move result)
+}
+
+test "background workers summarize unavailable reports and retries without exposing private data" {
+    provide { std.sys.MemFs,std.sys.Clock.Fixed,std.sys.Env.Test,std.sys.Process.Test } {
+        let job = PushJob {event_key:"e",metrics:["cycles"]}
+        assert run_push(job,[]).get("ok")?.as_bool() == .Some(false)
+        let missing = DriveVideo {event_key:"e",match_key:"e_qm1",local:"private.mp4"}
+        let bad = run_video(missing)
+        assert bad.get("ok")?.as_bool() == .Some(false) && !bad.encode().contains("private")
+        let batch = DriveJob {event_key:"e",matches:["e_qm1","e_qm2"]}
+        let entries = Map.new<str,std.json.Value>()
+        entries.insert("e_qm2",.Null)
+        let reports = upload_batch(batch,entries,"{}")
+        assert reports.get("errors")?.len() == 3
+        assert reports.get("matches")?.len() == 0
+    }
+}

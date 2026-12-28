@@ -1,0 +1,6 @@
+namespace inference
+
+@derive(std.Json)
+pub struct Bumper {box:Vec<f64>,conf:f64,colour:Option<str>}
+@derive(std.Json)
+pub struct Read {team:Option<str>,probs:Map<str,f64>}

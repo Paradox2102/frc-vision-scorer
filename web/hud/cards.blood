@@ -1,0 +1,138 @@
+namespace hud
+
+pub struct Totals {
+    i:u64 = 0,j:u64 = 0,points:Map<str,f64> = Map.new(), shots:Map<str,i64> = Map.new(),
+    balls:Map<str,i64> = Map.new(),methods:Map<str,str> = Map.new(),last:Map<str,f64> = Map.new()
+}
+
+priv fn cumulative(mut totals:Totals,awards:[Timed],balls:[Timed],t:f64) {
+    let pi = ceiling_time(awards,t)
+    let bi = ceiling_time(balls,t)
+    if totals.i > pi || totals.j > bi { totals = Totals {} }
+    for i in totals.i..pi {
+        let award = awards[i]
+        let side = string(award.item,"alliance")
+        let method = string(award.item,"method")
+        if !method.is_empty() && method != "non_fuel_ignored" {
+            totals.methods.insert(side.clone(),method.clone())
+            totals.last.insert(side.clone(),award.t)
+        }
+        let points = std.json.decode<Map<str,f64>>(field(award.item,"splits").encode()) ?? continue
+        for key in points.keys_view() {
+            let p = (totals.points.get(key) ?? 0.0)+(points.get(key) ?? 0.0)
+            totals.points.insert(key.clone(),p)
+        }
+    }
+    for i in totals.j..bi {
+        let e = balls[i].item
+        if !flag(e,"hub_bound",false) { continue }
+        let side = string(e,"alliance")
+        let count = std.num.max(1i64,integer(e,"mult",1))
+        let n = (totals.balls.get(side) ?? 0)+count
+        totals.balls.insert(side.clone(),n)
+        let key = robot_key(e)
+        if string(e,"kind") == "shooting" && !key.is_empty() {
+            let shots = (totals.shots.get(key) ?? 0)+count
+            totals.shots.insert(key.clone(),shots)
+        }
+    }
+    totals.i = pi
+    totals.j = bi
+}
+
+priv struct ScoreRow { key:str,points:f64,shots:i64,rate:str,action:str }
+
+priv fn rank_score(a:ScoreRow,b:ScoreRow) -> Ordering {
+    if a.points > b.points { return .Less }
+    if a.points < b.points { return .Greater }
+    if a.shots > b.shots { return .Less }
+    if a.shots < b.shots { return .Greater }
+    if a.key < b.key { return .Less }
+    if a.key > b.key { return .Greater }
+    .Equal
+}
+
+priv fn pad(s:str,n:u64) -> str {
+    let out = ""
+    while out.len()+s.len() < n { out.push(" ") }
+    out.push(s)
+    out
+}
+
+priv fn tenth(x:f64,width:u64) -> str { pad(std.text.fmt_f64_fixed_ties_even(x,1),width) }
+
+priv fn ranked(f:Floor,side:str,launches:std.json.Value) -> Vec<ScoreRow> {
+    let out:Vec<ScoreRow> = []
+    for key in f.robots.keys_view() {
+        let .Some(rec) = f.robots.get_view(key) else { continue }
+        if string(rec,"alliance") != side { continue }
+        let rate = field(rec,"estimated_fire_rate_bps")
+        let action = ""
+        for i in 0..launches.len() {
+            let .Some(item) = launches.at_view(i) else { continue }
+            if robot_key(item) == key { action = string(item,"action") }
+        }
+        out.push(ScoreRow {key:key.clone(),action:move action,shots:f.totals.shots.get(key) ?? 0,
+                 points:((f.totals.points.get(key) ?? 0.0)*10.0).round_ties_even()/10.0,
+                 rate:if rate.is_null() { "  --  " } else { "${tenth(numeric(rate,0.0),4)}/s" }})
+    }
+    out.sort_by(rank_score)
+    out
+}
+
+priv fn badge(method:str,hz:str) -> Option<(str,u32)> {
+    if method == "solo" || method == "soft_solo" { return .Some(("SOLO",bgr(70,220,120))) }
+    if method == "fire_rate_direct" || method == "soft_fire_rate_direct" { return .Some(("$hz RATE",bgr(0,225,255))) }
+    if method == "fire_rate_solo_cal" || method == "soft_fire_rate_solo_cal" { return .Some(("SOLO-CAL",bgr(255,200,60))) }
+    if method == "match13_xp" || method == "soft_match13_xp" { return .Some(("M13 xP",bgr(235,130,255))) }
+    if method == "airborne_match13_xp" { return .Some(("AIR+M13",bgr(235,130,255))) }
+    if method == "residual_match13_xp" { return .Some(("M13 xP",bgr(200,120,220))) }
+    if method == "balls_only" { return .Some(("$hz BALLS",bgr(0,200,240))) }
+    if method == "duration_fallback" { return .Some(("DUR",gray(180))) }
+    .None
+}
+
+priv fn draw_card(mut img:vision.Frame,f:Floor,side:str,t:f64,hz:str,launches:std.json.Value) needs {Draw} {
+    let rows = ranked(f,side,launches)
+    if rows.len() == 0 { return }
+    let w = img.width.to_i32()
+    let h = img.height.to_i32()
+    let blue = side == "blue"
+    let card_w = std.num.clamp((w.to_f64()*0.255).to_i32(),240i32,325i32)
+    let x = if blue {10i32} else {w-card_w-10}
+    let y = std.num.min(std.num.max(12i32,h/8),h-154)
+    let u = std.num.min(w-2,x+card_w)
+    let v = std.num.min(h-2,y+114)
+    if u <= x+20 || v <= y+20 { return }
+    fill(mut img,box(x,y,u-1,v-1),bgr(22,18,14),0.76)
+    rect(mut img,box(x,y,u,v),bgr(70,70,75),1)
+    fill(mut img,box(x,y,u,y+3),if blue {bgr(255,150,45)} else {bgr(65,85,255)},1.0)
+    let total = 0.0
+    for row in rows { total += row.points }
+    let label = if blue { "BLUE" } else { "RED" }
+    let n = f.totals.balls.get(side) ?? 0
+    text(mut img,"$label  ${tenth(total,5)} pts | $hz:$n",pt(x+7,y+20),0.46,gray(245),1,AA)
+    let key = f.totals.methods.get(side) ?? ""
+    if t-(f.totals.last.get(side) ?? -10.0) <= 3.5 && badge(key,hz) is .Some((name,color)) {
+        let bx = u-measure(name,0.36,1).x-12
+        fill(mut img,box(bx,y+7,u-5,y+22),color,1.0)
+        text(mut img,name,pt(bx+3,y+18),0.36,bgr(15,15,18),1,AA)
+    }
+    line(mut img,pt(x+6,y+27),pt(u-6,y+27),bgr(65,65,72),1,LINE)
+    let colored = f.colors.len() != 0
+    for i in 0..std.num.min(3u64,rows.len()) {
+        let row = rows[i]
+        let ry = y+47+23*i.to_i32()
+        let shooting = row.action == "shooting"
+        let passing = row.action == "passing"
+        if shooting || passing { fill(mut img,box(x+4,ry-14,u-4,ry+5),if shooting {bgr(35,58,70)} else {bgr(60,50,28)},1.0) }
+        if f.colors.lookup(row.key) is .Some(rgb) {
+            fill(mut img,box(x+6,ry-10,x+16,ry),rgb,1.0)
+            rect(mut img,box(x+6,ry-10,x+16,ry),gray(20),1)
+        }
+        let s = "${pad(row.key,5)}  ${tenth(row.points,5)}p  ${pad("${row.shots}",3)}b  ${row.rate}"
+        text(mut img,s,pt(if colored {x+15} else {x+7},ry),0.43,bgr(240,240,245),1,AA)
+        if shooting { text(mut img,"SHOOT",pt(u-48,ry),0.38,bgr(0,235,255),1,AA) }
+        if passing { text(mut img,"PASS",pt(u-40,ry),0.38,bgr(255,235,70),1,AA) }
+    }
+}

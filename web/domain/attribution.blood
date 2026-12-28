@@ -3,13 +3,13 @@ namespace domain
 // A candidate can be on the roster, detected by LaunchNet, or seen only by
 // the high-frequency ball tracker. Preserve roster order for ties.
 @derive(std.Json)
-priv struct Shooter {
+pub struct Shooter {
     id: str, roster: bool, clean: f64, shooting: f64,
     samples: Vec<Vec<f64>>
 }
 
 @derive(std.Json)
-priv struct Window {
+pub struct Window {
     robots: Vec<Shooter>, explicit: bool, telemetry: bool, live: bool,
     active: f64, soft: f64, delta: f64, auto: bool, late: bool, jump: f64,
     balls: f64, unassigned: f64, peak: f64
@@ -18,7 +18,7 @@ priv struct Window {
 // The chosen evidence determines the subset on which to normalize the
 // external prior. Durations apply to the selected subset only.
 @derive(std.Json)
-priv struct Plan {
+pub struct Plan {
     method: str, teams: Vec<str>, durations: Vec<f64>,
     calibrate: bool, expand: bool
 }
@@ -39,7 +39,7 @@ priv fn solo(first: str, dt: f64, calibrate: bool) -> Plan {
     result
 }
 
-priv fn choose_claim(w: Window) -> Plan {
+priv fn pick_claim(w: Window) -> Plan {
     let roster: Vec<str> = []
     for r in w.robots { if r.roster { roster.push(r.id.clone()) } }
     let visible = w.telemetry && w.explicit && roster.len() >= 2
@@ -137,13 +137,18 @@ priv fn choose_claim(w: Window) -> Plan {
     pick("unattributed",[],[])
 }
 
+pub fn choose_claim(w: Window) -> Plan {
+    let plan = pick_claim(w)
+    plan.expand = !w.live && w.balls <= 0.0 && (plan.method == "non_fuel_ignored" ||
+        plan.method == "airborne" || plan.method == "residual" || plan.method == "unattributed")
+    plan
+}
+
 @export("px_claim")
 pub fn claim(data: [u8], mut buf: [u8]) -> u64 {
     let w = decode<Window>(data) ?? return 0
     for r in w.robots { for s in r.samples { if s.len() != 6 { return 0 } } }
     let plan = choose_claim(w)
-    plan.expand = !w.live && w.balls <= 0.0 && (plan.method == "non_fuel_ignored" ||
-        plan.method == "airborne" || plan.method == "residual" || plan.method == "unattributed")
     write_json(plan,mut buf)
 }
 

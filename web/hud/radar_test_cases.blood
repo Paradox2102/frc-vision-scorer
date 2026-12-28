@@ -1,0 +1,21 @@
+namespace hud
+
+priv fn demo_field() -> vision.FieldModel {
+    vision.FieldModel {length_m:16.54,width_m:8.2,season:"2026-rebuilt-welded",source_frame:"wpilib",
+                       tag_size_m:0.165,tag_family:"tag36h11",tags:Map.new()}
+}
+
+test "radar maps field positions to the image and colors corrected tracks" {
+    provide { std.sys.MemFs,Draw,vision.Media } {
+        let radar = new_radar(demo_field(),56.0) ?? fail std.NotFound {}
+        assert radar.base.width == 926 && radar.base.height == 459
+        let image = radar.base.clone()
+        let item = std.json.Value.parse(r#"{"pos":[2.0,3.0],"slot":"B1","trail":[[1,1],[2,3]],"corner_only":true}"#)?
+        let rows = Map.new<str,Label>()
+        rows.insert("B1",Label {team:.Some("123"),alliance:"red"})
+        radar_track(mut image,radar,item,rows,true)
+        radar_track(mut image,radar,item,rows,false)
+        let offset:u64 = (291*926+112)*3
+        assert image.bgr[offset+2] == 255 && image.bgr[offset] == 0
+    }
+}

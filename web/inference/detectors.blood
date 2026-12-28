@@ -1,0 +1,149 @@
+namespace inference
+
+@derive(std.Json)
+pub struct Detectors {
+    fuel_hub_model:str, bumper_model:str, corner_model:Option<str>
+}
+
+pub fn model_root() -> str needs {std.sys.Env,std.sys.Fs} {
+    let path = std.sys.Env.var("PARALLAX_MODEL_ROOT") ?? "."
+    std.sys.Fs.resolve(path) ?? path.clone()
+}
+
+priv fn checkpoint(root:str,first:str,second:str) -> str needs {std.sys.Fs} {
+    let candidate = "$root/runs/train/$first/weights/best.pt"
+    if std.sys.Fs.exists(candidate) ?? false { return candidate }
+    "$root/runs/train/$second/weights/best.pt"
+}
+
+priv fn configured(key:str) -> str needs {std.sys.Env} {
+    let path = std.sys.Env.var(key) ?? ""
+    if !path.starts_with("~/") { return path }
+    let home = std.sys.Env.var("HOME") ?? return path
+    std.path.join(home,path[2..path.len()].clone())
+}
+
+pub fn detectors() -> Detectors needs {std.sys.Env,std.sys.Fs} {
+    let root = model_root()
+    let main = checkpoint(root,"det_v5_yolo26l_1280","det_v4_yolo26l_synth")
+    let corner = checkpoint(root,"det_v5_rtdetrl_1024","det_v4_rtdetrl_1024")
+    let hub = configured("FRC_HUB_MODEL")
+    let band = configured("FRC_BUMPER_MODEL")
+    let preferred = std.sys.Fs.exists(main) ?? false
+    let unified = preferred && hub.is_empty() && band.is_empty()
+    if hub.is_empty() {
+        hub = if preferred { main.clone() } else { checkpoint(root,"hub_zone_yolo26s_2026cur_v2","hub_zone_yolo26s") }
+    }
+    if band.is_empty() {
+        band = if unified { main.clone() } else { checkpoint(root,"frc_bumpers_equipment_hardneg","frc_bumpers") }
+    }
+    let panel:Option<str> = .None
+    if std.sys.Env.var("FRC_CORNER_MODEL").is_some() {
+        let path = configured("FRC_CORNER_MODEL")
+        let disabled:Vec<str> = ["","none","off","0"]
+        if !disabled.contains(std.text.lower(path.trim())) { panel = .Some(move path) }
+    } else if unified && (std.sys.Fs.exists(corner) ?? false) { panel = .Some(corner.clone()) }
+    Detectors {fuel_hub_model:move hub,bumper_model:move band,corner_model:move panel}
+}
+
+pub fn resolution(path:str,panel:bool) -> Option<i64> needs {std.sys.Env} {
+    let env = if panel { "FRC_CORNER_DET_IMGSZ" } else { "FRC_MAIN_DET_IMGSZ" }
+    let override = (std.sys.Env.var(env) ?? "").trim()
+    if !override.is_empty() {
+        let size = std.num.parse_i64(override) ?? return .None
+        return if size>0 { .Some(size) } else { .None }
+    }
+    let name = std.text.lower(path)
+    if name.contains("rtdetr") { return .Some(1024) }
+    if name.contains("det_v5") || name.contains("det_v4") { return .Some(960) }
+    .None
+}
+
+priv fn model_name(path:str) -> str {
+    let folder = std.path.parent(path) ?? ""
+    let dir = std.path.parent(folder) ?? ""
+    std.path.file_name(dir) ?? ""
+}
+
+pub fn Detectors.label(models:Detectors) -> str needs {std.sys.Env} {
+    let name = model_name(models.fuel_hub_model)
+    if models.corner_model is .Some(corner) {
+        let side = model_name(corner)
+        let a = resolution(models.fuel_hub_model,false) ?? 640
+        let b = resolution(corner,true) ?? 640
+        return "$name@$a main + $side@$b corners"
+    }
+    let band = model_name(models.bumper_model)
+    "$name + $band"
+}
+
+@derive(Copy,std.Json)
+pub struct Box { x1:f64, y1:f64, x2:f64, y2:f64 }
+
+pub fn Box.width(b:Box) -> f64 {std.num.max(0.0,b.x2-b.x1)}
+pub fn Box.height(b:Box) -> f64 {std.num.max(0.0,b.y2-b.y1)}
+pub fn Box.area(b:Box) -> f64 {b.width()*b.height()}
+pub fn Box.intersection(a:Box,b:Box) -> f64 {
+    let x = std.num.min(a.x2,b.x2)-std.num.max(a.x1,b.x1)
+    let y = std.num.min(a.y2,b.y2)-std.num.max(a.y1,b.y1)
+    std.num.max(0.0,x)*std.num.max(0.0,y)
+}
+pub fn Box.ios(a:Box,b:Box) -> f64 {
+    let area = std.num.min(a.area(),b.area())
+    if area>0.0 {a.intersection(b)/area} else {0.0}
+}
+pub fn Box.coverage(a:Box,b:Box) -> f64 {
+    if a.area()>0.0 {a.intersection(b)/a.area()} else {0.0}
+}
+pub fn Box.expand_up(b:Box,factor:f64) -> Box {
+    Box {x1:b.x1,y1:std.num.max(0.0,b.y2-b.height()*factor),x2:b.x2,y2:b.y2}
+}
+pub fn Box.rect(b:Box,frame:vision.Frame) -> Option<vision.Rect> {
+    let x = std.num.max(0.0,b.x1).to_u32()
+    let y = std.num.max(0.0,b.y1).to_u32()
+    let x2 = std.num.min(frame.width.to_f64(),std.num.max(0.0,b.x2)).to_u32()
+    let y2 = std.num.min(frame.height.to_f64(),std.num.max(0.0,b.y2)).to_u32()
+    if x2<=x || y2<=y { return .None }
+    .Some(vision.Rect {x:x,y:y,width:x2-x,height:y2-y})
+}
+
+pub struct Detection { box:Box, color:str = "", confidence:f64 }
+pub struct Objects {
+    bumpers:Vec<Detection> = [], robots:Vec<Detection> = [], balls:Vec<Box> = [], ball_conf:Vec<f64> = [],
+    hubs:Vec<Box> = [], people:Vec<Box> = [], unified:bool = false
+}
+
+priv fn class_name(raw:str) -> str {
+    std.text.replace(std.text.replace(std.text.lower(raw.trim())," ","_"),"-","_")
+}
+
+pub fn split_results(result:Prediction,legacy:bool = false) -> Objects {
+    let out = Objects {}
+    let whole = false
+    let colored = false
+    for key in result.names.keys_view() {
+        let name = class_name(result.names.get(key) ?? continue)
+        if name == "robot" { whole = true }
+        if name == "blue_bumper" || name == "red_bumper" { colored = true }
+    }
+    out.unified = whole && colored && !legacy
+    for row in result.boxes {
+        if row.len() < 6 { continue }
+        let box = Box {x1:row[0],y1:row[1],x2:row[2],y2:row[3]}
+        let id = row[5].to_i64()
+        let label = if legacy { if id == 1 { "robot" } else { "" } }
+                    else { class_name(result.names.get("$id") ?? "") }
+        match label {
+            "blue_bumper" | "red_bumper" => {
+                let color = if label == "blue_bumper" {"blue"} else {"red"}
+                out.bumpers.push(Detection {box:box,color:move color,confidence:row[4]})
+            }
+            "robot" => out.robots.push(Detection {box:box,confidence:row[4]})
+            "fuel" | "fuel_ball" => {out.balls.push(box);out.ball_conf.push(row[4])}
+            "hub" | "hub_opening" => out.hubs.push(box)
+            "person" => out.people.push(box)
+            _ => ()
+        }
+    }
+    out
+}

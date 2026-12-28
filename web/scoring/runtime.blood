@@ -1,0 +1,255 @@
+namespace scoring
+
+pub struct Game {
+    cfg:Config
+    blue:ScoreFilter = ScoreFilter {}, red:ScoreFilter = ScoreFilter {}
+    points:Map<str,i64> = Map.new()
+    solo_points:Map<str,f64> = Map.new(), solo_s:Map<str,f64> = Map.new()
+    tracks:Tracks = Tracks {}
+    hubs:Vec<Hub> = [], seen:i64 = 0
+    timeline:Timeline, match_launches:Vec<Launch> = []
+    frames:std.json.Value = .Null, complete:bool = false
+    attribution:std.json.Value = .Null
+    volleys:Vec<Map<str,std.json.Value>> = []
+    relabelled:Option<i64> = .None
+}
+
+pub fn start(cfg:Config) -> Game {
+    let t = Timeline {tba_hub_scores:cfg.tba_hub_scores.clone(),match13_xp:cfg.match13.clone(),
+                      alliances:cfg.alliances.clone()}
+    Game {cfg:cfg.clone(),timeline:t}
+}
+
+pub struct Hub {side:str,x:f64,y:f64,x0:f64,y0:f64,x1:f64,y1:f64}
+priv struct Player {id:str,slot:str,team:std.json.Value,side:str,x:f64,y:f64,ambiguous:bool,visible:bool}
+
+priv fn box_values(value:std.json.Value) -> Vec<f64> {
+    if value.get_view("box") is .Some(b) {return numbers(b)}
+    if value.get_view("xyxy") is .Some(b) {return numbers(b)}
+    numbers(value)
+}
+
+priv fn players(frame:std.json.Value) -> Vec<Player> {
+    let out:Vec<Player> = []
+    for i in 0..frame.len() {
+        let .Some(r) = frame.at_view(i) else {continue}
+        let slot = text(r.get("slot") ?? .Null)
+        let id = fallback(text(r.get("robot_id") ?? .Null),slot)
+        if id == "" {continue}
+        let pos = numbers(r.get("last_position") ?? .Null)
+        if pos.len() < 2 {pos = numbers(r.get("pos") ?? .Null)}
+        let box = box_values(r)
+        if pos.len() < 2 && box.len() >= 4 {pos = [(box[0]+box[2])*0.5,(box[1]+box[3])*0.5]}
+        if pos.len() < 2 {pos = [0.0,0.0]}
+        out.push(Player {id:id,slot:slot,team:r.get("team_number") ?? .Null,
+                         side:jstr(r,"alliance"),x:pos[0],y:pos[1],ambiguous:jbool(r,"ambiguous"),
+                         visible:box.len() >= 4 && fallback(jstr(r,"state"),"visible") == "visible"})
+    }
+    out
+}
+
+priv fn detect_hubs(cameras:std.json.Value,width:u32,cfg:Config) -> Vec<Hub> {
+    let rows = child(cameras,"main","hubs")
+    let out:Vec<Hub> = []
+    for i in 0..rows.len() {
+        let .Some(r) = rows.at_view(i) else {continue}
+        let b = box_values(r)
+        if b.len() < 4 {continue}
+        let x = (b[0]+b[2])*0.5
+        let side = fallback(jstr(r,"alliance"),assigned_hub(x,width,cfg))
+        out.push(Hub {side:side,x:x,y:(b[1]+b[3])*0.5,x0:b[0],y0:b[1],x1:b[2],y1:b[3]})
+    }
+    out
+}
+
+priv fn nearest(hubs:Vec<Hub>,robots:Vec<Player>,side:str) -> u64 {
+    for h in hubs {
+        if h.side != side {continue}
+        let args:Vec<f64> = []
+        for r in robots {
+            let near = true
+            if hubs.len() >= 2 {
+                let mid = (hubs[0].x+hubs[1].x)*0.5
+                let tol = (hubs[1].x-hubs[0].x).abs()*0.15
+                near = if h.x < mid {r.x < mid+tol} else {r.x > mid-tol}
+            }
+            args.push(flag(r.side == side)); args.push(flag(near))
+            args.push(r.x-h.x); args.push(r.y-h.y)
+        }
+        let result = zeros(2)
+        let _ = scorer.shooter(args,mut result)
+        return result[0].to_u64()
+    }
+    for i in 0..robots.len() {if robots[i].side == side {return i}}
+    0
+}
+
+priv struct Award {idx:u64,pts:i64,fraction:f64 = 0.0,from_goal:bool = false}
+
+priv fn award_order(a:Award,b:Award) -> std.Ordering {compare_float(b.fraction,a.fraction)}
+
+// Live point allocation preserves the exact integer increase. Unmatched
+// shooters are removed before normalizing and assigning remainders.
+priv fn allocate(s:Shares,robots:Vec<Player>,delta:i64) -> Vec<Award> {
+    let out:Vec<Award> = []
+    let sum:f64 = 0.0
+    for i in 0..s.teams.len() {
+        let key = s.teams[i]
+        for j in 0..robots.len() {
+            let r = robots[j]
+            if key != r.slot && key != text(r.team) {continue}
+            sum += s.weights[i]
+            out.push(Award {idx:j,pts:0,fraction:s.weights[i]})
+            break
+        }
+    }
+    if sum <= 0.0 {return []}
+    let rem = delta
+    for i in 0..out.len() {
+        let exact = delta.to_f64()*(out[i].fraction/sum)
+        out[i].pts = exact.floor().to_i64()
+        out[i].fraction = exact-exact.floor()
+        rem -= out[i].pts
+    }
+    out.sort_by(award_order)
+    let n = out.len()
+    if rem > 0 {for i in 0..rem.to_u64() {out[i%n].pts += 1}}
+    out
+}
+
+priv fn live(mut game:Game,inc:Increment) -> Shares {
+    let source = game.timeline
+    if source.launches.is_empty() {return Shares {method:"none"}}
+    let ctx = Context {history:delag(source.launches,inc.t-4.2),events:normalize(source.ball_events),live:true}
+    let c = choose(ctx,inc,source.air_samples,3.2)
+    let rates:Map<str,f64> = Map.new()
+    for id in game.solo_points.keys() {
+        let t = game.solo_s.get(id) ?? 0.0
+        let n = game.solo_points.get(id) ?? 0.0
+        if t >= 1.5 && n >= 4.0 {rates.insert(id.clone(),std.num.max(0.8,std.num.min(22.0,n/t)))}
+    }
+    let s = weights(c,rates,source.match13_xp)
+    if s.method == "solo" && s.teams.len() == 1 {
+        bump(mut game.solo_points,s.teams[0],inc.delta)
+        bump(mut game.solo_s,s.teams[0],0.5)
+    }
+    s
+}
+
+priv fn adjust(mut game:Game,robots:Vec<Player>,side:str,target:i64) {
+    let args:Vec<f64> = [target.to_f64()]
+    let ids:Vec<str> = []
+    for r in robots {
+        if r.side == side {
+            ids.push(r.id.clone())
+            args.push((game.points.get(r.id) ?? 0).to_f64())
+        }
+    }
+    if ids.is_empty() {return}
+    let scores = zeros(ids.len())
+    let _ = scorer.correct(args,mut scores)
+    for i in 0..ids.len() {game.points.insert(ids[i].clone(),scores[i].to_i64())}
+}
+
+priv fn award(mut game:Game,mut events:Vec<std.json.Value>,robots:Vec<Player>,inc:Increment,frame:i64) {
+    if robots.is_empty() {return}
+    let s = live(mut game,inc)
+    let winners = allocate(s,robots,inc.delta.to_i64())
+    let conf = if s.method == "solo" || s.method == "fire_rate_direct" || s.method == "fire_rate_solo_cal" {"high"} else {"medium"}
+    if winners.is_empty() {
+        let i = nearest(game.hubs,robots,inc.side)
+        let left = inc.delta.to_i64()
+        while left > 0 {
+            let j = take_goal(mut game.tracks,inc.side,frame,robots) ?? break
+            if !robots[j].ambiguous {winners.push(Award {idx:j,pts:1,from_goal:true})}
+            left -= 1
+        }
+        if left > 0 && !robots[i].ambiguous {winners.push(Award {idx:i,pts:left})}
+        conf = "low"
+    }
+    for win in winners {
+        if win.pts <= 0 {continue}
+        let r = robots[win.idx]
+        let current = game.points.get(r.id) ?? 0
+        game.points.insert(r.id.clone(),current+win.pts)
+        let event:Map<str,std.json.Value> = Map.new()
+        put(mut event,"frame_num",frame)
+        put(mut event,"alliance",inc.side)
+        put(mut event,"slot",r.slot)
+        event.insert("team_number",r.team.clone())
+        put(mut event,"confidence",if win.from_goal {"high"} else {conf})
+        put(mut event,"robot_label",fallback(text(r.team),r.slot))
+        let value = json(event)
+        for _ in 0..win.pts.to_u64() {events.push(value.clone())}
+    }
+}
+
+pub fn step(mut game:Game,frame:vision.Frame,data:FrameData) -> Update {
+    let t = data.frame_num.to_f64()/std.num.max(1.0,game.cfg.fps)
+    let n = data.processed_frame_num ?? game.seen
+    game.seen += 1
+    let robots = players(data.robots)
+    track(mut game,n,frame.width,robots,data.cameras)
+    let events:Vec<std.json.Value> = []
+    for side in ["blue","red"] {
+        let previous = if side == "blue" {game.blue.last} else {game.red.last}
+        let next = if side == "blue" {accept(mut game.blue,data.blue_score,.Some(t))}
+                   else {accept(mut game.red,data.red_score,.Some(t))}
+        let now = next ?? continue
+        if now < previous {adjust(mut game,robots,side,now)}
+        else if now > previous {
+            let inc = Increment {t:t,side:side.clone(),delta:(now-previous).to_f64(),
+                       bucket:Phase {period:fallback(data.period,"teleop"),shift:""}}
+            award(mut game,mut events,robots,inc,n)
+        }
+    }
+    if data.launches is .Object {keys:_,values:_} {
+        game.timeline.launches.push(Launch {t:t,robots:data.launches.clone()})
+        game.match_launches.push(Launch {t:data.t_match ?? t,robots:data.launches.clone()})
+        game.timeline.scores.push(Reading {t:t,blue:.Some(game.blue.last),red:.Some(game.red.last),
+                                   period:data.period.clone(),remaining:data.remaining})
+    }
+    Update {red_score:game.red.last,blue_score:game.blue.last,events:events,robot_scores:game.points.clone()}
+}
+
+pub fn finish(mut game:Game,replay:std.json.Value) -> std.json.Value {
+    game.complete = fallback(jstr(replay,"status"),"complete") == "complete"
+    game.frames = replay.get("frames") ?? .Null
+    let summary:Map<str,std.json.Value> = Map.new()
+    if !game.timeline.launches.is_empty() {
+        if game.frames.len() > 0 && enabled(game.cfg.settings,"fuel_final_labels",true) {
+            let labels = final_labels(game.frames,game.cfg)
+            game.relabelled = .Some(remap(mut game.timeline.launches,mut game.match_launches,labels))
+        }
+        game.attribution = attribute_match_points(game.timeline)
+        let offset = game.timeline.launches[0].t-game.match_launches[0].t
+        game.volleys = volleys(game.match_launches,game.timeline.ball_events,game.attribution,offset)
+        put(mut summary,"fuel_volleys",game.volleys.len())
+        summary.insert("point_attribution",game.attribution.get("alliance_totals") ?? .Null)
+    }
+    json(summary)
+}
+
+pub fn write_sidecars(game:Game,dir:str) needs {std.sys.Fs} {
+    if !game.complete {return}
+    let cfg = game.cfg
+    if cfg.settings.get_view("robot_height_sidecar") is .Some(_) && !jbool(cfg.settings,"robot_height_sidecar") {return}
+    let cal = cfg.calibrations.get("main") ?? return
+    let cam = cal.prepare() ?? return
+    let source = insights.HeightSource {event_key:cfg.event_key.clone(),match_key:cfg.match_key.clone(),
+        directory:dir.clone(),replay_id:cfg.replay_id.clone(),calibration_version:cfg.calibration_version.clone() ?? ""}
+    let _ = insights.write_robot_heights(source,game.frames,cam)
+}
+
+test "OCR credit uses launch evidence before proximity, then honors a correction" {
+    let game = start(Config {event_key:"event",match_key:"match",replay_id:"id",fps:30.0,year:2026})
+    let robots = std.json.Value.parse(r#"[{"slot":"B1","alliance":"blue"},{"slot":"B2","alliance":"blue","robot_id":7,"team_number":"3128"}]"#) ?? .Null
+    let l = std.json.Value.parse(r#"{"3128":{"action":"shooting","alliance":"blue"}}"#) ?? .Null
+    let frame = vision.Frame {width:1,height:1,bgr:[0,0,0]}
+    let _ = step(mut game,frame,FrameData {frame_num:0,robots:robots.clone(),launches:l})
+    let update = step(mut game,frame,FrameData {frame_num:30,robots:robots.clone(),blue_score:.Some(3)})
+    assert update.events.len() == 3 && jstr(update.events[0],"confidence") == "high"
+    assert (update.robot_scores.get("7") ?? 0) == 3
+    let correction = step(mut game,frame,FrameData {frame_num:60,robots:robots,blue_score:.Some(2)})
+    assert correction.blue_score == 2 && (correction.robot_scores.get("7") ?? 0) == 2
+}

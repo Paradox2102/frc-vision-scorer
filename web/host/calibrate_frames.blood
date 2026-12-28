@@ -1,0 +1,232 @@
+namespace host
+
+priv struct CalFrame { image:vision.Frame,aggregated:bool,orientation:Option<vision.Orientation> }
+
+priv fn c_match_video(ctx:CalContext) -> Option<str> needs {std.sys.Fs} fails {events.Error} {
+    let raw = text_field(ctx.body,"video_path")
+    if !raw.is_empty() { return .Some(events.resolve_calib_video_path(raw)?) }
+    if ctx.key.is_empty() { return .Some("data/test_footage/qual1_first_champs_2026.mp4") }
+    events.local_video_for(ctx.key)
+}
+
+priv fn c_read_frame(ctx:CalContext,data:Map<str,std.json.Value>,layout:vision.CameraLayout,apply_masks:bool) -> CalFrame
+        needs {std.sys.Clock,std.sys.Fs,std.sys.Env,std.sys.Process,vision.Media} fails {events.Error} {
+    let ts = c_num(ctx.body,"timestamp",75.0)
+    let local = c_match_video(ctx)?
+    let agg = c_flag(ctx.body,"aggregate") && local.is_some()
+    let orientation:Option<vision.Orientation> = .None
+    let image = if local is .Some(path) {
+        if !exists(path) { fail events.Error {message:"video not found"} }
+        let frame = if agg {
+            vision.nearby_median(path,ts,15.0) ?? fail events.Error{message:"could not read frames for the median"}
+        } else {
+            vision.read_frame_at(path,ts) ?? fail events.Error{message:"could not read frame"}
+        }
+        if cal_field(cal_season(ctx.event)) is .Some(fm) {
+            let samples = vision.video_samples(path) ?? []
+            if (try vision.inspect_frames(samples,layout,fm)) is .Ok(report) {
+                if report.status == "mirrored" { frame.orient(layout) ?? fail events.Error{message:"Could not correct the mirrored panel"} }
+                orientation = .Some(move report)
+            }
+        }
+        move frame
+    } else {
+        let cache = events.stream_cache()
+        let url = events.match_stream_url(mut cache,data,ctx.key)?
+        let bytes = events.stream_frame(url,ts,false)?
+        vision.Frame.decode(bytes) ?? fail events.Error{message:"ffmpeg could not extract a frame from the match video."}
+    }
+    let crop = image.crop(layout.crop) ?? fail events.Error{message:"The camera crop falls outside this frame"}
+    if apply_masks {
+        for mask in layout.masks { crop.mask(mask) ?? fail events.Error{message:"Invalid camera mask"} }
+    }
+    CalFrame{image:move crop,aggregated:agg,orientation:move orientation}
+}
+
+priv fn cal_jpeg(image:vision.Frame) -> str needs {vision.Media} fails {vision.Error} {
+    let bytes = image.jpeg(90)?
+    std.enc.base64_str(bytes,.Standard)
+}
+
+priv fn cal_from_base64(raw:str) -> vision.Frame needs {vision.Media} fails {vision.Error} {
+    let value = raw.trim()
+    let text = if value.starts_with("data:") {
+        let parts = value.split(",")
+        if parts.len() != 2 { fail .InvalidImage }
+        parts[1].clone()
+    } else { value.clone() }
+    let bytes = std.enc.base64_decode_vec(text,.Standard) ?? fail .InvalidImage
+    vision.Frame.decode(bytes)?
+}
+
+priv fn c_points(points:[vision.XY]) -> Vec<Vec<f64>> {
+    let result:Vec<Vec<f64>> = []
+    for p in points { result.push([p.x,p.y]) }
+    result
+}
+
+priv fn c_projection(cam:vision.Camera,fm:vision.FieldModel) -> Map<str,Vec<f64>> {
+    let result:Map<str,Vec<f64>> = Map.new()
+    for id in fm.tags.keys_view() {
+        if cam.predict_tag(fm,id) is .Some(p) {
+            result.insert("$id",[(p.center.x*10.0).round_ties_even()/10.0,(p.center.y*10.0).round_ties_even()/10.0])
+        }
+    }
+    result
+}
+
+priv fn c_frame_request(ctx:CalContext,data:Map<str,std.json.Value>) -> http.Response
+        needs {std.sys.Clock,std.sys.Fs,std.sys.Env,std.sys.Process,vision.Media,hud.Draw} {
+    let .Some(layout) = cal_layout(ctx.event,ctx.camera) else { return bad("unknown camera '${ctx.camera}'") }
+    let pending = c_map(c_item(c_read(pending_path(ctx.event,ctx.camera)),ctx.key))
+    if ctx.id == 108 && pending.is_empty() { return bad("no pending auto-fix for this match") }
+    let frame = c_read_frame(ctx,data,layout,ctx.id != 130) catch { events.Error{message} => return bad(message) }
+    let out:Map<str,std.json.Value> = Map.new()
+    if ctx.id == 130 {
+        let id = c_item(ctx.body,"id").as_u64() ?? return bad("Missing tag id")
+        if id > 4294967295 { return bad("Invalid tag id") }
+        let uv = vision.xy(c_num(ctx.body,"u",-1000.0),c_num(ctx.body,"v",-1000.0))
+        let family = event_season(ctx.event).tag_family
+        let detected = frame.image.detect_tags_in_roi(uv,id.to_u32(),family) ?? return c_error("AprilTag detection failed")
+        out.insert("corners",.Null)
+        if detected is .Some(points) { cp_field(mut out,"corners",c_points(points)) }
+        return http.Response.json(200,out)
+    }
+    cp_field(mut out,"width",frame.image.width)
+    cp_field(mut out,"height",frame.image.height)
+    let tags:Map<str,Vec<Vec<f64>>> = Map.new()
+    if cal_field(cal_season(ctx.event)) is .Some(field) {
+        let hits = frame.image.detect_tags(field.tag_family) ?? return c_error("AprilTag detection failed")
+        let used:Vec<u32> = []
+        let known:Vec<vision.Detection> = []
+        for hit in hits {
+            if !field.tags.contains(hit.id) { continue }
+            tags.insert("${hit.id}",c_points(hit.corners))
+            used.push(hit.id)
+            known.push(hit.clone())
+        }
+        if ctx.id == 108 {
+            let cam = vision.Camera.from_json(c_item(pending,"calibration").encode()) ?? return bad("Invalid staged calibration")
+            let overlay = vision.overlay(field,.Some(move cam),known,used,[],[]) ?? return c_error("Cannot project tag overlay")
+            overlay.labels.clear()
+            hud.render_overlay(mut frame.image,overlay)
+        }
+    }
+    let jpeg = cal_jpeg(frame.image) ?? return c_error("jpeg encode failed")
+    if ctx.id == 108 {
+        out.insert("overlay",.Str(move jpeg))
+        out.insert("summary",c_item(pending,"summary"))
+    } else {
+        out.insert("frame",.Str(move jpeg))
+        cp_field(mut out,"detected_tags",tags)
+        cp_field(mut out,"aggregated",frame.aggregated)
+        cp_field(mut out,"orientation",frame.orientation)
+    }
+    http.Response.json(200,out)
+}
+
+priv fn c_overlay(ctx:CalContext,data:Map<str,std.json.Value>,cal:vision.CameraCalibration,
+                  field:vision.FieldModel,used:[u32],clicked:[vision.XY],tags:bool) -> Option<str>
+        needs {std.sys.Clock,std.sys.Fs,std.sys.Env,std.sys.Process,vision.Media,hud.Draw} {
+    let .Some(layout) = cal_layout(ctx.event,ctx.camera) else { return .None }
+    let frame = c_read_frame(ctx,data,layout,true) ?? return .None
+    let cam = cal.prepare() ?? return .None
+    let wire = hud.wireframe(field)
+    let lines = hud.project_wireframe(wire,cam,frame.image.width,frame.image.height)
+    hud.draw_wireframe(mut frame.image,lines)
+    for p in clicked {
+        if p.x.abs() < 1e8 && p.y.abs() < 1e8 { hud.circle(mut frame.image,hud.pt(p.x.to_i32(),p.y.to_i32()),5,0xff0000,-1,8) }
+    }
+    if tags {
+        cam.width = frame.image.width
+        cam.height = frame.image.height
+        for id in field.tags.keys_view() {
+            let tag = field.tags.get(id) ?? continue
+            let .Some(p) = cam.visible_point(tag.position,.Some(0.0)) else { continue }
+            let x = p.x.to_i32()
+            let y = p.y.to_i32()
+            let color:u32 = if (for t in used { if t == id { break true } } else { false }) { 0x00ff00 } else { 0xffa500 }
+            hud.circle(mut frame.image,hud.pt(x,y),5,color,-1,8)
+            hud.text(mut frame.image,"$id",hud.pt(x+4,y-4),0.4,color,1,8)
+        }
+    }
+    let value = cal_jpeg(frame.image) ?? return .None
+    .Some(move value)
+}
+
+@derive(Copy,std.Json)
+priv struct Click {u:f64,v:f64,x:f64,y:f64,z:f64 = 0.0}
+
+priv fn c_size(body:Map<str,std.json.Value>,height:u32) -> (u32,u32) {
+    let dims = std.json.decode<Vec<u32>>(c_item(body,"image_size").encode()) ?? return (1920,height)
+    if dims.len() != 2 { return (1920,height) }
+    (dims[0],dims[1])
+}
+
+priv fn c_pose_request(ctx:CalContext,data:Map<str,std.json.Value>) -> http.Response
+        needs {std.sys.Clock,std.sys.Fs,std.sys.Env,std.sys.Random,std.sys.Process,vision.Media,hud.Draw} {
+    let start = text_field(ctx.body,"start_match")
+    let versions = c_versions(ctx.event,ctx.camera)
+    let existing = vision.select_epoch(versions,start,false)
+    let season = text_field(ctx.body,"season")
+    if season.is_empty() || ctx.id == 131 { season = cal_season(ctx.event) }
+    let (w,h) = c_size(ctx.body,1080)
+    let target = vision.Target{width:w,height:h,field_season:season.clone(),field:cal_field(season)}
+    let out = c_success()
+    let method = ""
+    let cal = if ctx.id == 131 {
+        let points = std.json.decode<Vec<Click>>(c_item(ctx.body,"points").encode()) ?? return bad("need >= 4 points")
+        if points.len() < 4 { return bad("need >= 4 points") }
+        let image:Vec<vision.XY> = []
+        let world:Vec<vision.XY> = []
+        for p in points { image.push(vision.xy(p.u,p.v)); world.push(vision.xy(p.x,p.y)) }
+        let solved = vision.solve_ground_homography(image,world,target) ?? return bad("Ground homography fit failed")
+        method = "homography"
+        out.insert("overlay",.Null)
+        if target.field is .Some(field) { cp_field(mut out,"overlay",c_overlay(ctx,data,solved,field,[],image,false)) }
+        cp_field(mut out,"n_points",points.len())
+        move solved
+    } else {
+        let .Some(base) = vision.select_version(versions,.None) else { return bad("No saved intrinsics. Run auto calibration first.") }
+        let lens = base.calibration.lens() ?? return bad("No saved intrinsics. Run auto calibration first.")
+        let rows:Vec<vision.Correspondence> = []
+        if ctx.id == 103 {
+            let points = std.json.decode<Vec<Click>>(c_item(ctx.body,"points").encode()) ?? return bad("Need at least 2 clicked points.")
+            if points.len() < 2 { return bad("Need at least 2 clicked points.") }
+            for p in points {
+                rows.push(vision.Correspondence{key:"pt${rows.len()}",image:[vision.xy(p.u,p.v)],world:[vision.xyz(p.x,p.y,p.z)]})
+            }
+            method = "manual"
+            if existing is .Some(v) {
+                if v.calibration.image_size.len() != 2 { return bad("Invalid calibration image size") }
+                target.width = v.calibration.image_size[0]
+                target.height = v.calibration.image_size[1]
+                target.field_season = v.calibration.field_season.clone()
+                target.field = cal_field(target.field_season)
+            }
+        } else {
+            let .Some(field) = target.field else { return bad("No field tag layout for this event") }
+            let frames = std.json.decode<Vec<str>>(c_item(ctx.body,"frames").encode()) ?? return bad("No frames supplied.")
+            if frames.is_empty() { return bad("No frames supplied.") }
+            let seen:Set<u32> = Set.new()
+            let hits:Vec<vision.Detection> = []
+            for raw in frames {
+                let frame = cal_from_base64(raw) ?? continue
+                target.width = frame.width
+                target.height = frame.height
+                let tags = frame.detect_tags(field.tag_family) ?? return c_error("AprilTag detection failed")
+                for tag in tags { if seen.insert(tag.id) { hits.push(tag.clone()) } }
+            }
+            rows = field.correspondences(hits) ?? return bad("Could not resolve field tags")
+            cp_field(mut out,"n_tags",rows.len())
+            method = "pose_auto"
+        }
+        vision.solve_pose(rows,lens,target,.None) ?? return bad("No plausible pose could be fitted to the supplied points.")
+    }
+    preserve_settings(mut cal,existing)
+    cp_field(mut out,"rms_error",cal.rms_error)
+    let source = c_source(ctx.event,ctx.camera,method)
+    let _ = cal_save_version(ctx.event,ctx.camera,move cal,c_optional(start),optional_text(ctx.body,"label"),source)
+            ?? return c_error("Failed to persist calibration")
+    http.Response.json(200,out)
+}

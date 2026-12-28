@@ -1,0 +1,235 @@
+namespace host
+
+priv fn auto_prefix(event:str,camera:str) -> str { "calibration_auto_${event}_$camera" }
+priv fn auto_path(event:str,camera:str) -> str { "web/uploads/${auto_prefix(event,camera)}.json" }
+priv fn per_prefix(event:str,camera:str) -> str { "web/uploads/calibration_permatch_${event}_$camera" }
+priv fn layout_prefix(event:str) -> str { "web/uploads/composite_layout_$event" }
+priv fn auto_job_path(event:str) -> str { "web/uploads/calibration_run_$event.json" }
+
+priv fn camera_list(event:str,defaults:bool) -> Vec<str> needs {std.sys.Fs} {
+    let names:Vec<str> = []
+    let layout = vision.load_layout(CAL_LAYOUT,CAL_UPLOADS,event) ?? []
+    for c in layout { names.push(c.name.clone()) }
+    if defaults {
+        let global = vision.load_layout(CAL_LAYOUT,CAL_UPLOADS,"") ?? []
+        for c in global { if !names.contains(c.name) { names.push(c.name.clone()) } }
+    }
+    names
+}
+
+priv fn c_public(move record:Map<str,std.json.Value>) -> Map<str,std.json.Value> {
+    let _ = record.remove("calibration")
+    record
+}
+
+priv fn c_preview(path:str,error:str) -> http.Response needs {std.sys.Fs} {
+    let image = std.sys.Fs.read_regular_bounded_nofollow(path,67108864) ?? return not_found(error)
+    http.Response.bytes(200,image.into_vec()).with_content_type("image/jpeg").with_header("Cache-Control","no-store")
+}
+
+priv fn c_auto_status(ctx:CalContext) -> http.Response needs {std.sys.Fs,std.sys.Clock} {
+    let running = cal_job_active(ctx.event)
+    let cams:Map<str,std.json.Value> = Map.new()
+    for name in camera_list(ctx.event,false) {
+        let path = auto_path(ctx.event,name)
+        let rec = c_read(path)
+        if rec.is_empty() { continue }
+        if !running && text_field(rec,"status") == "running" {
+            rec.insert("status",.Str("failed"))
+            rec.insert("reason",.Str("Interrupted before completion. Run calibration again."))
+            c_save(path,rec) ?? return c_error("Failed to update interrupted calibration")
+        }
+        cp_field(mut cams,name,c_public(move rec))
+    }
+    let out:Map<str,std.json.Value> = Map.new()
+    cp_field(mut out,"event",ctx.event)
+    cp_field(mut out,"running",running)
+    cp_field(mut out,"cameras",cams)
+    http.Response.json(200,out)
+}
+
+priv fn c_predicted(ctx:CalContext,record:Map<str,std.json.Value>) -> http.Response needs {std.sys.Fs} {
+    let out:Map<str,std.json.Value> = Map.new()
+    let tags:Map<str,Vec<f64>> = Map.new()
+    out.insert("status",c_item(record,"status"))
+    out.insert("crop",.Null)
+    if (try vision.CameraCalibration.from_json(c_item(record,"calibration").encode())) is .Ok(cal) {
+        out.insert("crop",c_item(record,"crop"))
+        let season = if cal.field_season.is_empty() { cal_season(ctx.event) } else { cal.field_season.clone() }
+        if cal_field(season) is .Some(field) {
+            if (try cal.prepare()) is .Ok(cam) { tags = c_projection(cam,field) }
+        }
+    }
+    cp_field(mut out,"tags",tags)
+    http.Response.json(200,out)
+}
+
+priv fn origin_moved(a:vision.Rect,b:vision.Rect) -> bool {
+    (a.x.to_i64()-b.x.to_i64()).abs() > 4 || (a.y.to_i64()-b.y.to_i64()).abs() > 4
+}
+
+priv fn c_rect(value:std.json.Value) -> Option<vision.Rect> {
+    let values = std.json.decode<Vec<u32>>(value.encode()) ?? return .None
+    let rect = vision.Rect.from_array(values) ?? return .None
+    .Some(rect)
+}
+
+priv fn auto_confirm(ctx:CalContext,mut rec:Map<str,std.json.Value>,mut out:Map<str,std.json.Value>)
+        -> Option<http.Response> needs {std.sys.Fs,std.sys.Clock,std.sys.Random} {
+    let status = text_field(rec,"status")
+    let raw = c_item(rec,"calibration")
+    if status != "ready" || raw.is_null() { return .Some(bad("Only a ready auto-calibration can be confirmed (status $status).")) }
+    let current = cal_layout(ctx.event,ctx.camera)
+    if c_rect(c_item(rec,"crop")) is .Some(saved) {
+        let .Some(active) = current else { return .Some(c_conflict("The camera is no longer in this layout.")) }
+        if origin_moved(saved,active.crop) {
+            return .Some(c_conflict("The broadcast layout changed since this run. Re-run auto-calibration."))
+        }
+    }
+    let cal = vision.CameraCalibration.from_json(raw.encode()) ?? return .Some(bad("Invalid calibration candidate"))
+    let key = text_field(rec,"match_key")
+    let versions = c_versions(ctx.event,ctx.camera)
+    let start:Option<str> = if versions.is_empty() { .None } else { c_optional(key) }
+    preserve_settings(mut cal,vision.select_epoch(versions,key,false))
+    let source = c_source(ctx.event,ctx.camera,"auto")
+    for k in ["auto_tags","manual_tags","timestamp","match_key","metrics","lens_from","lens_version_id",
+              "lens_kind","lens_partner","lens_partners","joint","crop"] {
+        let value = c_item(rec,k)
+        if !value.is_null() { source.insert(k.clone(),move value) }
+    }
+    let empty:Vec<u32> = []
+    if !source.contains("auto_tags") { cp_field(mut source,"auto_tags",Map.new<str,str>()) }
+    if !source.contains("manual_tags") { cp_field(mut source,"manual_tags",empty) }
+    cp_field(mut source,"holdout_ids",empty)
+    let id = cal_save_version(ctx.event,ctx.camera,move cal,start,.Some("auto (confirmed)"),source) ??
+             return .Some(c_error("Failed to save confirmed calibration"))
+    let method = text_field(rec,"method")
+    rec.insert("status",.Str("confirmed"))
+    rec.insert("reason",.Str("Confirmed $method as version $id."))
+    rec.insert("resolved_version",.Str(id.clone()))
+    rec.insert("resolved_at",.Str(now()))
+    cp_field(mut out,"start_match",start)
+    out.insert("version_id",.Str(move id))
+    let path = "${layout_prefix(ctx.event)}.json"
+    let layout = c_read(path)
+    if text_field(layout,"status") == "auto" {
+        layout.insert("status",.Str("confirmed"))
+        layout.insert("saved_at",.Str(now()))
+        c_save(path,layout) ?? return .Some(c_error("Failed to confirm layout"))
+    }
+    .None
+}
+
+priv fn auto_accept(ctx:CalContext,mut rec:Map<str,std.json.Value>,mut out:Map<str,std.json.Value>)
+        -> Option<http.Response> needs {std.sys.Fs,std.sys.Clock} {
+    let status = text_field(rec,"status")
+    if status == "running" { return .Some(c_conflict("auto-calibration is still running for this camera")) }
+    if status != "failed" && status != "ready" { return .Some(bad("Only a failed or ready record can be confirmed as is.")) }
+    let id = text_field(rec,"epoch")
+    if id.is_empty() { return .Some(bad("This camera has no calibration epoch to keep.")) }
+    let versions = c_versions(ctx.event,ctx.camera)
+    let found = for v in versions { if v.version_id == id { break true } } else { false }
+    if !found { return .Some(c_conflict("Epoch $id no longer exists. Run calibration again.")) }
+    if vision.select_epoch(versions,text_field(rec,"match_key"),false) is .Some(active) {
+        if active.version_id != id { return .Some(c_conflict("A different epoch now covers this match.")) }
+    }
+    let info:Map<str,std.json.Value> = Map.new()
+    let stamp = now()
+    cp_field(mut info,"epoch",id)
+    cp_field(mut info,"at",stamp)
+    cp_field(mut info,"from_status",status)
+    info.insert("from_method",c_item(rec,"method"))
+    cp_field(mut rec,"operator_confirmed",info)
+    rec.insert("status",.Str("confirmed"))
+    rec.insert("method",.Str("operator_confirm"))
+    let prior = text_field(rec,"reason")
+    rec.insert("reason",.Str("Operator kept epoch $id. Previous result was $status. $prior"))
+    rec.insert("resolved_at",.Str(move stamp))
+    out.insert("epoch",.Str(move id))
+    .None
+}
+
+priv fn review_request(ctx:CalContext) -> http.Response needs {std.sys.Fs,std.sys.Clock,std.sys.Random} {
+    if ctx.id == 111 { return c_auto_status(ctx) }
+    let path = auto_path(ctx.event,ctx.camera)
+    let rec = c_read(path)
+    if ctx.id == 112 { return c_predicted(ctx,rec) }
+    if ctx.id == 113 || ctx.id == 114 {
+        let frame = ctx.id == 114
+        let kind = if frame { "frame" } else { "preview" }
+        let suffix = if frame { "_frame" } else { "" }
+        let error = "no auto-calibration $kind"
+        if text_field(rec,kind).is_empty() { return not_found(error) }
+        return c_preview("web/uploads/${auto_prefix(ctx.event,ctx.camera)}$suffix.jpg",error)
+    }
+    if rec.is_empty() { return not_found("no auto-calibration record") }
+    let out = c_success()
+    if ctx.id == 116 {
+        if auto_confirm(ctx,mut rec,mut out) is .Some(err) { return move err }
+    } else if ctx.id == 118 {
+        if auto_accept(ctx,mut rec,mut out) is .Some(err) { return move err }
+    } else {
+        if text_field(rec,"status") == "running" && cal_job_active(ctx.event) {
+            return c_conflict("auto-calibration is still running for this camera")
+        }
+        rec.insert("status",.Str("failed"))
+        rec.insert("reason",.Str("Dismissed. Calibrate manually."))
+    }
+    c_save(path,rec) ?? return c_error("Could not update review record")
+    cp_field(mut out,"record",c_public(move rec))
+    http.Response.json(200,out)
+}
+
+priv fn permatch_request(ctx:CalContext) -> http.Response needs {std.sys.Fs,std.sys.Clock} {
+    let out:Map<str,std.json.Value> = Map.new()
+    if ctx.id == 119 {
+        let cameras:Map<str,std.json.Value> = Map.new()
+        for name in camera_list(ctx.event,true) {
+            let entries = c_read("${per_prefix(ctx.event,name)}.json")
+            if !entries.is_empty() { cp_field(mut cameras,name,entries) }
+        }
+        cp_field(mut out,"event",ctx.event)
+        cp_field(mut out,"cameras",cameras)
+        return http.Response.json(200,out)
+    }
+    let prefix = per_prefix(ctx.event,ctx.camera)
+    let path = "$prefix.json"
+    let log = c_read(path)
+    let entry = c_map(c_item(log,ctx.key))
+    if ctx.id == 120 {
+        if text_field(entry,"preview").is_empty() { return not_found("no per-match preview") }
+        return c_preview("${prefix}__${ctx.key}.jpg","no per-match preview")
+    }
+    if entry.is_empty() { return not_found("no per-match entry") }
+    let reject = ctx.id == 121
+    let status = text_field(entry,"status")
+    if reject != (status == "rejected") {
+        let id = text_field(entry,if reject { "version_id" } else { "rejected_version" })
+        if !id.is_empty() && id != "legacy" && valid_match(id) {
+            let file = cal_version_path(ctx.event,ctx.camera,id)
+            let version = c_read(file)
+            if !version.is_empty() {
+                version.insert("rejected",.Bool(reject))
+                c_save(file,version) ?? return c_error("Could not change version rejection")
+            }
+        }
+        if reject {
+            entry.insert("prev_status",.Str(status.clone()))
+            entry.insert("status",.Str("rejected"))
+            entry.insert("rejected_version",c_item(entry,"version_id"))
+            entry.insert("rejected_at",.Str(now()))
+        } else {
+            let prev = text_field(entry,"prev_status")
+            if prev.is_empty() { prev = if !id.is_empty() { "adopted" } else { text_field(entry,"job_outcome") } }
+            if prev.is_empty() { prev = "kept" }
+            entry.insert("status",.Str(move prev))
+            if !id.is_empty() { entry.insert("version_id",.Str(move id)) }
+            entry.insert("rejected_at",.Null)
+        }
+        cp_field(mut log,ctx.key,entry)
+        c_save(path,log) ?? return c_error("Could not save per-match decision")
+    }
+    out.insert("status",.Str("ok"))
+    cp_field(mut out,"entry",entry)
+    http.Response.json(200,out)
+}

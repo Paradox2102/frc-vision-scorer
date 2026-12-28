@@ -9,6 +9,9 @@ Package {
         Dep { name: "insights", allow_ffi: true }
         Dep { name: "vision", allow_ffi: true }
         Dep { name: "hud", allow_ffi: true }
+        Dep { name: "inference", allow_ffi: true }
+        Dep { name: "identity", allow_ffi: true }
+        Dep { name: "scoring", allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock,.Fs,.Net,.Process,.Random,.Scheduler] }
     ]
 }

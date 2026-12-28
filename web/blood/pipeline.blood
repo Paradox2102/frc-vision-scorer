@@ -2,6 +2,8 @@ namespace scorer
 
 // Frame numbers are always source frame indices. A new period resets the stride.
 @export("px_schedule")
+pub fn abi_schedule(p:[f64],mut out:[f64]) -> u32 { schedule(p,mut out) }
+
 pub fn schedule(p: [f64], mut out: [f64]) -> u32 {
     if p.len() < 3 || p.len() % 2 != 1 || p[0] < 1.0 { return 0 }
     let n: u64 = 0
@@ -19,6 +21,8 @@ pub fn schedule(p: [f64], mut out: [f64]) -> u32 {
 
 // Rescale the reference frame count, retention, EMA, linear step and CV noise.
 @export("px_scale")
+pub fn abi_scale(p:[f64],mut out:[f64]) -> u32 { scale(p,mut out) }
+
 pub fn scale(p: [f64], mut out: [f64]) -> u32 {
     if p.len() != 5 || out.len() != 1 { return 0 }
     let mode = p[0].to_u64()
@@ -40,6 +44,8 @@ pub fn scale(p: [f64], mut out: [f64]) -> u32 {
 }
 
 @export("px_period")
+pub fn abi_period(p:[f64],mut out:[f64]) -> u32 { period(p,mut out) }
+
 pub fn period(p: [f64], mut out: [f64]) -> u32 {
     if p.len() != 8 || out.len() != 3 { return 0 }
     let last = p[4] - 1.0
@@ -54,6 +60,8 @@ pub fn period(p: [f64], mut out: [f64]) -> u32 {
 // The event loop performs I/O. This immutable plan orders all final replay edits.
 // Identity must precede attribution. Moving field coordinates invalidates raw joins.
 @export("px_finalize")
+pub fn abi_finalize(p:[f64],mut out:[f64]) -> u32 { finalize(p,mut out) }
+
 pub fn finalize(p: [f64], mut out: [f64]) -> u32 {
     if p.len() != 2 || out.len() != 7 { return 0 }
     out[0] = if p[0] == 1.0 { 1.0 } else { 0.0 }
@@ -70,6 +78,8 @@ pub fn finalize(p: [f64], mut out: [f64]) -> u32 {
 // recording. Actions 2/3/4 mean high-rate only, analyze, analyze after a gap.
 // The phase of each rate uses the processed index, even across camera cuts.
 @export("px_frames")
+pub fn abi_frames(p:[f64],mut out:[f64]) -> u32 { frames(p,mut out) }
+
 pub fn frames(p: [f64], mut out: [f64]) -> u32 {
     if p.len() < 6 || out.len()%5 != 0 || p[2] < 1.0 || p[3] < 1.0 { return 0 }
     let count = out.len()/5

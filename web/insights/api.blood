@@ -126,6 +126,7 @@ priv fn load_event(req:Request) -> Event needs {std.sys.Fs,std.sys.Process} {
                 md.defense_exclusions = exclusions.get(key) ?? Map.new()
                 if !(std.sys.Fs.exists(md.replay.meta_path) ?? false) {md.replay.meta_path = "web/replays/${md.replay.id}/meta.json"}
                 sidecars(mut md,req)
+                if req.metric == "archetype" || req.operation == "export" {load_stream(mut md)}
                 if req.operation == "match" || req.operation == "export" || req.operation == "fuel" || (req.metric == "announcer" && md.announcer.is_object()) {probe_video(mut md.replay)}
                 out.matches.push(move md)
             },
@@ -230,6 +231,7 @@ pub fn handle(request:Request) -> Reply needs {std.sys.Fs,std.sys.Process} {
     }
     let event = load_event(request)
     if op == "teams" { return teams(request,event) }
+    if op == "fuel" {return fuel_reply(request,event)}
     if op == "match" || op == "export" {return export_event(request,event)}
     if op == "metrics" {
         let out:Map<str,std.json.Value> = Map.new()
@@ -249,6 +251,9 @@ priv fn compute(matches:Vec<Match>, key:str, p:Map<str,std.json.Value>) -> Optio
     if key == "defense" {return .Some(defense(matches,p))}
     if key == "defense_types" {return .Some(defense_types(matches,p))}
     if key == "cycles" {return .Some(cycles(matches,p))}
+    if key == "shooting_passing" {return .Some(shooting_passing(matches,p))}
+    if key == "fuel_harvest" {return .Some(fuel_harvest(matches,p))}
+    if key == "floor_fuel" {return .Some(floor_fuel(matches,p))}
     if key == "announcer" {return .Some(announcer(matches,p))}
     if key == "archetype" {return .Some(archetype(matches,p))}
     if key == "movement" {return .Some(movement(matches,p))}

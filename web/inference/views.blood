@@ -1,0 +1,147 @@
+namespace inference
+
+pub struct View {
+    view:vision.CameraView, calibration:Option<vision.Camera> = .None
+    weights:str, separate:Option<str> = .None, size:Option<i64> = .None
+}
+
+pub fn views(event:str,width:u32,height:u32,versions:Map<str,str>) -> Vec<View>
+        needs {std.sys.Env,std.sys.Fs} fails {Error} {
+    let models=detectors()
+    let regions=vision.load_views("data/field/composite_layout.json","web/uploads",event,versions) ?? []
+    let result:Vec<View>=[]
+    let main=false
+    for view in regions {
+        let r=view.crop
+        if r.x>=width || r.y>=height || r.width>width-r.x || r.height>height-r.y { continue }
+        let cal=view.calibration ?? continue
+        let camera=cal.prepare() ?? continue
+        let panel=!vision.is_main_camera(view.name)
+        let corner=panel && models.corner_model.is_some()
+        let weights=if corner {models.corner_model.clone() ?? continue} else {models.fuel_hub_model.clone()}
+        let band:Option<str>=.None
+        if !corner && weights!=models.bumper_model && (std.sys.Fs.exists(models.bumper_model) ?? false) {
+            band=.Some(models.bumper_model.clone())
+        }
+        if !panel { main=true }
+        result.push(View{view:view.clone(),calibration:.Some(move camera),weights:weights.clone(),
+                         separate:move band,size:resolution(weights,corner)})
+    }
+    if !main {
+        let top=vision.Rect{x:0,y:0,width:width,height:std.num.max(1u32,(0.67*height.to_f64()).to_u32())}
+        result.push(View{view:vision.CameraView{name:"main",masks:[],crop:top},weights:models.fuel_hub_model.clone(),
+                         size:resolution(models.fuel_hub_model,false)})
+    }
+    result
+}
+
+pub fn Box.coords(b:Box) -> Vec<f64> {[b.x1,b.y1,b.x2,b.y2]}
+
+@derive(std.Json)
+pub struct Piece { box:Vec<f64>, conf:f64 }
+@derive(std.Json)
+pub struct Hub { box:Vec<f64>, alliance:str }
+@derive(std.Json)
+pub struct CameraData {
+    balls:Vec<Piece>=[], hubs:Vec<Hub>=[], robot_xyxy:Vec<Vec<f64>>=[], persons:Vec<Vec<f64>>=[]
+}
+pub struct Scene {
+    observations:Vec<Observation>=[], cameras:Map<str,CameraData>=Map.new()
+    names:Map<str,str>=Map.new()
+}
+
+priv fn point(view:View,box:Box,length:f64,width:f64,offset:f64,allow_close:bool) -> Option<vision.XY> {
+    let cal=view.calibration ?? return .None
+    let contact=cal.image_to_field(vision.xy((box.x1+box.x2)*0.5,box.y2),0.0) ?? return .None
+    let pt=contact
+    if cal.center is .Some(cam) {
+        if offset>0.0 {
+            let out=[0.0f64,0.0]
+            let _=scorer.project([pt.x,pt.y,cam.x,cam.y,offset,0.0],mut out)
+            pt=vision.xy(out[0],out[1])
+        }
+        if distance(cam.x,cam.y,pt)<=8.0 {
+            if cal.image_to_field(vision.xy(box.x1,box.y2),0.0) is .Some(left) {
+                if cal.image_to_field(vision.xy(box.x2,box.y2),0.0) is .Some(right) {
+                    if distance(left.x,left.y,right)>2.0 {return .None}
+                }
+            }
+        }
+    }
+    if pt.x < -0.5 || pt.x>length+0.5 || pt.y < -0.5 || pt.y>width+0.5 {return .None}
+    if !allow_close || cal.center.is_none() {
+        if box.width()>view.view.crop.width.to_f64()*0.5 || box.height()>view.view.crop.height.to_f64()*0.5 {return .None}
+    }
+    .Some(pt)
+}
+
+priv fn corner_weight(name:str,pt:vision.XY,length:f64,center:Option<vision.XYZ>) -> f64 {
+    if name!="corner_left" && name!="corner_right" {return 1.0}
+    let blue=if center is .Some(c) {c.x<length*0.5} else {name=="corner_left"}
+    let x=if blue {pt.x}else{length-pt.x}
+    if x>length*0.5+1.0 {return 0.0}
+    (-std.num.max(0.0,x-4.8)/2.0).exp()
+}
+
+pub fn Scene.add(mut scene:Scene,v:View,objects:Objects,length:f64,width:f64,config:Map<str,std.json.Value>) {
+    let data=CameraData{}
+    let panel=v.view.physical_camera()
+    for i in 0..objects.balls.len() {
+        data.balls.push(Piece{box:objects.balls[i].coords(),conf:objects.ball_conf[i]})
+    }
+    for b in objects.hubs {
+        let blue=b.x1+b.x2<v.view.crop.width.to_f64()
+        if v.calibration is .Some(camera) {
+            if camera.image_to_field(vision.xy((b.x1+b.x2)*0.5,b.y2),0.0) is .Some(p) {blue=p.x<length*0.5}
+        }
+        data.hubs.push(Hub{box:b.coords(),alliance:if blue {"blue"}else{"red"}})
+    }
+    for p in objects.people {data.persons.push(p.coords())}
+    for r in objects.robots {data.robot_xyxy.push(r.box.coords())}
+    let offset=number(config,"ground_center_offset_m",0.0)
+    let close=(config.get("det_frac_backstop") ?? .Null).as_str()==.Some("uncalibrated")
+    let robots=objects.bumpers.clone()
+    if robots.is_empty() && !objects.unified {robots=objects.robots.clone()}
+    for item in robots {
+        let b=item.box
+        let x=(b.x1+b.x2)*0.5
+        let y=(b.y1+b.y2)*0.5
+        let masked=for m in v.view.masks {
+            if x>=m.x.to_f64() && x<(m.x+m.width).to_f64() && y>=m.y.to_f64() && y<(m.y+m.height).to_f64() {break true}
+        } else {false}
+        if masked {continue}
+        let p=point(v,b,length,width,offset,close) ?? continue
+        let cam=v.calibration ?? continue
+        let weight=corner_weight(panel,p,length,cam.center)
+        if weight<=0.0 {continue}
+        scene.observations.push(Observation{point:p,camera:v.view.name.clone(),box:.Some(b),
+            color:if item.color.is_empty() {"unknown"}else{item.color.clone()},
+            confidence:item.confidence,weight:weight,center:cam.center})
+    }
+    scene.cameras.insert(v.view.name.clone(),move data)
+}
+
+pub fn observe(mut worker:Worker,frame:vision.Frame,index:u64,views:Vec<View>,length:f64,width:f64,
+               config:Map<str,std.json.Value>) -> Scene needs {std.sys.Fs} fails {Error} {
+    let scene=Scene{}
+    for v in views {
+        if !v.view.active_at(index) {continue}
+        let image=v.view.extract(frame) ?? fail problem("Could not extract camera image")
+        let prediction=worker.detect(image,v.weights,0.35,v.size)?
+        if vision.is_main_camera(v.view.name) {scene.names=prediction.names.clone()}
+        let objects=split_results(prediction)
+        if v.separate is .Some(path) {
+            let band=worker.detect(image,path,0.35,.None)?
+            objects.bumpers=split_results(band).bumpers
+        }
+        scene.add(v,objects,length,width,config)
+    }
+    scene
+}
+
+test "corner falloff follows the camera end and rejects far-half extrapolation" {
+    let c=vision.xyz(18.0,2.0,2.0)
+    assert corner_weight("corner_left",vision.xy(14.0,4.0),16.5,.Some(c))==1.0
+    assert corner_weight("corner_left",vision.xy(6.0,4.0),16.5,.Some(c))==0.0
+    assert corner_weight("main",vision.xy(1.0,4.0),16.5,.Some(c))==1.0
+}

@@ -6,7 +6,7 @@ priv fn hold_settings(move initial:Settings) -> std.sync.Shared<std.sync.Mutex<S
 
 priv fn own_path(move path:str) -> str { path }
 
-priv layer Server(move initial:Settings, move db_path:str,move shared:std.sync.Shared<std.sync.Mutex<Jobs>>): http.App needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, vision.Media, storage.SQLite } {
+priv layer Server(move initial:Settings, move db_path:str,move shared:std.sync.Shared<std.sync.Mutex<Jobs>>): http.App needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, vision.Media, hud.Draw, vision.TagJudge, vision.KeypointDetector, storage.SQLite } {
     let path:str = own_path(move db_path)
     let jobs:std.sync.Shared<std.sync.Mutex<Jobs>> = job_queue(move shared)
     let session:std.sync.Shared<std.sync.Mutex<Session>> = hold_event()
@@ -15,8 +15,11 @@ priv layer Server(move initial:Settings, move db_path:str,move shared:std.sync.S
         db_routes(mut b)?
         job_routes(mut b)?
         session_routes(mut b)?
+        calibration_routes(mut b)?
         report_routes(mut b)?
         b.add(.Get,"/api/gdrive/status",60)?
+        b.add(.Get,"/api/status",64)?
+        b.add(.Post,"/api/detect-robots",65,http.RoutePolicy {max_body:.Some(67108864)})?
         b.add(.Post,"/api/grab-frame",61)?
         b.add(.Get,"/api/calibration/videos",62)?
         b.add(.Post,"/api/calibration/videos/upload",63,http.RoutePolicy {max_body:.Some(1073741824)})?
@@ -37,6 +40,9 @@ priv layer Server(move initial:Settings, move db_path:str,move shared:std.sync.S
 
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(answer) { return answer }
+        if req.route_id() >= 100 && req.route_id() < 160 {
+            return calibration_request(req,path,session.with_mutex { mut s => s.data.clone() })
+        }
         match req.route_id() {
             1 => asset("index.html")
             2 => asset("calibrate.html")
@@ -74,7 +80,9 @@ priv layer Server(move initial:Settings, move db_path:str,move shared:std.sync.S
             61 => grab_frame(req,session.with_mutex { mut s => s.data.clone() })
             62 => calibration_videos(req,path)
             63 => upload_calibration(req)
-            53 | 54 | 55 | 56 | 57 | 59 => report_request(req,path) ?? http.Response.status_json(500)
+            64 => host_status(session.with_mutex { mut s => s.data.clone() },jobs.with_mutex { mut state => state.classes.clone() })
+            65 => detect_robots(req)
+            53 | 54 | 55 | 56 | 57 | 59 | 66 | 67 => report_request(req,path) ?? http.Response.status_json(500)
             70 => jobs.with_mutex { mut state => active_job(state) }
             71 | 72 | 73 => jobs.with_mutex { mut state => command(mut state,req.param(0) ?? "",req.route_id()-70) }
             74 => retry_job(jobs,session,path,req.param(0) ?? "")
@@ -91,7 +99,8 @@ priv layer Server(move initial:Settings, move db_path:str,move shared:std.sync.S
 priv fn missing() -> http.Response { http.Response.status_json(404) }
 
 pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
-    provide { std.sys.Host, storage.SQLite, vision.Media } {
+    provide { std.sys.Host, storage.SQLite, vision.Media, hud.Draw, vision.TagJudge.Disabled, vision.KeypointDetector.Disabled } {
+        if std.sys.Env.var("PARALLAX_CALIBRATION_JOB") is .Some(file) { return calibration_worker(file) }
         let initial = read_settings()
         let addr = std.sys.Env.var("FRC_HOST") ?? "0.0.0.0"
         let port_str = std.sys.Env.var("FRC_PORT") ?? "8004"
@@ -108,7 +117,7 @@ pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
         let data = db_path.clone()
         let jobs = std.sync.Shared.new_mutex<Jobs>(Jobs {})
         defer jobs.release_mutex()
-        defer close_sockets(jobs)
+        let worker_db = db_path.clone()
         let api = jobs.share()
         let stream = jobs.share()
         let ticks = jobs.share()
@@ -117,7 +126,18 @@ pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
             let (server,handle) = http.BoundServer.bind(http.ServerConfig {addr:ip.bits(), port:port.to_u16(),tick_ms:.Some(20)})?
             defer handle.release()
             std.sys.Stdio.write_out("Parallax listening on $addr:$port\n") ?? ()
-            server.run_on_signals(signals)?
+            provide { std.tasks.PoolTasks } {
+                scope {
+                    let env = std.sys.Env.snapshot()
+                    let worker = fork {
+                        let local = env.clone()
+                        provide { std.sys.Env.Fixed(move local) } { dispatch(jobs,worker_db) }
+                    }
+                    defer { let _ = std.tasks.Task.join<(),std.tasks.NoError>(move worker) }
+                    defer close_sockets(jobs)
+                    server.run_on_signals(signals)?
+                }
+            }
         }
         0
     }

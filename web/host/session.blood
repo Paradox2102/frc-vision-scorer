@@ -135,7 +135,7 @@ priv fn current_event(s:Session) -> http.Response needs {std.sys.Fs} {
 }
 
 priv fn open_event(req:http.Request,path:str,session:std.sync.Shared<std.sync.Mutex<Session>>)
-    -> http.Response needs {std.sys.Fs,std.sys.Env,std.sys.Process,storage.SQLite} fails {storage.Error} {
+    -> http.Response needs {std.sys.Clock,std.sys.Fs,std.sys.Env,std.sys.Process,storage.SQLite} fails {storage.Error} {
     let body = std.json.decode_bytes<Map<str,std.json.Value>>(req.body_bytes()) ?? return bad("Invalid event")
     let key = text_field(body,"url")
     if key.is_empty() { key = text_field(body,"event_key") }
@@ -145,6 +145,10 @@ priv fn open_event(req:http.Request,path:str,session:std.sync.Shared<std.sync.Mu
     let loaded = events.load_event(db,key) catch {
         events.Error {message} => return http.Response.json(500,BadRequest {error:message.clone()})
         storage.Error {stage,code} => fail storage.Error {stage:stage.clone(),code:code}
+    }
+    let auto = std.sys.Env.var("AUTO_CALIB_ON_LOAD") ?? "1"
+    if auto!="0" && auto!="false" && auto!="False" {
+        let _ = schedule_calibration(text_field(loaded.data,"event_key"),loaded.data,[],false)
     }
     let result = events.load_response(loaded)
     session.with_mutex { mut s =>

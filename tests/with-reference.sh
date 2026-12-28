@@ -4,7 +4,15 @@
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
 cd "$root"
-rev=24efc1efbc08eb3929cd4118ae0ad53027cf16dd
+rev=79d1f58aad4f007879eb049f907a1a24117bedbf
+# The intermediate application contained ctypes adapters for the Blood
+# shared libraries. Keep that ABI suite separate from the Python scorer.
+abi=0
+if [[ ${1:-} == --blood-abi ]]; then
+    shift
+    abi=1
+    rev=24efc1efbc08eb3929cd4118ae0ad53027cf16dd
+fi
 base="$root/.parallax-dev"
 dest="$base/python-reference-${rev:0:9}"
 mkdir -p "$base"
@@ -19,7 +27,7 @@ mkdir -p "$base"
         trap 'rm -rf "$temp"' EXIT
         git archive "$rev" -- web launcher benchmarks | tar -xf - -C "$temp"
         mkdir -p "$temp/.parallax-dev" "$temp/data"
-        ln -s "$base/blood" "$temp/.parallax-dev/blood"
+        if ((abi)); then ln -s "$base/blood" "$temp/.parallax-dev/blood"; fi
         # Only share tracked resources. Local events, credentials, job data
         # and the scorer database stay outside the reference directory.
         for path in data/field data/eval docs AGENTS.md CLAUDE.md pyproject.toml tests deploy scripts; do
@@ -40,8 +48,8 @@ mkdir -p "$base"
     fi
 ) 9>"$base/reference.lock"
 if [[ ${1:-} == --prepare ]]; then exit 0; fi
-if [[ $# -eq 0 ]]; then echo 'Usage: tests/with-reference.sh COMMAND [arg ...]' >&2; exit 2; fi
-bash web/blood/build.sh --if-needed >&2
+if [[ $# -eq 0 ]]; then echo 'Usage: tests/with-reference.sh [--blood-abi] COMMAND [arg ...]' >&2; exit 2; fi
+if ((abi)); then bash web/blood/build.sh --if-needed >&2; fi
 export PYTHONSAFEPATH=1
 export PYTHONPATH="$dest:$root${PYTHONPATH:+:$PYTHONPATH}"
 exec "$@"

@@ -143,7 +143,7 @@ def test_named_run_and_score(local, tmp_path, monkeypatch, capsys):
     original_score = score_ground_truth.score_replay
     monkeypatch.setattr(
         score_ground_truth, "score_replay",
-        lambda replay_id: original_score(replay_id, gt_docs=docs),
+        lambda replay_id, **options: original_score(replay_id, gt_docs=docs, **options),
     )
     ids = iter(["abc1", "abc2"])
 

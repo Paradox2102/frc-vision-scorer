@@ -1,0 +1,77 @@
+namespace host
+
+priv fn initialize(path:str) needs { storage.SQLite } fails { storage.Error } {
+    let db = storage.open(path)?
+    defer storage.close(move db)
+    storage.init_db(db)?
+}
+
+priv fn db_routes(mut b:http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get,"/api/history",23)?
+    b.add(.Get,"/api/history/all",24)?
+    b.add(.Post,"/api/match/save",25)?
+    b.add(.Get,"/api/event/match/{match_key}",20)?
+    b.add(.Get,"/api/replays",21)?
+    b.add(.Get,"/api/replays/{replay_id}",26)?
+    b.add(.Get,"/api/replays/{replay_id}/thumb",22)?
+}
+
+priv fn text_field(row:Map<str,std.json.Value>, key:str) -> str {
+    let value = row.get(key) ?? return ""
+    value.as_str() ?? ""
+}
+
+priv fn not_found(msg:str) -> http.Response {
+    http.Response.json(404,BadRequest {error:msg.clone()})
+}
+
+priv fn replay_cards(db:storage.Database) -> http.Response needs { storage.SQLite } fails { storage.Error } {
+    let cards:Vec<Map<str,std.json.Value>> = []
+    let rows = storage.list_replays(db)?
+    for row in rows {
+        let card:Map<str,std.json.Value> = Map.new()
+        let id = text_field(row,"id")
+        for name in ["id","label","created_at","blue_score","red_score","event_name","match_number",
+                     "set_number","match_key","duration_sec","status","processing_sec","render_status","render_error"] {
+            card.insert(name.clone(),row.get(name) ?? .Null)
+        }
+        for name in ["blue_teams","red_teams","comp_level"] {
+            card.insert(name.clone(),row.get("tba_$name") ?? .Null)
+        }
+        card.insert("thumb_url",.Str("/api/replays/$id/thumb"))
+        card.insert("video_url",.Str("/api/replays/$id/video"))
+        cards.push(move card)
+    }
+    http.Response.json(200,cards)
+}
+
+priv fn data_request(req:http.Request, path:str) -> http.Response
+    needs { storage.SQLite, std.sys.Fs } fails { storage.Error } {
+    let db = storage.open(path)?
+    defer storage.close(move db)
+    let key = req.param(0) ?? ""
+    match req.route_id() {
+        20 => {
+            let item = storage.get_match_by_key(db,key)? ?? return not_found("Match not found")
+            http.Response.json(200,item)
+        }
+        21 => replay_cards(db)?
+        22 => {
+            let row = storage.get_replay(db,key)? ?? return not_found("not found")
+            let thumb = text_field(row,"thumb_path")
+            let image = std.sys.Fs.read_regular_bounded_nofollow(thumb,16*1024*1024) ?? return not_found("not found")
+            http.Response.bytes(200,image.into_vec()).with_content_type("image/jpeg")
+        }
+        23 => http.Response.json(200,storage.get_history(db,false)?)
+        24 => http.Response.json(200,storage.get_history(db,true)?)
+        25 => {
+            let patch = std.json.decode_bytes<Map<str,std.json.Value>>(req.body_bytes()) ?? return bad("Invalid match payload")
+            let name = text_field(patch,"match_key")
+            if name.is_empty() { return bad("match_key is required") }
+            let row = storage.save_match_results(db,name,patch)? ?? return not_found("Match $name not found in DB")
+            http.Response.json(200,row)
+        }
+        26 => replay_metadata(db,key)?
+        _ => missing()
+    }
+}

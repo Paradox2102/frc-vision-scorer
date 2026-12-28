@@ -18,9 +18,9 @@ temp=$(mktemp -d "$dest/build-XXXXXXXX")
 trap 'rm -f "$temp"/{scorer,scouting,domain}.{h,so}; rmdir "$temp"' EXIT
 build_package() (
     cd "$1"
-    blood test
-    blood check
-    blood lint
+    blood test "$2"
+    blood check "$2"
+    blood lint "$2"
     blood build "$2" --emit cdylib --emit-header "$temp/$2.h" -o "$temp/$2.so"
 )
 build_package . scorer

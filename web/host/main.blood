@@ -1,0 +1,70 @@
+namespace host
+
+priv fn hold_settings(move initial:Settings) -> std.sync.Shared<std.sync.Mutex<Settings>> {
+    std.sync.Shared.new_mutex<Settings>(move initial)
+}
+
+priv fn own_path(move path:str) -> str { path }
+
+priv layer Server(move initial:Settings, move db_path:str): http.App needs { std.sys.Fs, storage.SQLite } {
+    let path:str = own_path(move db_path)
+    let settings:std.sync.Shared<std.sync.Mutex<Settings>> = hold_settings(move initial)
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        db_routes(mut b)?
+        b.add(.Get, "/", 1)?
+        b.add(.Get, "/calibrate", 2)?
+        b.add(.Get, "/scouting", 3)?
+        b.add(.Get, "/favicon.ico", 4)?
+        b.add(.Get, "/static/*file", 5)?
+        b.add(.Get, "/api/settings", 6)?
+        b.add(.Post, "/api/settings", 7)?
+        b.add(.Post, "/api/settings/reset", 8)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id() {
+            1 => asset("index.html")
+            2 => asset("calibrate.html")
+            3 => asset("scouting.html")
+            4 => asset("brand/favicon.ico")
+            5 => asset(req.param(0) ?? "")
+            6 => settings.with_mutex { mut s => describe(s) }
+            7 => settings.with_mutex { mut s => update_setting(mut s,req.body_bytes()) }
+            8 => settings.with_mutex { mut s =>
+                s.runtime = Map.new()
+                http.Response.json(200,Success {})
+            }
+            _ => data_request(req,path) ?? http.Response.status_json(500)
+        }
+    }
+}
+
+priv fn missing() -> http.Response { http.Response.status_json(404) }
+
+pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, storage.SQLite } {
+        let initial = read_settings()
+        let addr = std.sys.Env.var("FRC_HOST") ?? "0.0.0.0"
+        let port_str = std.sys.Env.var("FRC_PORT") ?? "8004"
+        let ip = std.sys.Ipv4Addr.parse(addr) ?? return 2
+        let port = std.num.parse_u64(port_str) ?? return 2
+        if port == 0 || port > 65535 { return 2 }
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        let db_path = std.sys.Env.var("PARALLAX_DB_PATH") ?? "frc_scorer.db"
+        initialize(db_path) catch { storage.Error { stage,code } => {
+            std.sys.Stdio.write_err_bytes("Database initialization failed at $stage ($code)\n")?
+            return 1
+        } }
+        let data = db_path.clone()
+        provide { Server(move initial,move db_path), Streaming(move data), http.Ticker.None,
+                  http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            let (server,handle) = http.BoundServer.bind(http.ServerConfig {addr:ip.bits(), port:port.to_u16()})?
+            defer handle.release()
+            std.sys.Stdio.write_out("Parallax listening on $addr:$port\n") ?? ()
+            server.run_on_signals(signals)?
+        }
+        0
+    }
+}

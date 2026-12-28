@@ -42,7 +42,7 @@ pub fn segment_enters(data: [u8], mut buf: [u8]) -> u64 {
 }
 
 @derive(std.Json)
-priv struct FieldInput {
+pub struct FieldInput {
     length: f64, width: f64, margin: f64,
     line: f64, tolerance: f64, noise: f64, window: f64, speed: f64, accel: f64,
     epsilon: f64, shrink: f64, obstacles: Vec<Vec<f64>>, samples: Vec<Vec<f64>>
@@ -162,9 +162,9 @@ test "grazing an obstacle is not a crossing" {
 }
 
 @derive(std.Json)
-priv struct Waypoint { t: f64, x: f64, y: f64, kind: str, source: Option<u64> }
+pub struct Waypoint { t: f64, x: f64, y: f64, kind: str, source: Option<u64> }
 @derive(std.Json)
-priv struct PathReport {
+pub struct PathReport {
     points: Vec<Waypoint>, n_clamped: u64, n_detour: u64,
     start_check: Option<str>, start_offset_m: Option<f64>
 }
@@ -206,10 +206,15 @@ priv fn append_segment(mut result: PathReport, w: Waypoint, f: Field, nodes: Vec
 @export("px_auto_path")
 pub fn auto_path(data: [u8], mut buf: [u8]) -> u64 {
     let q = decode<FieldInput>(data) ?? return 0
+    let .Some(result) = constrain_path(q) else { return 0 }
+    write_json(result,mut buf)
+}
+
+pub fn constrain_path(q: FieldInput) -> Option<PathReport> {
     let m = q.margin
     let rects: Vec<Rect> = []
     for r in q.obstacles {
-        if r.len() != 4 { return 0 }
+        if r.len() != 4 { return .None }
         rects.push(Rect {x0:r[0]-m,y0:r[1]-m,x1:r[2]+m,y1:r[3]+m})
     }
     let f = Field {length:q.length,width:q.width,margin:m,rects:move rects,shrink:q.shrink}
@@ -217,7 +222,7 @@ pub fn auto_path(data: [u8], mut buf: [u8]) -> u64 {
     let nodes = corners(f,q.epsilon)
     for i in 0..q.samples.len() {
         let row = q.samples[i]
-        if row.len() != 3 { return 0 }
+        if row.len() != 3 { return .None }
         let t = row[0]
         let pos = project(point(row[1],row[2]),f)
         let moved = (pos.x-row[1]).abs() > 1e-9 || (pos.y-row[2]).abs() > 1e-9
@@ -241,5 +246,5 @@ pub fn auto_path(data: [u8], mut buf: [u8]) -> u64 {
         }
         append_segment(mut result,current,f,nodes)
     }
-    write_json(result,mut buf)
+    .Some(move result)
 }

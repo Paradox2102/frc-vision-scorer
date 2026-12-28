@@ -1,0 +1,62 @@
+namespace storage
+
+priv fn exemplar(key:str, team:str, model:str, verified:bool) -> Exemplar {
+    Exemplar {
+        event_key:"2026cur",source_match_key:.Some(key.clone()),team:team.clone(),
+        alliance_color:"red",embedding:[0,1,255],image:.Some([0,1,2]),legibility:.Some(0.5),
+        verified:verified,job_id:.Some("job-1"),embed_model:.Some(model.clone())
+    }
+}
+
+test "gallery filters preserve chronology, team, model, verification and match provenance" {
+    provide { SQLite } {
+        let db = open(":memory:")?
+        defer close(move db)
+        init_db(db)?
+        let (id,_mid) = example_match(db)?
+        let _ = upsert_match(db,Match {event_id:id,tba_match_key:"2026cur_qm3",comp_level:"qm",match_number:3})?
+        let _ = upsert_match(db,Match {event_id:id,tba_match_key:"2026cur_sf2m1",comp_level:"sf",set_number:2,match_number:1})?
+        let _ = upsert_match(db,Match {event_id:id,tba_match_key:"2026cur_sf1m2",comp_level:"sf",set_number:1,match_number:2})?
+        let m = "s4"
+        insert_gallery_exemplars(db,[
+            exemplar("2026cur_qm3","3128",m,true),exemplar("2026cur_qm3","6773",m,false),
+            exemplar("2026cur_qm3","3128","other",true),exemplar("2026cur_qm8","3128",m,true),
+            exemplar("2026cur_sf1m2","3128",m,true),exemplar("2026cur_sf2m1","3128",m,true),
+            exemplar("unknown","3128",m,true)
+        ])?
+        insert_gallery_exemplar(db,Exemplar {event_key:"2026cur",team:"254",alliance_color:"blue",embedding:[]})?
+        let original = get_gallery_exemplars(db,"2026cur",[],LEGACY_EMBED_MODEL)?
+        assert original.len() == 1 && original[0].embedding.is_some()
+        assert get_gallery_exemplars(db,"2026cur",["3128","3128",""],m)?.len() == 5
+        assert get_gallery_exemplars(db,"other",[],m)?.is_empty()
+        assert get_previous_gallery_exemplars(db,"2026cur","unknown",[],false,m)?.is_empty()
+        assert get_previous_gallery_exemplars(db,"2026cur","2026cur_qm3",[],false,m)?.is_empty()
+        let earlier_rows = get_previous_gallery_exemplars(db,"2026cur","2026cur_qm8",[],true,m)?
+        assert earlier_rows.len() == 1 && string(earlier_rows[0].fields,"team")? == "3128"
+        assert get_previous_gallery_exemplars(db,"2026cur","2026cur_qm8",[],false,m)?.len() == 2
+        assert get_previous_gallery_exemplars(db,"2026cur","2026cur_qm8",["6773"],true,m)?.is_empty()
+        assert get_previous_gallery_exemplars(db,"2026cur","2026cur_sf2m1",["3128"],true,m)?.len() == 3
+        update_gallery_exemplar(db,2,.Some("400"),.Some("blue"),.Some(true))?
+        let updated = get_previous_gallery_exemplars(db,"2026cur","2026cur_qm8",["400"],true,m)?
+        assert updated.len() == 1 && string(updated[0].fields,"alliance_color")? == "blue"
+        delete_gallery_exemplar(db,2)?
+        assert clear_gallery_exemplars(db,"2026cur")? == 7
+        assert clear_gallery_exemplars(db,"2026cur")? == 0
+    }
+}
+
+test "gallery UI returns JPEG data URLs and match rosters without private embedding bytes" {
+    provide { SQLite } {
+        let db = open(":memory:")?
+        defer close(move db)
+        init_db(db)?
+        let row = std.json.decode<Map<str,std.json.Value>>(r#"{"id":"job-1","blue_teams":"[254,3128]","red_teams":"[6773]"}"#)?
+        insert_replay(db,row)?
+        insert_gallery_exemplar(db,exemplar("2026cur_qm3","3128","s4",true))?
+        let result = list_gallery(db,"2026cur","s4")?
+        let entry = result.get("exemplars")?.at(0)?
+        assert entry.get("match_teams")?.encode() == r#"["254","3128","6773"]"#
+        assert entry.get("image")?.as_str().unwrap_or("") == "data:image/jpeg;base64,AAEC"
+        assert !entry.encode().contains("embedding")
+    }
+}

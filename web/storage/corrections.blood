@@ -1,0 +1,146 @@
+namespace storage
+
+priv fn normalized_team(value:std.json.Value) -> Option<str> {
+    if value.is_null() { return .None }
+    let label = (value.as_str() ?? value.encode()).trim()
+    if label.is_empty() || label == "AMBIGUOUS" { return .None }
+    .Some(move label)
+}
+
+// Parse only the summary's labels. Large replay frame arrays must not be
+// materialized to correct a single slot. A present but ambiguous label takes
+// precedence over the stored identity just as it does in the HUD renderer.
+priv fn first_team(meta_path:str, slot:i64, fallback:Option<str>) -> Option<str> needs { std.sys.Fs } {
+    if meta_path.is_empty() { return fallback.clone() }
+    let bytes = std.sys.Fs.read(meta_path) ?? return fallback.clone()
+    let summary = std.json.Cursor.new(bytes).field("summary") ?? return fallback.clone()
+    let labels = summary.field("slot_labels") ?? return fallback.clone()
+    let items = labels.decode<std.json.Value>() ?? return fallback.clone()
+    if !items.is_array() { return fallback.clone() }
+    for i in 0..items.len() {
+        let item = items.at(i) ?? continue
+        if (item.get("slot") ?? .Null).as_i64() == .Some(slot) {
+            return normalized_team(item.get("team_number") ?? .Null)
+        }
+    }
+    fallback.clone()
+}
+
+priv fn unrecorded(reason:str) -> std.json.Value {
+    let result = std.json.object()
+    result.push("recorded",.Bool(false))
+    result.push("reason",.Str(reason.clone()))
+    std.json.ObjectBuilder.finish(move result)
+}
+
+priv fn record_correction(db:Database, job_id:str, rec:Map<str,std.json.Value>, replay:Map<str,std.json.Value>, team:str)
+    -> std.json.Value needs { SQLite, std.sys.Fs } fails { Error } {
+    let slot = number(rec,"slot") ?? return unrecorded("this identity has no slot, so the video cannot be relabelled")
+    let previous = query(db,r#"
+        SELECT new_team FROM replay_slot_corrections
+        WHERE replay_id=? AND slot=? ORDER BY id DESC LIMIT 1
+    "#,[text(job_id),.Int(slot)])?
+    let old = if previous.is_empty() {
+        first_team(string(replay,"meta_path") ?? "",slot,normalized_team(rec.get("team_number") ?? .Null))
+    } else { normalized_team(previous[0].get("new_team") ?? .Null) }
+    insert_slot_correction(db,job_id,slot,old,.Some(team.clone()))?
+    let result = std.json.object()
+    result.push("recorded",.Bool(true))
+    result.push("slot",std.json.Value.from_i64(slot))
+    result.push("old",if old is .Some(value) { .Str(value.clone()) } else { .Null })
+    result.push("new",.Str(team.clone()))
+    std.json.ObjectBuilder.finish(move result)
+}
+
+priv fn relabel(mut row:Map<str,std.json.Value>, team:str) {
+    let old = row.get("team_number") ?? .Null
+    if old.as_str() == .Some(team.clone()) { return }
+    let runner = row.get("runner_up_team") ?? .Null
+    let swap = runner.as_str() == .Some(team.clone())
+    let share = if swap { row.get("runner_up_share") ?? .Null } else { std.json.Value.Null }
+    let alternative = if swap || !old.is_null() { row.get("label_share") ?? .Null } else { std.json.Value.Null }
+    row.insert("team_number",.Str(team.clone()))
+    row.insert("runner_up_team",move old)
+    row.insert("runner_up_share",move alternative)
+    row.insert("label_share",move share)
+}
+
+priv fn corrected_roster(raw:str, old:Option<str>, team:str) -> str {
+    let list = std.json.Value.parse(raw) ?? .Null
+    let out = std.buf.new<std.json.Value>()
+    let present = false
+    if list.is_array() {
+        for i in 0..list.len() {
+            let item = list.at(i) ?? continue
+            let label = item.as_str() ?? item.encode()
+            if old == .Some(label.clone()) {
+                out.push(.Str(team.clone()))
+                present = true
+            } else {
+                if label == team { present = true }
+                out.push(move item)
+            }
+        }
+    }
+    if !present { out.push(.Str(team.clone())) }
+    std.json.Value.List(move out).encode()
+}
+
+priv fn mint_verified(db:Database, replay:Map<str,std.json.Value>, job_id:str, identity:i64,
+                      team:str, alliance:str) -> i64 needs { SQLite } fails { Error } {
+    let event = string(replay,"event_key") ?? ""
+    if event.is_empty() || (alliance != "red" && alliance != "blue") { return 0 }
+    // Retain the model provenance of each crop even when the process has
+    // since changed backbones. Embeddings never cross the HTTP boundary.
+    execute(db,r#"
+        INSERT INTO appearance_gallery
+            (event_key,source_match_key,team,alliance_color,embedding,legibility,image,verified,job_id,embed_model)
+        SELECT ?,?,?,?,embedding,legibility,image,1,job_id,embed_model FROM match_robot_crop
+        WHERE job_id=? AND identity_id=? AND embedding IS NOT NULL ORDER BY legibility DESC
+    "#,[text(event),field(replay,"match_key")?,text(team),text(alliance),text(job_id),.Int(identity)])?
+    SQLite.changed(db.conn)
+}
+
+pub fn correct_replay_identity(db:Database, job_id:str, identity_id:Option<i64>, slot:Option<i64>, team:str)
+    -> Option<Map<str,std.json.Value>> needs { SQLite, std.sys.Fs } fails { Error } {
+    if identity_id.is_none() && slot.is_none() { return .None }
+    let corrected = team.trim()
+    run_script(db,"BEGIN IMMEDIATE")?
+    errdefer rollback(db)
+    let mut_id = if identity_id.is_some() { "identity_id" } else { "slot" }
+    let id = if identity_id.is_some() { identity_id } else { slot }
+    let candidates = query(db,"SELECT * FROM match_robot_identity WHERE job_id=? AND $mut_id=? ORDER BY identity_id LIMIT 1",
+                           [text(job_id),opt_int(id)])?
+    if candidates.is_empty() {
+        rollback(db)
+        return .None
+    }
+    let rec = candidates[0].clone()
+    let identity = identity_key(rec)?
+    let previous = (rec.get("team_number") ?? .Null).as_str()
+    let replay = get_replay(db,job_id)?.unwrap_or(Map.new())
+    // Older replay databases can lack the HUD log. A failed auxiliary log
+    // insertion must not prevent correction of the identity itself.
+    let recorded = record_correction(db,job_id,rec,replay,corrected) catch {
+        Error {stage,code} => unrecorded("record failed: $stage ($code)")
+    }
+    relabel(mut rec,corrected)
+    upsert_match_robot_identity(db,rec)?
+    let minted:i64 = 0
+    if replay.contains("id") {
+        let alliance = string(rec,"alliance") ?? ""
+        let key = if alliance == "blue" { "blue_teams" } else { "red_teams" }
+        let roster = corrected_roster(string(replay,key) ?? "",previous,corrected)
+        update_replay_teams(db,job_id,key,roster)?
+        minted = mint_verified(db,replay,job_id,identity,corrected,alliance)?
+    }
+    run_script(db,"COMMIT")?
+    let result = Map.new<str,std.json.Value>()
+    result.insert("status",.Str("ok"))
+    result.insert("slot",std.json.Value.from_i64(number(rec,"slot") ?? -1))
+    result.insert("identity_id",std.json.Value.from_i64(identity))
+    result.insert("team_number",.Str(move corrected))
+    result.insert("verified_exemplars",std.json.Value.from_i64(minted))
+    result.insert("render_correction",move recorded)
+    .Some(move result)
+}

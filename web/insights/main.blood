@@ -1,0 +1,16 @@
+namespace insights
+
+/// Local CLI for replay comparisons. The HTTP host calls handle directly.
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let body = std.sys.Stdio.read_all_bytes(16777216)?
+        let req = std.json.decode_bytes<Request>(body.view_of()) ?? {
+            std.sys.Stdio.eprintln("Invalid scouting request JSON")
+            return 2
+        }
+        let reply = handle(req)
+        std.sys.Stdio.write_out(reply.body)?
+        if reply.status == 200 { return 0 }
+        return 1
+    }
+}

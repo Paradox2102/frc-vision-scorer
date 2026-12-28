@@ -1,0 +1,9 @@
+Package {
+    name: "storage"
+    version: "0.1.0"
+    deps: [Dep { name: "domain", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["pxdb_*","sqlite3_*"]
+        common: Link { c_sources: ["sqlite.c"], libs: ["sqlite3"] }
+    }
+}

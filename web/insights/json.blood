@@ -1,0 +1,61 @@
+namespace insights
+
+
+priv fn json<T: std.Json>(x: T) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(x)) ?? .Null
+}
+
+priv fn put<T: std.Json>(mut row: Map<str,std.json.Value>, key: str, x: T) {
+    row.insert(key.clone(),json(x))
+}
+
+priv fn num(mut row: Map<str,std.json.Value>, key: str, x: f64, decimals: u64) {
+    if x.is_finite() {
+        row.insert(key.clone(),std.json.Value.from_f64(rounded(x,decimals)))
+    } else { row.insert(key.clone(),.Null) }
+}
+
+priv fn rounded(x: f64, decimals: u64) -> f64 {
+    std.num.parse_f64(std.text.fmt_f64_fixed_ties_even(x,decimals)) ?? x
+}
+
+priv fn decimal(x: f64) -> str {
+    if x.is_finite() && x.abs() < 1e15 && x.round() == x { return std.text.show(x.to_i64()) }
+    std.text.show(x)
+}
+
+priv fn compare_float(a: f64,b: f64) -> std.Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+priv fn quantile(xs: Vec<f64>, q:f64) -> f64 {
+    if xs.len() == 0 { return std.f64.NAN }
+    let sorted = xs.clone()
+    sorted.sort_by(compare_float)
+    let pos = (sorted.len()-1).to_f64()*q
+    let i = pos.to_u64()
+    let d = pos-i.to_f64()
+    if d == 0.0 { return sorted[i] }
+    let diff = sorted[i+1]-sorted[i]
+    if d < 0.5 { sorted[i]+diff*d } else { sorted[i+1]-diff*(1.0-d) }
+}
+
+priv fn mean(xs: Vec<f64>) -> f64 {
+    let sum: f64 = 0.0
+    for x in xs { sum += x }
+    if xs.len() > 0 { sum / xs.len().to_f64() } else { std.f64.NAN }
+}
+
+priv fn ratio(value:f64, total:f64) -> f64 {
+    if total > 0.0 { value/total } else { std.f64.NAN }
+}
+
+test "histogram interpolation and JSON missing values" {
+    let row: Map<str,std.json.Value> = Map.new()
+    put(mut row,"count",2u64)
+    num(mut row,"avg",quantile([1.0,2.0],0.5),2)
+    num(mut row,"missing",ratio(0.0,0.0),2)
+    assert std.json.encode(row) == r#"{"count":2,"avg":1.5,"missing":null}"#
+}

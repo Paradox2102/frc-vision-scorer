@@ -1,0 +1,110 @@
+namespace domain
+
+// Model selection and resources. This table is safe to inspect before the
+// model worker, accelerator runtime or network client has been initialized.
+@derive(std.Json)
+pub struct ReaderModel {
+    key:str, label:str, hf_repo:str, notes:str,
+    gpu_util:f64, approx_gb:f64, vram_gb:Option<f64> = .None,
+    read_prompt:str = "incumbent", extra_serve_args:Vec<str> = [],
+    extra_body_json:str = "{}"
+}
+
+pub fn readers() -> Vec<ReaderModel> {
+    [
+        ReaderModel {
+            key: "qwen3-vl-4b",
+            label: "Qwen3-VL-4B (default)",
+            hf_repo: "Qwen/Qwen3-VL-4B-Instruct",
+            gpu_util: 0.45,
+            notes: "Incumbent — fp16, fast, adequate for bumper digits.",
+            approx_gb: 8.0,
+            extra_serve_args: [],
+            read_prompt: "incumbent",
+            vram_gb: .None,
+            extra_body_json: "{}",
+        },
+        ReaderModel {
+            key: "glm-4.6v-flash",
+            label: "GLM-4.6V-Flash (FP8)",
+            hf_repo: "Mitchins/GLM-4.6V-Flash-FP8-Block128",
+            gpu_util: 0.7,
+            notes: "FP8 block-128 (12.4 GB, vision tower BF16); bf16 original doesn't fit the 3090. Thinking disabled for bumper reads.",
+            approx_gb: 12.4,
+            extra_serve_args: ["--reasoning-parser", "glm45"],
+            read_prompt: "incumbent",
+            vram_gb: .None,
+            extra_body_json: "{\"chat_template_kwargs\": {\"enable_thinking\": false}}",
+        },
+        ReaderModel {
+            key: "qwen3-vl-8b",
+            label: "Qwen3-VL-8B (FP8)",
+            hf_repo: "Qwen/Qwen3-VL-8B-Instruct-FP8",
+            gpu_util: 0.65,
+            notes: "Official FP8 (10.6 GB); runs W8A16 via Marlin on the 3090. Larger, slower, finer reads than 4B.",
+            approx_gb: 10.6,
+            extra_serve_args: [],
+            read_prompt: "incumbent",
+            vram_gb: .None,
+            extra_body_json: "{}",
+        },
+        ReaderModel {
+            key: "lfm2.5-vl",
+            label: "LFM2.5-VL 1.6B",
+            hf_repo: "LiquidAI/LFM2.5-VL-1.6B",
+            gpu_util: 0.45,
+            notes: "bf16 (3.2 GB), tiny/fast. Needs vLLM >=0.23 (we run 0.25.1, upgraded 2026-07-22); verified serving on this stack.",
+            approx_gb: 3.2,
+            extra_serve_args: [],
+            read_prompt: "incumbent",
+            vram_gb: .None,
+            extra_body_json: "{}",
+        },
+        ReaderModel {
+            key: "qwen3.5-4b",
+            label: "Qwen3.5-4B (escape prompt)",
+            hf_repo: "Qwen/Qwen3.5-4B",
+            gpu_util: 0.5,
+            notes: "bf16 (9.3 GB), served with the escape read prompt. 2026-11-05 200-crop bench: 70/90 correct, 0 wrong, 2% FP at 0.9 s/crop (incumbent prompt: 87% FP — copies roster numbers onto ball piles/field structures; Qwen3-VL-8B: 69/0/1% at 2.1 s).",
+            approx_gb: 9.3,
+            extra_serve_args: ["--dtype", "bfloat16"],
+            read_prompt: "escape",
+            vram_gb: .None,
+            extra_body_json: "{\"chat_template_kwargs\": {\"enable_thinking\": false}}",
+        },
+        ReaderModel {
+            key: "qwen3.6-35b-a3b",
+            label: "Qwen3.6-35B-A3B (FP8, escape prompt, big card)",
+            hf_repo: "Qwen/Qwen3.6-35B-A3B-FP8",
+            gpu_util: 0.9,
+            notes: "MoE, 3B active, official FP8 block-128 (37.5 GB). Pod bench 2026-11-12 (RTX PRO 6000): 73-75/90 legible, 0-1 wrong, but 6-8% FP on junk crops (vs 2% Qwen3.5-4B) -> not the live reader. SM120 needs triton MoE (DEEPGEMM OOMs; also set VLLM_USE_DEEP_GEMM=0) and a KV cap or vLLM takes ~60 GB. (Qwen3-VL-30B-A3B-FP8 fails to load on vLLM 0.25.1: MoE gate/up shape mismatch -> removed.)",
+            approx_gb: 37.5,
+            extra_serve_args: ["--dtype", "bfloat16", "--moe-backend", "triton", "--kv-cache-memory-bytes", "4294967296"],
+            read_prompt: "escape",
+            vram_gb: .Some(44.0),
+            extra_body_json: "{\"chat_template_kwargs\": {\"enable_thinking\": false}}",
+        },
+    ]
+}
+
+pub fn model_defaults() -> ModelCatalog {
+    let keys:Vec<str> = []
+    for model in readers() { keys.push(model.key.clone()) }
+    ModelCatalog {
+        vlm: "qwen3-vl-4b",
+        vlm_keys: move keys,
+        clef: "clef-flash",
+        clef_keys: ["clef-flash", "clef", "clef-omni"],
+        clef_images: 4,
+        clef_same: 0.5,
+        jev: "jev-1.14.0",
+        jev_keys: ["jev-1.14.0", "jev-latest"],
+        jev_threshold: 0.17,
+    }
+}
+
+@export("px_reader_models")
+pub fn reader_models(data:[u8],mut buf:[u8]) -> u64 {
+    if data.len() != 2 { return 0 }
+    write_json(readers(),mut buf)
+}

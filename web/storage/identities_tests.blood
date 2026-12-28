@@ -1,0 +1,62 @@
+namespace storage
+
+test "identity priority, legacy slot fallback, to-and-from occlusion and UI crop order" {
+    provide { SQLite } {
+        let db = open(":memory:")?
+        defer close(move db)
+        init_db(db)?
+        let rows = std.json.decode<Vec<Map<str,std.json.Value>>>(r#"[
+            {"job_id":"j","slot":0,"alliance":"blue","slot_label":"B1","team_number":"254"},
+            {"job_id":"j","slot":0,"identity_id":6,"alliance":"blue","confidence":0.99},
+            {"job_id":"j","slot":null,"identity_id":8,"alliance":"blue","confirmed":true,"confidence":0.75},
+            {"job_id":"j","slot":4,"identity_id":1,"alliance":"red","team_number":"3128"}
+        ]"#)?
+        upsert_match_robot_identities(db,rows)?
+        let invalid_rows = std.json.decode<Vec<Map<str,std.json.Value>>>(r#"[
+            {"job_id":"j","slot":0,"alliance":"blue","team_number":"999"},
+            {"job_id":"j","team_number":"111"}
+        ]"#)?
+        let rejected = try upsert_match_robot_identities(db,invalid_rows)
+        assert rejected.is_err()
+        let actual = get_match_identities(db,"j")?
+        assert actual.len() == 4 && string(actual[0],"team_number")? == "254" && number(actual[1],"identity_id")? == 1
+        let bad = std.json.decode<Map<str,std.json.Value>>(r#"{"job_id":"j","slot":0,"identity_id":8,"legibility":0.3}"#)?
+        let good = std.json.decode<Map<str,std.json.Value>>(r#"{"job_id":"j","slot":0,"identity_id":8,"legibility":0.9}"#)?
+        insert_match_robot_crops(db,[
+            BinaryRow {fields:move bad,image:.Some([1,0]),embedding:.Some([11,0])},
+            BinaryRow {fields:move good,image:.Some([0,1,2])}
+        ])?
+        let crops = get_match_crops(db,"j",8)?
+        assert crops.len() == 2 && crops[0].embedding.is_none() && crops[1].embedding.is_some()
+        let response = get_replay_identities(db,"j")?
+        assert !std.json.encode(response).contains("embedding") && !response.contains("segments")
+        let robots = response.get("robots")?
+        assert robots.len() == 4
+        assert robots.at(1)?.get("identity_id")?.as_i64().unwrap_or(0) == 8
+        assert robots.at(1)?.get("slot_label")?.as_str().unwrap_or("") == "B2"
+        assert robots.at(2)?.get("identity_id")?.as_i64().unwrap_or(0) == 6
+        assert robots.at(1)?.get("crops")?.at(0)?.as_str().unwrap_or("") == "data:image/jpeg;base64,AAEC"
+        let binding = std.json.decode<Map<str,std.json.Value>>(r#"{"job_id":"j","identity_id":8,"slot":1,"start_frame":44}"#)?
+        insert_match_robot_binding(db,binding)?
+        assert number(get_match_bindings(db,"j")?[0],"identity_id")? == 8
+    }
+}
+
+test "identity segment replacement is atomic, ordered and clears empty runs" {
+    provide { SQLite } {
+        let db = open(":memory:")?
+        defer close(move db)
+        init_db(db)?
+        let rows = std.json.decode<Vec<Map<str,std.json.Value>>>(r#"[
+            {"slot":1,"start_frame":4,"end_frame":8},
+            {"slot":0,"start_frame":0,"end_frame":2,"team_number":"254","confirmed":true,"source":"read"}
+        ]"#)?
+        replace_match_identity_segments(db,"j",rows)?
+        let rejected = try replace_match_identity_segments(db,"j",[Map.new()])
+        assert rejected.is_err()
+        assert string(get_match_identity_segments(db,"j")?[0],"source")? == "read"
+        assert get_replay_identities(db,"j")?.get("segments")?.len() == 2
+        replace_match_identity_segments(db,"j",[])?
+        assert get_match_identity_segments(db,"j")?.is_empty()
+    }
+}

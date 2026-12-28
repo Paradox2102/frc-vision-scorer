@@ -1,0 +1,87 @@
+namespace insights
+
+@derive(std.Json)
+priv struct MetricInfo {
+    key:str, title:str, description:str, version:u64
+    years:Option<Vec<i64>>, honors_exclude_dead:bool
+    default_params:Map<str,std.json.Value>
+    param_bounds:Map<str,Vec<f64>>
+}
+
+priv fn defaults(metric:Metric) -> Map<str,std.json.Value> {
+    let values:Map<str,std.json.Value> = Map.new()
+    for p in metric.parameters {
+        if p.kind == "bool" { put(mut values,p.key,p.initial != 0.0) }
+        else if p.kind == "int" { put(mut values,p.key,p.initial.to_i64()) }
+        else { put(mut values,p.key,p.initial) }
+    }
+    values
+}
+
+priv fn available(year:i64) -> Vec<MetricInfo> {
+    let listings:Vec<MetricInfo> = []
+    let metrics = registry()
+    for m in metrics {
+        if m.year != 0 && m.year != year { continue }
+        let bounds:Map<str,Vec<f64>> = Map.new()
+        for p in m.parameters {
+            if p.minimum is .Some(a) {
+                if p.maximum is .Some(b) { bounds.insert(p.key.clone(),[a,b]) }
+            }
+        }
+        listings.push(MetricInfo {
+            key:m.key.clone(), title:m.title.clone(), description:m.description.clone(),
+            version:m.version, years:if m.year == 0 {.None} else {.Some([m.year])},
+            honors_exclude_dead:m.exclude_dead, default_params:defaults(m), param_bounds:move bounds
+        })
+    }
+    listings
+}
+
+pub fn metric_info(year:i64) -> str { std.json.encode(available(year)) }
+
+priv fn parse_flag(s:str) -> Option<bool> {
+    let v = std.text.ascii_lower_str(s.trim())
+    if v == "1" || v == "yes" || v == "true" || v == "on" { return .Some(true) }
+    if v == "0" || v == "no" || v == "false" || v == "off" { return .Some(false) }
+    .None
+}
+
+priv fn parameters(m:Metric,query:Map<str,str>) -> Result<Map<str,std.json.Value>,str> {
+    let out = defaults(m)
+    for p in m.parameters {
+        let raw = query.get(p.key) ?? continue
+        let invalid = "bad value for '${p.key}': '$raw'"
+        if p.kind == "bool" {
+            let .Some(value) = parse_flag(raw) else { return .Err(invalid) }
+            put(mut out,p.key,value)
+            continue
+        }
+        let v = std.num.parse_f64(raw.trim()) ?? return .Err(invalid)
+        if !v.is_finite() { return .Err(invalid) }
+        if p.minimum is .Some(a) { if v < a { return .Err(invalid) } }
+        if p.maximum is .Some(b) { if v > b { return .Err(invalid) } }
+        if p.kind == "int" {
+            let n = std.num.parse_i64(raw.trim()) ?? return .Err(invalid)
+            put(mut out,p.key,n)
+        } else { put(mut out,p.key,v) }
+    }
+    .Ok(move out)
+}
+
+priv fn param(values:Map<str,std.json.Value>, key:str) -> f64 {
+    let v = values.get(key) ?? return 0.0
+    if v.as_bool() is .Some(enabled) { return if enabled {1.0} else {0.0} }
+    v.as_f64().unwrap_or(0.0)
+}
+
+test "season coverage and strict query checking" {
+    assert available(2026).len() == 11
+    assert available(2024).len() == 2
+    let metrics = registry()
+    let q:Map<str,str> = Map.new()
+    q.insert("move_speed_mps","-2")
+    for m in metrics {
+        if m.key == "movement" { assert parameters(m,q).is_err() }
+    }
+}

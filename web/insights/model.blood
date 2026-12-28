@@ -1,0 +1,131 @@
+namespace insights
+
+@derive(Copy)
+priv struct Field {
+    length: f64, width: f64, mirror: bool = false
+    auto_s: f64 = 15.0, teleop_s:f64 = 135.0
+}
+
+priv fn dimensions(year:i64) -> Field {
+    match year {
+        2026 => Field {length:16.541,width:8.069,auto_s:20.0,teleop_s:140.0},
+        2025 => Field {length:17.548,width:8.052},
+        2024 => Field {length:16.541,width:8.211,mirror:true},
+        2023 => Field {length:16.54175,width:8.0137,mirror:true},
+        _ => Field {length:16.541,width:8.069}
+    }
+}
+
+priv fn project(field:Field, x:f64, y:f64, red:bool) -> (f64,f64) {
+    if !red { return (x,y) }
+    (field.length - x, if field.mirror { y } else { field.width - y })
+}
+
+priv fn side(red:bool) -> str { if red { "red" } else { "blue" } }
+
+@derive(Copy)
+priv struct Period {
+    start:i64, end:i64, first:f64, last:f64, true_start:Option<i64>
+}
+
+priv fn Period.fps(p:Period) -> f64 {
+    (p.end.to_f64()-p.start.to_f64())/(p.first-p.last)
+}
+
+priv struct Clock {
+    auto:Option<Period> = .None, teleop:Option<Period> = .None
+}
+
+@derive(Copy)
+priv struct Instant {
+    frame:i64, t:f64, remaining:f64, teleop:bool
+}
+
+priv fn clock_fps(c:Clock) -> f64 {
+    if c.teleop is .Some(p) { return p.fps() }
+    if c.auto is .Some(p) { return p.fps() }
+    0.0
+}
+
+priv fn clock_at(c:Clock, frame:i64) -> Option<Instant> {
+    let offset:f64 = 0.0
+    for teleop in [false,true] {
+        let .Some(p) = if teleop { c.teleop } else { c.auto } else { continue }
+        // One second compensates for the countdown's first tick on video.
+        // A detected true start already includes that bias.
+        let elapsed = if p.true_start is .Some(f) {
+            (frame.to_f64()-f.to_f64())/p.fps()
+        } else { (frame.to_f64()-p.start.to_f64())/p.fps()+1.0 }
+        if elapsed >= 0.0 && elapsed <= p.first-p.last {
+            let remain = std.num.max(p.last,p.first-elapsed)
+            return .Some(Instant { frame:frame, t:offset+(p.first-remain),remaining:remain,teleop:teleop })
+        }
+        if !teleop { offset = p.first }
+    }
+    .None
+}
+
+priv struct Sample {
+    time: Instant, slot:str, confirmed:bool, red:bool
+    x:f64, y:f64, ax:f64, ay:f64
+    det:Option<f64>, tracker:Option<f64>
+}
+
+priv struct Team {
+    id:i64, red:bool, station:Option<i64> = .None
+    samples:Vec<Sample> = [], path:Vec<Sample> = []
+    auto_slot:Option<str> = .None, auto_source:Option<str> = .None
+    share:Option<f64> = .None, runner:Option<f64> = .None
+}
+
+@derive(std.Json)
+priv struct SourceRef {
+    match_key:str, comp_level:str, set_number:i64, match_number:i64
+    replay_id:str, replay_created_at:Option<str>, legacy_labels:bool
+}
+
+priv struct Label {slot:str, id:i64, frame:i64}
+
+priv struct Match {
+    source:SourceRef, replay:Source, field:Field, year:i64, event:str
+    dt:f64, clock:Clock, periods:std.json.Value = .Null, cameras:std.json.Value = .Null
+    tracked:[f64;2] = [0.0,0.0], labelled:[f64;2] = [0.0,0.0]
+    unlabelled:[f64;2] = [0.0,0.0]
+    off_roster:u64 = 0, duplicates:u64 = 0
+    teams:Vec<Team> = [], unknown:Vec<Sample> = [], labels:Vec<Label> = []
+    excluded:Vec<i64> = []
+}
+
+priv fn team_index(mut md:Match, id:i64, red:bool) -> u64 {
+    for i in 0..md.teams.len() { if md.teams[i].id == id { return i } }
+    md.teams.push(Team {id:id,red:red})
+    md.teams.len()-1
+}
+
+priv fn lineup_roster(row:Lineup, red:bool) -> Vec<Option<i64>> {
+    if red { row.red.clone() } else { row.blue.clone() }
+}
+
+priv fn lineup_fill(row:Lineup, mut md:Match) -> Map<i64,bool> {
+    let roster:Map<i64,bool> = Map.new()
+    for red in [true,false] {
+        let teams = lineup_roster(row,red)
+        for i in 0..teams.len() {
+            if teams[i] is .Some(t) {
+                roster.insert(t,red)
+                let idx = team_index(mut md,t,red)
+                md.teams[idx].station = .Some(i.to_i64()+1)
+            }
+        }
+    }
+    roster
+}
+
+test "the true auto start supersedes clock lead and teleop still uses it" {
+    let c = Clock { auto:.Some(Period {start:10,end:210,first:20.0,last:0.0,true_start:.Some(3)}),
+                    teleop:.Some(Period {start:260,end:1660,first:140.0,last:0.0,true_start:.None}) }
+    assert clock_at(c,2).is_none() && clock_at(c,204).is_none()
+    assert clock_at(c,3).unwrap_or(Instant {frame:0,t:-1.0,remaining:0.0,teleop:true}).t == 0.0
+    let .Some(v) = clock_at(c,250) else { assert false; return }
+    assert v.teleop && v.t == 20.0 && v.remaining == 140.0
+}

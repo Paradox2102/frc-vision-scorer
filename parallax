@@ -4,6 +4,11 @@ set -eu
 cd "$(dirname "$0")"
 export PATH="$HOME/.local/bin:$HOME/.deno/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 case "${1:-desktop}" in
+    native)
+        shift
+        bash web/host/build.sh --if-needed >&2
+        exec .parallax-dev/blood/parallax "$@"
+        ;;
     start|desktop|web|dev|benchmark|doctor) bash web/blood/build.sh --if-needed >&2 ;;
 esac
 for python in .venv/bin/python python3; do

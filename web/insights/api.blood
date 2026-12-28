@@ -1,0 +1,231 @@
+namespace insights
+
+/// Match lineup supplied by the event database. Missing stations retain
+/// their indices. A missing lineup permits a frame's own team labels.
+@derive(std.Json)
+pub struct Lineup {
+    red: Vec<Option<i64>> = [.None,.None,.None]
+    blue: Vec<Option<i64>> = [.None,.None,.None]
+    red_hub_auto: Option<i64> = .None
+    blue_hub_auto: Option<i64> = .None
+    comp_level: str = ""
+    match_number: i64 = 0
+    set_number: i64 = 0
+    video_key: Option<str> = .None
+}
+
+/// Trusted replay selection inputs from the host. Paths are not client parameters.
+@derive(std.Json)
+pub struct Source {
+    match_key: str
+    id: str
+    meta_path: str
+    created_at: Option<str> = .None
+    source_video_path: Option<str> = .None
+    lineup: Lineup = Lineup {}
+}
+
+@derive(std.Json)
+pub struct Request {
+    event_key: str
+    year: i64
+    operation: str
+    sources: Vec<Source>
+    generated_at: str = ""
+    metric: str = ""
+    match_key: str = ""
+    query: Map<str,str> = Map.new()
+    team: Option<i64> = .None
+}
+
+@derive(std.Json)
+pub struct Reply { status:u16, body:str }
+
+priv fn ok<T:std.Json>(data:T) -> Reply {
+    Reply { status:200, body:std.json.encode(data) }
+}
+
+priv fn problem(status:u16, detail:str) -> Reply {
+    let data: Map<str,str> = Map.new()
+    data.insert("detail",detail.clone())
+    Reply { status:status, body:std.json.encode(data) }
+}
+
+priv struct Event {
+    matches:Vec<Match> = []
+    skipped:Vec<Map<str,std.json.Value>> = []
+}
+
+priv fn skip(key:str, id:str, reason:str) -> Map<str,std.json.Value> {
+    let row:Map<str,std.json.Value> = Map.new()
+    put(mut row,"match_key",key)
+    put(mut row,"reason",reason)
+    if !id.is_empty() { put(mut row,"replay_id",id) }
+    row
+}
+
+priv fn newest(a:Source,b:Source) -> std.Ordering {
+    let at = a.created_at.clone().unwrap_or("")
+    let bt = b.created_at.clone().unwrap_or("")
+    if at > bt {return .Less}
+    if at < bt {return .Greater}
+    .Equal
+}
+
+priv fn read_meta(source:Source) -> Option<Vec<u8>> needs {std.sys.Fs} {
+    let path = source.meta_path.clone()
+    if path.is_empty() || !(std.sys.Fs.exists(path) ?? false) {
+        let id = source.id
+        if id.contains("/") || id.contains("\\") || id == ".." || id == "." || id.is_empty() { return .None }
+        path = "web/replays/$id/meta.json"
+    }
+    let data = std.sys.Fs.read(path) ?? return .None
+    .Some(move data)
+}
+
+priv fn load_event(req:Request) -> Event needs {std.sys.Fs} {
+    let out = Event {}
+    let keys:Vec<str> = []
+    let sources = req.sources.clone()
+    sources.sort_by(newest)
+    for source in sources {
+        if !keys.contains(source.match_key) { keys.push(source.match_key.clone()) }
+    }
+    keys.sort()
+    for key in keys {
+        let priority:i64 = -1
+        let index:u64 = 0
+        let best:Option<Result<Match,str>> = .None
+        for i in 0..sources.len() {
+            if sources[i].match_key != key {continue}
+            let .Some(data) = read_meta(sources[i]) else {continue}
+            let doc = std.json.Doc.parse_bytes(data) ?? continue
+            if !doc.root().is_object() || doc.root().len() == 0 { continue }
+            let rank = replay_priority(doc.root())
+            if rank > priority {
+                best = .Some(load_match(req.event_key,req.year,sources[i],doc.root()))
+                index = i
+                priority = rank
+            }
+            if rank == 3 {break}
+        }
+        let .Some(picked) = best else {
+            out.skipped.push(skip(key,"","no readable meta.json"))
+            continue
+        }
+        let source = sources[index]
+        match picked {
+            .Ok(data) => out.matches.push(move data),
+            .Err(msg) => out.skipped.push(skip(key,source.id,msg))
+        }
+    }
+    out.matches.sort_by(match_order)
+    out
+}
+
+@derive(std.Json,Copy)
+priv struct TeamSummary {
+    team_number:i64, n_matches:u64 = 0, n_labelled:u64 = 0
+}
+
+priv fn teams(req:Request,event:Event) -> Reply {
+    let listed:Vec<TeamSummary> = []
+    for md in event.matches {
+        for t in md.teams {
+            let i:u64 = 0
+            while i < listed.len() && listed[i].team_number != t.id { i += 1 }
+            if i == listed.len() { listed.push(TeamSummary {team_number:t.id}) }
+            listed[i].n_matches += 1
+            if t.samples.len() > 0 || t.path.len() > 0 { listed[i].n_labelled += 1 }
+        }
+    }
+    listed.sort_by_key { r => r.team_number }
+    let result:Map<str,std.json.Value> = Map.new()
+    put(mut result,"event_key",req.event_key)
+    put(mut result,"n_matches",event.matches.len())
+    put(mut result,"teams",listed)
+    ok(result)
+}
+
+priv fn sources(event:Event) -> Vec<SourceRef> {
+    let rows:Vec<SourceRef> = []
+    for md in event.matches { rows.push(md.source.clone()) }
+    rows
+}
+
+priv fn frame_info(year:i64) -> Map<str,std.json.Value> {
+    let f = dimensions(year)
+    let row:Map<str,std.json.Value> = Map.new()
+    put(mut row,"units","m")
+    let dims:Vec<f64> = [f.length,f.width]
+    put(mut row,"field_m",dims)
+    put(mut row,"perspective","alliance")
+    put(mut row,"symmetry",if f.mirror {"mirror"} else {"rotational"})
+    put(mut row,"note","x=0 is the team's own alliance wall, +x toward the opponent wall; y follows WPILib after the symmetry transform; *_norm values are 0..1 of the full field")
+    row
+}
+
+priv fn envelope(req:Request, event:Event, m:Metric, values:Map<str,std.json.Value>, move result:Map<str,std.json.Value>) -> Map<str,std.json.Value> {
+    put(mut result,"schema","frc-vision-scorer.scouting")
+    put(mut result,"schema_version",1u64)
+    put(mut result,"metric",m.key)
+    put(mut result,"metric_title",m.title)
+    put(mut result,"metric_version",m.version)
+    put(mut result,"frame",frame_info(req.year))
+    put(mut result,"event_key",req.event_key)
+    put(mut result,"year",req.year)
+    put(mut result,"generated_at",req.generated_at)
+    put(mut result,"exclude_dead",false)
+    put(mut result,"params",values)
+    put(mut result,"sources",sources(event))
+    put(mut result,"skipped",event.skipped)
+    if req.team is .Some(t) {
+        let single:Map<str,std.json.Value> = Map.new()
+        let key = std.text.show(t)
+        if result.get_view("teams") is .Some(all) {
+            if all.get_view(key) is .Some(data) {single.insert(key.clone(),data.to_owned())}
+        }
+        put(mut result,"teams",single)
+    }
+    result
+}
+
+pub fn handle(request:Request) -> Reply needs {std.sys.Fs} {
+    let op = request.operation
+    let year = request.year
+    if op == "metric" || op == "compute" {
+        let catalog = registry()
+        for m in catalog {
+            if m.key != request.metric { continue }
+            if m.year != 0 && m.year != year { return problem(400,"metric '${m.key}' does not apply to $year") }
+            let values = parameters(m,request.query)
+            if values is .Err(msg) { return problem(400,msg) }
+            let .Ok(p) = values else { return problem(400,"invalid parameters") }
+            let event = load_event(request)
+            let .Some(data) = compute(event.matches,m.key,p) else { return problem(501,"metric unavailable") }
+            if op == "compute" { return ok(data) }
+            return ok(envelope(request,event,m,p,move data))
+        }
+        return problem(404,"unknown metric '${request.metric}'")
+    }
+    let event = load_event(request)
+    if op == "teams" { return teams(request,event) }
+    if op == "metrics" {
+        let out:Map<str,std.json.Value> = Map.new()
+        put(mut out,"year",year)
+        put(mut out,"event_key",request.event_key)
+        put(mut out,"metrics",available(year))
+        put(mut out,"sources",sources(event))
+        put(mut out,"skipped",event.skipped)
+        return ok(out)
+    }
+    problem(404,"unknown operation")
+}
+
+priv fn compute(matches:Vec<Match>, key:str, p:Map<str,std.json.Value>) -> Option<Map<str,std.json.Value>> {
+    if key == "auto_paths" {return .Some(auto_paths(matches,p))}
+    if key == "shift_heatmap" {return .Some(heatmap(matches,p))}
+    if key == "cycles" {return .Some(cycles(matches,p))}
+    if key == "movement" {return .Some(movement(matches,p))}
+    .None
+}

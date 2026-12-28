@@ -1,0 +1,65 @@
+namespace storage
+
+priv fn example_anchor(frame:i64) -> Anchor {
+    Anchor {team:"3128",kind:KIND_DIGITS,p:0.90,frame_num:frame,alliance_color:.Some("blue"),tile:[255,216,0,1]}
+}
+
+test "anchor schedule order and safe names" {
+    assert schedule_rank("2026cur_qm8").unwrap_or(0) == 8
+    assert schedule_rank("2026cur_qm124").unwrap_or(0) < schedule_rank("2026cur_sf1m1").unwrap_or(0)
+    assert schedule_rank("2026cur_sf13m1").unwrap_or(0) < schedule_rank("2026cur_f1m2").unwrap_or(0)
+    assert schedule_rank("garbage").is_none()
+    assert schedule_rank("cur_sf9223372036854775807m1").is_none()
+    assert check_name("eval-a.1_t")
+    for s in ["../x","","a/b","x\n","é","_no"] { assert !check_name(s) }
+}
+
+test "anchors round trip metadata, filter by event and schedule, and clear in isolation" {
+    provide { SQLite, std.sys.MemFs } {
+        let db = open(":memory:")?
+        defer close(move db)
+        let store = AnchorStore {root:"tiles",scope:"live",event_key:"2026cur"}
+        let other = AnchorStore {root:"tiles",scope:"eval-a",event_key:"2026cur"}
+        let source = AnchorSource {match_key:"2026cur_qm3",replay_id:.Some("run")}
+        assert fetch_event_anchors(db,store,["3128"],.None,.None)?.len() == 0
+        assert fetch("missing.db",store,["3128"],.None,.None)?.len() == 0
+        assert replace_event_anchors(db,store,source,[example_anchor(420),example_anchor(421)])? == 2
+        assert replace_event_anchors(db,other,source,[example_anchor(11)])? == 1
+        let again = AnchorSource {match_key:"2026cur_qm7"}
+        assert replace_event_anchors(db,store,again,[example_anchor(510)])? == 1
+        let visible = fetch_event_anchors(db,store,["3128","100"],.Some("2026cur_qm8"),.Some(3))?
+        let rows = visible.get("3128")?
+        assert rows.len() == 2 && rows[0].match_number.unwrap_or(0) == 3
+        assert rows[0].frame_num == 420 && rows[0].tile[0] == 255 && rows[0].p == 0.9
+        assert rows[0].replay_id.clone().unwrap_or("") == "run"
+        assert fetch_event_anchors(db,store,["3128"],.Some("2026cur_qm3"),.None)?.get("3128")?.len() == 1
+        assert fetch_event_anchors(db,store,["100"],.None,.None)?.len() == 0
+        std.sys.Fs.remove("tiles/live/2026cur/1.jpg")?
+        assert fetch_event_anchors(db,store,["3128"],.None,.None)?.get("3128")?.len() == 2
+        assert replace_event_anchors(db,store,source,[example_anchor(100)])? == 1
+        assert !std.sys.Fs.exists("tiles/live/2026cur/2.jpg")?
+        assert clear_event_anchors(db,store)? == 2
+        assert fetch_event_anchors(db,store,["3128"],.None,.None)?.len() == 0
+        assert fetch_event_anchors(db,other,["3128"],.None,.None)?.get("3128")?[0].frame_num == 11
+    }
+}
+
+test "a second failed tile creation rolls back rows and new files, retaining old and unrelated files" {
+    provide { SQLite, std.sys.MemFs } {
+        let db = open(":memory:")?
+        defer close(move db)
+        let store = AnchorStore {root:"tiles",scope:"live",event_key:"2026cur"}
+        let source = AnchorSource {match_key:"2026cur_qm3"}
+        let _ = replace_event_anchors(db,store,source,[example_anchor(1)])?
+        std.sys.Fs.write("tiles/live/2026cur/3.jpg",[23])?
+        let result = try replace_event_anchors(db,store,source,[example_anchor(2),example_anchor(3)])
+        assert result.is_err()
+        assert !std.sys.Fs.exists("tiles/live/2026cur/2.jpg")?
+        assert std.sys.Fs.read("tiles/live/2026cur/3.jpg")?[0] == 23
+        assert fetch_event_anchors(db,store,["3128"],.None,.None)?.get("3128")?[0].frame_num == 1
+        let wrong = example_anchor(99)
+        wrong.kind = "unknown"
+        let failed = try replace_event_anchors(db,store,source,[wrong])
+        assert failed.is_err()
+    }
+}

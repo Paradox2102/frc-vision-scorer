@@ -1,0 +1,118 @@
+namespace vision
+
+// Mirror minima can produce excellent residuals. Only a physically plausible
+// camera may be accepted automatically. An explicit manual override bypasses
+// this gate, while callers can still request the warning after the solve.
+pub fn Camera.plausibility(cam:Camera, rows:[Correspondence],target:Target) -> Option<str> {
+    let .Some(c) = cam.center else { return .None }
+    if !c.valid() { return .Some("non-finite camera centre") }
+    if c.z < 0.3 || c.z > 15.0 { return .Some("camera height ${c.z} m is outside 0.3-15 m") }
+    let up = cam.forward.apply(xyz(0.0,0.0,1.0))
+    if up.x.abs()+up.y.abs() > 0.2 {
+        if up.y >= 0.0 { return .Some("camera is upside down") }
+        let roll = up.x.atan2(-up.y)*90.0/HALF_PI
+        if roll.abs() > 45.0 { return .Some("camera roll $roll deg exceeds the 45 deg limit") }
+    }
+    let behind:u64 = 0
+    let total:u64 = 0
+    for row in rows {
+        for p in row.world {
+            total += 1
+            if cam.to_camera(p).z <= 0.0 { behind += 1 }
+        }
+    }
+    if behind > 0 { return .Some("$behind of $total tag points are behind the camera") }
+    if target.field is .Some(field) {
+        let l = field.length_m
+        let w = field.width_m
+        let inside = c.x >= 0.25 && c.x <= l-0.25 && c.y >= 0.25 && c.y <= w-0.25
+        if !inside && cam.to_camera(xyz(l*0.5,w*0.5,0.0)).z <= 0.0 {
+            return .Some("the field centre is behind the camera")
+        }
+        let seen:Set<u32> = Set.new()
+        let away:u64 = 0
+        for row in rows {
+            let .Some(id) = row.tag_id() else { continue }
+            let tag = field.tags.get(id) ?? continue
+            if !seen.insert(id) { continue }
+            if !tag.faces(c) { away += 1 }
+        }
+        if away*2 > seen.len() { return .Some("$away tags would be seen from behind") }
+    }
+    .None
+}
+
+@derive(Copy, std.Json)
+pub struct FoldConditioning {
+    ratio: Option<f64>
+    r_max: Option<f64>
+    fold_radius: Option<f64>
+    tag: Option<u32>
+    near_fold: bool
+}
+
+priv fn rounded_number(value:f64, scale:f64) -> Option<f64> {
+    if !value.is_finite() { return .None }
+    .Some((value*scale).round_ties_even()/scale)
+}
+
+pub fn Camera.fold_conditioning(cam:Camera, rows:[Correspondence]) -> Option<FoldConditioning> {
+    let .Some(lens) = cam.lens else { return .None }
+    let radius = lens.fold_radius
+    let max_r = -1.0
+    let tag:Option<u32> = .None
+    for row in rows {
+        for point in row.world {
+            let p = cam.to_camera(point)
+            let r = if p.z > 0.0 { p.x.hypot(p.y)/p.z } else { std.f64.INFINITY }
+            if r > max_r { max_r = r; tag = row.tag_id() }
+        }
+    }
+    if max_r < 0.0 { return .None }
+    let ratio = if !max_r.is_finite() { std.f64.INFINITY }
+                else if !radius.is_finite() { 0.0 }
+                else { max_r/radius }
+    .Some(FoldConditioning {
+        ratio:rounded_number(ratio,1000.0),r_max:rounded_number(max_r,1000.0),
+        fold_radius:rounded_number(radius,1000.0),tag:tag,near_fold:ratio >= 0.72
+    })
+}
+
+priv fn field_error(cam: Camera,row:Correspondence) -> (f64,u64) {
+    let sum:f64 = 0.0
+    let count:u64 = 0
+    for i in 0..std.num.min(row.image.len(),row.world.len()) {
+        let object = row.world[i]
+        let .Some(point) = cam.image_to_field(row.image[i],object.z) else { continue }
+        sum += point.distance(xy(object.x,object.y))
+        count += 1
+    }
+    (sum,count)
+}
+
+pub fn Camera.holdout_field_error(cam: Camera,rows:[Correspondence]) -> f64 {
+    let total:f64 = 0.0
+    let n:u64 = 0
+    for row in rows {
+        let (sum,count) = field_error(cam,row)
+        total += sum
+        n += count
+    }
+    if n == 0 { return std.f64.INFINITY }
+    total/n.to_f64()
+}
+
+// Median of the per-tag means makes this robust to a highly oblique tag.
+pub fn Camera.tag_alignment_error(cam:Camera,rows:[Correspondence]) -> (f64,u64) {
+    let values:Vec<f64> = []
+    for row in rows {
+        let (sum,count) = field_error(cam,row)
+        if count > 0 { values.push(sum/count.to_f64()) }
+    }
+    let n = values.len()
+    if n == 0 { return (std.f64.INFINITY,0) }
+    values.sort_by { a,b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    ((values[n/2]+values[(n-1)/2])*0.5,n)
+}

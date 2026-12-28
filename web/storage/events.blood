@@ -1,0 +1,251 @@
+namespace storage
+
+@derive(std.Json)
+pub struct Event {
+    event_key:str, event_name:str, year:i64,
+    location:Option<str> = .None, start_date:Option<str> = .None, end_date:Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct Match {
+    event_id:i64, tba_match_key:str, comp_level:str, match_number:i64,
+    set_number:i64 = 1, tba_blue_score:Option<i64> = .None, tba_red_score:Option<i64> = .None,
+    tba_blue_hub_total:Option<i64> = .None, tba_red_hub_total:Option<i64> = .None,
+    tba_blue_hub_auto:Option<i64> = .None, tba_red_hub_auto:Option<i64> = .None,
+    tba_blue_hub_teleop:Option<i64> = .None, tba_red_hub_teleop:Option<i64> = .None,
+    tba_video_key:Option<str> = .None
+}
+
+pub fn upsert_event(db:Database, event:Event) -> i64 needs { SQLite } fails { Error } {
+    execute_named(db,"upsert_event_1",[
+        text(event.event_key),text(event.event_name),.Int(event.year),
+        opt_text(event.location),opt_text(event.start_date),opt_text(event.end_date)
+    ])?
+    lookup_id(db,"upsert_event_2",[text(event.event_key)])?
+}
+
+pub fn get_event_by_key(db:Database, key:str) -> Option<Map<str,std.json.Value>> needs { SQLite } fails { Error } {
+    one(db,"get_event_by_key",[text(key)])?
+}
+
+pub fn get_all_events(db:Database) -> Vec<Map<str,std.json.Value>> needs { SQLite } fails { Error } {
+    many(db,"get_all_events",[])?
+}
+
+pub fn upsert_match(db:Database, m:Match) -> i64 needs { SQLite } fails { Error } {
+    execute_named(db,"upsert_match_1",[
+        .Int(m.event_id),text(m.tba_match_key),text(m.comp_level),.Int(m.match_number),.Int(m.set_number),
+        opt_int(m.tba_blue_score),opt_int(m.tba_red_score),opt_int(m.tba_blue_hub_total),opt_int(m.tba_red_hub_total),
+        opt_int(m.tba_blue_hub_auto),opt_int(m.tba_red_hub_auto),opt_int(m.tba_blue_hub_teleop),
+        opt_int(m.tba_red_hub_teleop),opt_text(m.tba_video_key)
+    ])?
+    lookup_id(db,"upsert_match_2",[text(m.tba_match_key)])?
+}
+
+pub fn update_match_predictions(db:Database, id:i64, blue:i64, red:i64, video_source:Option<str>) needs { SQLite } fails { Error } {
+    execute_named(db,"update_match_predictions",[.Int(blue),.Int(red),opt_text(video_source),.Int(id)])?
+}
+
+pub fn update_match_notes(db:Database, id:i64, notes:str) needs { SQLite } fails { Error } {
+    execute_named(db,"update_match_notes",[text(notes),.Int(id)])?
+}
+
+priv fn rows_value(rows:Vec<Map<str,std.json.Value>>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for row in rows {
+        let object = std.json.object()
+        for key in row.keys_view() { object.push(key,row.get(key) ?? .Null) }
+        items.push(std.json.ObjectBuilder.finish(move object))
+    }
+    .List(move items)
+}
+
+priv fn attach_robots(db:Database, mut row:Map<str,std.json.Value>) needs { SQLite } fails { Error } {
+    let robots = many(db,"get_match_2",[.Int(number(row,"id")?)])?
+    row.insert("robots",rows_value(robots))
+}
+
+priv fn match_row(db:Database, name:str, key:Bind) -> Option<Map<str,std.json.Value>> needs { SQLite } fails { Error } {
+    let .Some(row) = one(db,name,[key.clone()])? else { return .None }
+    attach_robots(db,mut row)?
+    .Some(move row)
+}
+
+pub fn get_match(db:Database, id:i64) -> Option<Map<str,std.json.Value>> needs { SQLite } fails { Error } {
+    match_row(db,"get_match_1",.Int(id))?
+}
+
+pub fn get_match_by_key(db:Database, key:str) -> Option<Map<str,std.json.Value>> needs { SQLite } fails { Error } {
+    match_row(db,"get_match_by_key_1",text(key))?
+}
+
+pub fn get_event_matches(db:Database, event_id:i64) -> Vec<Map<str,std.json.Value>> needs { SQLite } fails { Error } {
+    let rows = many(db,"get_event_matches_1",[.Int(event_id)])?
+    for row in mut rows { attach_robots(db,mut row)? }
+    rows
+}
+
+pub fn get_scored_matches(db:Database, event_id:Option<i64>) -> Vec<Map<str,std.json.Value>> needs { SQLite } fails { Error } {
+    let sql = r#"
+        SELECT m.*, e.event_key, e.event_name FROM matches m
+        JOIN events e ON m.event_id = e.id WHERE m.video_source IS NOT NULL
+    "#
+    let params:Vec<Bind> = []
+    if event_id is .Some(id) && id != 0 {
+        sql.push(" AND m.event_id = ?")
+        params.push(.Int(id))
+    }
+    sql.push(" ORDER BY m.created_at DESC")
+    let rows = query(db,sql,params)?
+    for row in mut rows { attach_robots(db,mut row)? }
+    rows
+}
+
+pub fn upsert_match_robot(db:Database, match_id:i64, alliance:str, position:i64, team:str) -> i64 needs { SQLite } fails { Error } {
+    execute_named(db,"upsert_match_robot_1",[.Int(match_id),text(alliance),.Int(position),text(team)])?
+    lookup_id(db,"upsert_match_robot_2",[.Int(match_id),text(alliance),.Int(position)])?
+}
+
+@derive(std.Json)
+pub struct RobotScores {
+    predicted_fuel_count:Option<i64> = .None, corrected_fuel_count:Option<i64> = .None,
+    team_number:Option<str> = .None
+}
+
+pub fn update_robot_scores(db:Database, match_robot_id:i64, patch:RobotScores) needs { SQLite } fails { Error } {
+    if patch.predicted_fuel_count.is_none() && patch.corrected_fuel_count.is_none() && patch.team_number.is_none() { return }
+    execute(db,r#"
+        UPDATE match_robots SET
+            predicted_fuel_count = COALESCE(?,predicted_fuel_count),
+            corrected_fuel_count = COALESCE(?,corrected_fuel_count),
+            team_number = COALESCE(?,team_number), updated_at = datetime('now')
+        WHERE id = ?
+    "#,[opt_int(patch.predicted_fuel_count),opt_int(patch.corrected_fuel_count),opt_text(patch.team_number),.Int(match_robot_id)])?
+}
+
+@derive(std.Json)
+pub struct ScoringEvent {
+    alliance:str, match_robot_id:Option<i64> = .None, frame_num:Option<i64> = .None,
+    timestamp:Option<f64> = .None, confidence:Option<str> = .None, distance_to_hub:Option<f64> = .None
+}
+
+pub fn save_scoring_events(db:Database, match_id:i64, events:Vec<ScoringEvent>) needs { SQLite } fails { Error } {
+    run_script(db,"BEGIN IMMEDIATE")?
+    errdefer rollback(db)
+    execute_named(db,"save_scoring_events_1",[.Int(match_id)])?
+    for event in events {
+        execute_named(db,"save_scoring_events_2",[
+            .Int(match_id),opt_int(event.match_robot_id),opt_int(event.frame_num),opt_real(event.timestamp),
+            text(event.alliance),opt_text(event.confidence),opt_real(event.distance_to_hub)
+        ])?
+    }
+    run_script(db,"COMMIT")?
+}
+
+priv fn load_json(db:Database, command:str, key:str, column:str) -> Option<std.json.Value> needs { SQLite } fails { Error } {
+    let .Some(row) = one(db,command,[text(key)])? else { return .None }
+    let .Some(data) = (row.get(column) ?? .Null).as_str() else { return .None }
+    if data.is_empty() { return .None }
+    .Some(std.json.Value.parse(data) ?? fail invalid(column))
+}
+
+pub fn save_ocr_regions(db:Database, key:str, regions:std.json.Value) needs { SQLite } fails { Error } {
+    execute_named(db,"save_ocr_regions",[.Text(regions.encode()),text(key)])?
+}
+
+pub fn get_ocr_regions(db:Database, key:str) -> Option<std.json.Value> needs { SQLite } fails { Error } {
+    load_json(db,"get_ocr_regions",key,"ocr_regions")?
+}
+
+pub fn save_hub_positions(db:Database, key:str, positions:std.json.Value) needs { SQLite } fails { Error } {
+    run_script(db,"BEGIN IMMEDIATE")?
+    errdefer rollback(db)
+    if !table_columns(db,"events")?.contains("hub_positions") { execute_named(db,"save_hub_positions_1",[])? }
+    execute_named(db,"save_hub_positions_2",[.Text(positions.encode()),text(key)])?
+    run_script(db,"COMMIT")?
+}
+
+pub fn get_hub_positions(db:Database, key:str) -> Option<std.json.Value> needs { SQLite } fails { Error } {
+    if !table_columns(db,"events")?.contains("hub_positions") { return .None }
+    load_json(db,"get_hub_positions",key,"hub_positions")?
+}
+
+// History labels reuse the database's match and roster ordering. The all
+// view also includes events with an empty schedule.
+pub fn get_history(db:Database, all:bool) -> Vec<Map<str,std.json.Value>> needs { SQLite } fails { Error } {
+    let events = get_all_events(db)?
+    let history:Vec<Map<str,std.json.Value>> = []
+    for event in move events {
+        let id = number(event,"id")?
+        let matches = if all { get_event_matches(db,id)? } else { get_scored_matches(db,.Some(id))? }
+        if all || !matches.is_empty() {
+            event.insert("matches",rows_value(matches))
+            history.push(move event)
+        }
+    }
+    history
+}
+
+priv fn prediction(row:Map<str,std.json.Value>, changes:Map<str,std.json.Value>, key:str) -> Bind fails { Error } {
+    if changes.contains(key) { return field(changes,key)? }
+    field(row,key)?
+}
+
+priv fn update_robots(db:Database, id:i64, robots:std.json.Value) needs { SQLite } fails { Error } {
+    if !robots.is_array() { fail invalid("robots") }
+    for i in 0..robots.len() {
+        let robot = robots.at(i) ?? fail invalid("robot")
+        if !robot.is_object() { fail invalid("robot") }
+        let .Some(robot_id) = (robot.get("id") ?? .Null).as_i64() else { continue }
+        if robot_id == 0 { continue }
+        let predicted = robot.get("predicted_fuel_count") ?? .Null
+        let corrected = robot.get("corrected_fuel_count") ?? .Null
+        let team = robot.get("team_number") ?? .Null
+        if predicted.is_null() && corrected.is_null() && team.is_null() { continue }
+        execute(db,r#"
+            UPDATE match_robots SET
+                predicted_fuel_count = COALESCE(?,predicted_fuel_count),
+                corrected_fuel_count = COALESCE(?,corrected_fuel_count),
+                team_number = COALESCE(?,team_number), updated_at = datetime('now')
+            WHERE id = ? AND match_id = ?
+        "#,[scalar(predicted)?,scalar(corrected)?,scalar(team)?,.Int(robot_id),.Int(id)])?
+    }
+}
+
+priv fn update_events(db:Database, id:i64, events:std.json.Value) needs { SQLite } fails { Error } {
+    if !events.is_array() { fail invalid("scoring_events") }
+    execute_named(db,"save_scoring_events_1",[.Int(id)])?
+    for i in 0..events.len() {
+        let event = events.at(i) ?? fail invalid("scoring event")
+        let side = event.get("alliance") ?? fail invalid("alliance")
+        execute_named(db,"save_scoring_events_2",[
+            .Int(id),scalar(event.get("match_robot_id") ?? .Null)?,scalar(event.get("frame_num") ?? .Null)?,
+            scalar(event.get("timestamp") ?? .Null)?,scalar(side)?,scalar(event.get("confidence") ?? .Null)?,
+            scalar(event.get("distance_to_hub") ?? .Null)?
+        ])?
+    }
+}
+
+// One user correction must either persist in full or leave every table
+// unchanged, including notes, the score timeline and the robot roster.
+pub fn save_match_results(db:Database, key:str, patch:Map<str,std.json.Value>) -> Option<Map<str,std.json.Value>> needs { SQLite } fails { Error } {
+    run_script(db,"BEGIN IMMEDIATE")?
+    errdefer rollback(db)
+    let .Some(row) = one(db,"get_match_by_key_1",[text(key)])? else {
+        rollback(db)
+        return .None
+    }
+    let id = number(row,"id")?
+    if patch.contains("blue_predicted_score") || patch.contains("red_predicted_score") {
+        execute_named(db,"update_match_predictions",[
+            prediction(row,patch,"blue_predicted_score")?,prediction(row,patch,"red_predicted_score")?,
+            field(patch,"video_source")?,.Int(id)
+        ])?
+    }
+    if patch.contains("notes") { execute_named(db,"update_match_notes",[field(patch,"notes")?,.Int(id)])? }
+    if patch.lookup("robots") is .Some(robots) { update_robots(db,id,robots)? }
+    if patch.lookup("scoring_events") is .Some(events) { update_events(db,id,events)? }
+    let result = get_match_by_key(db,key)?
+    run_script(db,"COMMIT")?
+    result
+}

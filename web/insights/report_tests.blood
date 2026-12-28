@@ -1,0 +1,17 @@
+namespace insights
+
+test "shared motion library is callable natively" {
+    let out = Vec.filled<f64>(4,0.0)
+    assert scouting.samples([0.5,0.6,0.3,1.0,0.2,5.0,3.0,0.0],mut out) == 1
+}
+
+test "frame loader deduplicates labels and rejects off-roster teams" {
+    let text = r#"{"summary":{"periods":[{"label":"auto","start_frame":10,"end_frame":210,"start_seconds":20,"end_seconds":0}]},"frames":[{"frame_num":0,"robots":[{"team_number":"1","field_pos":[1,3]},{"team_number":1,"field_pos":[2,4],"confirmed":true},{"team_number":"2","field_pos":[2,3]},{"slot":"R3","field_pos":[4,1]}]},{"frame_num":2,"robots":[]}]}"#
+    let doc = std.json.Doc.parse(text) ?? {assert false;return}
+    let source = Source {match_key:"2026foo_sf2m1",id:"a",meta_path:"",lineup:Lineup {red:[.Some(1)]}}
+    let .Ok(md) = load_match("2026foo",2026,source,doc.root()) else {assert false;return}
+    assert md.dt == 0.2 && md.duplicates == 1 && md.off_roster == 1
+    assert md.teams.len() == 1 && md.teams[0].samples.len() == 1
+    assert md.teams[0].samples[0].x == 2.0 && md.unknown.len() == 1
+    assert md.source.comp_level == "sf" && md.source.set_number == 2
+}

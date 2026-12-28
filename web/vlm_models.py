@@ -18,9 +18,12 @@ model-aware start/verify.
 """
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass, field
 from typing import Optional
+
+from web.domain_api import call
 
 #: The default model — byte-for-byte today's behavior (vLLM serving 4B fp16 at
 #: gpu-util 0.45). Keep this entry's hf_repo/gpu_util in lockstep with
@@ -62,104 +65,14 @@ REFERENCE_CARD_GB = 24.0
 _BIG_CARD_GB = 30.0
 
 
-# Order here is the UI order (default first). Every model is served by the same
-# vLLM server in HF format; the phase-exclusive lifecycle gives the reader the
-# whole card during the analysis phase, so the FP8 quants can run at high
-# gpu_util. Repo ids + gpu_util verified on HF 2026-07-22.
-_REGISTRY: dict[str, VlmModel] = {
-    "qwen3-vl-4b": VlmModel(
-        key="qwen3-vl-4b",
-        label="Qwen3-VL-4B (default)",
-        hf_repo="Qwen/Qwen3-VL-4B-Instruct",
-        gpu_util=0.45,
-        notes="Incumbent — fp16, fast, adequate for bumper digits.",
-        approx_gb=8.0,
-    ),
-    "glm-4.6v-flash": VlmModel(
-        key="glm-4.6v-flash",
-        label="GLM-4.6V-Flash (FP8)",
-        hf_repo="Mitchins/GLM-4.6V-Flash-FP8-Block128",
-        # 0.70×24 = 16.8GB: 12.4GB FP8 weights + ~4.4GB KV. Not higher: the
-        # analysis loop runs YOLO/DINOv2/person-det (~3GB) in the app process
-        # on the same card while the reader serves (the same coexistence that
-        # pins the incumbent at 0.45).
-        gpu_util=0.70,
-        notes="FP8 block-128 (12.4 GB, vision tower BF16); bf16 original doesn't "
-              "fit the 3090. Thinking disabled for bumper reads.",
-        approx_gb=12.4,
-        # GLM-4.6V needs its reasoning parser to serve, and it THINKS by default:
-        # at the 64-token bumper-read budget the reasoning channel eats the whole
-        # allowance and the reply content comes back EMPTY (verified live). The
-        # extra_body disables thinking so the 64-token guided read returns JSON.
-        extra_serve_args=("--reasoning-parser", "glm45"),
-        extra_body={"chat_template_kwargs": {"enable_thinking": False}},
-    ),
-    "qwen3-vl-8b": VlmModel(
-        key="qwen3-vl-8b",
-        label="Qwen3-VL-8B (FP8)",
-        hf_repo="Qwen/Qwen3-VL-8B-Instruct-FP8",
-        # 0.65×24 = 15.6GB: 10.6GB FP8 weights + ~5GB KV, leaving room for the
-        # app process's analysis-loop models (see the GLM entry's note).
-        gpu_util=0.65,
-        notes="Official FP8 (10.6 GB); runs W8A16 via Marlin on the 3090. "
-              "Larger, slower, finer reads than 4B.",
-        approx_gb=10.6,
-    ),
-    "lfm2.5-vl": VlmModel(
-        key="lfm2.5-vl",
-        label="LFM2.5-VL 1.6B",
-        hf_repo="LiquidAI/LFM2.5-VL-1.6B",
-        gpu_util=0.45,
-        notes="bf16 (3.2 GB), tiny/fast. Needs vLLM >=0.23 (we run 0.25.1, "
-              "upgraded 2026-07-22); verified serving on this stack.",
-        approx_gb=3.2,
-    ),
-    "qwen3.5-4b": VlmModel(
-        key="qwen3.5-4b",
-        label="Qwen3.5-4B (escape prompt)",
-        hf_repo="Qwen/Qwen3.5-4B",
-        # 0.5x24 = 12GB: 9.3GB bf16 weights + ~2.7GB KV/encoder. Not higher: the
-        # analysis loop runs YOLO/DINOv2/person-det (~3GB) in the app process
-        # on the same card while the reader serves (see the GLM entry's note).
-        gpu_util=0.5,
-        notes="bf16 (9.3 GB), served with the escape read prompt. 2026-11-05 "
-              "200-crop bench: 70/90 correct, 0 wrong, 2% FP at 0.9 s/crop "
-              "(incumbent prompt: 87% FP — copies roster numbers onto ball "
-              "piles/field structures; Qwen3-VL-8B: 69/0/1% at 2.1 s).",
-        approx_gb=9.3,
-        # start_vllm.sh passes --dtype float16 then appends "$@"; argparse is
-        # last-wins (verified live), so this runs Qwen3.5 (hybrid Gated-DeltaNet)
-        # in its native bf16.
-        extra_serve_args=("--dtype", "bfloat16"),
-        # Qwen3.5 thinks by default; at the 64-token read budget the reasoning
-        # eats the allowance and the reply comes back empty (as with GLM).
-        extra_body={"chat_template_kwargs": {"enable_thinking": False}},
-        read_prompt="escape",
-    ),
-    # Big-card readers (>= 48 GB; RunPod RTX PRO 6000 96 GB). They don't fit the
-    # 3090; gpu_util is moot there and only vram_gb matters (serve_util).
-    # Repo ids/sizes checked on HF 2026-11-12; vLLM 0.25.1 registers both
-    # architectures (Qwen3VLMoe / Qwen3_5Moe).
-    "qwen3.6-35b-a3b": VlmModel(
-        key="qwen3.6-35b-a3b",
-        label="Qwen3.6-35B-A3B (FP8, escape prompt, big card)",
-        hf_repo="Qwen/Qwen3.6-35B-A3B-FP8",
-        gpu_util=0.9,
-        notes="MoE, 3B active, official FP8 block-128 (37.5 GB). Pod bench "
-              "2026-11-12 (RTX PRO 6000): 73-75/90 legible, 0-1 wrong, but 6-8% FP "
-              "on junk crops (vs 2% Qwen3.5-4B) -> not the live reader. SM120 needs "
-              "triton MoE (DEEPGEMM OOMs; also set VLLM_USE_DEEP_GEMM=0) and a KV "
-              "cap or vLLM takes ~60 GB. (Qwen3-VL-30B-A3B-FP8 fails to load on "
-              "vLLM 0.25.1: MoE gate/up shape mismatch -> removed.)",
-        approx_gb=37.5,
-        vram_gb=44.0,
-        extra_serve_args=("--dtype", "bfloat16", "--moe-backend", "triton",
-                          "--kv-cache-memory-bytes", "4294967296"),
-        # Qwen3.5-family: thinks by default (see the qwen3.5-4b entry).
-        extra_body={"chat_template_kwargs": {"enable_thinking": False}},
-        read_prompt="escape",
-    ),
-}
+# The Blood catalog owns both the server picker and model worker metadata.
+def _from_catalog(row: dict) -> VlmModel:
+    row["extra_body"] = json.loads(row.pop("extra_body_json"))
+    row["extra_serve_args"] = tuple(row["extra_serve_args"])
+    return VlmModel(**row)
+
+
+_REGISTRY = {r["key"]: _from_catalog(r) for r in call("reader_models", {})}
 
 
 def model_keys() -> tuple:

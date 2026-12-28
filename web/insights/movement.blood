@@ -1,0 +1,125 @@
+namespace insights
+
+priv struct Pool {
+    moving:f64 = 0.0, still:f64 = 0.0, distance:f64 = 0.0, speeds:Vec<f64> = []
+}
+
+priv fn add_period(mut pool:Pool, tr:Trace, threshold:f64, teleop:bool,mut row:Map<str,std.json.Value>) {
+    let moving:f64 = 0.0
+    let still:f64 = 0.0
+    let distance:f64 = 0.0
+    for point in tr.points {
+        if teleop && !point.time.teleop || !point.speed.is_finite() { continue }
+        if point.speed >= threshold {
+            moving += 1.0
+            distance += point.speed*tr.dt
+            pool.speeds.push(point.speed)
+        } else { still += 1.0 }
+    }
+    moving *= tr.dt
+    still *= tr.dt
+    pool.moving += moving
+    pool.still += still
+    pool.distance += distance
+    num(mut row,"moving_s",moving,1)
+    num(mut row,"stationary_s",still,1)
+    num(mut row,"moving_frac",ratio(moving,moving+still),3)
+    num(mut row,"avg_speed_mps",ratio(distance,moving+still),3)
+    if teleop { num(mut row,"tracked_s",tr.tele_s,1) }
+}
+
+priv fn summarize(mut row:Map<str,std.json.Value>, pool:Pool,n:f64) {
+    let known = pool.moving+pool.still
+    num(mut row,"moving_s_per_match",ratio(pool.moving,n),2)
+    num(mut row,"stationary_s_per_match",ratio(pool.still,n),2)
+    num(mut row,"moving_frac",ratio(pool.moving,known),3)
+    num(mut row,"mean_moving_mps",ratio(pool.distance,pool.moving),2)
+    num(mut row,"median_moving_mps",quantile(pool.speeds,0.5),2)
+    num(mut row,"p90_moving_mps",quantile(pool.speeds,0.9),2)
+    num(mut row,"avg_speed_mps",ratio(pool.distance,known),3)
+    num(mut row,"speed_known_s",known,1)
+}
+
+priv fn sustained(tr:Trace,interval:f64) -> f64 {
+    let data:Vec<f64> = [interval]
+    for point in tr.points {
+        data.push(point.time.t)
+        data.push(if point.speed.is_finite() {point.segment} else {-1.0})
+        data.push(point.speed)
+    }
+    let result:Vec<f64> = [0.0]
+    assert scouting.sustained(data,mut result) == 1
+    if result[0] < 0.0 {std.f64.NAN} else {result[0]}
+}
+
+priv fn movement(matches:Vec<Match>,p:Map<str,std.json.Value>) -> Map<str,std.json.Value> {
+    let threshold = param(p,"move_speed_mps")
+    let minimum = param(p,"min_tracked_s")
+    let sustain = param(p,"sustain_s")
+    let held:f64 = 0.0
+    let kept:f64 = 0.0
+    let labelled:f64 = 0.0
+    let implausible:u64 = 0
+    let totals:Vec<Ranked> = []
+    for id in team_ids(matches) {
+        let all = Pool {}
+        let teleop = Pool {}
+        let rows:Vec<Map<str,std.json.Value>> = []
+        let tops:Vec<f64> = []
+        let n:u64 = 0
+        let coverage:f64 = 0.0
+        let tracked:f64 = 0.0
+        for md in matches {
+            if md.excluded.contains(id) { continue }
+            for team in md.teams {
+                if team.id != id { continue }
+                let tr = trace(team,md,p)
+                held += tr.held
+                kept += tr.kept
+                implausible += tr.implausible
+                labelled += md.dt*team.samples.len().to_f64()
+                let row = match_head(md,team)
+                let expected = md.field.auto_s+md.field.teleop_s
+                num(mut row,"tracked_s",tr.tracked,1)
+                num(mut row,"coverage",tr.tracked/expected,3)
+                num(mut row,"held_s",tr.held,1)
+                coverage += rounded(tr.tracked,1)/expected
+                let counted = tr.points.len() > 0 && tr.tracked >= minimum
+                put(mut row,"counted",counted)
+                if counted {
+                    n += 1
+                    tracked += rounded(tr.tracked,1)
+                    let sub:Map<str,std.json.Value> = Map.new()
+                    add_period(mut all,tr,threshold,false,mut row)
+                    add_period(mut teleop,tr,threshold,true,mut sub)
+                    put(mut row,"teleop",sub)
+                    let top = sustained(tr,sustain)
+                    if top.is_finite() { tops.push(top) }
+                    num(mut row,"max_sustained_mps",top,2)
+                }
+                rows.push(row)
+            }
+        }
+        let row = team_head(id,rows,n,p)
+        num(mut row,"tracked_s_per_match",ratio(tracked,n.to_f64()),1)
+        num(mut row,"coverage",ratio(coverage,rows.len().to_f64()),3)
+        summarize(mut row,all,n.to_f64())
+        let tele:Map<str,std.json.Value> = Map.new()
+        summarize(mut tele,teleop,n.to_f64())
+        put(mut row,"teleop",tele)
+        num(mut row,"max_sustained_mps",quantile(tops,0.5),2)
+        num(mut row,"max_sustained_best_mps",quantile(tops,1.0),2)
+        let value = score(row,"avg_speed_mps")
+        totals.push(Ranked {id:id,row:move row,score:value})
+    }
+    let stats:Map<str,std.json.Value> = Map.new()
+    num(mut stats,"labelled_s",labelled,1)
+    num(mut stats,"held_s",held,1)
+    num(mut stats,"held_frac",ratio(held,labelled),3)
+    num(mut stats,"held_kept_s",kept,1)
+    put(mut stats,"implausible_speed_samples",implausible)
+    let legend = "Moving = smoothed speed >= ${decimal(threshold)} m/s (a parked robot's smoothed speed reads below this ~98% of the time). Moving fraction = moving ÷ (moving + stationary) seconds, pooled over counted matches; seconds per match are raw (they shrink with low coverage, the fraction does not). Rank score = average speed over all tracked time = moving fraction × mean speed while moving: faster when moving and less time stopped both raise it. Top speed = median over matches of the highest speed held for ${decimal(sustain)} s. ${motion_legend(p)}"
+    let result = ranked(move totals,"avg_speed_mps",legend)
+    put(mut result,"event_stats",stats)
+    result
+}

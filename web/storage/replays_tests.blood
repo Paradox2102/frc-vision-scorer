@@ -1,0 +1,82 @@
+namespace storage
+
+test "legacy replays migrate and round trip timings, paths, nulls and render status" {
+    provide { SQLite } {
+        let db = open(":memory:")?
+        defer close(move db)
+        run_script(db,r#"
+            CREATE TABLE replays (
+                id TEXT PRIMARY KEY, created_at TEXT, label TEXT, blue_score INTEGER, red_score INTEGER,
+                blue_teams TEXT, red_teams TEXT, video_path TEXT, meta_path TEXT, source_video_path TEXT,
+                thumb_path TEXT, fps REAL, frame_count INTEGER, duration_sec REAL, width INTEGER, height INTEGER,
+                codec TEXT, status TEXT, event_key TEXT, match_key TEXT, comp_level TEXT
+            )
+        "#)?
+        assert get_slot_corrections(db,"one")?.is_empty()
+        init_db(db)?
+        let row = Map.new<str,std.json.Value>()
+        row.insert("id",.Str("one"))
+        row.insert("source_video_path",.Str("web/uploads/x.mp4"))
+        row.insert("timings",.Str(r#"{"analysis_loop":60.0}"#))
+        row.insert("processing_sec",std.json.Value.from_f64(197.9))
+        insert_replay(db,row)?
+        set_render_status(db,"one","queued",.None,Map.new())?
+        assert list_replays_by_render_status(db,["queued","rendering"])?.len() == 1
+        let artifacts = Map.new<str,std.json.Value>()
+        artifacts.insert("height",std.json.Value.from_i64(1020))
+        artifacts.insert("codec",.Str("avc1"))
+        set_render_status(db,"one","rendered",.None,artifacts)?
+        let bad = try set_render_status(db,"one","invalid",.None,artifacts)
+        assert bad.is_err()
+        artifacts.insert("label",.Str("should never be bound"))
+        let wrong_field = try set_render_status(db,"one","rendering",.None,artifacts)
+        assert wrong_field.is_err()
+        let invalid_team = try update_replay_teams(db,"one","label","[]")
+        assert invalid_team.is_err()
+        update_replay_teams(db,"one","blue_teams","[3128]")?
+        let actual = get_replay(db,"one")?.unwrap_or(Map.new())
+        assert string(actual,"render_status")? == "rendered"
+        assert string(actual,"blue_teams")? == "[3128]"
+        assert string(actual,"timings")? == r#"{"analysis_loop":60.0}"#
+        assert actual.get("processing_sec")?.as_f64().unwrap_or(0.0) == 197.9
+        assert string(actual,"codec")? == "avc1" && number(actual,"height")? == 1020
+        assert actual.get("render_error")?.is_null()
+        assert replay_source_videos(db)?.len() == 1
+    }
+}
+
+test "replay roster enrichment, stable order, idempotent upserts and cascading correction removal" {
+    provide { SQLite } {
+        let db = open(":memory:")?
+        defer close(move db)
+        init_db(db)?
+        let item = Map.new<str,std.json.Value>()
+        item.insert("created_at",.Str("2026-06-03T00:00:00"))
+        item.insert("id",.Str("job-2"))
+        insert_replay(db,item)?
+        item.insert("match_key",.Str("2026cur_qm8"))
+        item.insert("id",.Str("job-1"))
+        insert_replay(db,item)?
+        insert_replay(db,item)?
+        let (_eid,mid) = example_match(db)?
+        let _ = upsert_match_robot(db,mid,"blue",2,"254")?
+        let _ = upsert_match_robot(db,mid,"red",1,"100")?
+        let _ = upsert_match_robot(db,mid,"blue",1,"3128")?
+        let rows = list_replays(db)?
+        assert rows.len() == 2 && string(rows[0],"id")? == "job-2"
+        assert rows[0].get("tba_blue_teams")?.len() == 0
+        assert rows[1].get("tba_blue_teams")?.encode() == r#"["3128","254"]"#
+        assert rows[1].get("tba_red_teams")?.encode() == r#"["100"]"#
+        assert string(rows[1],"event_name")? == "Curie" && !rows[1].contains("_match_id")
+        insert_slot_correction(db,"job-1",2,.None,.Some("101"))?
+        insert_slot_correction(db,"job-2",1,.None,.Some("303"))?
+        insert_slot_correction(db,"job-1",2,.Some("101"),.Some("202"))?
+        let changes = get_slot_corrections(db,"job-1")?
+        assert changes.len() == 2 && changes[0].get("old_team")?.is_null()
+        assert string(changes[1],"new_team")? == "202"
+        delete_replay(db,"job-1")?
+        assert get_replay(db,"job-1")?.is_none()
+        assert get_slot_corrections(db,"job-1")?.is_empty()
+        assert get_slot_corrections(db,"job-2")?.len() == 1 && list_replays(db)?.len() == 1
+    }
+}

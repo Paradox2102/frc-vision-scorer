@@ -1,0 +1,46 @@
+namespace vision
+
+priv fn test_images() -> bool needs { Media } fails { Error } {
+    let img = Frame.black(20,12)?
+    for i in 0..img.bgr.len() { img.bgr[i] = (i%253).to_u8() }
+    let small = img.extract(Rect {x:2,y:3,width:6,height:5},[Rect{x:2,y:1,width:5,height:3}])?
+    assert small.bgr[0] == img.bgr[3*(3*20+2)]
+    assert small.bgr[3*(6+2)] == 0 && img.bgr[3*(4*20+4)] != 0
+    let png = Frame.decode(small.png()?)?
+    assert png.bgr == small.bgr
+    let jpg = Frame.decode(img.jpeg(95)?)?
+    jpg.width == img.width && jpg.height == img.height
+}
+
+test "crop and overlay masks are private BGR, PNG is lossless" {
+    provide { Media } { assert test_images() ?? false }
+}
+
+priv fn video_check() -> bool needs { Media, std.sys.Process, std.sys.Fs, std.sys.Env }
+        fails { Error, std.sys.IoError } {
+    let temp = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let path = temp.join("video with space.mp4")?
+    let raw = Frame.black(65,49)?
+    let out = Writer.open(path,65,49,10.0)?
+    for i in 0..12u64 {
+        std.slice.fill(mut raw.bgr,(i*20).to_u8())
+        out.write(raw) ?? { Writer.abort(move out); fail .Write }
+    }
+    Writer.close(move out)?
+    let info = probe(path)?
+    assert info.width == 64 && info.height == 48 && info.fps == 10.0 && info.frames == 12
+    let rd = Reader.open(path)?
+    defer Reader.close(move rd)
+    let image = rd.at(6)?
+    assert image.bgr[0] > 110 && image.bgr[0] < 125
+    let first = rd.at(0)?
+    assert first.bgr[0] < 8
+    let last = rd.at(11)?
+    assert last.bgr[0] > 210
+    rd.read()?.is_none()
+}
+
+test "H264 seek, sequential grab, EOF and scaling to even dimensions" {
+    provide { std.sys.Host, Media } { assert video_check() ?? false }
+}

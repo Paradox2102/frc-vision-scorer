@@ -1,0 +1,129 @@
+namespace vision
+
+// Normalize both WPILib layout formats to metres from the blue-right corner.
+@derive(Copy, std.Json)
+pub struct Quaternion {
+    @std.Json(rename:"W") w:f64
+    @std.Json(rename:"X") x:f64
+    @std.Json(rename:"Y") y:f64
+    @std.Json(rename:"Z") z:f64
+}
+
+@derive(Copy, std.Json)
+priv struct Rotation { quaternion:Quaternion }
+@derive(Copy, std.Json)
+priv struct TagPose { translation:XYZ, rotation:Rotation }
+@derive(Copy, std.Json)
+priv struct LayoutTag { @std.Json(rename:"ID") id:u32, pose:TagPose }
+@derive(Copy, std.Json)
+priv struct Dimensions { length:f64, width:f64 }
+@derive(std.Json)
+priv struct Layout {
+    program:str = "frc"
+    coordinate_frame:Option<str> = .None
+    @std.Json(rename:"field-dimensions") dimensions:Option<Dimensions> = .None
+    @std.Json(rename:"field-tags") centered:Option<Vec<LayoutTag>> = .None
+    field:Option<Dimensions> = .None
+    tags:Option<Vec<LayoutTag>> = .None
+}
+
+@derive(Copy, std.Json)
+pub struct Tag { position:XYZ, rotation:Quaternion }
+
+pub struct FieldModel {
+    length_m:f64
+    width_m:f64
+    season:str
+    source_frame:str
+    tag_size_m:f64
+    tag_family:str
+    tags:Map<u32,Tag>
+}
+
+priv fn normalized(q: Quaternion) -> Quaternion fails { Error } {
+    let n = (q.w*q.w+q.x*q.x+q.y*q.y+q.z*q.z).sqrt()
+    if !n.is_finite() || (n-1.0).abs() > 1.1e-4 { fail .InvalidCalibration }
+    if (n-1.0).abs() <= 1e-12 { return q }
+    Quaternion {w:q.w/n,x:q.x/n,y:q.y/n,z:q.z/n}
+}
+
+pub fn FieldModel.from_json(text:str, season:str) -> FieldModel fails { Error } {
+    let data = std.json.decode<Layout>(text) ?? fail .InvalidCalibration
+    if std.text.ascii_lower_str(data.program) != "frc" { fail .InvalidCalibration }
+    let modern = data.centered.is_some()
+    if modern == data.tags.is_some() { fail .InvalidCalibration }
+    let dims = if modern { data.dimensions } else { data.field }
+    let .Some(size) = dims else { fail .InvalidCalibration }
+    let l = size.length
+    let w = size.width
+    if !(l > 0.0 && w > 0.0 && l.is_finite() && w.is_finite()) { fail .InvalidCalibration }
+    let raw = if modern { data.centered } else { data.tags }
+    let .Some(tags) = raw else { fail .InvalidCalibration }
+    if tags.is_empty() { fail .InvalidCalibration }
+    let fits_corner = true
+    let fits_center = true
+    for tag in tags {
+        let p = tag.pose.translation
+        if !p.valid() { fail .InvalidCalibration }
+        if p.x < -0.25 || p.y < -0.25 || p.x > l+0.25 || p.y > w+0.25 { fits_corner = false }
+        if p.x.abs() > l/2.0+0.25 || p.y.abs() > w/2.0+0.25 { fits_center = false }
+    }
+    let centered = modern || !fits_corner
+    if data.coordinate_frame is .Some(frame) {
+        if frame != "blue-corner" && frame != "field-centered" { fail .InvalidCalibration }
+        centered = frame == "field-centered"
+        if modern && !centered { fail .InvalidCalibration }
+    }
+    if (centered && !fits_center) || (!centered && !fits_corner) { fail .InvalidCalibration }
+    let table: Map<u32,Tag> = Map.new()
+    for tag in tags {
+        if table.contains(tag.id) { fail .InvalidCalibration }
+        let p = tag.pose.translation
+        let q = normalized(tag.pose.rotation.quaternion)?
+        if centered {
+            p.x = l/2.0 - p.x
+            p.y = w/2.0 - p.y
+            // Rotate tilted tags in world coordinates by Rz(pi).
+            q = Quaternion {w:-q.z,x:-q.y,y:q.x,z:q.w}
+        }
+        table.insert(tag.id,Tag {position:p,rotation:q})
+    }
+    let old = season.starts_with("2023-")
+    FieldModel {
+        length_m:l,width_m:w,season:season.clone(),
+        source_frame:if centered { "field-centered" } else { "blue-corner" },
+        tag_size_m:if old { 0.1524 } else { 0.1651 },
+        tag_family:if old { "tag16h5" } else { "tag36h11" }, tags:move table
+    }
+}
+
+pub fn FieldModel.load(path:str, season:str) -> FieldModel needs {std.sys.Fs} fails { Error } {
+    let text = std.sys.Fs.read_text(path) ?? fail .Open
+    FieldModel.from_json(text,season)?
+}
+
+pub fn FieldModel.alliance_side(field:FieldModel, point:XY) -> str {
+    if point.x < field.length_m/2.0 { "blue" } else { "red" }
+}
+
+pub fn Tag.matrix(tag:Tag) -> Matrix fails { Error } {
+    let q = tag.rotation
+    Matrix.quaternion(q.w,q.x,q.y,q.z)?
+}
+
+pub fn Tag.faces(tag:Tag, camera:XYZ) -> bool {
+    let r = tag.matrix() ?? return false
+    let normal = r.apply(xyz(1.0,0.0,0.0))
+    normal.dot(camera.sub(tag.position)) > 0.0
+}
+
+pub fn FieldModel.tag_corners_3d(field:FieldModel, id:u32) -> Vec<XYZ> fails { Error } {
+    let tag = field.tags.get(id) ?? fail .InvalidCalibration
+    let r = tag.matrix()?
+    let s = field.tag_size_m/2.0
+    let out: Vec<XYZ> = []
+    for v in [xyz(0.0,-s,-s),xyz(0.0,s,-s),xyz(0.0,s,s),xyz(0.0,-s,s)] {
+        out.push(r.apply(v).add(tag.position))
+    }
+    out
+}

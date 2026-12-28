@@ -1,0 +1,11 @@
+Package {
+    name: "vision"
+    ffi: Ffi {
+        symbols: ["pxcv_*"]
+        linux: Link {
+            c_sources: ["media.cpp","solve.cpp"]
+            c_flags: ["-I/usr/include/opencv4"]
+            libs: ["opencv_core", "opencv_imgproc", "opencv_imgcodecs", "opencv_videoio", "opencv_calib3d", "stdc++"]
+        }
+    }
+}

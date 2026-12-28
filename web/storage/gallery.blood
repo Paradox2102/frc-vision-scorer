@@ -1,0 +1,165 @@
+namespace storage
+
+pub const DEFAULT_EMBED_MODEL:str = "timm/vit_small_patch16_dinov3.lvd1689m"
+
+pub fn active_model() -> str needs { std.sys.Env } {
+    std.sys.Env.var("ROBOT_EMBEDDER_MODEL") ?? DEFAULT_EMBED_MODEL
+}
+
+pub struct Exemplar {
+    event_key:str,
+    source_match_key:Option<str> = .None,
+    team:str,
+    alliance_color:str,
+    embedding:Vec<u8>,
+    legibility:Option<f64> = .None,
+    image:Option<Vec<u8>> = .None,
+    verified:bool = false,
+    job_id:Option<str> = .None,
+    embed_model:Option<str> = .None
+}
+
+priv fn bit(b:bool) -> Bind { .Int(if b { 1 } else { 0 }) }
+
+pub fn insert_gallery_exemplar(db:Database, item:Exemplar) needs { SQLite } fails { Error } {
+    execute_named(db,"insert_gallery_exemplar",[
+        text(item.event_key),opt_text(item.source_match_key),text(item.team),text(item.alliance_color),
+        .Bytes(item.embedding.clone()),opt_real(item.legibility),opt_bytes(item.image),bit(item.verified),
+        opt_text(item.job_id),opt_text(item.embed_model)
+    ])?
+}
+
+pub fn insert_gallery_exemplars(db:Database, items:Vec<Exemplar>) needs { SQLite } fails { Error } {
+    if items.is_empty() { return }
+    run_script(db,"BEGIN IMMEDIATE")?
+    errdefer rollback(db)
+    for item in items { insert_gallery_exemplar(db,item)? }
+    run_script(db,"COMMIT")?
+}
+
+pub fn update_gallery_exemplar(db:Database, id:i64, team:Option<str>, alliance_color:Option<str>, verified:Option<bool>) needs { SQLite } fails { Error } {
+    if team.is_none() && alliance_color.is_none() && verified.is_none() { return }
+    let checked:Bind = if verified is .Some(v) { bit(v) } else { .Null }
+    execute(db,r#"
+        UPDATE appearance_gallery SET team=COALESCE(?,team),
+        alliance_color=COALESCE(?,alliance_color),verified=COALESCE(?,verified) WHERE id=?
+    "#,[opt_text(team),opt_text(alliance_color),move checked,.Int(id)])?
+}
+
+pub fn delete_gallery_exemplar(db:Database, id:i64) needs { SQLite } fails { Error } {
+    execute_named(db,"delete_gallery_exemplar",[.Int(id)])?
+}
+
+pub fn clear_gallery_exemplars(db:Database, event_key:str) -> i64 needs { SQLite } fails { Error } {
+    execute_named(db,"clear_gallery_exemplars",[text(event_key)])?
+    SQLite.changed(db.conn)
+}
+
+// Gallery chronology follows stored event rows, independently from the
+// match-key ordering used by calibration and by anchor scheduling.
+priv fn gallery_order(row:Map<str,std.json.Value>) -> [i64;3] fails { Error } {
+    let stage = string(row,"comp_level")?
+    let round = number(row,"match_number")?
+    let set = number(row,"set_number") ?? 1
+    if set == 0 { set = 1 }
+    if stage == "qm" { return [1,round,set] }
+    let level:i64 = if stage == "sf" { 2 } else if stage == "f" { 3 } else { 4 }
+    [level,set,round]
+}
+
+priv fn earlier(a:[i64;3], b:[i64;3]) -> bool {
+    for i in 0..3u64 { if a[i] != b[i] { return a[i] < b[i] } }
+    false
+}
+
+priv fn previous_keys(db:Database, event_key:str, key:str) -> Vec<str> needs { SQLite } fails { Error } {
+    let .Some(current) = one(db,"get_previous_gallery_exemplars_1",[text(event_key),text(key)])? else { return [] }
+    let limit = gallery_order(current)?
+    let previous:Vec<str> = []
+    for row in many(db,"get_previous_gallery_exemplars_2",[text(event_key)])? {
+        if earlier(gallery_order(row)?,limit) { previous.push(string(row,"tba_match_key")?) }
+    }
+    previous
+}
+
+priv fn gallery_rows(db:Database, event_key:str, teams:Vec<str>, model:str,
+                     previous:Vec<str>, verified_only:bool, with_embeddings:bool) -> Vec<BinaryRow> needs { SQLite } fails { Error } {
+    let query_text = "SELECT id,source_match_key,team,alliance_color,legibility,image,verified,job_id,embed_model"
+    if with_embeddings { query_text.push(",embedding") }
+    query_text.push(" FROM appearance_gallery WHERE event_key=? AND COALESCE(embed_model,?)=?")
+    let args:Vec<Bind> = [text(event_key),text(LEGACY_EMBED_MODEL),text(model)]
+    if !previous.is_empty() {
+        query_text.push(" AND source_match_key IN (${marks(previous.len())})")
+        for key in previous { args.push(text(key)) }
+    }
+    let requested = Set.new<str>()
+    for team in teams {
+        if !team.is_empty() && requested.insert(team.clone()) { args.push(text(team)) }
+    }
+    if requested.len() != 0 { query_text.push(" AND team IN (${marks(requested.len())})") }
+    if verified_only { query_text.push(" AND verified = 1") }
+    query_text.push(" ORDER BY id")
+    binary_rows(db,query_text,args)?
+}
+
+// Pass the worker's model ID or active_model(). Never compare embeddings
+// from different vector spaces, even when the team is the same.
+pub fn get_gallery_exemplars(db:Database, event_key:str, teams:Vec<str>, model:str) -> Vec<BinaryRow> needs { SQLite } fails { Error } {
+    gallery_rows(db,event_key,teams,model,[],false,true)?
+}
+
+pub fn get_previous_gallery_exemplars(db:Database, event_key:str, current_match_key:str, teams:Vec<str>,
+                                     verified_only:bool, model:str) -> Vec<BinaryRow> needs { SQLite } fails { Error } {
+    let previous = previous_keys(db,event_key,current_match_key)?
+    if previous.is_empty() { return [] }
+    gallery_rows(db,event_key,teams,model,previous,verified_only,true)?
+}
+
+priv fn jpeg_url(bytes:[u8]) -> str {
+    let uri = "data:image/jpeg;base64,"
+    std.enc.push_base64(mut uri,bytes,bytes.len(),.Standard)
+    uri
+}
+
+priv fn replay_roster(db:Database, job_id:str) -> std.json.Value needs { SQLite } fails { Error } {
+    let teams:Vec<str> = []
+    if !job_id.is_empty() {
+        if get_replay(db,job_id)? is .Some(replay) {
+            for side in ["blue_teams","red_teams"] {
+                let decoded = string(replay,side) ?? continue
+                let list = std.json.Value.parse(decoded) ?? continue
+                if !list.is_array() { continue }
+                for i in 0..list.len() {
+                    let value = list.at(i) ?? continue
+                    teams.push(value.as_str() ?? value.encode())
+                }
+            }
+        }
+    }
+    team_list(teams)
+}
+
+// Public thumbnails deliberately omit the embedding and its storage tag.
+pub fn list_gallery(db:Database, event_key:str, model:str) -> Map<str,std.json.Value> needs { SQLite } fails { Error } {
+    let items = gallery_rows(db,event_key,[],model,[],false,false)?
+    let rosters = Map.new<str,std.json.Value>()
+    let output:Vec<Map<str,std.json.Value>> = []
+    for item in items {
+        let job = string(item.fields,"job_id") ?? ""
+        if !rosters.contains(job) { rosters.insert(job.clone(),replay_roster(db,job)?) }
+        let entry = Map.new<str,std.json.Value>()
+        for key in ["id","team","alliance_color","legibility","job_id"] {
+            entry.insert(key.clone(),item.fields.get(key) ?? .Null)
+        }
+        entry.insert("verified",.Bool((number(item.fields,"verified") ?? 0) != 0))
+        entry.insert("match_teams",rosters.get(job) ?? team_list([]))
+        if item.image is .Some(image) && !image.is_empty() {
+            entry.insert("image",.Str(jpeg_url(image)))
+        } else { entry.insert("image",.Null) }
+        output.push(move entry)
+    }
+    let result = Map.new<str,std.json.Value>()
+    result.insert("event_key",.Str(event_key.clone()))
+    result.insert("exemplars",rows_value(output))
+    result
+}

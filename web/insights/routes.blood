@@ -1,0 +1,245 @@
+namespace insights
+
+// Grid spacing and gaps are parameters, while the matching horizon is the
+// season's autonomous duration. Inferred points never inflate coverage.
+priv struct Grid { index:u64, match_key:str, samples:Vec<f64>, first:u64, last:u64 }
+
+priv fn auto_rules(samples:Vec<Vec<f64>>,f:Field,p:Map<str,std.json.Value>) -> domain.FieldInput {
+    domain.FieldInput {
+        length:f.length, width:f.width, margin:param(p,"obstacle_margin_m"),
+        line:HUB_NEAR-0.0254, tolerance:param(p,"start_tol_m"), noise:param(p,"start_noise_m"),
+        window:param(p,"start_window_s"),speed:4.5,accel:10.0,epsilon:0.001,shrink:1e-6,
+        obstacles:[
+            [HUB_NEAR,3.4377,HUB_FAR,4.6315], [HUB_NEAR,1.2654,HUB_FAR,1.5772],
+            [HUB_NEAR,6.492,HUB_FAR,6.8036], [11.3186,3.4377,12.5124,4.6315],
+            [11.3186,1.2654,12.5124,1.5772], [11.3186,6.492,12.5124,6.8036]
+        ],
+        samples:samples.clone()
+    }
+}
+
+priv fn resample(points:Vec<domain.Waypoint>,p:Map<str,std.json.Value>,auto_s:f64,observed:bool) -> Vec<f64> {
+    let step = param(p,"grid_s")
+    let data:Vec<f64> = [step,param(p,"max_gap_s"),std.f64.NAN]
+    for pt in points {
+        if observed && pt.source.is_none() {continue}
+        for v in [pt.t,pt.x,pt.y] {data.push(v)}
+    }
+    let n = (auto_s/step).round_ties_even().to_u64()+1
+    let result = Vec.filled<f64>(2*n,std.f64.NAN)
+    assert scouting.resample(data,mut result) == 1
+    result
+}
+
+priv fn auto_entry(md:Match,team:Team,p:Map<str,std.json.Value>,index:u64,mut grids:Vec<Grid>) -> Map<str,std.json.Value> {
+    let path = team.path.clone()
+    path.sort_by { a,b => compare_float(a.time.t,b.time.t) }
+    let pts:Vec<Vec<f64>> = []
+    let report = domain.PathReport {points:[],n_clamped:0,n_detour:0,start_check:.None,start_offset_m:.None}
+    for i in 0..path.len() {
+        let s = path[i]
+        pts.push([s.time.t,s.ax,s.ay])
+        report.points.push(domain.Waypoint {t:s.time.t,x:s.ax,y:s.ay,kind:"seen",source:.Some(i)})
+    }
+    if path.len() > 0 && md.year == 2026 && param(p,"field_rules") > 0.0 {
+        if domain.constrain_path(auto_rules(pts,md.field,p)) is .Some(r) { report = move r }
+    }
+    let grid = resample(report.points,p,md.field.auto_s,false)
+    let seen = resample(report.points,p,md.field.auto_s,true)
+    let n = grid.len()/2
+    let observed:u64 = 0
+    let first = n
+    let last:u64 = 0
+    for i in 0..n {
+        if seen[2*i].is_finite() {observed += 1}
+        if grid[2*i].is_finite() { first = std.num.min(first,i); last = i }
+    }
+    let coverage = observed.to_f64()/n.to_f64()
+    if first < n && coverage >= param(p,"min_coverage") && report.start_check.clone().unwrap_or("") != "violation" {
+        grids.push(Grid {index:index,match_key:md.source.match_key.clone(),samples:move grid,first:first,last:last})
+    }
+    let row = match_head(md,team)
+    put(mut row,"source",team.auto_source)
+    num(mut row,"coverage",coverage,3)
+    put(mut row,"label_share",team.share)
+    put(mut row,"runner_up_share",team.runner)
+    put(mut row,"identity_conflict",team.runner.unwrap_or(0.0) >= 0.25)
+    put(mut row,"legacy_labels",md.source.legacy_labels)
+    put(mut row,"n_samples",path.len())
+    put(mut row,"start_check",report.start_check)
+    num(mut row,"start_offset_m",report.start_offset_m.unwrap_or(std.f64.NAN),2)
+    put(mut row,"n_clamped",report.n_clamped)
+    put(mut row,"n_detour",report.n_detour)
+    row.insert("cluster",.Null)
+    row.insert("mirrored",.Null)
+    let points:Vec<Vec<f64>> = []
+    let norms:Vec<Vec<f64>> = []
+    let abs:Vec<Vec<f64>> = []
+    let kinds:Vec<str> = []
+    for pt in report.points {
+        let t = rounded(pt.t,2)
+        let (fx,fy) = project(md.field,pt.x,pt.y,team.red)
+        let x = fx
+        let y = fy
+        if pt.kind == "seen" {
+            if pt.source is .Some(j) { x = path[j].x; y = path[j].y }
+        }
+        points.push([t,rounded(pt.x,2),rounded(pt.y,2)])
+        norms.push([rounded(pt.x/md.field.length,4),rounded(pt.y/md.field.width,4)])
+        abs.push([t,rounded(x,2),rounded(y,2)])
+        kinds.push(if pt.kind == "seen" {"s"} else if pt.kind == "clamped" {"c"} else if pt.kind == "start" {"i"} else {"d"})
+    }
+    put(mut row,"points",points)
+    put(mut row,"points_norm",norms)
+    put(mut row,"points_field",abs)
+    put(mut row,"point_kinds",kinds)
+    row
+}
+
+priv fn distance(a:Grid,b:Grid,p:Map<str,std.json.Value>,width:f64,flip:bool) -> f64 {
+    let step = param(p,"grid_s")
+    let values:Vec<f64> = [step,(param(p,"max_shift_s")/step).round_ties_even(),param(p,"min_overlap_frac"),param(p,"min_overlap_s"),1e6]
+    if a.samples.len() != b.samples.len() { return 1e6 }
+    for i in 0..(a.samples.len()/2) {
+        let j = 2*i
+        let y = b.samples[j+1]
+        for x in [a.samples[j],a.samples[j+1],b.samples[j],if flip {width-y} else {y}] {values.push(x)}
+    }
+    let out:Vec<f64> = [0.0]
+    assert scouting.distance(values,mut out) == 1
+    out[0]
+}
+
+// Average linkage. A non-overlapping pair gets a large finite distance
+// so it cannot bridge otherwise disjoint observations.
+priv fn groups(dist:Vec<f64>,n:u64,limit:f64) -> Vec<Vec<u64>> {
+    let clusters:Vec<Vec<u64>> = []
+    for i in 0..n {clusters.push([i])}
+    while clusters.len() > 1 {
+        let nearest:f64 = 1e9
+        let left:u64 = 0
+        let right:u64 = 0
+        for i in 0..clusters.len() {
+            for j in (i+1)..clusters.len() {
+                let total:f64 = 0.0
+                for a in clusters[i] {for b in clusters[j] {total += dist[n*a+b]}}
+                let average = total/(clusters[i].len()*clusters[j].len()).to_f64()
+                if average < nearest { nearest = average; left = i; right = j }
+            }
+        }
+        if nearest > limit {break}
+        let items = clusters[right].clone()
+        for b in items {clusters[left].push(b)}
+        clusters[left].sort()
+        let _ = clusters.remove(right) ?? break
+    }
+    clusters.sort_by { a,b =>
+        if a.len() != b.len() { if a.len() > b.len() {.Less} else {.Greater} }
+        else if a[0] < b[0] {.Less} else if a[0] > b[0] {.Greater} else {.Equal}
+    }
+    clusters
+}
+
+priv fn routines(grids:Vec<Grid>,p:Map<str,std.json.Value>,width:f64,mut entries:Vec<Map<str,std.json.Value>>) -> Vec<Map<str,std.json.Value>> {
+    let n = grids.len()
+    let dist = Vec.filled<f64>(n*n,0.0)
+    let reflected = Vec.filled<bool>(n*n,false)
+    let mirror = param(p,"mirror_aware") > 0.0
+    for i in 0..n {
+        for j in (i+1)..n {
+            let d = distance(grids[i],grids[j],p,width,false)
+            if mirror {
+                let other = distance(grids[i],grids[j],p,width,true)
+                if other < d { d = other; reflected[n*i+j] = true; reflected[n*j+i] = true }
+            }
+            dist[n*i+j] = d
+            dist[n*j+i] = d
+        }
+    }
+    let out:Vec<Map<str,std.json.Value>> = []
+    let clusters = groups(dist,n,param(p,"threshold_m"))
+    for group in clusters {
+        let cid = out.len()
+        let medoid:u64 = 0
+        let best:f64 = 1e30
+        let pairs:Vec<f64> = []
+        for i in group {
+            let sum:f64 = 0.0
+            for j in group {
+                let d = dist[n*i+j]
+                sum += d
+                if i < j && d < 1e6 {pairs.push(d)}
+            }
+            if sum < best { best = sum; medoid = i }
+        }
+        let start_x:Vec<f64> = []
+        let start_y:Vec<f64> = []
+        let end_x:Vec<f64> = []
+        let end_y:Vec<f64> = []
+        let durations:Vec<f64> = []
+        let mirrored:u64 = 0
+        let members:Vec<str> = []
+        for i in group {
+            let g = grids[i]
+            let flip = reflected[n*medoid+i]
+            put(mut entries[g.index],"cluster",cid)
+            put(mut entries[g.index],"mirrored",flip)
+            members.push(g.match_key.clone())
+            if flip {mirrored += 1}
+            durations.push((g.last-g.first).to_f64()*param(p,"grid_s"))
+            start_x.push(g.samples[2*g.first])
+            end_x.push(g.samples[2*g.last])
+            let a = g.samples[2*g.first+1]
+            let b = g.samples[2*g.last+1]
+            start_y.push(if flip {width-a} else {a})
+            end_y.push(if flip {width-b} else {b})
+        }
+        let row:Map<str,std.json.Value> = Map.new()
+        put(mut row,"id",cid)
+        put(mut row,"count",group.len())
+        put(mut row,"members",members)
+        put(mut row,"representative",grids[medoid].match_key)
+        num(mut row,"mean_spread_m",if pairs.len() == 0 {0.0} else {mean(pairs)},2)
+        put(mut row,"n_mirrored",mirrored)
+        let start:Vec<f64> = [rounded(quantile(start_x,0.5),2),rounded(quantile(start_y,0.5),2)]
+        let end:Vec<f64> = [rounded(quantile(end_x,0.5),2),rounded(quantile(end_y,0.5),2)]
+        put(mut row,"start",start)
+        put(mut row,"end",end)
+        num(mut row,"duration_s",quantile(durations,0.5),2)
+        out.push(row)
+    }
+    out
+}
+
+priv fn auto_paths(matches:Vec<Match>,p:Map<str,std.json.Value>) -> Map<str,std.json.Value> {
+    let teams:Map<str,Map<str,std.json.Value>> = Map.new()
+    for id in team_ids(matches) {
+        let entries:Vec<Map<str,std.json.Value>> = []
+        let grids:Vec<Grid> = []
+        let width:f64 = 0.0
+        let n_paths:u64 = 0
+        for md in matches {
+            for team in md.teams {
+                if team.id != id {continue}
+                width = md.field.width
+                if team.path.len() > 0 {n_paths += 1}
+                let i = entries.len()
+                entries.push(auto_entry(md,team,p,i,mut grids))
+            }
+        }
+        let clusters = routines(grids,p,width,mut entries)
+        let row:Map<str,std.json.Value> = Map.new()
+        put(mut row,"team_number",id)
+        put(mut row,"n_matches",entries.len())
+        put(mut row,"n_with_path",n_paths)
+        put(mut row,"matches",entries)
+        put(mut row,"clusters",clusters)
+        teams.insert(std.text.show(id),row)
+    }
+    let result:Map<str,std.json.Value> = Map.new()
+    let legend:Map<str,std.json.Value> = Map.new()
+    put(mut legend,"perspective","own alliance wall at x=0")
+    put(mut result,"teams",teams)
+    put(mut result,"legend",legend)
+    result
+}

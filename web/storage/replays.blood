@@ -1,0 +1,94 @@
+namespace storage
+
+pub fn insert_replay(db:Database, row:Map<str,std.json.Value>) needs { SQLite } fails { Error } {
+    let values:Vec<Bind> = []
+    for column in db.store.replay_columns { values.push(field(row,column)?) }
+    execute_named(db,"insert_replay",values)?
+}
+
+pub fn get_replay(db:Database, id:str) -> Option<Map<str,std.json.Value>> needs { SQLite } fails { Error } {
+    one(db,"get_replay",[text(id)])?
+}
+
+pub fn replay_source_videos(db:Database) -> Vec<Map<str,std.json.Value>> needs { SQLite } fails { Error } {
+    many(db,"replay_source_videos",[])?
+}
+
+priv struct Roster { blue:Vec<str> = [], red:Vec<str> = [] }
+
+priv fn team_list(teams:Vec<str>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for team in teams { items.push(.Str(team.clone())) }
+    .List(move items)
+}
+
+// Join by the imported TBA match key. Replays made before an event was
+// imported still get their official team list on the next read. A subquery
+// avoids exhausting SQLite's parameter limit on a large replay library.
+pub fn list_replays(db:Database) -> Vec<Map<str,std.json.Value>> needs { SQLite } fails { Error } {
+    let rows = many(db,"list_replays",[])?
+    let robots = query(db,r#"
+        SELECT match_id, alliance, team_number FROM match_robots
+        WHERE match_id IN (SELECT m.id FROM matches m JOIN replays r ON m.tba_match_key = r.match_key)
+        ORDER BY alliance, position
+    "#,[])?
+    let rosters = Map.new<i64,Roster>()
+    for robot in robots {
+        let id = number(robot,"match_id")?
+        let roster = rosters.take_or(id,Roster {})
+        let team = string(robot,"team_number")?
+        if string(robot,"alliance")? == "blue" { roster.blue.push(move team) }
+        else { roster.red.push(move team) }
+        rosters.insert(id,move roster)
+    }
+    for row in mut rows {
+        let value = row.remove("_match_id").unwrap_or(.Null)
+        let roster = if value.as_i64() is .Some(id) { rosters.get(id) ?? Roster {} } else { Roster {} }
+        row.insert("tba_blue_teams",team_list(roster.blue))
+        row.insert("tba_red_teams",team_list(roster.red))
+    }
+    rows
+}
+
+pub fn delete_replay(db:Database, id:str) needs { SQLite } fails { Error } {
+    run_script(db,"BEGIN IMMEDIATE")?
+    errdefer rollback(db)
+    execute_named(db,"delete_replay_1",[text(id)])?
+    execute_named(db,"delete_replay_2",[text(id)])?
+    run_script(db,"COMMIT")?
+}
+
+pub fn insert_slot_correction(db:Database, id:str, slot:i64, old_team:Option<str>, new_team:Option<str>) needs { SQLite } fails { Error } {
+    execute_named(db,"insert_slot_correction",[text(id),.Int(slot),opt_text(old_team),opt_text(new_team)])?
+}
+
+pub fn get_slot_corrections(db:Database, id:str) -> Vec<Map<str,std.json.Value>> needs { SQLite } fails { Error } {
+    if table_columns(db,"replay_slot_corrections")?.is_empty() { return [] }
+    many(db,"get_slot_corrections",[text(id)])?
+}
+
+pub fn set_render_status(db:Database, id:str, status:str, error:Option<str>, artifacts:Map<str,std.json.Value>) needs { SQLite } fails { Error } {
+    let columns:Vec<str> = []
+    let args:Vec<Bind> = [text(status),opt_text(error)]
+    for name in artifacts.keys_view() {
+        columns.push(name.clone())
+        args.push(field(artifacts,name)?)
+    }
+    let plan = domain.render_plan(domain.Render {status:status.clone(),columns:move columns})
+    if !plan.status_ok { fail invalid("render_status") }
+    if !plan.invalid.is_empty() { fail invalid("render artifacts") }
+    args.push(text(id))
+    execute(db,"UPDATE replays SET ${plan.clause} WHERE id = ?",args)?
+}
+
+pub fn list_replays_by_render_status(db:Database, statuses:Vec<str>) -> Vec<Map<str,std.json.Value>> needs { SQLite } fails { Error } {
+    if statuses.is_empty() { return [] }
+    let args:Vec<Bind> = []
+    for status in statuses { args.push(text(status)) }
+    query(db,"SELECT * FROM replays WHERE render_status IN (${marks(args.len())})",args)?
+}
+
+pub fn update_replay_teams(db:Database, id:str, key:str, json:str) needs { SQLite } fails { Error } {
+    if key != "blue_teams" && key != "red_teams" { fail invalid("team column") }
+    execute(db,"UPDATE replays SET $key = ? WHERE id = ?",[text(json),text(id)])?
+}

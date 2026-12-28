@@ -3,7 +3,7 @@ namespace domain
 // SQL remains parameterized. The executor owns connections, transactions,
 // bind values and BLOBs. Construct queries only from trusted column names.
 @derive(std.Json)
-priv struct Store {
+pub struct Store {
     schema: str,
     queries: Map<str,str>,
     replay_columns: Vec<str>,
@@ -13,6 +13,10 @@ priv struct Store {
 @export("px_store")
 pub fn store(data: [u8], mut buf: [u8]) -> u64 {
     if data.len() != 2 { return 0 }
+    write_json(store_definition(),mut buf)
+}
+
+pub fn store_definition() -> Store {
     let queries = Map.new<str,str>()
     queries.insert("upsert_event_1", r#"
             INSERT INTO events (event_key, event_name, year, location, start_date, end_date)
@@ -137,7 +141,7 @@ pub fn store(data: [u8], mut buf: [u8]) -> u64 {
     let names = std.text.join(cols,", ")
     let parameters = std.text.join(marks,", ")
     queries.insert("insert_replay","INSERT OR REPLACE INTO replays ($names) VALUES ($parameters)")
-    write_json(Store {
+    Store {
         queries: move queries, replay_columns: move cols, statuses: render_states(),
         schema: r#"
 CREATE TABLE IF NOT EXISTS events (
@@ -314,7 +318,7 @@ CREATE TABLE IF NOT EXISTS replay_slot_corrections (
 CREATE INDEX IF NOT EXISTS idx_replay_slot_corrections
     ON replay_slot_corrections(replay_id, slot, id);
 "#
-    },mut buf)
+    }
 }
 
 priv fn render_states() -> Vec<str> {
@@ -322,12 +326,12 @@ priv fn render_states() -> Vec<str> {
 }
 
 @derive(std.Json)
-priv struct Render { status: str, columns: Vec<str> }
+pub struct Render { status: str, columns: Vec<str> }
 
 @derive(std.Json)
-priv struct Update { status_ok: bool, invalid: Vec<str>, clause: str }
+pub struct Update { status_ok: bool, invalid: Vec<str>, clause: str }
 
-priv fn render_plan(request: Render) -> Update {
+pub fn render_plan(request: Render) -> Update {
     let allowed: Vec<str> = ["codec","width","height","video_path","thumb_path"]
     let columns: Vec<str> = ["render_status = ?","render_error = ?"]
     let bad: Vec<str> = []

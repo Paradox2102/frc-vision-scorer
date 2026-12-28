@@ -1,0 +1,94 @@
+namespace vision
+
+priv fn ground_test() -> bool needs { Media } fails { Error } {
+    let pixels:Vec<XY> = [xy(10.0,80.0),xy(110.0,80.0),xy(110.0,5.0),xy(10.0,5.0)]
+    let field:Vec<XY> = [xy(0.0,0.0),xy(4.0,0.0),xy(4.0,3.0),xy(0.0,3.0)]
+    let target = Target {width:120,height:90}
+    let cal = solve_ground_homography(pixels,field,target)?
+    assert cal.rms_error < 1e-8
+    let cam = cal.prepare()?
+    let .Some(q) = cam.image_to_field(xy(60.0,30.0),0.0) else { return false }
+    assert q.distance(xy(2.0,2.0)) < 1e-10
+    (try solve_ground_homography(pixels,field[0..2],target)).is_err()
+}
+
+test "ground homography fits in pixel units and rejects unmatched rows" {
+    provide { Media } { assert ground_test() ?? false }
+}
+
+priv fn tag_samples(cam:Camera) -> Vec<Correspondence> {
+    let rows: Vec<Correspondence> = []
+    for i in 0..6u64 {
+        let x = 4.5+(i%3).to_f64()*3.0
+        let y = 1.0+(i/3).to_f64()*5.0
+        let z = 0.45+(i%2).to_f64()*0.7
+        let world:Vec<XYZ> = [xyz(x,y-0.1,z-0.1),xyz(x,y+0.1,z-0.1),xyz(x,y+0.1,z+0.1),xyz(x,y-0.1,z+0.1)]
+        let image:Vec<XY> = []
+        for p in world { image.push(cam.field_to_image(p)) }
+        rows.push(Correspondence {key:"a$i",image:move image,world:move world})
+    }
+    rows
+}
+
+priv fn solve_test(fisheye:bool) -> bool needs { Media } fails { Error } {
+    let k = Matrix.intrinsics(1350.0,1320.0,866.0,380.0)
+    let lens = Lens.new(k,[-0.04,0.001,0.0,0.0],fisheye)?
+    let target = Target {width:1920,height:1080}
+    let pose = Pose {rvec:xyz(2.8,0.1,0.3),tvec:xyz(-8.0,3.0,10.0)}
+    let real = Camera.projective(lens,pose,target.width,target.height)?
+    let samples = tag_samples(real)
+    assert real.plausibility(samples,target).is_none()
+    let result = solve_pose(samples,lens,target,.None)?
+    let fit = result.prepare()?
+    assert result.rms_error < 0.00001
+    assert fit.holdout_field_error(samples) < 0.0001
+    let (median,n) = fit.tag_alignment_error(samples)
+    assert n == 6 && median < 0.0001
+    let .Some(fold) = fit.fold_conditioning(samples) else { return false }
+    assert !fold.near_fold && fold.tag.is_some()
+    if !fisheye {
+        let solved = solve_camera_from_tags(samples,target)?
+        // Python/OpenCV on this spread of tags fits a nonzero local minimum.
+        assert (solved.rms_error-0.5966177674571307).abs() < 1e-6
+        assert (solved.prepare()?.holdout_field_error(samples)-0.005056445551478685).abs() < 1e-6
+    }
+    let wrong = Pose { rvec:xyz(0.0,0.0,0.0),tvec:xyz(0.0,0.0,2.0) }
+    let bad = Camera.projective(lens,wrong,target.width,target.height)?
+    bad.plausibility(samples,target).is_some()
+}
+
+test "multiple four-corner tag seeds recover pinhole pose and unknown intrinsics" {
+    provide { Media } { assert solve_test(false) ?? false }
+}
+
+test "fisheye observations use the correct undistortion model before fitting" {
+    provide { Media } { assert solve_test(true) ?? false }
+}
+
+priv fn intrinsics_test() -> bool needs { Media } fails { Error } {
+    let k = Matrix.intrinsics(650.0,645.0,632.0,350.0)
+    let lens = Lens.new(k,[-0.04,0.001,0.0,0.0],true)?
+    let views:Vec<Correspondence> = []
+    for n in 0..8u64 {
+        let f = n.to_f64()
+        let pose = Pose {rvec:xyz(0.22*f.sin(),0.35*f.cos(),0.05*f),tvec:xyz(-0.8+0.4*f.sin(),-0.45,2.0+0.35*f.cos())}
+        let camera = Camera.projective(lens,pose,1280,720)?
+        let image:Vec<XY> = []
+        let obj:Vec<XYZ> = []
+        for row in 0..6u64 {
+            for col in 0..9u64 {
+                let p = xyz(col.to_f64()*0.18,row.to_f64()*0.18,0.0)
+                obj.push(p)
+                image.push(camera.field_to_image(p))
+            }
+        }
+        views.push(Correspondence {key:"$n",image:move image,world:move obj})
+    }
+    assert (try calibrate_intrinsics(views[0..3],1280,720)).is_err()
+    let solved = calibrate_intrinsics(views,1280,720)?
+    (solved.k.a.x-650.0).abs() < 0.001 && (solved.k.b.y-645.0).abs() < 0.001
+}
+
+test "fisheye intrinsics require multiple different viewpoints" {
+    provide { Media } { assert intrinsics_test() ?? false }
+}

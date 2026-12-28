@@ -1,0 +1,205 @@
+namespace host
+
+// Only declared settings may enter a job snapshot. In particular, credentials
+// and unrelated process environment variables never appear in this object.
+priv struct Settings {
+    models: domain.ModelCatalog
+    entries: Vec<domain.Setting>
+    launch: Map<str,str>
+    runtime: Map<str,std.json.Value>
+}
+
+priv fn read_settings() -> Settings needs { std.sys.Env } {
+    let models = domain.model_defaults()
+    let entries = domain.registry(models)
+    let launch: Map<str,str> = Map.new()
+    for knob in entries {
+        if std.sys.Env.var(knob.env) is .Some(text) {
+            if !text.is_empty() { launch.insert(knob.env.clone(),text.clone()) }
+        }
+        for key in knob.env_aliases {
+            if std.sys.Env.var(key) is .Some(text) {
+                if !text.is_empty() { launch.insert(key.clone(),text.clone()) }
+            }
+        }
+    }
+    Settings { models:move models, entries:move entries, launch:move launch, runtime:Map.new() }
+}
+
+priv fn layers(settings:Settings, job:Map<str,std.json.Value>) -> domain.Layers {
+    let layers = domain.Layers { models:settings.models.clone(), job:[], runtime:[], environment:[] }
+    for key in settings.launch.keys_view() { layers.environment.push(key.clone()) }
+    for key in settings.runtime.keys_view() { layers.runtime.push(key.clone()) }
+    for key in job.keys_view() { layers.job.push(key.clone()) }
+    layers
+}
+
+priv fn from_text(kind:str, text:str) -> Option<std.json.Value> {
+    if kind == "str" { return .Some(.Str(text.clone())) }
+    if kind == "bool" { return .Some(.Bool(domain.parse_flag(text))) }
+    if kind == "int" {
+        let n = std.num.parse_i64(text.trim()) ?? return .None
+        return .Some(std.json.Value.from_i64(n))
+    }
+    let x = std.num.parse_f64(text.trim()) ?? return .None
+    if !x.is_finite() { return .None }
+    .Some(std.json.Value.from_f64(x))
+}
+
+priv fn convert(kind:str, raw:std.json.Value) -> Option<std.json.Value> {
+    if raw.as_str() is .Some(s) { return from_text(kind,s) }
+    if kind == "str" {
+        if raw.is_null() { return .Some(.Str("None")) }
+        if raw.as_bool() is .Some(b) { return .Some(.Str(if b { "True" } else { "False" })) }
+        return .Some(.Str(raw.encode()))
+    }
+    if raw.as_bool() is .Some(b) { return from_text(kind,if b { "1" } else { "0" }) }
+    let x = raw.as_f64() ?? return .None
+    if !x.is_finite() { return .None }
+    if kind == "bool" { return .Some(.Bool(x != 0.0)) }
+    if kind == "int" {
+        if x < -9223372036854775808.0 || x >= 9223372036854775808.0 { return .None }
+        return .Some(std.json.Value.from_i64(x.to_i64()))
+    }
+    .Some(std.json.Value.from_f64(x))
+}
+
+priv fn limit(s:str) -> Option<f64> {
+    if s.is_empty() { return .None }
+    .Some(std.num.parse_f64(s) ?? return .None)
+}
+
+priv fn validation_error(knob:domain.Setting, value:std.json.Value) -> str {
+    let candidate = domain.Candidate {
+        choices:knob.choices.clone(), text:value.as_str() ?? value.encode(),
+        number:value.as_f64() ?? 0.0, lower:limit(knob.lower), upper:limit(knob.upper)
+    }
+    let issue = domain.violation(candidate)
+    if issue.is_empty() { return "" }
+    let prefix = "${knob.name}: ${value.encode()} is"
+    if issue == "low" { return "$prefix below minimum ${knob.lower}" }
+    if issue == "high" { return "$prefix above maximum ${knob.upper}" }
+    "$prefix not one of ${std.json.encode(knob.choices)}"
+}
+
+@derive(std.Json)
+priv struct Description {
+    name:str, env:str, type:str, section:str, status:str,
+    default:std.json.Value, choices:Option<Vec<str>>, min:std.json.Value, max:std.json.Value,
+    launch_value:std.json.Value, effective:std.json.Value, source:str
+}
+
+priv fn description(s:Settings, inputs:domain.Layers, knob:domain.Setting) -> Description {
+    let choice = domain.select_setting(knob,inputs)
+    let base = from_text(knob.kind,knob.initial) ?? .Null
+    let launch = if s.launch.lookup(choice.environment) is .Some(raw) {
+        from_text(knob.kind,raw) ?? base.clone()
+    } else { base.clone() }
+    let effective = s.runtime.get(knob.name) ?? launch.clone()
+    Description {
+        name:knob.name.clone(),env:knob.env.clone(),type:knob.kind.clone(),section:knob.section.clone(),
+        status:knob.status.clone(),default:move base,
+        choices:if knob.choices.is_empty() { .None } else { .Some(knob.choices.clone()) },
+        min:std.json.Value.parse(knob.lower) ?? .Null, max:std.json.Value.parse(knob.upper) ?? .Null,
+        launch_value:move launch, effective:move effective, source:choice.source.clone()
+    }
+}
+
+@derive(std.Json)
+priv struct Knobs { knobs:Vec<Description> }
+@derive(std.Json)
+priv struct Updated { ok:bool, knob:Description }
+@derive(std.Json)
+priv struct BadRequest { error:str }
+@derive(std.Json, Copy)
+priv struct Success { ok:bool = true }
+
+priv fn bad(msg:str) -> http.Response {
+    http.Response.json(400,BadRequest {error:msg.clone()})
+}
+
+priv fn describe(s:Settings) -> http.Response {
+    let values:Vec<Description> = []
+    let inputs = layers(s,Map.new())
+    for knob in s.entries { values.push(description(s,inputs,knob)) }
+    http.Response.json(200,Knobs { knobs:move values })
+}
+
+priv fn update_setting(mut settings:Settings, data:[u8]) -> http.Response {
+    let change = std.json.decode_bytes<Map<str,std.json.Value>>(data) ?? return http.Response.status_json(422)
+    let key = change.get("name") ?? return bad("missing 'name'")
+    let name = key.as_str() ?? return bad("missing 'name'")
+    if name.is_empty() { return bad("missing 'name'") }
+    let raw = change.get("value") ?? .Null
+    for i in 0..settings.entries.len() {
+        let entry = settings.entries[i].clone()
+        if entry.name != name && !entry.aliases.contains(name) { continue }
+        if raw.is_null() {
+            let _ = settings.runtime.remove(entry.name)
+        } else {
+            let value = convert(entry.kind,raw) ?? return bad("$name: expected ${entry.kind}, got ${raw.encode()}")
+            let error = validation_error(entry,value)
+            if !error.is_empty() { return bad(error) }
+            settings.runtime.insert(entry.name.clone(),move value)
+        }
+        return http.Response.json(200,Updated {
+            ok:true, knob:description(settings,layers(settings,Map.new()),entry)
+        })
+    }
+    bad("unknown config knob: $name")
+}
+
+// Freeze all effective values before enqueue. Numeric errors in the launch
+// profile are surfaced on submission even if the picker showed a fallback.
+priv struct ConfigError { message:str }
+
+priv fn snapshot(s:Settings, overrides:Map<str,std.json.Value>) -> Map<str,std.json.Value> fails { ConfigError } {
+    let inputs = layers(s,overrides)
+    for key in inputs.job {
+        let known = for k in s.entries {
+            if k.name == key || k.aliases.contains(key) { break true }
+        } else { false }
+        if !known { fail ConfigError {message:"unknown config knob: $key"} }
+    }
+    let data:Map<str,std.json.Value> = Map.new()
+    let errors:Vec<str> = []
+    for knob in s.entries {
+        let use = domain.select_setting(knob,inputs)
+        let raw:std.json.Value = if use.source == "job" {
+            overrides.get(use.key) ?? .Null
+        } else if use.source == "runtime" {
+            s.runtime.get(use.key) ?? .Null
+        } else {
+            .Str(s.launch.get(use.environment) ?? knob.initial.clone())
+        }
+        if convert(knob.kind,raw) is .Some(v) {
+            let issue = validation_error(knob,v)
+            if !issue.is_empty() { errors.push(issue.clone()) }
+            data.insert(knob.name.clone(),v.clone())
+        } else { errors.push("${knob.name}: expected ${knob.kind}, got ${raw.encode()}") }
+    }
+    if errors.len() > 0 { fail ConfigError { message:std.text.join(errors,"; ") } }
+    data
+}
+
+test "snapshots preserve precedence, canonical keys and the job's original values" {
+    let s = Settings { models:domain.model_defaults(), entries:domain.registry(domain.model_defaults()),
+                       runtime:Map.new(), launch:Map.new() }
+    let name = "sam3_track_fps"
+    s.launch.insert("SAM3_TRACK_FPS","3")
+    let fresh = snapshot(s,Map.new()) ?? { assert false; return }
+    assert ((fresh.get(name) ?? .Null).as_f64() ?? 0.0) == 3.0
+    s.runtime.insert(name.clone(),std.json.Value.from_i64(9))
+    let earlier = snapshot(s,Map.new()) ?? { assert false; return }
+    let values: Map<str,std.json.Value> = Map.new()
+    values.insert("sam2_track_fps",.Str("12"))
+    let by_alias = snapshot(s,values) ?? { assert false; return }
+    assert ((by_alias.get(name) ?? .Null).as_f64() ?? 0.0) == 12.0
+    values.insert(name.clone(),std.json.Value.from_i64(8))
+    let by_key = snapshot(s,values) ?? { assert false; return }
+    assert ((by_key.get(name) ?? .Null).as_f64() ?? 0.0) == 8.0
+    s.runtime = Map.new()
+    assert ((earlier.get(name) ?? .Null).as_f64() ?? 0.0) == 9.0
+    values.insert(name.clone(),std.json.Value.from_i64(-10))
+    assert (try snapshot(s,values)).is_err()
+}

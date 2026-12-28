@@ -1,0 +1,45 @@
+namespace host
+
+priv fn media_type(path: str) -> str {
+    if path.ends_with(".html") { return "text/html; charset=utf-8" }
+    if path.ends_with(".css") { return "text/css; charset=utf-8" }
+    if path.ends_with(".js") || path.ends_with(".mjs") { return "text/javascript; charset=utf-8" }
+    if path.ends_with(".json") { return "application/json" }
+    if path.ends_with(".svg") { return "image/svg+xml" }
+    if path.ends_with(".ico") { return "image/x-icon" }
+    if path.ends_with(".png") { return "image/png" }
+    if path.ends_with(".jpg") || path.ends_with(".jpeg") { return "image/jpeg" }
+    if path.ends_with(".woff2") { return "font/woff2" }
+    "application/octet-stream"
+}
+
+// Check each component before opening it. Reject symlinks, devices and
+// directories, including links inside an otherwise valid static subtree.
+priv fn regular_path(root: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let path = root.clone()
+    let parts = name.split("/")
+    for i in 0..parts.len() {
+        let part = ""
+        std.url.decode_segment(parts[i],mut part) ?? return .None
+        if part.is_empty() || part == "." || part == ".." || part.contains("/") || part.contains("\\") {
+            return .None
+        }
+        for c in part.chars() { if c < 32 || c == 127 { return .None } }
+        path.push("/$part")
+        let st = std.sys.Fs.lstat(path) ?? return .None
+        if i+1 == parts.len() {
+            if st.kind != .File { return .None }
+        } else if st.kind != .Dir { return .None }
+    }
+    .Some(move path)
+}
+
+priv fn asset(name: str) -> http.Response needs { std.sys.Fs } {
+    let path = regular_path("web/static", name) ?? return missing()
+    let data = std.sys.Fs.read(path) ?? return missing()
+    http.Response.bytes(200,move data)
+        .with_content_type(media_type(path))
+        .with_header("Cache-Control","no-cache, no-store, must-revalidate")
+        .with_header("Pragma","no-cache")
+        .with_header("Expires","0")
+}

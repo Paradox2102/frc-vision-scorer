@@ -1,0 +1,101 @@
+namespace vision
+
+// Camera geometry uses metres in field coordinates and pixels in the
+// camera crop. Matrices are row-major. Intrinsics use OpenCV's convention.
+@derive(Copy, std.Json)
+pub struct XY { x: f64, y: f64 }
+
+@derive(Copy, std.Json)
+pub struct XYZ { x: f64, y: f64, z: f64 }
+
+pub fn xy(x: f64,y: f64) -> XY { XY { x:x,y:y } }
+pub fn xyz(x: f64,y: f64,z: f64) -> XYZ { XYZ { x:x,y:y,z:z } }
+pub fn XY.distance(a: XY,b: XY) -> f64 { (a.x-b.x).hypot(a.y-b.y) }
+pub fn XYZ.add(a: XYZ,b: XYZ) -> XYZ { xyz(a.x+b.x,a.y+b.y,a.z+b.z) }
+pub fn XYZ.sub(a: XYZ,b: XYZ) -> XYZ { xyz(a.x-b.x,a.y-b.y,a.z-b.z) }
+pub fn XYZ.scale(a: XYZ,k: f64) -> XYZ { xyz(a.x*k,a.y*k,a.z*k) }
+pub fn XYZ.dot(a: XYZ,b: XYZ) -> f64 { a.x*b.x+a.y*b.y+a.z*b.z }
+pub fn XYZ.cross(a: XYZ,b: XYZ) -> XYZ { xyz(a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x) }
+pub fn XYZ.valid(a: XYZ) -> bool { a.x.is_finite() && a.y.is_finite() && a.z.is_finite() }
+pub fn XYZ.as_vec(a: XYZ) -> Vec<f64> { [a.x,a.y,a.z] }
+pub fn XYZ.from_vec(a: [f64]) -> XYZ fails { Error } {
+    if a.len() != 3 { fail .InvalidCalibration }
+    let result = xyz(a[0],a[1],a[2])
+    if !result.valid() { fail .InvalidCalibration }
+    result
+}
+
+pub struct Matrix { a: XYZ, b: XYZ, c: XYZ }
+
+pub fn Matrix.identity() -> Matrix {
+    Matrix {a:xyz(1.0,0.0,0.0),b:xyz(0.0,1.0,0.0),c:xyz(0.0,0.0,1.0)}
+}
+
+pub fn Matrix.intrinsics(fx:f64,fy:f64,cx:f64,cy:f64) -> Matrix {
+    Matrix {a:xyz(fx,0.0,cx),b:xyz(0.0,fy,cy),c:xyz(0.0,0.0,1.0)}
+}
+
+pub fn Matrix.rows(m: Matrix) -> Vec<Vec<f64>> { [m.a.as_vec(),m.b.as_vec(),m.c.as_vec()] }
+pub fn Matrix.flat(m: Matrix) -> Vec<f64> { [m.a.x,m.a.y,m.a.z,m.b.x,m.b.y,m.b.z,m.c.x,m.c.y,m.c.z] }
+
+pub fn Matrix.from_rows(rows: [Vec<f64>]) -> Matrix fails { Error } {
+    if rows.len() != 3 { fail .InvalidCalibration }
+    Matrix {a:XYZ.from_vec(rows[0])?,b:XYZ.from_vec(rows[1])?,c:XYZ.from_vec(rows[2])?}
+}
+
+pub fn Matrix.from_flat(data: [f64]) -> Matrix fails { Error } {
+    if data.len() != 9 { fail .InvalidCalibration }
+    Matrix {a:XYZ.from_vec(data[0..3])?,b:XYZ.from_vec(data[3..6])?,c:XYZ.from_vec(data[6..9])?}
+}
+
+pub fn Matrix.apply(m: Matrix,p: XYZ) -> XYZ { xyz(m.a.dot(p),m.b.dot(p),m.c.dot(p)) }
+
+pub fn Matrix.transpose(m: Matrix) -> Matrix {
+    Matrix {a:xyz(m.a.x,m.b.x,m.c.x),b:xyz(m.a.y,m.b.y,m.c.y),c:xyz(m.a.z,m.b.z,m.c.z)}
+}
+
+pub fn Matrix.then(m: Matrix, next: Matrix) -> Matrix {
+    let t = m.transpose()
+    Matrix {a:t.apply(next.a),b:t.apply(next.b),c:t.apply(next.c)}
+}
+
+pub fn Matrix.inverse(m: Matrix) -> Matrix fails { Error } {
+    let cofactor = m.b.cross(m.c)
+    let det = m.a.dot(cofactor)
+    if det == 0.0 || !det.is_finite() { fail .InvalidCalibration }
+    let k = 1.0/det
+    let adj = Matrix {a:cofactor.scale(k),b:m.c.cross(m.a).scale(k),c:m.a.cross(m.b).scale(k)}
+    adj.transpose()
+}
+
+pub fn Matrix.transform(m: Matrix,p: XY) -> XY {
+    let v = m.apply(xyz(p.x,p.y,1.0))
+    // cv::perspectiveTransform uses FLT_EPSILON even for a CV_64F input.
+    if v.z.abs() <= 1.1920928955078125e-7 { return xy(0.0,0.0) }
+    xy(v.x/v.z,v.y/v.z)
+}
+
+pub fn Matrix.rodrigues(r: XYZ) -> Matrix {
+    let theta = r.dot(r).sqrt()
+    if theta < 2.220446049250313e-16 { return Matrix.identity() }
+    let n = r.scale(1.0/theta)
+    let s = theta.sin()
+    let c = theta.cos()
+    let v = 1.0-c
+    Matrix {
+        a:xyz(c+v*n.x*n.x,v*n.x*n.y-s*n.z,v*n.x*n.z+s*n.y),
+        b:xyz(v*n.x*n.y+s*n.z,c+v*n.y*n.y,v*n.y*n.z-s*n.x),
+        c:xyz(v*n.x*n.z-s*n.y,v*n.y*n.z+s*n.x,c+v*n.z*n.z)
+    }
+}
+
+pub fn Matrix.quaternion(w:f64,x:f64,y:f64,z:f64) -> Matrix fails { Error } {
+    let norm = (w*w+x*x+y*y+z*z).sqrt()
+    if !norm.is_finite() || (norm-1.0).abs() > 1.1e-4 { fail .InvalidCalibration }
+    let k = if (norm-1.0).abs() > 1e-12 { 2.0/(norm*norm) } else { 2.0 }
+    Matrix {
+        a:xyz(1.0-k*(y*y+z*z), k*(x*y-z*w), k*(x*z+y*w)),
+        b:xyz(k*(x*y+z*w), 1.0-k*(x*x+z*z), k*(y*z-x*w)),
+        c:xyz(k*(x*z-y*w), k*(y*z+x*w), 1.0-k*(x*x+y*y))
+    }
+}

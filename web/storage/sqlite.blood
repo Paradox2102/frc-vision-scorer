@@ -1,0 +1,275 @@
+namespace storage
+
+@repr(transparent)
+pub struct Connection { priv raw:u64 }
+
+@repr(transparent)
+pub struct Statement { priv raw:u64 }
+
+pub extern service SQLite {
+    fn connect(path:[u8], readonly:i32) -> Option<Connection> = "pxdb_open"
+    fn disconnect(c:Connection) -> i32 = "sqlite3_close_v2"
+    fn prepare(c:Connection, sql:[u8]) -> Option<Statement> = "pxdb_prepare"
+    fn script(c:Connection, sql:[u8]) -> i32 = "pxdb_script"
+    fn error(c:Connection) -> i32 = "sqlite3_extended_errcode"
+    fn changed(c:Connection) -> i64 = "sqlite3_changes64"
+    fn inserted(c:Connection) -> i64 = "sqlite3_last_insert_rowid"
+    fn finalize(s:Statement) -> i32 = "sqlite3_finalize"
+    fn step(s:Statement) -> i32 = "sqlite3_step"
+    fn count(s:Statement) -> i32 = "sqlite3_column_count"
+    fn parameter_count(s:Statement) -> i32 = "sqlite3_bind_parameter_count"
+    fn name(s:Statement, i:i32, mut dest:[u8]) -> i32 = "pxdb_column_name"
+    fn kind(s:Statement, i:i32) -> i32 = "sqlite3_column_type"
+    fn integer(s:Statement, i:i32) -> i64 = "sqlite3_column_int64"
+    fn real(s:Statement, i:i32) -> f64 = "sqlite3_column_double"
+    fn size(s:Statement, i:i32) -> i32 = "sqlite3_column_bytes"
+    fn copy(s:Statement, i:i32, mut dest:[u8]) -> i32 = "pxdb_copy"
+    fn bind_null(s:Statement, i:i32) -> i32 = "sqlite3_bind_null"
+    fn bind_integer(s:Statement, i:i32, n:i64) -> i32 = "sqlite3_bind_int64"
+    fn bind_real(s:Statement, i:i32, n:f64) -> i32 = "sqlite3_bind_double"
+    fn bind(s:Statement, i:i32, blob:i32, src:[u8]) -> i32 = "pxdb_bind"
+}
+
+@derive(Show)
+pub struct Error { stage:str, code:i32 }
+
+pub linear struct Database {
+    priv conn:Connection,
+    priv store:domain.Store
+}
+
+priv fn connect(path:str, readonly:i32) -> Database needs { SQLite } fails { Error } {
+    let .Some(conn) = SQLite.connect(path,readonly) else { fail Error {stage:"open",code:14} }
+    Database {conn:move conn, store:domain.store_definition()}
+}
+
+pub fn open(path:str) -> Database needs { SQLite } fails { Error } { connect(path,0)? }
+
+pub fn open_readonly(path:str) -> Database needs { SQLite } fails { Error } { connect(path,1)? }
+
+pub fn close(move db:Database) needs { SQLite } {
+    let Database { conn, .. } = move db
+    let _ = SQLite.disconnect(conn)
+}
+
+test "SQLite connects and releases memory databases" {
+    provide { SQLite } {
+        let db = open(":memory:")?
+        defer close(move db)
+        assert SQLite.script(db.conn, "SELECT 1") == 0
+    }
+}
+
+// Values supplied to SQLite never contain interpolated user data. Binary
+// columns stay out of JSON so a crop is copied as bytes, not an array of ints.
+priv enum Bind {
+    Null,
+    Int { value:i64 },
+    Real { value:f64 },
+    Text { value:str },
+    Bytes { value:Vec<u8> }
+}
+
+pub struct BinaryRow {
+    fields: Map<str,std.json.Value>,
+    embedding: Option<Vec<u8>> = .None,
+    image: Option<Vec<u8>> = .None
+}
+
+priv fn invalid(stage:str) -> Error { Error { stage:stage.clone(), code:20 } }
+
+priv fn text(s:str) -> Bind { .Text(s.clone()) }
+priv fn opt_text(v:Option<str>) -> Bind {
+    if v is .Some(s) { return text(s) }
+    .Null
+}
+priv fn opt_int(v:Option<i64>) -> Bind {
+    if v is .Some(n) { return .Int(n) }
+    .Null
+}
+priv fn opt_real(v:Option<f64>) -> Bind {
+    if v is .Some(n) { return .Real(n) }
+    .Null
+}
+priv fn opt_bytes(v:Option<Vec<u8>>) -> Bind {
+    if v is .Some(data) { return .Bytes(data.clone()) }
+    .Null
+}
+
+priv fn number(row:Map<str,std.json.Value>, name:str) -> i64 fails { Error } {
+    let value = row.get(name) ?? fail invalid(name)
+    value.as_i64() ?? fail invalid(name)
+}
+
+priv fn string(row:Map<str,std.json.Value>, name:str) -> str fails { Error } {
+    let value = row.get(name) ?? fail invalid(name)
+    value.as_str() ?? fail invalid(name)
+}
+
+priv fn scalar(value:std.json.Value) -> Bind fails { Error } {
+    if value.is_null() { return .Null }
+    if value.as_i64() is .Some(n) { return .Int(n) }
+    if value.as_f64() is .Some(n) { return .Real(n) }
+    if value.as_str() is .Some(s) { return .Text(s.clone()) }
+    if value.as_bool() is .Some(b) { return .Int(if b { 1 } else { 0 }) }
+    fail invalid("non-scalar field")
+}
+
+priv fn field(row:Map<str,std.json.Value>, key:str) -> Bind fails { Error } {
+    scalar(row.get(key) ?? .Null)?
+}
+
+priv fn statement(db:Database, name:str) -> str fails { Error } {
+    db.store.queries.get(name) ?? fail invalid("query $name")
+}
+
+priv fn run_script(db:Database, sql:str) needs { SQLite } fails { Error } {
+    let code = SQLite.script(db.conn,sql)
+    if code != 0 { fail Error {stage:"script",code:SQLite.error(db.conn)} }
+}
+
+priv fn rollback(db:Database) needs { SQLite } {
+    // Some I/O failures cause SQLite to roll the transaction back itself.
+    let _ = SQLite.script(db.conn,"ROLLBACK")
+}
+
+priv fn finish(s:Statement) needs { SQLite } {
+    let _ = SQLite.finalize(s)
+}
+
+priv fn prepare(db:Database, sql:str, binds:Vec<Bind>) -> Statement needs { SQLite } fails { Error } {
+    let .Some(stmt) = SQLite.prepare(db.conn,sql) else {
+        fail Error {stage:"prepare",code:SQLite.error(db.conn)}
+    }
+    errdefer finish(stmt)
+    if SQLite.parameter_count(stmt).to_u64() != binds.len() { fail invalid("parameter count") }
+    for i in 0..binds.len() {
+        let idx = (i+1).to_i32()
+        let code = match binds[i] {
+            .Null => SQLite.bind_null(stmt,idx),
+            .Int(n) => SQLite.bind_integer(stmt,idx,n),
+            .Real(n) => SQLite.bind_real(stmt,idx,n),
+            .Text(strval) => SQLite.bind(stmt,idx,0,strval),
+            .Bytes(bytes) => SQLite.bind(stmt,idx,1,bytes)
+        }
+        if code != 0 { fail Error {stage:"bind",code:code} }
+    }
+    stmt
+}
+
+priv fn execute(db:Database, sql:str, binds:Vec<Bind>) needs { SQLite } fails { Error } {
+    let stmt = prepare(db,sql,binds)?
+    defer finish(stmt)
+    if SQLite.step(stmt) != 101 { fail Error {stage:"execute",code:SQLite.error(db.conn)} }
+}
+
+priv fn execute_named(db:Database, name:str, binds:Vec<Bind>) needs { SQLite } fails { Error } {
+    execute(db,statement(db,name)?,binds)?
+}
+
+priv fn column_names(s:Statement) -> Vec<str> needs { SQLite } fails { Error } {
+    let result:Vec<str> = []
+    for i in 0..SQLite.count(s).to_u64() {
+        let bytes = Vec.filled<u8>(64,0)
+        let n = SQLite.name(s,i.to_i32(),mut bytes)
+        if n < 0 { fail invalid("column name") }
+        if n.to_u64() > bytes.len() {
+            bytes = Vec.filled<u8>(n.to_u64(),0)
+            if SQLite.name(s,i.to_i32(),mut bytes) != n { fail invalid("column length") }
+        }
+        let name = std.text.from_utf8_slice(bytes[0..n.to_u64()]) ?? fail invalid("column name UTF-8")
+        result.push(move name)
+    }
+    result
+}
+
+priv fn column_bytes(s:Statement, i:i32) -> Vec<u8> needs { SQLite } fails { Error } {
+    let bytes = Vec.filled<u8>(SQLite.size(s,i).to_u64(),0)
+    let code = SQLite.copy(s,i,mut bytes)
+    if code != 0 { fail Error {stage:"copy column",code:code} }
+    bytes
+}
+
+priv fn read_row(s:Statement, columns:Vec<str>) -> BinaryRow needs { SQLite } fails { Error } {
+    let row = BinaryRow {fields:Map.new()}
+    for j in 0..columns.len() {
+        let i = j.to_i32()
+        let key = columns[j].clone()
+        let kind = SQLite.kind(s,i)
+        if key == "image" || key == "embedding" {
+            if kind == 5 { continue }
+            let data = column_bytes(s,i)?
+            if key == "image" { row.image = .Some(move data) }
+            else { row.embedding = .Some(move data) }
+            continue
+        }
+        let value:std.json.Value = match kind {
+            1 => std.json.Value.from_i64(SQLite.integer(s,i)),
+            2 => std.json.Value.from_f64(SQLite.real(s,i)),
+            3 => .Str(std.text.from_utf8(column_bytes(s,i)?) ?? fail invalid("column UTF-8")),
+            5 => .Null,
+            _ => fail invalid("unexpected binary column")
+        }
+        row.fields.insert(move key,move value)
+    }
+    row
+}
+
+priv fn binary_rows(db:Database, sql:str, binds:Vec<Bind>) -> Vec<BinaryRow> needs { SQLite } fails { Error } {
+    let stmt = prepare(db,sql,binds)?
+    defer finish(stmt)
+    let columns = column_names(stmt)?
+    let rows:Vec<BinaryRow> = []
+    let code = SQLite.step(stmt)
+    while code == 100 {
+        rows.push(read_row(stmt,columns)?)
+        code = SQLite.step(stmt)
+    }
+    if code != 101 { fail Error {stage:"query",code:SQLite.error(db.conn)} }
+    rows
+}
+
+priv fn query(db:Database, sql:str, binds:Vec<Bind>) -> Vec<Map<str,std.json.Value>> needs { SQLite } fails { Error } {
+    let rows = binary_rows(db,sql,binds)?
+    let result:Vec<Map<str,std.json.Value>> = []
+    for row in move rows { result.push(move row.fields) }
+    result
+}
+
+priv fn many(db:Database, name:str, binds:Vec<Bind>) -> Vec<Map<str,std.json.Value>> needs { SQLite } fails { Error } {
+    query(db,statement(db,name)?,binds)?
+}
+
+priv fn one(db:Database, name:str, binds:Vec<Bind>) -> Option<Map<str,std.json.Value>> needs { SQLite } fails { Error } {
+    let rows = many(db,name,binds)?
+    if rows.len() == 0 { return .None }
+    .Some(rows[0].clone())
+}
+
+priv fn lookup_id(db:Database, name:str, binds:Vec<Bind>) -> i64 needs { SQLite } fails { Error } {
+    let .Some(row) = one(db,name,binds)? else { fail invalid("upsert id") }
+    number(row,"id")?
+}
+
+priv fn marks(n:u64) -> str { std.text.join(Vec.filled<str>(n,"?"),",") }
+
+test "SQLite preserves empty bytes, null, Unicode, precision and embedded zeros" {
+    provide { SQLite } {
+        let db = open(":memory:")?
+        defer close(move db)
+        run_script(db,"CREATE TABLE t(id INTEGER, name TEXT, weight REAL, embedding BLOB, image BLOB, attr TEXT)")?
+        let name = "événement équipe 3128"
+        execute(db,"INSERT INTO t VALUES(?,?,?,?,?,?)",[
+            .Int(9007199254740993), text(name), .Real(0.875), .Bytes([]), .Bytes([0,255,17,0]), .Null
+        ])?
+        let rows = binary_rows(db,"SELECT * FROM t",[])?
+        assert rows.len() == 1
+        assert number(rows[0].fields,"id")? == 9007199254740993
+        assert string(rows[0].fields,"name")? == name
+        assert rows[0].fields.get("weight")?.as_f64().unwrap_or(0.0) == 0.875
+        assert rows[0].fields.get("attr")?.is_null()
+        assert rows[0].embedding.is_some() && rows[0].embedding.clone().unwrap_or([1]).len() == 0
+        let image = rows[0].image.clone().unwrap_or([])
+        assert image.len() == 4 && image[1] == 255 && image[3] == 0
+    }
+}

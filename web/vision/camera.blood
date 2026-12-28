@@ -1,0 +1,133 @@
+namespace vision
+
+// Wire format for the existing versioned camera records.
+@derive(std.Json)
+pub struct CameraCalibration {
+    @std.Json(rename: "K") k: Option<Vec<Vec<f64>>> = .None
+    @std.Json(rename: "D") d: Option<Vec<f64>> = .None
+    @std.Json(rename: "H") h: Option<Vec<Vec<f64>>> = .None
+    rvec: Option<Vec<f64>> = .None
+    tvec: Option<Vec<f64>> = .None
+    image_size: Vec<u32>
+    crop_region: Option<Vec<u32>> = .None
+    field_season: str = ""
+    rms_error: f64 = 0.0
+    mode: str = "camera"
+    masks: Vec<Vec<u32>> = []
+    robot_track_top_crop: f64 = 0.0
+}
+
+@derive(Copy)
+pub struct Pose { rvec:XYZ, tvec:XYZ }
+
+pub struct Camera {
+    width: u32
+    height: u32
+    // Projective cameras hold the rotation and its transpose. Ground cameras
+    // hold the field-to-image homography and its inverse in the same slots.
+    forward: Matrix
+    inverse: Matrix
+    t: XYZ
+    lens: Option<Lens>
+    center: Option<XYZ>
+}
+
+@derive(Copy, std.Json)
+pub struct Projection { pixel: XY, visible: bool }
+
+pub fn Camera.projective(lens: Lens, pose: Pose, w:u32, h:u32) -> Camera fails { Error } {
+    if !pose.rvec.valid() || !pose.tvec.valid() { fail .InvalidCalibration }
+    let r = Matrix.rodrigues(pose.rvec)
+    let inv = r.transpose()
+    let center = inv.apply(pose.tvec).scale(-1.0)
+    if !center.valid() { fail .InvalidCalibration }
+    Camera {width:w,height:h,forward:r,inverse:inv,t:pose.tvec,lens:.Some(lens.clone()),center:.Some(center)}
+}
+
+pub fn Camera.ground(matrix: Matrix, width:u32, height:u32) -> Camera fails { Error } {
+    Camera {width:width,height:height,forward:matrix.inverse()?,inverse:matrix.clone(),
+            t:xyz(0.0,0.0,0.0),lens:.None,center:.None}
+}
+
+pub fn CameraCalibration.prepare(cal: CameraCalibration) -> Camera fails { Error } {
+    if cal.image_size.len() != 2 { fail .InvalidCalibration }
+    let w = cal.image_size[0]
+    let h = cal.image_size[1]
+    if cal.mode == "homography" {
+        let .Some(rows) = cal.h else { fail .InvalidCalibration }
+        return Camera.ground(Matrix.from_rows(rows)?,w,h)?
+    }
+    if cal.mode != "pinhole" && cal.mode != "camera" { fail .InvalidCalibration }
+    let .Some(k) = cal.k else { fail .InvalidCalibration }
+    let .Some(d) = cal.d else { fail .InvalidCalibration }
+    let .Some(rvec) = cal.rvec else { fail .InvalidCalibration }
+    let .Some(tvec) = cal.tvec else { fail .InvalidCalibration }
+    let lens = Lens.new(Matrix.from_rows(k)?, d, cal.mode == "camera")?
+    let pose = Pose { rvec:XYZ.from_vec(rvec)?, tvec:XYZ.from_vec(tvec)? }
+    Camera.projective(lens,pose,w,h)?
+}
+
+pub fn Camera.from_json(text:str) -> Camera fails { Error } {
+    let data = std.json.decode<CameraCalibration>(text) ?? fail .InvalidCalibration
+    data.prepare()?
+}
+
+pub fn Camera.to_camera(cam: Camera, p:XYZ) -> XYZ { cam.forward.apply(p).add(cam.t) }
+
+pub fn Camera.project(cam: Camera, p: XYZ, margin: Option<f64>, near: f64) -> Projection {
+    let visible = true
+    let uv = xy(0.0,0.0)
+    if cam.lens is .Some(lens) {
+        let q = cam.to_camera(p)
+        let z = if q.z == 0.0 { 1.0 } else { q.z }
+        let normal = xy(q.x/z,q.y/z)
+        uv = lens.pixel(lens.distort(normal))
+        visible = q.z > near && q.x.hypot(q.y)/z < lens.fold_radius
+    } else {
+        uv = cam.forward.transform(xy(p.x,p.y))
+    }
+    visible = visible && uv.x.is_finite() && uv.y.is_finite()
+    if margin is .Some(m) {
+        visible = visible && uv.x >= -m && uv.x < cam.width.to_f64()+m &&
+                  uv.y >= -m && uv.y < cam.height.to_f64()+m
+    }
+    Projection {pixel:uv,visible:visible}
+}
+
+pub fn Camera.project_checked(cam: Camera, points: [XYZ], margin: Option<f64>, near:f64) -> Vec<Projection> {
+    let out = Vec.with_capacity<Projection>(points.len())
+    for point in points { out.push(cam.project(point,margin,near)) }
+    out
+}
+
+pub fn Camera.field_to_image(cam: Camera, p: XYZ) -> XY {
+    cam.project(p,.None,0.3).pixel
+}
+
+pub fn Camera.visible_point(cam: Camera,p:XYZ, margin: Option<f64>) -> Option<XY> {
+    let projected = cam.project(p,margin,0.3)
+    if !projected.visible { return .None }
+    .Some(projected.pixel)
+}
+
+pub fn Camera.image_to_field(cam: Camera, uv: XY, z:f64) -> Option<XY> {
+    let .Some(lens) = cam.lens else { return .Some(cam.inverse.transform(uv)) }
+    let .Some(c) = cam.center else { return .None }
+    let norm = lens.normal(uv)
+    let ray = cam.inverse.apply(xyz(norm.x,norm.y,1.0))
+    if ray.z.abs() < 1e-9 { return .None }
+    let scale = (z-c.z)/ray.z
+    if scale <= 0.0 || !scale.is_finite() { return .None }
+    .Some(xy(c.x+scale*ray.x,c.y+scale*ray.y))
+}
+
+pub fn Camera.push_from_camera(cam: Camera, p:XY, offset_m:f64) -> XY {
+    let .Some(c) = cam.center else { return p }
+    if offset_m <= 0.0 { return p }
+    let dx = p.x-c.x
+    let dy = p.y-c.y
+    let d = dx.hypot(dy)
+    if d < 1e-6 { return p }
+    let k = offset_m/d
+    xy(p.x+k*dx,p.y+k*dy)
+}

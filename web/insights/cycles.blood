@@ -1,0 +1,111 @@
+namespace insights
+
+// Field-facing cabinet faces from the 2026 layout. Alliance coordinates
+// place the near cabinet against the autonomous starting line.
+priv const HUB_NEAR:f64 = 4.0286
+priv const HUB_FAR:f64 = 5.2224
+priv const FIELD_2026:f64 = 16.541
+
+priv struct Visits {
+    tele:u64 = 0, auto:u64 = 0, resets:u64 = 0, returns:Vec<f64> = []
+    intervals:Vec<f64> = [], own:Vec<f64> = [], neutral:Vec<f64> = []
+}
+
+priv fn visits(tr:Trace,p:Map<str,std.json.Value>,m:f64) -> Visits {
+    let data:Vec<f64> = [HUB_NEAR-m,HUB_FAR+m,FIELD_2026-HUB_FAR-m,param(p,"min_dwell_s"),param(p,"max_gap_s")]
+    for pt in tr.points {
+        if pt.segment < 0.0 {continue}
+        for v in [pt.time.t,pt.ax,tr.dt] {data.push(v)}
+    }
+    let n = (data.len()-5)/3
+    let out = Vec.filled<f64>(1+5*n,0.0)
+    assert scouting.cycles(data,mut out) == 1
+    let v = Visits {resets:out[0].to_u64()}
+    let j:u64 = 0
+    for i in 0..n {
+        let a = 1+5*i
+        if out[a] == 0.0 { continue }
+        if out[a] == 1.0 {v.own.push(out[a+2])} else {v.neutral.push(out[a+2])}
+        if out[a+3] != 0.0 {
+            let t = out[a+1]
+            while j+1 < tr.points.len() && tr.points[j].time.t < t-1e-9 { j += 1 }
+            if tr.points[j].time.teleop { v.tele += 1 } else { v.auto += 1 }
+            v.returns.push(rounded(t,1))
+        }
+        if out[a+4] >= 0.0 {v.intervals.push(out[a+4])}
+    }
+    v
+}
+
+priv fn cycles(matches:Vec<Match>,p:Map<str,std.json.Value>) -> Map<str,std.json.Value> {
+    let margin = param(p,"zone_margin_m")
+    let minimum = param(p,"min_tracked_s")
+    let totals:Vec<Ranked> = []
+    for id in team_ids(matches) {
+        let rows:Vec<Map<str,std.json.Value>> = []
+        let count:u64 = 0
+        let coverage:f64 = 0.0
+        let duration:f64 = 0.0
+        let sums = Visits {}
+        for md in matches {
+            if md.excluded.contains(id) {continue}
+            for team in md.teams {
+                if team.id != id {continue}
+                let tr = trace(team,md,p)
+                let row = match_head(md,team)
+                let counted = tr.points.len() > 0 && tr.tele_s >= minimum
+                let v = visits(tr,p,margin)
+                num(mut row,"teleop_tracked_s",tr.tele_s,1)
+                coverage += rounded(tr.tele_s,1)/md.field.teleop_s
+                num(mut row,"coverage",tr.tele_s/md.field.teleop_s,3)
+                put(mut row,"counted",counted)
+                put(mut row,"cycles_teleop",v.tele)
+                put(mut row,"cycles_auto",v.auto)
+                put(mut row,"resets",v.resets)
+                num(mut row,"cycles_per_min",ratio(60.0*v.tele.to_f64(),tr.tele_s),2)
+                put(mut row,"cycle_return_times",v.returns)
+                rows.push(row)
+                if !counted {continue}
+                count += 1
+                duration += tr.tele_s
+                sums.tele += v.tele
+                sums.auto += v.auto
+                sums.resets += v.resets
+                for x in v.intervals {sums.intervals.push(x)}
+                for x in v.own {sums.own.push(x)}
+                for x in v.neutral {sums.neutral.push(x)}
+            }
+        }
+        let row = team_head(id,rows,count,p)
+        let n = count.to_f64()
+        num(mut row,"cycles_per_min",ratio(60.0*sums.tele.to_f64(),duration),2)
+        num(mut row,"cycles_teleop_per_match",ratio(sums.tele.to_f64(),n),2)
+        num(mut row,"cycles_auto_per_match",ratio(sums.auto.to_f64(),n),2)
+        put(mut row,"cycles_teleop_total",sums.tele)
+        put(mut row,"cycles_auto_total",sums.auto)
+        num(mut row,"teleop_tracked_s_per_match",ratio(duration,n),1)
+        num(mut row,"coverage",ratio(coverage,rows.len().to_f64()),3)
+        num(mut row,"mean_cycle_s",mean(sums.intervals),1)
+        num(mut row,"median_cycle_s",quantile(sums.intervals,0.5),1)
+        num(mut row,"mean_neutral_visit_s",mean(sums.neutral),1)
+        num(mut row,"mean_own_visit_s",mean(sums.own),1)
+        put(mut row,"resets",sums.resets)
+        let value = score(row,"cycles_per_min")
+        let secondary = score(row,"cycles_teleop_per_match")
+        totals.push(Ranked {id:id,row:move row,score:value,secondary:secondary})
+    }
+    let a = std.text.fmt_f64_fixed_ties_even(HUB_NEAR-margin,2)
+    let b = std.text.fmt_f64_fixed_ties_even(HUB_FAR+margin,2)
+    let c = std.text.fmt_f64_fixed_ties_even(FIELD_2026-HUB_FAR-margin,2)
+    let m = decimal(margin)
+    let dwell = decimal(param(p,"min_dwell_s"))
+    let gap = decimal(param(p,"max_gap_s"))
+    let legend = "Zone state machine on smoothed alliance-perspective x: own = x <= $a m (alliance zone minus $m m), neutral = $b–$c m (between the two barriers, $m m in); the barrier (hub, bumps, trench) and the opponent's zone change nothing. A zone counts after $dwell s of dwell. One cycle = a counted neutral visit then a counted own-zone visit; ranked on teleop cycles per tracked teleop minute (pooled over counted matches). A tracking gap > $gap s resets the machine (counted as a reset), so trips across gaps are never invented — low-coverage matches undercount. Cycle time = neutral entry to the next neutral entry. ${motion_legend(p)}"
+    let result = ranked(move totals,"cycles_per_min",legend)
+    let zones:Map<str,std.json.Value> = Map.new()
+    num(mut zones,"own_max_x",HUB_NEAR-margin,3)
+    num(mut zones,"neutral_min_x",HUB_FAR+margin,3)
+    num(mut zones,"neutral_max_x",FIELD_2026-HUB_FAR-margin,3)
+    put(mut result,"zones",zones)
+    result
+}

@@ -1,0 +1,106 @@
+namespace storage
+
+// Embeddings written before explicit model tagging were always DINOv2.
+// This provenance must stay constant even if a worker changes models.
+pub const LEGACY_EMBED_MODEL:str = "facebook/dinov2-small"
+
+priv const ANCHORS:str = r#"
+CREATE TABLE IF NOT EXISTS event_anchors (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    namespace TEXT NOT NULL,
+    event_key TEXT NOT NULL,
+    team TEXT NOT NULL,
+    match_key TEXT NOT NULL,
+    match_number INTEGER,
+    replay_id TEXT,
+    frame_num INTEGER,
+    alliance_color TEXT,
+    kind TEXT NOT NULL,
+    p REAL,
+    tile_path TEXT NOT NULL,
+    created_at TEXT DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_event_anchors_team ON event_anchors(namespace, event_key, team);
+"#
+
+priv fn table_columns(db:Database, table:str) -> Vec<str> needs { SQLite } fails { Error } {
+    let names:Vec<str> = []
+    for row in query(db,"SELECT name FROM pragma_table_info(?)",[text(table)])? {
+        names.push(string(row,"name")?)
+    }
+    names
+}
+
+// All schema changes and legacy backfills share one writer transaction.
+// Inspect the live schema after acquiring the writer lock so two servers
+// starting against the same file cannot both plan to add the same column.
+pub fn init_db(db:Database) needs { SQLite } fails { Error } {
+    run_script(db,"BEGIN IMMEDIATE")?
+    errdefer rollback(db)
+    run_script(db,db.store.schema)?
+    run_script(db,ANCHORS)?
+    let columns = domain.Columns {
+        replays:table_columns(db,"replays")?,
+        gallery:table_columns(db,"appearance_gallery")?,
+        identity:table_columns(db,"match_robot_identity")?,
+        crop:table_columns(db,"match_robot_crop")?,
+        segment:table_columns(db,"match_robot_identity_segment")?
+    }
+    for sql in domain.migrations(columns) { execute(db,sql,[])? }
+    for table in ["appearance_gallery","match_robot_crop"] {
+        execute(db,"UPDATE $table SET embed_model = ? WHERE embed_model IS NULL",[text(LEGACY_EMBED_MODEL)])?
+    }
+    run_script(db,"COMMIT")?
+}
+
+test "legacy gallery, identity and crop migrations are repeatable and preserve rows" {
+    provide { SQLite } {
+        let db = open(":memory:")?
+        defer close(move db)
+        run_script(db,r#"
+            CREATE TABLE appearance_gallery (
+                id INTEGER PRIMARY KEY, event_key TEXT, team TEXT, alliance_color TEXT,
+                embedding BLOB, legibility REAL, created_at TEXT
+            );
+            INSERT INTO appearance_gallery VALUES(1,'e','9','red',X'000102',0.5,NULL);
+            CREATE TABLE match_robot_identity (
+                job_id TEXT, slot INTEGER, slot_label TEXT, alliance TEXT, team_number TEXT,
+                confirmed INTEGER, source TEXT, confidence REAL, created_at TEXT
+            );
+            INSERT INTO match_robot_identity VALUES('j',2,'B3','blue','3128',1,'read',0.8,'original');
+            CREATE TABLE match_robot_crop (
+                id INTEGER PRIMARY KEY, job_id TEXT, slot INTEGER,
+                legibility REAL, embedding BLOB, image BLOB
+            );
+            CREATE INDEX idx_match_crop ON match_robot_crop(job_id,slot);
+            INSERT INTO match_robot_crop VALUES(7,'j',2,0.9,X'0010',X'0002');
+        "#)?
+        init_db(db)?
+        init_db(db)?
+        let gallery = binary_rows(db,"SELECT * FROM appearance_gallery",[])?
+        assert gallery.len() == 1 && string(gallery[0].fields,"embed_model")? == LEGACY_EMBED_MODEL
+        let crops = binary_rows(db,"SELECT * FROM match_robot_crop",[])?
+        assert crops.len() == 1 && number(crops[0].fields,"identity_id")? == 2
+        assert number(crops[0].fields,"id")? == 7
+        assert string(crops[0].fields,"embed_model")? == LEGACY_EMBED_MODEL
+        assert crops[0].image.clone().unwrap_or([])[1] == 2
+        let identity = many(db,"get_match_identities",[text("j")])?
+        assert number(identity[0],"identity_id")? == 2
+        assert string(identity[0],"created_at")? == "original"
+        assert table_columns(db,"event_anchors")?.contains("tile_path")
+    }
+}
+
+test "a failing migration rolls back even its schema changes" {
+    provide { SQLite } {
+        let db = open(":memory:")?
+        defer close(move db)
+        run_script(db,"CREATE TABLE match_robot_crop(id INTEGER PRIMARY KEY, slot INTEGER)")?
+        let result = try init_db(db)
+        assert result.is_err()
+        assert table_columns(db,"match_robot_crop")?.contains("slot")
+        assert !table_columns(db,"match_robot_crop")?.contains("identity_id")
+        assert table_columns(db,"match_robot_crop_legacy")?.is_empty()
+        assert table_columns(db,"events")?.is_empty()
+    }
+}

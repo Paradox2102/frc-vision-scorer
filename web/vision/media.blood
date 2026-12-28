@@ -1,0 +1,198 @@
+namespace vision
+
+// No OpenCV objects except a linear decoder cross the ABI.
+@repr(transparent)
+priv struct Capture { priv raw: u64 }
+
+pub extern service Media {
+    fn open(path: [u8], mut props: [f64]) -> Option<Capture> = "pxcv_open"
+    fn close(cap: Capture) = "pxcv_close"
+    fn seek(cap: Capture, pos: f64, millis: i32) -> i32 = "pxcv_seek"
+    fn grab(cap: Capture) -> i32 = "pxcv_grab"
+    fn retrieve(cap: Capture, w: u32, h: u32, mut dst: [u8]) -> i32 = "pxcv_retrieve"
+    fn resize(src: [u8], w: u32, h: u32, mut dst: [u8], width: u32, height: u32, area: i32) -> i32 = "pxcv_resize"
+    fn encode(src: [u8], w: u32, h: u32, quality: i32, mut dst: [u8]) -> u64 = "pxcv_encode"
+    fn decode(src: [u8], mut dst: [u8], mut shape: [u32]) -> i32 = "pxcv_decode"
+    fn homography(image:[f64], field:[f64], mut out:[f64]) -> i32 = "pxcv_homography"
+    fn pnp(obj:[f64], image:[f64], k:[f64], method:i32, mut out:[f64]) -> i32 = "pxcv_pnp"
+    fn refine(obj:[f64], image:[f64], k:[f64], d:[f64], mut pose:[f64]) -> i32 = "pxcv_refine"
+    fn pinhole(obj:[f64], image:[f64], width:u32, height:u32, flags:i32, mut out:[f64]) -> i32 = "pxcv_pinhole"
+    fn fisheye(obj:[f64], image:[f64], counts:[u32], width:u32, height:u32, flags:i32, iters:i32, eps:f64, mut out:[f64]) -> i32 = "pxcv_fisheye"
+}
+
+@derive(Copy)
+pub enum Error { Dimensions, Open, Seek, Decode, Encode, Write, InvalidImage, InvalidCalibration, NoSolution, Implausible }
+
+pub struct Frame {
+    width: u32
+    height: u32
+    bgr: Vec<u8>
+}
+
+pub fn Frame.black(width: u32, height: u32) -> Frame fails { Error } {
+    if width == 0 || height == 0 || width > 32768 || height > 32768 { fail .Dimensions }
+    let size = width.to_u64() * height.to_u64() * 3
+    if size > 512 * 1024 * 1024 { fail .Dimensions }
+    Frame { width: width, height: height, bgr: Vec.filled<u8>(size, 0) }
+}
+
+priv fn render(frame: Frame, width: u32, height: u32, area: i32) -> Frame needs { Media } fails { Error } {
+    let out = Frame.black(width,height)?
+    if Media.resize(frame.bgr, frame.width, frame.height, mut out.bgr, width, height, area) != 1 {
+        fail .InvalidImage
+    }
+    out
+}
+
+pub fn Frame.resize(frame: Frame, width: u32, height: u32) -> Frame needs { Media } fails { Error } {
+    render(frame,width,height,0)?
+}
+
+pub fn Frame.resize_area(frame: Frame, width: u32, height: u32) -> Frame needs { Media } fails { Error } {
+    render(frame,width,height,1)?
+}
+
+priv fn test_resize() -> bool needs { Media } fails { Error } {
+    let image = Frame.black(20,10)?
+    let resized = image.resize(10,5)?
+    resized.bgr.len() == 150
+}
+test "OpenCV can resize a BGR frame" { provide { Media } { assert test_resize() ?? false } }
+
+@derive(Copy, std.Json)
+pub struct VideoInfo {
+    width: u32
+    height: u32
+    fps: f64
+    frames: u64
+}
+
+pub linear struct Reader {
+    priv cap: Capture
+    info: VideoInfo
+    priv ready: bool
+    priv next: u64
+}
+
+pub fn Reader.open(path: str) -> Reader needs { Media } fails { Error } {
+    let props = Vec.filled<f64>(4,0.0)
+    let .Some(cap) = Media.open(path,mut props) else { fail .Open }
+    if !(props[0] >= 1.0 && props[0] <= 32768.0 && props[1] >= 1.0 && props[1] <= 32768.0) {
+        Media.close(cap)
+        fail .Dimensions
+    }
+    let info = VideoInfo {
+        width:props[0].to_u32(), height:props[1].to_u32(),
+        fps:if props[2].is_finite() && props[2] > 0.0 { props[2] } else { 0.0 },
+        frames:if props[3] >= 0.0 && props[3] < 1e15 { props[3].to_u64() } else { 0 }
+    }
+    Reader {cap:move cap, info:info, ready:false, next:0}
+}
+
+pub fn Reader.close(move reader: Reader) needs { Media } {
+    let Reader { cap, .. } = move reader
+    Media.close(cap)
+}
+
+pub fn Reader.position(reader: Reader) -> u64 { reader.next }
+
+pub fn Reader.seek(mut reader: Reader, frame: u64) needs { Media } fails { Error } {
+    if Media.seek(reader.cap, frame.to_f64(), 0) != 1 { fail .Seek }
+    reader.next = frame
+    reader.ready = false
+}
+
+pub fn Reader.seek_seconds(mut reader: Reader, seconds: f64) needs { Media } fails { Error } {
+    if !seconds.is_finite() || seconds < 0.0 || seconds*reader.info.fps > 1e15 { fail .Seek }
+    if Media.seek(reader.cap,seconds*1000.0,1) != 1 { fail .Seek }
+    reader.next = (seconds*reader.info.fps).round().to_u64()
+    reader.ready = false
+}
+
+// Skipping does not retrieve BGR data. Keeping grab and retrieve separate
+// permits source-order sampling on interframe codecs.
+pub fn Reader.grab(mut reader: Reader) -> bool needs { Media } fails { Error } {
+    let rc = Media.grab(reader.cap)
+    reader.ready = rc == 1
+    if rc < 0 { fail .Decode }
+    if reader.ready { reader.next += 1 }
+    reader.ready
+}
+
+pub fn Reader.retrieve(mut reader: Reader) -> Frame needs { Media } fails { Error } {
+    if !reader.ready { fail .Decode }
+    let w = reader.info.width
+    let h = reader.info.height
+    let out = Frame.black(w,h)?
+    if Media.retrieve(reader.cap,w,h,mut out.bgr) != 1 { fail .Decode }
+    out
+}
+
+pub fn Reader.read(mut reader: Reader) -> Option<Frame> needs { Media } fails { Error } {
+    if !reader.grab()? { return .None }
+    .Some(reader.retrieve()?)
+}
+
+pub fn Reader.at(mut reader: Reader, frame: u64) -> Frame needs { Media } fails { Error } {
+    if frame < reader.next || frame - reader.next > 30 {
+        reader.seek(frame)?
+    } else {
+        while reader.next < frame { if !reader.grab()? { fail .Decode } }
+    }
+    let .Some(image) = reader.read()? else { fail .Decode }
+    image
+}
+
+pub fn probe(path: str) -> VideoInfo needs { Media } fails { Error } {
+    let reader = Reader.open(path)?
+    let info = reader.info
+    Reader.close(move reader)
+    info
+}
+
+pub fn read_frame(path: str, index: u64) -> Frame needs { Media } fails { Error } {
+    let reader = Reader.open(path)?
+    defer Reader.close(move reader)
+    reader.at(index)?
+}
+
+pub fn read_frame_at(path: str, seconds: f64) -> Frame needs { Media } fails { Error } {
+    let reader = Reader.open(path)?
+    defer Reader.close(move reader)
+    if !seconds.is_finite() || seconds < 0.0 || seconds*reader.info.fps > 1e15 { fail .Seek }
+    reader.at((seconds*reader.info.fps).to_u64())?
+}
+
+priv fn encode_image(frame: Frame, quality: i32) -> Vec<u8> needs { Media } fails { Error } {
+    let result = Vec.filled<u8>(1024 + frame.bgr.len()/3,0)
+    for _ in 0..2u64 {
+        let n = Media.encode(frame.bgr,frame.width,frame.height,quality,mut result)
+        if n == 0 { fail .Encode }
+        if n <= result.len() { result.truncate(n); return result }
+        result = Vec.filled<u8>(n,0)
+    }
+    fail .Encode
+}
+
+pub fn Frame.jpeg(frame: Frame, quality: u8) -> Vec<u8> needs { Media } fails { Error } {
+    encode_image(frame,quality.to_i32())?
+}
+
+pub fn Frame.png(frame: Frame) -> Vec<u8> needs { Media } fails { Error } {
+    encode_image(frame,-1)?
+}
+
+pub fn Frame.decode(bytes: [u8]) -> Frame needs { Media } fails { Error } {
+    let dims = Vec.filled<u32>(2,0)
+    let pixels: Vec<u8> = []
+    if Media.decode(bytes,mut pixels,mut dims) != 2 { fail .InvalidImage }
+    let image = Frame.black(dims[0],dims[1])?
+    if Media.decode(bytes,mut image.bgr,mut dims) != 1 { fail .InvalidImage }
+    image
+}
+
+test "invalid path is rejected before opening a stream" {
+    provide { Media } {
+        assert (try probe("")).is_err()
+    }
+}

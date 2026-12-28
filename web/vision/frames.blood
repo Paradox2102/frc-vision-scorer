@@ -1,0 +1,56 @@
+namespace vision
+
+@derive(Copy, std.Json)
+pub struct Rect { x: u32, y: u32, width: u32, height: u32 }
+
+pub fn Frame.valid(frame: Frame) -> bool {
+    frame.width > 0 && frame.height > 0 && frame.width <= 32768 && frame.height <= 32768 &&
+        frame.width.to_u64() * frame.height.to_u64() * 3 == frame.bgr.len()
+}
+
+pub fn Frame.crop(frame: Frame, rect: Rect) -> Frame fails { Error } {
+    if !frame.valid() || rect.x >= frame.width || rect.y >= frame.height { fail .Dimensions }
+    let w = std.num.min(rect.width, frame.width - rect.x)
+    let h = std.num.min(rect.height, frame.height - rect.y)
+    let out = Frame.black(w,h)?
+    let stride = frame.width.to_u64()*3
+    let row = w.to_u64()*3
+    let first = rect.y.to_u64()*stride + rect.x.to_u64()*3
+    for i in 0..h.to_u64() {
+        out.bgr.copy_from_slice(i*row, frame.bgr, first+i*stride, row)
+    }
+    out
+}
+
+pub fn Frame.mask(mut frame: Frame, rect: Rect) fails { Error } {
+    if !frame.valid() { fail .InvalidImage }
+    if rect.x >= frame.width || rect.y >= frame.height { return }
+    let w = std.num.min(rect.width, frame.width - rect.x)
+    let h = std.num.min(rect.height, frame.height - rect.y)
+    let stride = frame.width.to_u64()*3
+    let first = rect.y.to_u64()*stride + rect.x.to_u64()*3
+    for i in 0..h.to_u64() {
+        let start = first+i*stride
+        std.slice.fill(mut frame.bgr[start..start+w.to_u64()*3],0)
+    }
+}
+
+pub fn Frame.extract(frame: Frame, crop: Rect, masks: [Rect]) -> Frame fails { Error } {
+    let out = frame.crop(crop)?
+    for rect in masks { out.mask(rect)? }
+    out
+}
+
+pub fn write_jpeg(path: str, crop: Frame, scale: f64)
+        needs { Media, std.sys.Fs } fails { Error } {
+    let w = crop.width.to_f64()*scale
+    let h = crop.height.to_f64()*scale
+    if !(w >= 1.0 && w < 32769.0 && h >= 1.0 && h < 32769.0) { fail .Dimensions }
+    let data = crop.resize_area(w.to_u32(), h.to_u32())?.jpeg(95)?
+    std.sys.Fs.write(path,data) ?? fail .Write
+}
+
+pub fn worker_count(enabled: bool, cpus: u64) -> u64 {
+    if !enabled || cpus < 6 { return 0 }
+    std.num.min(4,cpus/3)
+}

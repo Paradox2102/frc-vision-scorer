@@ -1,0 +1,57 @@
+namespace storage
+
+test "manual corrections preserve the renderer history, confidence alternatives and original embedding model" {
+    provide { SQLite, std.sys.MemFs } {
+        let db = open(":memory:")?
+        defer close(move db)
+        init_db(db)?
+        std.sys.write_text("meta.json",r#"{"summary":{"slot_labels":[{"slot":0,"team_number":"AMBIGUOUS"}]}}"#)?
+        let replay = std.json.decode<Map<str,std.json.Value>>(r#"{
+            "id":"j","event_key":"2026cur","match_key":"2026cur_qm8","meta_path":"meta.json",
+            "blue_teams":"[111,100]","red_teams":"[]"
+        }"#)?
+        insert_replay(db,replay)?
+        let rec = std.json.decode<Map<str,std.json.Value>>(r#"{
+            "job_id":"j","identity_id":7,"slot":0,"team_number":"111","alliance":"blue",
+            "label_share":0.60,"runner_up_team":"222","runner_up_share":0.35,"confirmed":1
+        }"#)?
+        upsert_match_robot_identity(db,rec)?
+        let crop = std.json.decode<Map<str,std.json.Value>>(r#"{"job_id":"j","identity_id":7,"embed_model":"old"}"#)?
+        insert_match_robot_crop(db,BinaryRow {fields:crop.clone(),image:.Some([0,2])})?
+        insert_match_robot_crop(db,BinaryRow {fields:move crop,image:.Some([0,2]),embedding:.Some([7,8])})?
+        let a = correct_replay_identity(db,"j",.None,.Some(0)," 222 ")?.unwrap_or(Map.new())
+        assert number(a,"verified_exemplars")? == 1
+        assert a.get("render_correction")?.get("old")?.is_null()
+        let updated = get_replay(db,"j")?.unwrap_or(Map.new())
+        assert string(updated,"blue_teams")? == r#"["222",100]"#
+        let identities = get_match_identities(db,"j")?
+        assert string(identities[0],"runner_up_team")? == "111"
+        assert identities[0].get("label_share")?.as_f64().unwrap_or(0.0) == 0.35
+        let minted = get_gallery_exemplars(db,"2026cur",[],"old")?
+        assert minted.len() == 1 && number(minted[0].fields,"verified")? == 1
+        assert minted[0].embedding.clone().unwrap_or([])[0] == 7
+        let b = correct_replay_identity(db,"j",.Some(7),.Some(1),"333")?.unwrap_or(Map.new())
+        assert b.get("render_correction")?.get("old")?.as_str().unwrap_or("") == "222"
+        assert get_match_identities(db,"j")?[0].get("label_share")?.is_null()
+        assert get_slot_corrections(db,"j")?.len() == 2
+        assert correct_replay_identity(db,"j",.Some(44),.None,"400")?.is_none()
+    }
+}
+
+test "unbound identities and older databases without HUD logs can still be corrected" {
+    provide { SQLite, std.sys.MemFs } {
+        let db = open(":memory:")?
+        defer close(move db)
+        init_db(db)?
+        let rec = std.json.decode<Map<str,std.json.Value>>(r#"{"job_id":"j","identity_id":7,"team_number":"111"}"#)?
+        upsert_match_robot_identity(db,rec)?
+        let a = correct_replay_identity(db,"j",.Some(7),.None,"222")?.unwrap_or(Map.new())
+        assert number(a,"slot")? == -1 && get_slot_corrections(db,"j")?.is_empty()
+        run_script(db,"DROP TABLE replay_slot_corrections")?
+        let bound = std.json.decode<Map<str,std.json.Value>>(r#"{"job_id":"j","slot":3,"team_number":"111"}"#)?
+        upsert_match_robot_identity(db,bound)?
+        let b = correct_replay_identity(db,"j",.None,.Some(3),"333")?.unwrap_or(Map.new())
+        assert !b.get("render_correction")?.get("recorded")?.as_bool().unwrap_or(true)
+        assert string(get_match_identities(db,"j")?[0],"team_number")? == "333"
+    }
+}

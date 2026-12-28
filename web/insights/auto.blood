@@ -1,0 +1,179 @@
+namespace insights
+
+// Slot identity can change during autonomous. Choose a single team for each
+// span of one slot. A gap of more than one second starts a new track.
+@derive(Copy)
+priv struct LabelRun { team:i64, first:u64, last:u64, count:u64 }
+priv struct Piece {
+    team:i64, slot:str, weight:u64,
+    votes:Map<i64,u64>, points:Vec<Sample>
+}
+
+priv fn runs(track:Vec<TrackPoint>,start:u64,stop:u64) -> Vec<LabelRun> {
+    let raw:Vec<LabelRun> = []
+    let strong = false
+    for i in start..stop {
+        let .Some(t) = track[i].id else { continue }
+        let n = raw.len()
+        if n > 0 && raw[n-1].team == t {
+            raw[n-1].last = i
+            raw[n-1].count += 1
+            if raw[n-1].count >= 3 { strong = true }
+        } else { raw.push(LabelRun {team:t,first:i,last:i,count:1}) }
+    }
+    if !strong { return raw }
+    let kept:Vec<LabelRun> = []
+    for r in raw {
+        if r.count < 3 { continue }
+        let n = kept.len()
+        if n > 0 && kept[n-1].team == r.team {
+            kept[n-1].last = r.last
+            kept[n-1].count += r.count
+        } else { kept.push(r) }
+    }
+    kept
+}
+
+// Unlabelled frames fall to the nearer strong run. Count all votes in
+// each span, including dropped short runs, for confidence and runner-up.
+priv fn pieces_for_slot(mut out:Vec<Piece>, slot:str, track:Vec<TrackPoint>, points:Vec<Sample>) {
+    let start:u64 = 0
+    while start < track.len() {
+        let end = start+1
+        while end < track.len() && track[end].s.time.t-track[end-1].s.time.t <= 1.0 { end += 1 }
+        let labels = runs(track,start,end)
+        let lo = start
+        for j in 0..labels.len() {
+            let hi = if j+1 == labels.len() { end } else { (labels[j].last+1+labels[j+1].first)/2 }
+            let votes:Map<i64,u64> = Map.new()
+            for i in lo..hi {
+                if track[i].id is .Some(id) {
+                    let count = votes.get(id) ?? 0
+                    votes.insert(id,count+1)
+                }
+            }
+            let segment:Vec<Sample> = []
+            for p in points {
+                if p.time.t >= track[lo].s.time.t && p.time.t <= track[hi-1].s.time.t { segment.push(p.clone()) }
+            }
+            if segment.len() > 0 {
+                let team = labels[j].team
+                let weight = votes.get(team) ?? 0
+                out.push(Piece {team:team,slot:slot.clone(),votes:move votes,weight:weight,points:move segment})
+            }
+            lo = hi
+        }
+        start = end
+    }
+}
+
+priv fn stronger(a:Piece,b:Piece) -> std.Ordering {
+    if a.weight > b.weight { return .Less }
+    if a.weight < b.weight { return .Greater }
+    if a.points.len() > b.points.len() { return .Less }
+    if a.points.len() < b.points.len() { return .Greater }
+    .Equal
+}
+
+priv fn earlier(a:Piece,b:Piece) -> std.Ordering {
+    compare_float(a.points[0].time.t,b.points[0].time.t)
+}
+
+priv fn select_pieces(mut t:Team,pieces:Vec<Piece>,field:Field) {
+    let kept:Vec<Piece> = []
+    for piece in pieces {
+        if t.id != piece.team { continue }
+        let lo = piece.points[0].time.t
+        let hi = piece.points[piece.points.len()-1].time.t
+        let conflict = for k in kept {
+            if hi > k.points[0].time.t+0.4 && lo < k.points[k.points.len()-1].time.t-0.4 {
+                break true
+            }
+        } else { false }
+        if !conflict { kept.push(piece.clone()) }
+    }
+    if kept.len() == 0 {
+        let fallback:Vec<Sample> = []
+        for s in t.samples { if !s.time.teleop { fallback.push(s.clone()) } }
+        t.path = move fallback
+        if t.path.len() > 0 { t.auto_source = .Some("frames") }
+        return
+    }
+    kept.sort_by(earlier)
+    let slots:Vec<str> = []
+    let votes:Map<i64,u64> = Map.new()
+    let total:u64 = 0
+    let runner:u64 = 0
+    let winner:u64 = 0
+    for piece in kept {
+        if !slots.contains(piece.slot) { slots.push(piece.slot.clone()) }
+        for id in piece.votes.keys_view() {
+            let previous = votes.get(id) ?? 0
+            let n = piece.votes.get(id) ?? 0
+            votes.insert(id,previous+n)
+            total += n
+            if id == t.id { winner += n } else { runner = std.num.max(runner,previous+n) }
+        }
+        for p in piece.points {
+            let s = p.clone()
+            s.red = t.red
+            s.confirmed = false
+            let (x,y) = project(field,p.x,p.y,t.red)
+            s.ax = x
+            s.ay = y
+            t.path.push(s)
+        }
+    }
+    t.auto_slot = .Some(std.text.join(slots,"+"))
+    t.auto_source = .Some("autonomous_paths")
+    let denom = std.num.max(total,1).to_f64()
+    t.share = .Some(rounded(winner.to_f64()/denom,3))
+    t.runner = .Some(rounded(runner.to_f64()/denom,3))
+}
+
+priv fn attach_paths(mut md:Match,auto:Vec<TrackPoint>,summary:std.json.DocNode) {
+    let pieces:Vec<Piece> = []
+    if summary.get("autonomous_paths") is .Some(paths) {
+        let slots = paths.fields()
+        while slots.next(paths) is .Some(entry) {
+            let slot = entry.key_str()
+            let values = entry.value
+            let track:Vec<TrackPoint> = []
+            let points:Vec<Sample> = []
+            let first:i64 = 1073741824
+            let it = values.elems()
+            while it.next(values) is .Some(row) {
+                let .Some(frame) = integer_at(row,"frame_num") else { continue }
+                first = std.num.min(first,frame)
+                let .Some(time) = clock_at(md.clock,frame) else { continue }
+                if time.teleop { continue }
+                if sample(row,time,md.field,false,slot,false) is .Some(s) { points.push(s.clone()) }
+            }
+            for point in auto {
+                if point.s.slot != slot {continue}
+                track.push(point.clone())
+                if point.s.time.frame < first { points.push(point.s.clone()) }
+            }
+            track.sort_by_key { v => v.s.time.frame }
+            points.sort_by_key { p => p.time.frame }
+            pieces_for_slot(mut pieces,slot,track,points)
+        }
+    }
+    pieces.sort_by(stronger)
+    let claims:Set<str> = Set.new()
+    let field = md.field
+    for i in 0..md.teams.len() {
+        select_pieces(mut md.teams[i],pieces,field)
+        if md.teams[i].auto_slot.is_some() {
+            for s in md.teams[i].path { let _ = claims.insert("${s.slot}:${s.time.frame}") }
+        }
+    }
+    let unknown:Vec<Sample> = []
+    let consumed:u64 = 0
+    for s in md.unknown {
+        if !s.time.teleop && claims.contains("${s.slot}:${s.time.frame}") { consumed += 1 }
+        else { unknown.push(s.clone()) }
+    }
+    md.unknown = move unknown
+    md.unlabelled[0] -= consumed.to_f64()*md.dt
+}

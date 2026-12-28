@@ -1,0 +1,208 @@
+namespace host
+
+priv const OVERLAY_VIDEO:str = "hud.orientation.mp4"
+priv const OVERLAY_DATA:str = "orientation.json"
+
+priv fn param(req:http.Request, key:str) -> str {
+    let query = std.text.from_utf8_slice(req.query()) ?? return ""
+    std.url.query_param(query,key) ?? ""
+}
+
+priv fn sibling(path:str, name:str) -> str {
+    let base = std.path.parent(path) ?? return ""
+    std.path.join(base,name)
+}
+
+priv fn load_object(path:str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) ?? return .None
+    let data = std.json.Value.parse_bytes(raw) ?? return .None
+    if !data.is_object() { return .None }
+    .Some(move data)
+}
+
+priv fn overlay_available(row:Map<str,std.json.Value>, stats:std.json.Value) -> bool needs { std.sys.Fs } {
+    if text_field(row,"render_status") != "rendered" { return false }
+    let id = stats.get("replay_id") ?? return false
+    if (id.as_str() ?? "") != text_field(row,"id") { return false }
+    let orientation = stats.get("orientation") ?? return false
+    let status = orientation.get("status") ?? return false
+    if (status.as_str() ?? "") != "available" { return false }
+    let video = text_field(row,"video_path")
+    for name in [OVERLAY_VIDEO,OVERLAY_DATA] {
+        let st = std.sys.Fs.lstat(sibling(video,name)) ?? return false
+        if st.kind != .File { return false }
+    }
+    true
+}
+
+priv fn replay_metadata(db:storage.Database, key:str) -> http.Response
+    needs { std.sys.Fs, storage.SQLite } fails { storage.Error } {
+    let row = storage.get_replay(db,key)? ?? return not_found("not found")
+    let path = text_field(row,"meta_path")
+    let data = std.sys.Fs.read(path) ?? return not_found("metadata missing")
+    let doc = std.json.decode_bytes<Map<str,std.json.Value>>(data) ?? return http.Response.status_json(500)
+    let info:Map<str,std.json.Value> = Map.new()
+    for field in ["id","label","match_key","render_status","render_error"] {
+        info.insert(field.clone(),row.get(field) ?? .Null)
+    }
+    let name = text_field(row,"match_key")
+    if !name.is_empty() {
+        if storage.get_match_by_key(db,name)? is .Some(game) {
+            for field in ["event_name","comp_level","match_number","set_number"] {
+                info.insert(field.clone(),game.get(field) ?? .Null)
+            }
+        }
+    }
+    let stats = load_object(sibling(path,"render.json")) ?? .Null
+    let orientation = stats.get("orientation") ?? .Null
+    let state = orientation.get("status") ?? .Null
+    if (state.as_str() ?? "") == "available" && !overlay_available(row,stats) {
+        let report = std.json.decode<Map<str,std.json.Value>>(stats.encode()) ?? Map.new()
+        let unset = std.json.Value.parse(r#"{"status":"unavailable","reason":"Re-render to restore orientation."}"#) ?? .Null
+        report.insert("orientation",move unset)
+        stats = std.json.Value.parse(std.json.encode(report)) ?? .Null
+    }
+    info.insert("render_stats",move stats)
+    doc.insert("replay_info",std.json.Value.parse(std.json.encode(info)) ?? .Null)
+    http.Response.json(200,doc)
+}
+
+priv struct Transfer {
+    path:str, offset:u64, stop:u64, file:std.sys.Stat
+}
+
+priv fn file_name(label:str, suffix:str) -> str {
+    let name = ""
+    for c in label.chars() {
+        if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '-' {
+            name.push(std.text.from_scalar(c))
+        } else if !name.is_empty() { name.push("_") }
+    }
+    while name.ends_with("_") { name = name[0..name.len()-1].clone() }
+    if name.is_empty() { name = "replay" }
+    "$name.$suffix"
+}
+
+// A half-open interval simplifies range reads. Support one byte range, including
+// the open-ended requests a browser makes when seeking through a match.
+priv fn interval(header:str, size:u64) -> Option<(u64,u64)> {
+    let value = header.strip_prefix("bytes=") ?? return .None
+    let parts = value.split("-")
+    if parts.len() != 2 || size == 0 { return .None }
+    if parts[0].is_empty() {
+        let suffix = std.num.parse_u64(parts[1]) ?? return .None
+        if suffix == 0 { return .None }
+        return .Some((size-std.num.min(size,suffix),size))
+    }
+    let start = std.num.parse_u64(parts[0]) ?? return .None
+    if start >= size { return .None }
+    if parts[1].is_empty() { return .Some((start,size)) }
+    let end = std.num.parse_u64(parts[1]) ?? return .None
+    if end < start { return .None }
+    .Some((start,std.num.min(size-1,end)+1))
+}
+
+priv fn transfer_request(req:http.Request, db_path:str, id:u64, mut open:Map<u64,Transfer>) -> http.Outcome
+    needs { std.sys.Fs, storage.SQLite } fails { storage.Error, http.InvalidHeader } {
+    let db = storage.open(db_path)?
+    defer storage.close(move db)
+    let key = req.param(0) ?? ""
+    let row = storage.get_replay(db,key)? ?? return .Reply(not_found("not found"))
+    let route = req.route_id()
+    let mode = std.text.ascii_lower_str(param(req,"orientation"))
+    let overlay = route == 33 || ((route == 30 || route == 31) && (mode == "true" || mode == "1" || mode == "yes"))
+    let json = route == 32 || route == 33
+    let video = text_field(row,"video_path")
+    let path = if overlay {
+        let stats = load_object(sibling(video,"render.json")) ?? .Null
+        if !overlay_available(row,stats) { return .Reply(not_found("Orientation unavailable.")) }
+        sibling(video,if json { OVERLAY_DATA } else { OVERLAY_VIDEO })
+    } else if json { text_field(row,"meta_path") } else { video.clone() }
+    let st = std.sys.Fs.lstat(path) ?? return .Reply(not_found("not found"))
+    if st.kind != .File { return .Reply(not_found("not found")) }
+    let size = st.len
+    let start:u64 = 0
+    let stop = size
+    let head = http.ResponseHead.ok()
+    if req.header("range") is .Some(header) {
+        let bounds = interval(header,size) ?? return .Reply(
+            http.Response.bytes(416,[]).with_header("Content-Range","bytes */$size")
+        )
+        start = bounds.0
+        stop = bounds.1
+        head = http.ResponseHead.new(206).with_header("Content-Range","bytes $start-${stop-1}/$size")?
+    }
+    head = head.with_content_type(if json { "application/json" } else { "video/mp4" })?
+    head = head.with_header("Accept-Ranges","bytes")?
+    if route != 30 {
+        let ext = if json { "json" } else { "mp4" }
+        let suffix = if overlay { "orientation.$ext" } else { ext.clone() }
+        let label = file_name(text_field(row,"label"),suffix)
+        head = head.with_header("Content-Disposition","attachment; filename=\"$label\"")?
+    }
+    open.insert(id,Transfer { path:move path,offset:start,stop:stop,file:st })
+    .Pull { head:move head,flight:http.FlightId.new(id) }
+}
+
+// Keep no open OS resources across cancellation. Validate file identity to
+// prevent mixing two render generations in the middle of one HTTP response.
+priv fn send_chunk(mut streams:Map<u64,Transfer>, id:u64, mut out:std.bytes.Bytes) -> http.PullStep needs { std.sys.Fs } {
+    let body = streams.remove(id) ?? return .Abort
+    if body.offset >= body.stop { return .Done }
+    let fd = std.sys.Fs.open(body.path,.ReadNonBlockNoFollow) ?? return .Abort
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? return .Abort
+    if st.file_id() != body.file.file_id() || st.len != body.file.len || st.modified != body.file.modified {
+        return .Abort
+    }
+    let len = std.num.min(65536u64,body.stop-body.offset)
+    let data = std.sys.Fs.read_exact_at(fd,body.offset,len) ?? return .Abort
+    out.push_bytes(data)
+    body.offset += len
+    if body.offset >= body.stop { return .Done }
+    streams.insert(id,move body)
+    .More
+}
+
+test "suffix, oversized and invalid single byte ranges" {
+    assert interval("bytes=4-",8) == .Some((4,8))
+    assert interval("bytes=-2",8) == .Some((6,8))
+    assert interval("bytes=1-999",8) == .Some((1,8))
+    assert interval("bytes=8-",8).is_none()
+    assert interval("bytes=5-1",8).is_none()
+    assert interval("bytes=0-0",0).is_none()
+}
+
+priv fn empty_streams() -> std.sync.Shared<std.sync.Mutex<Map<u64,Transfer>>> {
+    std.sync.Shared.new_mutex<Map<u64,Transfer>>(Map.new())
+}
+
+priv layer Streaming(move db_path:str): http.Exchange needs { http.App, storage.SQLite, std.sys.Fs } {
+    let path:str = own_path(move db_path)
+    let streams:std.sync.Shared<std.sync.Mutex<Map<u64,Transfer>>> = empty_streams()
+
+    fn routes(mut b:http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        b.add(.Get,"/api/replays/{replay_id}/video",30)?
+        b.add(.Get,"/api/replays/{replay_id}/download/video",31)?
+        b.add(.Get,"/api/replays/{replay_id}/download/data",32)?
+        b.add(.Get,"/api/replays/{replay_id}/download/orientation",33)?
+    }
+
+    fn handle(meta:http.RequestMeta,mut req:http.Request,_body:http.CompletedBody) -> http.Outcome {
+        if meta.route_id >= 30 && meta.route_id <= 33 && meta.match_status == 200 {
+            return streams.with_mutex { mut open =>
+                transfer_request(req,path,meta.request_id,mut open) ?? .Reply(http.Response.status_json(500))
+            }
+        }
+        .Reply(http.App.handle(mut req))
+    }
+
+    fn pull(_meta:http.RequestMeta,flight:http.FlightId,mut out:std.bytes.Bytes) -> http.PullStep {
+        streams.with_mutex { mut open => send_chunk(mut open,flight.raw(),mut out) }
+    }
+
+    fn on_close(meta:http.RequestMeta,_reason:http.StreamCloseReason) {
+        streams.with_mutex { mut open => let _ = open.remove(meta.request_id) }
+    }
+}

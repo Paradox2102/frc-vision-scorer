@@ -3,6 +3,10 @@ namespace scouting
 // Grid rows t, observed, home x, speed. Write one record at the end of
 // each complete inbound attempt. Do not infer a crossing across a long gap.
 @export("px_attempts")
+pub fn abi_attempts(p: [f64], mut out: [f64]) -> u32 {
+    attempts(p,mut out)
+}
+
 pub fn attempts(p: [f64], mut out: [f64]) -> u32 {
     if p.len() < 7 || (p.len()-7)%4 != 0 || out.len() != p.len()-7 { return 0 }
     let neutral = false
@@ -51,6 +55,10 @@ pub fn attempts(p: [f64], mut out: [f64]) -> u32 {
 
 // Teleop gaps with both endpoints close to the target's own barrier.
 @export("px_gaps")
+pub fn abi_gaps(p: [f64], mut out: [f64]) -> u32 {
+    gaps(p,mut out)
+}
+
 pub fn gaps(p: [f64], mut out: [f64]) -> u32 {
     if p.len() < 5 || p.len()-5 != 2*out.len() { return 0 }
     let last: u64 = 0
@@ -75,6 +83,10 @@ pub fn gaps(p: [f64], mut out: [f64]) -> u32 {
 // Rows: live, hx, hy, seen, target x/y, separation, crossing, firing,
 // last gap index (zero if none), target y at the start of the gap.
 @export("px_contest")
+pub fn abi_contest(p: [f64], mut out: [f64]) -> u32 {
+    contest(p,mut out)
+}
+
 pub fn contest(p: [f64], mut out: [f64]) -> u32 {
     if p.len() < 12 || (p.len()-12)%11 != 0 { return 0 }
     let n = (p.len()-12)/11

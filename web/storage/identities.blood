@@ -1,0 +1,163 @@
+namespace storage
+
+// Old jobs used a slot as the key. Modern identities survive slot changes,
+// so an explicit identity must always take precedence, including zero.
+priv fn identity_key(row:Map<str,std.json.Value>) -> i64 fails { Error } {
+    let id = (row.get("identity_id") ?? .Null).as_i64()
+    if id is .Some(n) { return n }
+    number(row,"slot")?
+}
+
+priv fn truth(v:std.json.Value) -> bool {
+    if v.as_bool() is .Some(b) { return b }
+    if v.as_f64() is .Some(n) { return n != 0.0 }
+    if v.as_str() is .Some(s) { return !s.is_empty() }
+    false
+}
+
+pub fn upsert_match_robot_identity(db:Database, row:Map<str,std.json.Value>) needs { SQLite } fails { Error } {
+    execute_named(db,"upsert_match_robot_identity",[
+        field(row,"job_id")?,.Int(identity_key(row)?),field(row,"slot")?,field(row,"slot_label")?,
+        field(row,"alliance")?,field(row,"team_number")?,bit(truth(row.get("confirmed") ?? .Null)),
+        field(row,"source")?,field(row,"confidence")?,field(row,"label_share")?,field(row,"runner_up_team")?,
+        field(row,"runner_up_share")?
+    ])?
+}
+
+pub fn upsert_match_robot_identities(db:Database, rows:Vec<Map<str,std.json.Value>>) needs { SQLite } fails { Error } {
+    if rows.is_empty() { return }
+    run_script(db,"BEGIN IMMEDIATE")?
+    errdefer rollback(db)
+    for row in rows { upsert_match_robot_identity(db,row)? }
+    run_script(db,"COMMIT")?
+}
+
+pub fn get_match_identities(db:Database, job_id:str) -> Vec<Map<str,std.json.Value>> needs { SQLite } fails { Error } {
+    many(db,"get_match_identities",[text(job_id)])?
+}
+
+pub fn insert_match_robot_crop(db:Database, row:BinaryRow) needs { SQLite } fails { Error } {
+    execute_named(db,"insert_match_robot_crop",[
+        field(row.fields,"job_id")?,.Int(identity_key(row.fields)?),field(row.fields,"legibility")?,
+        opt_bytes(row.embedding),opt_bytes(row.image),field(row.fields,"embed_model")?
+    ])?
+}
+
+pub fn insert_match_robot_crops(db:Database, rows:Vec<BinaryRow>) needs { SQLite } fails { Error } {
+    if rows.is_empty() { return }
+    run_script(db,"BEGIN IMMEDIATE")?
+    errdefer rollback(db)
+    for row in rows { insert_match_robot_crop(db,row)? }
+    run_script(db,"COMMIT")?
+}
+
+pub fn get_match_crops(db:Database, job_id:str, identity_id:i64) -> Vec<BinaryRow> needs { SQLite } fails { Error } {
+    binary_rows(db,statement(db,"get_match_crops")?,[text(job_id),.Int(identity_id)])?
+}
+
+pub fn replace_match_identity_segments(db:Database, job_id:str, rows:Vec<Map<str,std.json.Value>>) needs { SQLite } fails { Error } {
+    run_script(db,"BEGIN IMMEDIATE")?
+    errdefer rollback(db)
+    execute_named(db,"replace_match_identity_segments_1",[text(job_id)])?
+    for row in rows {
+        execute_named(db,"replace_match_identity_segments_2",[
+            text(job_id),.Int(number(row,"slot")?),field(row,"slot_label")?,.Int(number(row,"start_frame")?),
+            .Int(number(row,"end_frame")?),field(row,"team_number")?,bit(truth(row.get("confirmed") ?? .Null)),
+            field(row,"score")?,field(row,"source")?
+        ])?
+    }
+    run_script(db,"COMMIT")?
+}
+
+pub fn get_match_identity_segments(db:Database, job_id:str) -> Vec<Map<str,std.json.Value>> needs { SQLite } fails { Error } {
+    many(db,"get_match_identity_segments",[text(job_id)])?
+}
+
+pub fn insert_match_robot_binding(db:Database, row:Map<str,std.json.Value>) needs { SQLite } fails { Error } {
+    execute_named(db,"insert_match_robot_binding",[
+        field(row,"job_id")?,.Int(identity_key(row)?),.Int(number(row,"slot")?),
+        .Int(number(row,"start_frame")?),field(row,"end_frame")?
+    ])?
+}
+
+pub fn get_match_bindings(db:Database, job_id:str) -> Vec<Map<str,std.json.Value>> needs { SQLite } fails { Error } {
+    many(db,"get_match_bindings",[text(job_id)])?
+}
+
+// Preserve the first valid incumbent of each physical slot. Fill vacancies
+// from that alliance by confirmation, descending confidence, then identity.
+// Rows are already ordered by identity_id, so retain the first exact tie.
+priv fn canonical_order(ids:Vec<Map<str,std.json.Value>>) -> Vec<Option<u64>> {
+    let result = Vec.filled<Option<u64>>(6,.None)
+    for i in 0..ids.len() {
+        let side = string(ids[i],"alliance") ?? continue
+        let slot = number(ids[i],"slot") ?? continue
+        if slot < 0 || slot >= 6 { continue }
+        let index = slot.to_u64()
+        let expected = if index < 3 { "blue" } else { "red" }
+        if side == expected && result[index].is_none() { result[index] = .Some(i) }
+    }
+    for slot in 0..6u64 {
+        if result[slot].is_some() { continue }
+        let expected = if slot < 3 { "blue" } else { "red" }
+        let best:Option<u64> = .None
+        let best_confirmed = false
+        let best_confidence:f64 = 0.0
+        for i in 0..ids.len() {
+            if result.contains(.Some(i)) { continue }
+            if (string(ids[i],"alliance") ?? "") != expected { continue }
+            let confirmed = truth(ids[i].get("confirmed") ?? .Null)
+            let confidence = (ids[i].get("confidence") ?? .Null).as_f64().unwrap_or(0.0)
+            if best.is_none() || (confirmed && !best_confirmed) ||
+               (confirmed == best_confirmed && confidence > best_confidence) {
+                best = .Some(i)
+                best_confirmed = confirmed
+                best_confidence = confidence
+            }
+        }
+        result[slot] = best
+    }
+    result
+}
+
+pub fn get_replay_identities(db:Database, job_id:str) -> Map<str,std.json.Value> needs { SQLite } fails { Error } {
+    let ids = get_match_identities(db,job_id)?
+    let slots = canonical_order(ids)
+    let robots:Vec<Map<str,std.json.Value>> = []
+    for slot in 0..slots.len() {
+        let .Some(index) = slots[slot] else { continue }
+        let row = ids[index].clone()
+        let identity = identity_key(row)?
+        let position = slot%3+1
+        let prefix = if slot < 3 { "B" } else { "R" }
+        let label = if (number(row,"slot") ?? -1) == slot.to_i64() {
+            string(row,"slot_label") ?? "occluded"
+        } else { "$prefix$position" }
+        let item = Map.new<str,std.json.Value>()
+        for key in ["alliance","team_number","source","confidence","label_share","runner_up_team","runner_up_share"] {
+            item.insert(key.clone(),row.get(key) ?? .Null)
+        }
+        item.insert("identity_id",std.json.Value.from_i64(identity))
+        item.insert("slot",std.json.Value.from_u64(slot))
+        item.insert("slot_label",.Str(move label))
+        item.insert("confirmed",.Bool(truth(row.get("confirmed") ?? .Null)))
+        let images = std.buf.new<std.json.Value>()
+        let crops = binary_rows(db,r#"
+            SELECT image FROM match_robot_crop
+            WHERE job_id=? AND identity_id=? AND image IS NOT NULL ORDER BY legibility DESC
+        "#,[text(job_id),.Int(identity)])?
+        for crop in crops {
+            if crop.image is .Some(data) { images.push(.Str(jpeg_url(data))) }
+        }
+        item.insert("crops",.List(move images))
+        robots.push(move item)
+    }
+    let result = Map.new<str,std.json.Value>()
+    result.insert("job_id",.Str(job_id.clone()))
+    result.insert("robots",rows_value(robots))
+    if !table_columns(db,"match_robot_identity_segment")?.is_empty() {
+        let segments = get_match_identity_segments(db,job_id)?
+        if !segments.is_empty() { result.insert("segments",rows_value(segments)) }
+    }
+    result
+}

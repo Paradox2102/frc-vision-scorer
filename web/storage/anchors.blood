@@ -1,0 +1,198 @@
+namespace storage
+
+pub const LIVE:str = "live"
+pub const KIND_DIGITS:str = "digits"
+pub const KIND_ELIM:str = "elimination"
+
+pub struct Anchor {
+    team:str, kind:str, p:f64, frame_num:i64, alliance_color:Option<str>, tile:Vec<u8>,
+    match_key:Option<str> = .None, match_number:Option<i64> = .None,
+    replay_id:Option<str> = .None, id:Option<i64> = .None
+}
+
+pub struct AnchorStore {
+    root:str, scope:str, event_key:str
+}
+
+pub struct AnchorSource {
+    match_key:str, match_number:Option<i64> = .None, replay_id:Option<str> = .None
+}
+
+pub fn schedule_rank(key:str) -> Option<i64> {
+    let rank = domain.rank(key)
+    if rank[0] == 99 { return .None }
+    if rank[0] == 0 { return .Some(rank[2]) }
+    if rank[1] > (std.i64.MAX-rank[0]*1000-rank[2])/10 { return .None }
+    let base = rank[0]*1000 + rank[1]*10
+    if rank[2] > std.i64.MAX-base { return .None }
+    .Some(base+rank[2])
+}
+
+pub fn check_name(name:str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { continue }
+        if i == 0 || (c != '.' && c != '-' && c != '_') { return false }
+    }
+    true
+}
+
+priv fn validate_target(store:AnchorStore) fails { Error } {
+    if !check_name(store.scope) { fail invalid("anchor namespace") }
+    if !check_name(store.event_key) { fail invalid("event_key") }
+}
+
+pub fn validate_anchors(store:AnchorStore, anchors:Vec<Anchor>) fails { Error } {
+    validate_target(store)?
+    for item in anchors {
+        if item.kind != KIND_DIGITS && item.kind != KIND_ELIM { fail invalid("anchor kind") }
+    }
+}
+
+priv fn tile_dir(store:AnchorStore) -> str {
+    std.path.join(store.root,"${store.scope}/${store.event_key}")
+}
+
+priv fn tile_relpath(store:AnchorStore, id:i64) -> str {
+    "${store.scope}/${store.event_key}/$id.jpg"
+}
+
+// Never read or delete a path supplied by a damaged database. Recompute it
+// from the validated directory components and the AUTOINCREMENT key.
+priv fn stored_path(store:AnchorStore, row:Map<str,std.json.Value>) -> Option<str> {
+    let id = number(row,"id") ?? return .None
+    let rel = string(row,"tile_path") ?? return .None
+    if id < 1 || rel != tile_relpath(store,id) { return .None }
+    .Some(std.path.join(store.root,rel))
+}
+
+priv fn discard_tiles(paths:Vec<str>) needs { std.sys.Fs } {
+    for path in paths { std.sys.Fs.remove(path) ?? () }
+}
+
+priv fn write_tile(path:str, bytes:[u8]) needs { std.sys.Fs } fails { Error } {
+    // A failed write may already have created a partial tile. Clean it up
+    // here, and only unlink it if this writer obtained exclusive creation.
+    let fd = std.sys.Fs.open(path,.CreateNew) ?? fail Error {stage:"create tile",code:10}
+    errdefer { std.sys.Fs.remove(path) ?? () }
+    let wrote = try std.sys.Fs.write_all(fd,bytes)
+    std.sys.Fs.close(move fd) ?? fail Error {stage:"close tile",code:10}
+    if wrote.is_err() { fail Error {stage:"write tile",code:10} }
+}
+
+priv fn remove_anchor_rows(db:Database, store:AnchorStore, key:Option<str>) -> Vec<str> needs { SQLite } fails { Error } {
+    let clause = "WHERE namespace=? AND event_key=?"
+    let args:Vec<Bind> = [text(store.scope),text(store.event_key)]
+    if key is .Some(value) {
+        clause.push(" AND match_key=?")
+        args.push(text(value))
+    }
+    let paths:Vec<str> = []
+    for row in query(db,"SELECT id,tile_path FROM event_anchors $clause",args)? {
+        if stored_path(store,row) is .Some(path) { paths.push(path.clone()) }
+    }
+    execute(db,"DELETE FROM event_anchors $clause",args)?
+    paths
+}
+
+// Replace one match's lineup atomically. The old rows and files survive
+// any failure before COMMIT. Only a committed replacement can retire tiles.
+pub fn replace_event_anchors(db:Database, store:AnchorStore, source:AnchorSource, anchors:Vec<Anchor>) -> u64
+    needs { SQLite, std.sys.Fs } fails { Error } {
+    validate_anchors(store,anchors)?
+    let rank = if source.match_number.is_some() { source.match_number } else { schedule_rank(source.match_key) }
+    run_script(db,"BEGIN IMMEDIATE")?
+    errdefer rollback(db)
+    run_script(db,ANCHORS)?
+    let old = remove_anchor_rows(db,store,.Some(source.match_key.clone()))?
+    let added:Vec<str> = []
+    errdefer discard_tiles(added)
+    if !anchors.is_empty() {
+        std.sys.Fs.make_dir_all(tile_dir(store)) ?? fail Error {stage:"anchor directory",code:10}
+    }
+    for a in anchors {
+        execute(db,r#"
+            INSERT INTO event_anchors
+                (namespace,event_key,team,match_key,match_number,replay_id,frame_num,alliance_color,kind,p,tile_path)
+            VALUES(?,?,?,?,?,?,?,?,?,?,'')
+        "#,[text(store.scope),text(store.event_key),text(a.team),text(source.match_key),opt_int(rank),
+            opt_text(source.replay_id),.Int(a.frame_num),opt_text(a.alliance_color),text(a.kind),.Real(a.p)])?
+        let id = SQLite.inserted(db.conn)
+        let rel = tile_relpath(store,id)
+        execute(db,"UPDATE event_anchors SET tile_path=? WHERE id=?",[text(rel),.Int(id)])?
+        let path = std.path.join(store.root,rel)
+        write_tile(path,a.tile)?
+        added.push(move path)
+    }
+    run_script(db,"COMMIT")?
+    discard_tiles(old)
+    anchors.len()
+}
+
+pub fn clear_event_anchors(db:Database, store:AnchorStore) -> i64 needs { SQLite, std.sys.Fs } fails { Error } {
+    validate_target(store)?
+    run_script(db,"BEGIN IMMEDIATE")?
+    errdefer rollback(db)
+    run_script(db,ANCHORS)?
+    let old = remove_anchor_rows(db,store,.None)?
+    let count = SQLite.changed(db.conn)
+    run_script(db,"COMMIT")?
+    discard_tiles(old)
+    count
+}
+
+pub fn fetch_event_anchors(db:Database, store:AnchorStore, teams:Vec<str>, exclude_match_key:Option<str>,
+                           max_match_number:Option<i64>) -> Map<str,Vec<Anchor>>
+    needs { SQLite, std.sys.Fs } fails { Error } {
+    validate_target(store)?
+    let output = Map.new<str,Vec<Anchor>>()
+    if teams.is_empty() || table_columns(db,"event_anchors")?.is_empty() { return output }
+    let sql = "SELECT * FROM event_anchors WHERE namespace=? AND event_key=? AND team IN (${marks(teams.len())}) AND match_key != ?"
+    let args:Vec<Bind> = [text(store.scope),text(store.event_key)]
+    for team in teams { args.push(text(team)) }
+    args.push(text(exclude_match_key.clone().unwrap_or("")))
+    if max_match_number is .Some(limit) {
+        sql.push(" AND match_number <= ?")
+        args.push(.Int(limit))
+    }
+    sql.push(" ORDER BY id")
+    for row in query(db,sql,args)? {
+        let .Some(path) = stored_path(store,row) else { continue }
+        let tile = std.sys.Fs.read(path) ?? continue
+        let team = string(row,"team")?
+        let item = Anchor {
+            team:team.clone(),kind:string(row,"kind")?,
+            p:(row.get("p") ?? .Null).as_f64().unwrap_or(0.0),frame_num:number(row,"frame_num")?,
+            alliance_color:(row.get("alliance_color") ?? .Null).as_str(),tile:move tile,
+            match_key:.Some(string(row,"match_key")?),match_number:(row.get("match_number") ?? .Null).as_i64(),
+            replay_id:(row.get("replay_id") ?? .Null).as_str(),id:.Some(number(row,"id")?)
+        }
+        output.push_entry(move team,move item)
+    }
+    output
+}
+
+// Standalone, read-only startup for callers that do not already hold a db.
+pub fn fetch(path:str, store:AnchorStore, teams:Vec<str>, exclude_match_key:Option<str>,
+             max_match_number:Option<i64>) -> Map<str,Vec<Anchor>> needs { SQLite, std.sys.Fs } fails { Error } {
+    if teams.is_empty() || !(std.sys.Fs.exists(path) ?? fail Error {stage:"access db",code:14}) { return Map.new() }
+    let db = open_readonly(path)?
+    defer close(move db)
+    fetch_event_anchors(db,store,teams,exclude_match_key,max_match_number)?
+}
+
+pub fn replace(path:str, store:AnchorStore, source:AnchorSource, anchors:Vec<Anchor>) -> u64
+    needs { SQLite, std.sys.Fs } fails { Error } {
+    validate_anchors(store,anchors)?
+    let db = open(path)?
+    defer close(move db)
+    replace_event_anchors(db,store,source,anchors)?
+}
+
+pub fn clear(path:str, store:AnchorStore) -> i64 needs { SQLite, std.sys.Fs } fails { Error } {
+    validate_target(store)?
+    let db = open(path)?
+    defer close(move db)
+    clear_event_anchors(db,store)?
+}

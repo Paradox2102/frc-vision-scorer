@@ -1,0 +1,204 @@
+namespace insights
+
+// Shared registry for the HTTP catalog, parameter validation and exports.
+priv struct Parameter {
+    key:str, initial:f64, kind:str = "real"
+    minimum:Option<f64> = .None, maximum:Option<f64> = .None
+}
+
+priv struct Metric {
+    key:str, title:str, description:str, version:u64, year:i64
+    exclude_dead:bool, parameters:Vec<Parameter>
+}
+
+priv fn registry() -> Vec<Metric> {
+    [
+        Metric {
+            key:"shift_heatmap", title:"Shift heatmaps", version:2, year:2026,
+            description:"Where each robot spends time per 2026 hub shift (active / inactive / endgame, plus auto, transition, unknown), split by driver station.",
+            exclude_dead:false,
+            parameters:[
+                Parameter {key:"cell_m",initial:0.5,minimum:.Some(0.1),maximum:.Some(5.0)},
+            ]
+        },
+        Metric {
+            key:"auto_paths", title:"Auto paths", version:2, year:0,
+            description:"Each team's autonomous path per match (alliance perspective), with repeated routines grouped into clusters.",
+            exclude_dead:false,
+            parameters:[
+                Parameter {key:"threshold_m",initial:0.9,minimum:.Some(0.05),maximum:.Some(10.0)},
+                Parameter {key:"grid_s",initial:0.25,minimum:.Some(0.05),maximum:.Some(2.0)},
+                Parameter {key:"max_gap_s",initial:1.5,minimum:.Some(0.0),maximum:.Some(10.0)},
+                Parameter {key:"max_shift_s",initial:1.0,minimum:.Some(0.0),maximum:.Some(5.0)},
+                Parameter {key:"min_overlap_frac",initial:0.4,minimum:.Some(0.0),maximum:.Some(1.0)},
+                Parameter {key:"min_overlap_s",initial:3.0,minimum:.Some(0.0),maximum:.Some(30.0)},
+                Parameter {key:"min_coverage",initial:0.25,minimum:.Some(0.0),maximum:.Some(1.0)},
+                Parameter {key:"mirror_aware",initial:1.0,kind:"bool"},
+                Parameter {key:"field_rules",initial:1.0,kind:"bool"},
+                Parameter {key:"obstacle_margin_m",initial:0.25,minimum:.Some(0.0),maximum:.Some(1.0)},
+                Parameter {key:"start_tol_m",initial:0.8,minimum:.Some(0.0),maximum:.Some(5.0)},
+                Parameter {key:"start_window_s",initial:1.5,minimum:.Some(0.0),maximum:.Some(20.0)},
+                Parameter {key:"start_noise_m",initial:0.5,minimum:.Some(0.0),maximum:.Some(5.0)},
+            ]
+        },
+        Metric {
+            key:"movement", title:"Time moving", version:1, year:2026,
+            description:"Seconds moving vs stationary per match, speed while moving and the average speed over all tracked time (rank score), from smoothed positions.",
+            exclude_dead:true,
+            parameters:[
+                Parameter {key:"held_s",initial:0.5,minimum:.Some(0.1),maximum:.Some(5.0)},
+                Parameter {key:"gap_s",initial:0.6,minimum:.Some(0.25),maximum:.Some(5.0)},
+                Parameter {key:"smooth_s",initial:1.0,minimum:.Some(0.0),maximum:.Some(3.0)},
+                Parameter {key:"speed_window_s",initial:1.0,minimum:.Some(0.4),maximum:.Some(5.0)},
+                Parameter {key:"max_speed_mps",initial:6.0,minimum:.Some(2.0),maximum:.Some(20.0)},
+                Parameter {key:"held_settle_m",initial:0.3,minimum:.Some(0.0),maximum:.Some(2.0)},
+                Parameter {key:"min_tracked_s",initial:30.0,minimum:.Some(0.0),maximum:.Some(160.0)},
+                Parameter {key:"min_matches",initial:2.0,kind:"int",minimum:.Some(1.0),maximum:.Some(20.0)},
+                Parameter {key:"move_speed_mps",initial:0.5,minimum:.Some(0.05),maximum:.Some(3.0)},
+                Parameter {key:"sustain_s",initial:1.5,minimum:.Some(0.2),maximum:.Some(10.0)},
+            ]
+        },
+        Metric {
+            key:"cycles", title:"Neutral ↔ alliance-zone cycles", version:1, year:2026,
+            description:"Completed trips neutral zone -> own alliance zone (collect, come back to shoot) per match and per tracked teleop minute, from a hysteresis zone state machine on smoothed positions.",
+            exclude_dead:true,
+            parameters:[
+                Parameter {key:"held_s",initial:0.5,minimum:.Some(0.1),maximum:.Some(5.0)},
+                Parameter {key:"gap_s",initial:0.6,minimum:.Some(0.25),maximum:.Some(5.0)},
+                Parameter {key:"smooth_s",initial:1.0,minimum:.Some(0.0),maximum:.Some(3.0)},
+                Parameter {key:"speed_window_s",initial:1.0,minimum:.Some(0.4),maximum:.Some(5.0)},
+                Parameter {key:"max_speed_mps",initial:6.0,minimum:.Some(2.0),maximum:.Some(20.0)},
+                Parameter {key:"held_settle_m",initial:0.3,minimum:.Some(0.0),maximum:.Some(2.0)},
+                Parameter {key:"min_tracked_s",initial:30.0,minimum:.Some(0.0),maximum:.Some(160.0)},
+                Parameter {key:"min_matches",initial:2.0,kind:"int",minimum:.Some(1.0),maximum:.Some(20.0)},
+                Parameter {key:"zone_margin_m",initial:0.3,minimum:.Some(0.0),maximum:.Some(2.0)},
+                Parameter {key:"min_dwell_s",initial:1.0,minimum:.Some(0.0),maximum:.Some(10.0)},
+                Parameter {key:"max_gap_s",initial:3.0,minimum:.Some(0.6),maximum:.Some(30.0)},
+            ]
+        },
+        Metric {
+            key:"defense", title:"Time on the opponent's side", version:1, year:2026,
+            description:"Teleop seconds in (or within near_m of) the opponent's alliance zone, per match and as a fraction of tracked teleop time.",
+            exclude_dead:true,
+            parameters:[
+                Parameter {key:"held_s",initial:0.5,minimum:.Some(0.1),maximum:.Some(5.0)},
+                Parameter {key:"gap_s",initial:0.6,minimum:.Some(0.25),maximum:.Some(5.0)},
+                Parameter {key:"smooth_s",initial:1.0,minimum:.Some(0.0),maximum:.Some(3.0)},
+                Parameter {key:"speed_window_s",initial:1.0,minimum:.Some(0.4),maximum:.Some(5.0)},
+                Parameter {key:"max_speed_mps",initial:6.0,minimum:.Some(2.0),maximum:.Some(20.0)},
+                Parameter {key:"held_settle_m",initial:0.3,minimum:.Some(0.0),maximum:.Some(2.0)},
+                Parameter {key:"min_tracked_s",initial:30.0,minimum:.Some(0.0),maximum:.Some(160.0)},
+                Parameter {key:"min_matches",initial:2.0,kind:"int",minimum:.Some(1.0),maximum:.Some(20.0)},
+                Parameter {key:"near_m",initial:1.0,minimum:.Some(-2.0),maximum:.Some(6.0)},
+                Parameter {key:"long_visit_s",initial:15.0,minimum:.Some(1.0),maximum:.Some(140.0)},
+            ]
+        },
+        Metric {
+            key:"floor_fuel", title:"Floor fuel & feeding", version:1, year:2026,
+            description:"Floor-fuel density, auto neutral-zone clearing, shift-by-shift field availability maps, and inactive-shift feeding/passing inflow.",
+            exclude_dead:true,
+            parameters:[
+                Parameter {key:"min_matches",initial:1.0,kind:"int",minimum:.Some(1.0),maximum:.Some(20.0)},
+                Parameter {key:"min_feed_zone_s",initial:2.0,minimum:.Some(0.0),maximum:.Some(30.0)},
+            ]
+        },
+        Metric {
+            key:"shooting_passing", title:"Shooting & passing", version:3, year:2026,
+            description:"Attributed scoring, high-Hz fire rates, shooting & passing spatial heatmaps, HUB shooting range distributions, and game-phase breakdowns.",
+            exclude_dead:true,
+            parameters:[
+                Parameter {key:"min_matches",initial:2.0,kind:"int",minimum:.Some(1.0),maximum:.Some(20.0)},
+                Parameter {key:"cell_m",initial:0.5,minimum:.Some(0.1),maximum:.Some(2.0)},
+                Parameter {key:"peak_min_hits",initial:5.0,kind:"int",minimum:.Some(1.0),maximum:.Some(8.0)},
+            ]
+        },
+        Metric {
+            key:"fuel_harvest", title:"Fuel harvesting", version:1, year:2026,
+            description:"Floor fuel each team intakes per match (from the floor-fuel density grid + robot paths), where from (own / neutral / opponent zone = steals), and how well it targets the densest piles.",
+            exclude_dead:true,
+            parameters:[
+                Parameter {key:"pickup_radius_m",initial:0.75,minimum:.Some(0.25),maximum:.Some(3.0)},
+                Parameter {key:"ball_area_m2",initial:0.017,minimum:.Some(0.005),maximum:.Some(0.1)},
+                Parameter {key:"min_delta",initial:0.03,minimum:.Some(0.0),maximum:.Some(0.5)},
+                Parameter {key:"settle_s",initial:0.0,minimum:.Some(0.0),maximum:.Some(4.0)},
+                Parameter {key:"denoise_frames",initial:3.0,kind:"int",minimum:.Some(1.0),maximum:.Some(9.0)},
+                Parameter {key:"min_matches",initial:1.0,kind:"int",minimum:.Some(1.0),maximum:.Some(20.0)},
+            ]
+        },
+        Metric {
+            key:"archetype", title:"Robot archetypes", version:11, year:2026,
+            description:"Height class (fits under the TRENCH or too tall: from trench use and from image height) and a provisional shooter type (drum vs turret) per team.",
+            exclude_dead:false,
+            parameters:[
+                Parameter {key:"margin_m",initial:0.15,minimum:.Some(0.0),maximum:.Some(1.0)},
+                Parameter {key:"max_gap_s",initial:4.0,minimum:.Some(0.2),maximum:.Some(15.0)},
+                Parameter {key:"v_max",initial:6.0,minimum:.Some(1.0),maximum:.Some(20.0)},
+                Parameter {key:"trench_min_crossings",initial:4.0,kind:"int",minimum:.Some(1.0),maximum:.Some(100.0)},
+                Parameter {key:"trench_min_matches",initial:3.0,kind:"int",minimum:.Some(1.0),maximum:.Some(30.0)},
+                Parameter {key:"trench_min_share",initial:0.1,minimum:.Some(0.0),maximum:.Some(1.0)},
+                Parameter {key:"bump_max_share",initial:0.06,minimum:.Some(0.0),maximum:.Some(1.0)},
+                Parameter {key:"bump_min_crossings",initial:15.0,kind:"int",minimum:.Some(1.0),maximum:.Some(500.0)},
+                Parameter {key:"height_quantile",initial:25.0,kind:"int",minimum:.Some(1.0),maximum:.Some(99.0)},
+                Parameter {key:"height_min_obs",initial:100.0,kind:"int",minimum:.Some(1.0),maximum:.Some(100000.0)},
+                Parameter {key:"height_min_matches",initial:2.0,kind:"int",minimum:.Some(1.0),maximum:.Some(30.0)},
+                Parameter {key:"fits_margin_m",initial:0.02,minimum:.Some(-0.3),maximum:.Some(0.3)},
+                Parameter {key:"tall_margin_m",initial:0.065,minimum:.Some(-0.3),maximum:.Some(0.5)},
+                Parameter {key:"height_event_anchor",initial:1.0,kind:"bool"},
+                Parameter {key:"height_ref_min_teams",initial:8.0,kind:"int",minimum:.Some(1.0),maximum:.Some(500.0)},
+                Parameter {key:"trench_bot_margin_m",initial:0.025,minimum:.Some(-0.2),maximum:.Some(0.3)},
+                Parameter {key:"height_reference_stretch",initial:0.0,kind:"bool"},
+                Parameter {key:"height_stretch_default",initial:1.5,minimum:.Some(1.0),maximum:.Some(2.5)},
+                Parameter {key:"height_estimate_range",initial:1.0,kind:"bool"},
+                Parameter {key:"stream_min_chunks",initial:15.0,kind:"int",minimum:.Some(1.0),maximum:.Some(1000.0)},
+                Parameter {key:"stream_ref_min_teams",initial:8.0,kind:"int",minimum:.Some(1.0),maximum:.Some(200.0)},
+                Parameter {key:"side_min_n",initial:150.0,kind:"int",minimum:.Some(1.0),maximum:.Some(1000000.0)},
+                Parameter {key:"side_ref_min_teams",initial:8.0,kind:"int",minimum:.Some(1.0),maximum:.Some(200.0)},
+                Parameter {key:"drum_side_rel",initial:1.2,minimum:.Some(0.5),maximum:.Some(10.0)},
+                Parameter {key:"turret_side_rel",initial:0.65,minimum:.Some(0.0),maximum:.Some(2.0)},
+                Parameter {key:"drum_peak_rel",initial:1.0,minimum:.Some(0.5),maximum:.Some(2.0)},
+            ]
+        },
+        Metric {
+            key:"defense_types", title:"Defense: type and impact", version:3, year:2026,
+            description:"Labelled defense seconds by type (crossing / zone / neutral) played and received per match, blocked crossings home and the time they cost.",
+            exclude_dead:true,
+            parameters:[
+                Parameter {key:"held_s",initial:0.5,minimum:.Some(0.1),maximum:.Some(5.0)},
+                Parameter {key:"gap_s",initial:0.6,minimum:.Some(0.25),maximum:.Some(5.0)},
+                Parameter {key:"smooth_s",initial:1.0,minimum:.Some(0.0),maximum:.Some(3.0)},
+                Parameter {key:"speed_window_s",initial:1.0,minimum:.Some(0.4),maximum:.Some(5.0)},
+                Parameter {key:"max_speed_mps",initial:6.0,minimum:.Some(2.0),maximum:.Some(20.0)},
+                Parameter {key:"held_settle_m",initial:0.3,minimum:.Some(0.0),maximum:.Some(2.0)},
+                Parameter {key:"min_tracked_s",initial:30.0,minimum:.Some(0.0),maximum:.Some(160.0)},
+                Parameter {key:"min_matches",initial:2.0,kind:"int",minimum:.Some(1.0),maximum:.Some(20.0)},
+                Parameter {key:"contact_m",initial:1.6,minimum:.Some(0.3),maximum:.Some(5.0)},
+                Parameter {key:"press_m",initial:2.0,minimum:.Some(0.3),maximum:.Some(6.0)},
+                Parameter {key:"guard_dy_m",initial:1.25,minimum:.Some(0.1),maximum:.Some(4.0)},
+                Parameter {key:"guard_reach_m",initial:3.5,minimum:.Some(0.5),maximum:.Some(10.0)},
+                Parameter {key:"approach_m",initial:1.5,minimum:.Some(0.0),maximum:.Some(5.0)},
+                Parameter {key:"abort_m",initial:2.5,minimum:.Some(0.0),maximum:.Some(8.0)},
+                Parameter {key:"settle_m",initial:0.5,minimum:.Some(0.0),maximum:.Some(3.0)},
+                Parameter {key:"post_s",initial:1.5,minimum:.Some(0.0),maximum:.Some(10.0)},
+                Parameter {key:"shoot_pad_s",initial:1.5,minimum:.Some(0.0),maximum:.Some(10.0)},
+                Parameter {key:"side_margin_m",initial:1.0,minimum:.Some(-3.0),maximum:.Some(5.0)},
+                Parameter {key:"nz_contact_m",initial:1.6,minimum:.Some(0.3),maximum:.Some(5.0)},
+                Parameter {key:"hold_min_gap_s",initial:3.0,minimum:.Some(0.5),maximum:.Some(30.0)},
+                Parameter {key:"hold_max_gap_s",initial:45.0,minimum:.Some(1.0),maximum:.Some(140.0)},
+                Parameter {key:"hold_dy_m",initial:1.5,minimum:.Some(0.1),maximum:.Some(5.0)},
+                Parameter {key:"hold_min_s",initial:2.0,minimum:.Some(0.0),maximum:.Some(30.0)},
+                Parameter {key:"min_episode_s",initial:1.0,minimum:.Some(0.0),maximum:.Some(30.0)},
+                Parameter {key:"merge_gap_s",initial:1.6,minimum:.Some(0.0),maximum:.Some(30.0)},
+                Parameter {key:"gap_reset_s",initial:3.0,minimum:.Some(0.5),maximum:.Some(30.0)},
+                Parameter {key:"defending_match_s",initial:10.0,minimum:.Some(0.0),maximum:.Some(140.0)},
+            ]
+        },
+        Metric {
+            key:"announcer", title:"Announcer", version:1, year:0,
+            description:"What the webcast announcer said about each team (dead, stuck, broken, tipped, defense, penalties), from the match audio transcript, with match time and a link to the moment in the video.",
+            exclude_dead:false,
+            parameters:[
+                Parameter {key:"include_unmatched",initial:0.0,kind:"bool"},
+            ]
+        },
+    ]
+}

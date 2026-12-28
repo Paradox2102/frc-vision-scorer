@@ -1,0 +1,151 @@
+namespace vision
+
+const HALF_PI: f64 = 1.5707963267948966
+
+// OpenCV fisheye coefficients k1..k4 use theta = atan(r). Pinhole
+// coefficients are k1,k2,p1,p2,k3,k4,k5,k6,s1..s4,tauX,tauY.
+pub struct Lens {
+    k: Matrix
+    fisheye: bool
+    fold_radius: f64
+    priv d: [f64;14]
+    priv count: u64
+    priv tilt: Matrix
+    priv untilt: Matrix
+}
+
+priv fn tilted_sensor(x:f64,y:f64) -> Matrix {
+    if x == 0.0 && y == 0.0 { return Matrix.identity() }
+    let ax = Matrix {a:xyz(1.0,0.0,0.0),b:xyz(0.0,x.cos(),x.sin()),c:xyz(0.0,-x.sin(),x.cos())}
+    let ay = Matrix {a:xyz(y.cos(),0.0,-y.sin()),b:xyz(0.0,1.0,0.0),c:xyz(y.sin(),0.0,y.cos())}
+    let r = ax.then(ay)
+    r.then(Matrix.intrinsics(r.c.z,r.c.z,-r.a.z,-r.b.z))
+}
+
+pub fn Lens.new(k:Matrix, coefficients:[f64], fisheye:bool) -> Lens fails { Error } {
+    let n = coefficients.len()
+    if !(k.a.x > 0.0 && k.b.y > 0.0) || !k.a.valid() || !k.b.valid() || !k.c.valid() {
+        fail .InvalidCalibration
+    }
+    if n != 0 && n != 4 && (fisheye || (n != 5 && n != 8 && n != 12 && n != 14)) {
+        fail .InvalidCalibration
+    }
+    let d:[f64;14] = [0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]
+    let nonzero = false
+    for i in 0..n {
+        if !coefficients[i].is_finite() { fail .InvalidCalibration }
+        d[i] = coefficients[i]
+        if d[i] != 0.0 { nonzero = true }
+    }
+    let tilt = tilted_sensor(d[12],d[13])
+    let lens = Lens { k:k.clone(), fisheye:fisheye, fold_radius:std.f64.INFINITY, d:d, count:n,
+                      untilt:tilt.inverse()?, tilt:tilt }
+    if nonzero { lens.fold_radius = first_fold(lens) }
+    lens
+}
+
+pub fn Lens.coefficients(lens: Lens) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..lens.count { out.push(lens.d[i]) }
+    out
+}
+
+priv fn poly(t:f64,a:f64,b:f64,c:f64) -> f64 { 1.0+t*(a+t*(b+t*c)) }
+
+priv fn gain(lens:Lens, theta:f64) -> f64 {
+    let d = lens.d
+    if lens.fisheye {
+        let t = theta*theta
+        return 1.0+t*(3.0*d[0]+t*(5.0*d[1]+t*(7.0*d[2]+t*9.0*d[3])))
+    }
+    let r = theta.tan()
+    let u = r*r
+    let num = poly(u,d[0],d[1],d[4])
+    let den = poly(u,d[5],d[6],d[7])
+    if den <= 0.0 { return -1.0 }
+    let dn = u*(2.0*d[0]+u*(4.0*d[1]+u*6.0*d[4]))
+    let dd = u*(2.0*d[5]+u*(4.0*d[6]+u*6.0*d[7]))
+    (num+dn)/den-num*dd/(den*den)
+}
+
+// Search once per calibration. Non-monotonic radial fits can fold unseen
+// points into valid in-frame pixels, so a simple frame bounds check is unsafe.
+priv fn first_fold(lens: Lens) -> f64 {
+    let limit = HALF_PI - (if lens.fisheye { 1e-9 } else { 1e-6 })
+    let step = limit / 19999.0
+    for i in 1..20000u64 {
+        let hi = i.to_f64()*step
+        if gain(lens,hi) > 0.0 { continue }
+        let lo = (i-1).to_f64()*step
+        for _ in 0..80u64 {
+            let mid = 0.5*(lo+hi)
+            if gain(lens,mid) > 0.0 { lo = mid } else { hi = mid }
+        }
+        return (0.5*(lo+hi)).tan()
+    }
+    std.f64.INFINITY
+}
+
+priv fn fisheye_theta(lens: Lens,t:f64) -> f64 {
+    let u = t*t
+    let d = lens.d
+    t * (1.0+u*(d[0]+u*(d[1]+u*(d[2]+u*d[3]))))
+}
+
+priv fn tangential(lens:Lens, p:XY, u:f64) -> XY {
+    let d = lens.d
+    let twice = 2.0*p.x*p.y
+    xy(d[2]*twice+d[3]*(u+2.0*p.x*p.x)+u*(d[8]+u*d[9]),
+       d[2]*(u+2.0*p.y*p.y)+d[3]*twice+u*(d[10]+u*d[11]))
+}
+
+pub fn Lens.distort(lens:Lens, p:XY) -> XY {
+    let u = p.x*p.x+p.y*p.y
+    if lens.fisheye {
+        let r = u.sqrt()
+        let scale = if r < 1e-8 { 1.0 } else { fisheye_theta(lens,r.atan())/r }
+        return xy(p.x*scale,p.y*scale)
+    }
+    let d = lens.d
+    let scale = poly(u,d[0],d[1],d[4])/poly(u,d[5],d[6],d[7])
+    let delta = tangential(lens,p,u)
+    let q = xy(p.x*scale+delta.x,p.y*scale+delta.y)
+    if lens.count == 14 { return lens.tilt.transform(q) }
+    q
+}
+
+pub fn Lens.pixel(lens:Lens, p:XY) -> XY {
+    xy(lens.k.a.x*p.x+lens.k.a.z,lens.k.b.y*p.y+lens.k.b.z)
+}
+
+// Invert OpenCV's default undistortPoints iteration, including its negative
+// radial-scale fallback, dedicated theta model and finite field-of-view.
+pub fn Lens.normal(lens: Lens, uv:XY) -> XY {
+    let p = xy((uv.x-lens.k.a.z)/lens.k.a.x,(uv.y-lens.k.b.z)/lens.k.b.y)
+    if lens.fisheye {
+        let theta_d = std.num.min(HALF_PI,p.x.hypot(p.y))
+        if theta_d <= 1e-8 { return xy(0.0,0.0) }
+        let theta = theta_d
+        for _ in 0..10u64 {
+            let step = (fisheye_theta(lens,theta)-theta_d)/gain(lens,theta)
+            theta -= step
+            if theta < 0.0 { break }
+            if step.abs() < 1e-8 {
+                let scale = theta.tan()/theta_d
+                return xy(p.x*scale,p.y*scale)
+            }
+        }
+        return xy(-1e6,-1e6)
+    }
+    let base = if lens.count == 14 { lens.untilt.transform(p) } else { p }
+    let q = base
+    let d = lens.d
+    for _ in 0..5u64 {
+        let u = q.x*q.x + q.y*q.y
+        let inverse = poly(u,d[5],d[6],d[7])/poly(u,d[0],d[1],d[4])
+        if inverse < 0.0 { return p }
+        let offset = tangential(lens,q,u)
+        q = xy((base.x-offset.x)*inverse,(base.y-offset.y)*inverse)
+    }
+    q
+}

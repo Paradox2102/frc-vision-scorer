@@ -1,0 +1,99 @@
+namespace storage
+
+priv fn example_match(db:Database) -> (i64,i64) needs { SQLite } fails { Error } {
+    let id = upsert_event(db,Event {event_key:"2026cur",event_name:"Curie",year:2026})?
+    let mid = upsert_match(db,Match {event_id:id,tba_match_key:"2026cur_qm8",comp_level:"qm",
+                                     match_number:8,tba_video_key:.Some("clip")})?
+    (id,mid)
+}
+
+test "upserts preserve roster order, video key, independent predictions and human corrections" {
+    provide { SQLite } {
+        let db = open(":memory:")?
+        defer close(move db)
+        init_db(db)?
+        let (id,mid) = example_match(db)?
+        assert get_all_events(db)?.len() == 1
+        assert get_event_by_key(db,"2026cur")?.is_some()
+        assert get_match_by_key(db,"missing")?.is_none()
+        assert upsert_match(db,Match {event_id:id,tba_match_key:"2026cur_qm8",comp_level:"qm",match_number:8})? == mid
+        let _ = upsert_match_robot(db,mid,"red",2,"6773")?
+        let robot = upsert_match_robot(db,mid,"blue",1,"3128")?
+        assert upsert_match_robot(db,mid,"blue",1,"254")? == robot
+        update_robot_scores(db,robot,RobotScores {predicted_fuel_count:.Some(9)})?
+        update_robot_scores(db,robot,RobotScores {corrected_fuel_count:.Some(11)})?
+        update_match_notes(db,mid,"coach's note")?
+        update_match_predictions(db,mid,7,9,.Some("stream"))?
+        update_match_predictions(db,mid,11,9,.None)?
+        let row = get_match_by_key(db,"2026cur_qm8")?.unwrap_or(Map.new())
+        assert string(row,"tba_video_key")? == "clip" && string(row,"video_source")? == "stream"
+        assert string(row,"notes")? == "coach's note" && string(row,"event_name")? == "Curie"
+        let robots = row.get("robots")?
+        assert robots.len() == 2
+        assert robots.at(0)?.get("team_number")?.as_str().unwrap_or("") == "254"
+        assert robots.at(0)?.get("predicted_fuel_count")?.as_i64().unwrap_or(0) == 9
+        assert robots.at(0)?.get("corrected_fuel_count")?.as_i64().unwrap_or(0) == 11
+        assert get_match(db,mid)?.is_some()
+        assert get_event_matches(db,id)?.len() == 1
+        assert get_scored_matches(db,.None)?.len() == 1
+        assert get_scored_matches(db,.Some(id+1))?.is_empty()
+        save_scoring_events(db,mid,[ScoringEvent {alliance:"blue",match_robot_id:.Some(robot),frame_num:.Some(30)}])?
+        assert query(db,"SELECT * FROM scoring_events",[])?.len() == 1
+        save_scoring_events(db,mid,[])?
+        assert query(db,"SELECT * FROM scoring_events",[])?.is_empty()
+    }
+}
+
+test "OCR and hub JSON round trips and initially absent columns" {
+    provide { SQLite } {
+        let db = open(":memory:")?
+        defer close(move db)
+        init_db(db)?
+        let _ = example_match(db)?
+        assert get_ocr_regions(db,"2026cur")?.is_none()
+        assert get_hub_positions(db,"2026cur")?.is_none()
+        let regions = std.json.Value.parse(r#"{"red_center":[12,32,100,101]}"#)?
+        let positions = std.json.Value.parse(r#"{"blue":[0.25,4.5]}"#)?
+        save_ocr_regions(db,"2026cur",regions)?
+        save_hub_positions(db,"2026cur",positions)?
+        save_hub_positions(db,"2026cur",positions)?
+        assert get_ocr_regions(db,"2026cur")?.unwrap_or(.Null).encode() == regions.encode()
+        assert get_hub_positions(db,"2026cur")?.unwrap_or(.Null).encode() == positions.encode()
+    }
+}
+
+test "history views and saving a match atomically" {
+    provide { SQLite } {
+        let db = open(":memory:")?
+        defer close(move db)
+        init_db(db)?
+        let (_id,mid) = example_match(db)?
+        let _ = upsert_event(db,Event {event_key:"2026hop",event_name:"Hopper",year:2026})?
+        assert get_history(db,true)?.len() == 2
+        assert get_history(db,false)?.is_empty()
+        let _ = upsert_match_robot(db,mid,"blue",1,"3128")?
+        let patch = std.json.decode<Map<str,std.json.Value>>(r#"{
+            "blue_predicted_score":34,"video_source":"a.mp4","notes":"persist",
+            "robots":[{"id":1,"corrected_fuel_count":3,"team_number":254}],
+            "scoring_events":[{"frame_num":145,"alliance":"blue","confidence":0.75}]
+        }"#)?
+        assert save_match_results(db,"unknown",patch)?.is_none()
+        let row = save_match_results(db,"2026cur_qm8",patch)?.unwrap_or(Map.new())
+        assert string(row,"notes")? == "persist" && number(row,"blue_predicted_score")? == 34
+        let robot = row.get("robots")?.at(0)?
+        assert robot.get("team_number")?.as_str().unwrap_or("") == "254"
+        assert robot.get("corrected_fuel_count")?.as_i64().unwrap_or(0) == 3
+        let history = get_history(db,false)?
+        assert history.len() == 1 && history[0].get("matches")?.len() == 1
+        assert get_history(db,true)?[1].get("matches")?.len() == 0
+        let broken = std.json.decode<Map<str,std.json.Value>>(r#"{
+            "red_predicted_score":18,"notes":"wrong","scoring_events":[{"frame_num":1}]
+        }"#)?
+        let failed = try save_match_results(db,"2026cur_qm8",broken)
+        assert failed.is_err()
+        let unchanged = get_match(db,mid)?.unwrap_or(Map.new())
+        assert string(unchanged,"notes")? == "persist" && number(unchanged,"red_predicted_score")? == 0
+        let scored = query(db,"SELECT * FROM scoring_events",[])?
+        assert scored.len() == 1 && number(scored[0],"frame_num")? == 145
+    }
+}

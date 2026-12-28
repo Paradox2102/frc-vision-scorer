@@ -1,0 +1,168 @@
+namespace insights
+
+priv fn winner(lineup:Lineup) -> Option<bool> {
+    let .Some(red) = lineup.red_hub_auto else { return .None }
+    let .Some(blue) = lineup.blue_hub_auto else { return .None }
+    if red == blue { .None } else { .Some(red > blue) }
+}
+
+priv fn winner_name(value:Option<bool>) -> Option<str> {
+    if value is .Some(red) { return .Some(side(red)) }
+    .None
+}
+
+// Bucket order: auto, transition, active, inactive, endgame, unknown.
+priv fn shift(time:Instant, red:bool, won:Option<bool>) -> u64 {
+    if !time.teleop { return 0 }
+    let t = time.remaining
+    if t > 130.0 { return 1 }
+    if t <= 30.0 { return 4 }
+    let .Some(first) = won else { return 5 }
+    let winner_inactive = t > 105.0 || (t > 55.0 && t <= 80.0)
+    if (red == first) == winner_inactive { 3 } else { 2 }
+}
+
+priv struct Heat {
+    cells:Map<u64,f64> = Map.new(), seconds:f64 = 0.0, own:f64 = 0.0, opposing:f64 = 0.0
+    x:f64 = 0.0, y:f64 = 0.0, n:u64 = 0
+}
+
+priv fn add_position(mut h:Heat, idx:u64, s:Sample, dt:f64) {
+    let value = h.cells.get(idx) ?? 0.0
+    h.cells.insert(idx,value+dt)
+    h.seconds += dt
+    h.x += s.ax*dt
+    h.y += s.ay*dt
+    if s.ax <= HUB_NEAR {h.own += dt}
+    if s.ax >= FIELD_2026-HUB_NEAR {h.opposing += dt}
+    h.n += 1
+}
+
+priv fn heat_row(h:Heat,ny:u64) -> Map<str,std.json.Value> {
+    let keys:Vec<u64> = []
+    for i in h.cells.keys_view() {keys.push(i)}
+    keys.sort()
+    let cells:Vec<Vec<std.json.Value>> = []
+    for key in keys {
+        let time = rounded(h.cells.get(key) ?? 0.0,2)
+        if time > 0.0 {cells.push([json(key/ny),json(key%ny),json(time)])}
+    }
+    let a = ratio(h.own,h.seconds)
+    let b = ratio(h.opposing,h.seconds)
+    let summary:Map<str,std.json.Value> = Map.new()
+    num(mut summary,"own_zone_frac",a,3)
+    num(mut summary,"neutral_zone_frac",if h.seconds > 0.0 {std.num.max(0.0,1.0-a-b)} else {std.f64.NAN},3)
+    num(mut summary,"opp_zone_frac",b,3)
+    num(mut summary,"mean_ax",ratio(h.x,h.seconds),3)
+    num(mut summary,"mean_ay",ratio(h.y,h.seconds),3)
+    put(mut summary,"n_samples",h.n)
+    let row:Map<str,std.json.Value> = Map.new()
+    num(mut row,"seconds",h.seconds,2)
+    put(mut row,"cells",cells)
+    put(mut row,"summary",summary)
+    row
+}
+
+priv fn heatmap(matches:Vec<Match>,p:Map<str,std.json.Value>) -> Map<str,std.json.Value> {
+    let cell = param(p,"cell_m")
+    let nx = (FIELD_2026/cell).ceil().to_u64()
+    let ny = (8.069/cell).ceil().to_u64()
+    let names:Vec<str> = ["auto","transition","active","inactive","endgame","unknown"]
+    let teams:Map<str,Map<str,std.json.Value>> = Map.new()
+    let winners:Map<str,Option<str>> = Map.new()
+    for md in matches { winners.insert(md.source.match_key.clone(),winner_name(winner(md.replay.lineup))) }
+    for id in team_ids(matches) {
+        let rows:Vec<Map<str,std.json.Value>> = []
+        let expected = Vec.filled<f64>(6,0.0)
+        let stations = Vec.filled<u64>(4,0)
+        let table = Vec.filled<Heat>(24,Heat {})
+        for md in matches {
+            let won = winner(md.replay.lineup)
+            for team in md.teams {
+                if team.id != id {continue}
+                let row = match_head(md,team)
+                put(mut row,"auto_winner",winner_name(won))
+                let station = std.num.clamp(team.station.unwrap_or(0),0,3).to_u64()
+                if station > 0 {
+                    stations[station] += 1
+                    expected[0] += md.field.auto_s
+                    expected[1] += 10.0
+                    expected[4] += 30.0
+                    if won.is_some() { expected[2] += 50.0; expected[3] += 50.0 }
+                    else {expected[5] += 100.0}
+                }
+                let seconds = Vec.filled<f64>(6,0.0)
+                for s in team.samples {
+                    let b = shift(s.time,team.red,won)
+                    let x = std.num.clamp((s.ax/cell).floor(),0.0,nx.to_f64()-1.0).to_u64()
+                    let y = std.num.clamp((s.ay/cell).floor(),0.0,ny.to_f64()-1.0).to_u64()
+                    add_position(mut table[b],x*ny+y,s,md.dt)
+                    if station > 0 {add_position(mut table[station*6+b],x*ny+y,s,md.dt)}
+                    seconds[b] += md.dt
+                }
+                let times:Map<str,std.json.Value> = Map.new()
+                for b in 0..names.len() {num(mut times,names[b],seconds[b],2)}
+                put(mut row,"seconds",times)
+                rows.push(row)
+            }
+        }
+        let coverage:Map<str,std.json.Value> = Map.new()
+        let counts:Map<str,u64> = Map.new()
+        let groups:Map<str,std.json.Value> = Map.new()
+        for station in 0..4u64 {
+            if station > 0 {
+                counts.insert(std.text.show(station),stations[station])
+                if stations[station] == 0 {continue}
+            }
+            let group:Map<str,std.json.Value> = Map.new()
+            for b in 0..names.len() {
+                let h = table[station*6+b]
+                put(mut group,names[b],heat_row(h,ny))
+                if station == 0 {num(mut coverage,names[b],ratio(rounded(h.seconds,2),expected[b]),3)}
+            }
+            put(mut groups,if station == 0 {"all"} else {std.text.show(station)},group)
+        }
+        let out:Map<str,std.json.Value> = Map.new()
+        put(mut out,"team_number",id)
+        put(mut out,"n_matches",rows.len())
+        put(mut out,"matches",rows)
+        put(mut out,"matches_by_station",counts)
+        put(mut out,"by_station",groups)
+        put(mut out,"coverage",coverage)
+        teams.insert(std.text.show(id),out)
+    }
+    let result:Map<str,std.json.Value> = Map.new()
+    let grid:Map<str,std.json.Value> = Map.new()
+    let dims:Vec<f64> = [FIELD_2026,8.069]
+    put(mut grid,"cell_m",cell)
+    put(mut grid,"nx",nx)
+    put(mut grid,"ny",ny)
+    put(mut grid,"field_m",dims)
+    put(mut result,"grid",grid)
+    let zones:Map<str,std.json.Value> = Map.new()
+    num(mut zones,"own_max_x",HUB_NEAR,3)
+    num(mut zones,"opp_min_x",FIELD_2026-HUB_NEAR,3)
+    put(mut result,"zones",zones)
+    put(mut result,"teams",teams)
+    put(mut result,"buckets",names)
+    let defaults:Vec<str> = ["active","inactive","endgame"]
+    put(mut result,"default_buckets",defaults)
+    let layout:Map<str,str> = Map.new()
+    layout.insert("1","high")
+    layout.insert("2","mid")
+    layout.insert("3","low")
+    put(mut result,"station_layout",layout)
+    put(mut result,"auto_winner_by_match",winners)
+    result
+}
+
+test "unknown hub shift stays distinct from a tied alliance" {
+    let time = Instant {frame:0,t:32.0,remaining:128.0,teleop:true}
+    assert shift(time,true,.None) == 5
+    assert shift(time,true,.Some(true)) == 3
+    assert shift(time,false,.Some(true)) == 2
+    time.remaining = 105.0
+    assert shift(time,true,.Some(true)) == 2
+    time.remaining = 30.0
+    assert shift(time,true,.None) == 4
+}

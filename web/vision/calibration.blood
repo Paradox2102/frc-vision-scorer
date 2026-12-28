@@ -1,0 +1,210 @@
+namespace vision
+
+@derive(std.Json)
+pub struct Correspondence {
+    key:str
+    image:Vec<XY>
+    world:Vec<XYZ>
+}
+
+pub struct Target {
+    width:u32
+    height:u32
+    field_season:str = ""
+    field:Option<FieldModel> = .None
+    check_plausible:bool = true
+}
+
+pub fn Correspondence.tag_id(row: Correspondence) -> Option<u32> {
+    let s = row.key
+    let pos:u64 = if s.starts_with("a") || s.starts_with("m") || s.starts_with("r") { 1 } else { 0 }
+    if pos == s.len() { return .None }
+    let id = std.num.parse_u32(s[pos..s.len()]) ?? return .None
+    .Some(id)
+}
+
+priv struct PackedPoints { image:Vec<f64>, world:Vec<f64>, counts:Vec<u32> }
+
+priv fn pack(rows:[Correspondence]) -> PackedPoints fails { Error } {
+    let image:Vec<f64> = []
+    let world:Vec<f64> = []
+    let counts:Vec<u32> = []
+    for row in rows {
+        if row.image.len() != row.world.len() || row.image.len() == 0 || row.image.len() > 2147483647 {
+            fail .InvalidCalibration
+        }
+        counts.push(row.image.len().to_u32())
+        for p in row.image {
+            if !p.x.is_finite() || !p.y.is_finite() { fail .InvalidCalibration }
+            image.push(p.x)
+            image.push(p.y)
+        }
+        for p in row.world {
+            if !p.valid() { fail .InvalidCalibration }
+            world.push(p.x)
+            world.push(p.y)
+            world.push(p.z)
+        }
+    }
+    PackedPoints {image:move image,world:move world,counts:move counts}
+}
+
+pub fn solve_ground_homography(image:[XY], field:[XY], target:Target) -> CameraCalibration
+        needs { Media } fails { Error } {
+    if image.len() < 4 || image.len() != field.len() { fail .InvalidCalibration }
+    let uv: Vec<f64> = []
+    let ground: Vec<f64> = []
+    for p in image { uv.push(p.x); uv.push(p.y) }
+    for p in field { ground.push(p.x); ground.push(p.y) }
+    let result = Vec.filled<f64>(9,0.0)
+    if Media.homography(uv,ground,mut result) == 0 { fail .NoSolution }
+    let h = Matrix.from_flat(result)?
+    let inv = h.inverse()?
+    let error:f64 = 0.0
+    for i in 0..image.len() {
+        let distance = inv.transform(field[i]).distance(image[i])
+        error += distance*distance
+    }
+    let rms = (error/image.len().to_f64()).sqrt()
+    if !rms.is_finite() { fail .NoSolution }
+    CameraCalibration {image_size:[target.width,target.height],field_season:target.field_season.clone(),
+                       h:.Some(h.rows()),mode:"homography",rms_error:rms}
+}
+
+pub fn calibrate_intrinsics(views:[Correspondence],width:u32,height:u32) -> Lens
+        needs { Media } fails { Error } {
+    if views.len() < 4 { fail .InvalidCalibration }
+    let all = pack(views)?
+    let result = Vec.filled<f64>(13,0.0)
+    // Recompute extrinsics, fix skew.
+    if Media.fisheye(all.world,all.image,all.counts,width,height,2+8,200,1e-9,mut result) == 0 {
+        fail .NoSolution
+    }
+    Lens.new(Matrix.from_flat(result[0..9])?,result[9..13],true)?
+}
+
+pub fn solve_camera_from_tags(rows:[Correspondence], target:Target) -> CameraCalibration
+        needs { Media } fails { Error } {
+    let all = pack(rows)?
+    if all.image.len() < 16 { fail .InvalidCalibration }
+    let w = target.width.to_f64()
+    let h = target.height.to_f64()
+    let result = Matrix.intrinsics(w,w,w*0.5,h*0.5).flat()
+    for _ in 0..12u64 { result.push(0.0) }
+    // Supply the focal length and principal point as initial guesses, fix
+    // tangential distortion and k3. The optical center is not the crop center.
+    let flags:i32 = 1 + 8 + 128
+    if Media.pinhole(all.world,all.image,target.width,target.height,flags,mut result) == 0 {
+        fail .NoSolution
+    }
+    let lens = Lens.new(Matrix.from_flat(result[0..9])?,result[9..14],false)?
+    let pose = pose_from_vector(result[14..20])?
+    let cam = Camera.projective(lens,pose,target.width,target.height)?
+    if target.check_plausible && cam.plausibility(rows,target).is_some() { fail .Implausible }
+    if !result[20].is_finite() { fail .NoSolution }
+    let record = camera_record(target,lens,pose,result[20])
+    record.crop_region = .Some([0,0,target.width,target.height])
+    record
+}
+
+priv fn camera_record(target:Target,lens:Lens,pose:Pose,rms:f64) -> CameraCalibration {
+    CameraCalibration {
+        k:.Some(lens.k.rows()),d:.Some(lens.coefficients()),rvec:.Some(pose.rvec.as_vec()),
+        tvec:.Some(pose.tvec.as_vec()),image_size:[target.width,target.height],
+        field_season:target.field_season.clone(),rms_error:rms,
+        mode:if lens.fisheye { "camera" } else { "pinhole" }
+    }
+}
+
+@derive(Copy)
+pub struct Candidate { pose:Pose,rms_error:f64 }
+
+priv fn pose_from_vector(values:[f64]) -> Pose fails { Error } {
+    if values.len() != 6 { fail .InvalidCalibration }
+    Pose {rvec:XYZ.from_vec(values[0..3])?,tvec:XYZ.from_vec(values[3..6])?}
+}
+
+priv fn seed(mut seeds:Vec<Pose>,obj:[f64],img:[f64],k:[f64],method:i32) needs { Media } {
+    let result = Vec.filled<f64>(12,0.0)
+    let n = Media.pnp(obj,img,k,method,mut result)
+    if n < 1 || n > 2 { return }
+    for i in 0..n.to_u64() {
+        let r = pose_from_vector(result[6*i..6*i+6]) ?? continue
+        seeds.push(r)
+    }
+}
+
+pub fn Camera.reprojection_rms(camera:Camera, rows:[Correspondence]) -> f64 {
+    let total:f64 = 0.0
+    let n:u64 = 0
+    for row in rows {
+        if row.world.len() != row.image.len() { return std.f64.INFINITY }
+        for i in 0..row.image.len() {
+            let distance = camera.field_to_image(row.world[i]).distance(row.image[i])
+            total += distance*distance
+            n += 1
+        }
+    }
+    if n == 0 { return std.f64.INFINITY }
+    (total/n.to_f64()).sqrt()
+}
+
+pub fn pose_candidates(rows:[Correspondence], lens:Lens, init:Option<Pose>) -> Vec<Candidate>
+        needs { Media } fails { Error } {
+    let all = pack(rows)?
+    let k = lens.k.flat()
+    let und:Vec<f64> = []
+    for row in rows {
+        for uv in row.image {
+            let p = lens.pixel(lens.normal(uv))
+            und.push(p.x)
+            und.push(p.y)
+        }
+    }
+    let seeds:Vec<Pose> = []
+    seed(mut seeds,all.world,und,k,0) // Iterative DLT
+    if init is .Some(start) { seeds.push(start) }
+    if all.image.len() >= 8 { seed(mut seeds,all.world,und,k,8) } // SQPnP
+    // Include both IPPE minima of each planar tag in the refinement.
+    let offset:u64 = 0
+    for count in all.counts {
+        if count == 4 {
+            seed(mut seeds,all.world[offset*3..offset*3+12],und[offset*2..offset*2+8],k,6)
+        }
+        offset += count.to_u64()
+    }
+    let d:Vec<f64> = if lens.fisheye { [] } else { lens.coefficients() }
+    let image = if lens.fisheye { move und } else { all.image.clone() }
+    let out:Vec<Candidate> = []
+    for start in seeds {
+        let r = start.rvec
+        let t = start.tvec
+        let values:Vec<f64> = [r.x,r.y,r.z,t.x,t.y,t.z]
+        if Media.refine(all.world,image,k,d,mut values) == 0 { continue }
+        let pose = pose_from_vector(values) ?? continue
+        let camera = Camera.projective(lens,pose,0,0) ?? continue
+        let rms = camera.reprojection_rms(rows)
+        if rms.is_finite() { out.push(Candidate {pose:pose,rms_error:rms}) }
+    }
+    out.sort_by { a,b =>
+        if a.rms_error < b.rms_error { .Less }
+        else if a.rms_error > b.rms_error { .Greater }
+        else { .Equal }
+    }
+    out
+}
+
+pub fn solve_pose(rows:[Correspondence],lens:Lens,target:Target,init:Option<Pose>) -> CameraCalibration
+        needs { Media } fails { Error } {
+    if rows.len() < 2 { fail .InvalidCalibration }
+    let candidates = pose_candidates(rows,lens,init)?
+    if candidates.is_empty() { fail .NoSolution }
+    let best = candidates[0].rms_error
+    for trial in candidates {
+        if trial.rms_error > std.num.max(2.0*best,best+3.0) { break }
+        let cam = Camera.projective(lens,trial.pose,target.width,target.height)?
+        if target.check_plausible && cam.plausibility(rows,target).is_some() { continue }
+        return camera_record(target,lens,trial.pose,trial.rms_error)
+    }
+    fail .Implausible
+}

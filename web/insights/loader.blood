@@ -1,0 +1,198 @@
+namespace insights
+
+// Large replays are read through borrowed JSON nodes. Build only observations
+// that will participate in the match, avoiding object copies for every frame.
+priv fn text_at(obj:std.json.DocNode,key:str) -> str {
+    let .Some(v) = obj.get(key) else { return "" }
+    v.as_str().unwrap_or("")
+}
+
+priv fn number(v:std.json.DocNode) -> Option<f64> {
+    if v.as_f64() is .Some(n) { return .Some(n) }
+    if v.as_str() is .Some(s) {
+        let n = std.num.parse_f64(s.trim()) ?? return .None
+        if n.is_finite() { return .Some(n) }
+    }
+    .None
+}
+
+priv fn number_at(obj:std.json.DocNode,key:str) -> Option<f64> {
+    let .Some(v) = obj.get(key) else { return .None }
+    number(v)
+}
+
+priv fn integer_at(obj:std.json.DocNode,key:str) -> Option<i64> {
+    let .Some(v) = obj.get(key) else { return .None }
+    if v.as_i64() is .Some(n) { return .Some(n) }
+    if v.as_str() is .Some(s) {
+        let n = std.num.parse_i64(s.trim()) ?? return .None
+        return .Some(n)
+    }
+    .None
+}
+
+priv fn truthy(obj:std.json.DocNode,key:str) -> bool {
+    let .Some(v) = obj.get(key) else { return false }
+    if v.as_bool() is .Some(b) { return b }
+    if v.as_f64() is .Some(x) { return x != 0.0 }
+    if v.as_str() is .Some(s) { return !s.is_empty() }
+    v.len() > 0
+}
+
+priv fn match_clock(periods:std.json.DocNode) -> Clock {
+    let c = Clock {}
+    let it = periods.elems()
+    while it.next(periods) is .Some(row) {
+        let .Some(start) = integer_at(row,"start_frame") else { continue }
+        let .Some(end) = integer_at(row,"end_frame") else { continue }
+        let .Some(first) = number_at(row,"start_seconds") else { continue }
+        let .Some(last) = number_at(row,"end_seconds") else { continue }
+        if first <= last || end <= start { continue }
+        let p = Period {start:start,end:end,first:first,last:last,true_start:integer_at(row,"true_start_frame")}
+        let kind = text_at(row,"label")
+        if kind == "auto" { c.auto = .Some(p) }
+        if kind == "teleop" { c.teleop = .Some(p) }
+    }
+    c
+}
+
+priv fn replay_priority(meta:std.json.DocNode) -> i64 {
+    let .Some(s) = meta.get("summary") else { return 0 }
+    let rank:i64 = if truthy(s,"window_labels") {1} else {0}
+    if s.get("config") is .Some(c) { if truthy(c,"auto_period_only") {return rank} }
+    if s.get("periods") is .Some(periods) {
+        let it = periods.elems()
+        while it.next(periods) is .Some(p) {
+            if text_at(p,"label") == "teleop" { return rank + 2 }
+        }
+    }
+    rank
+}
+
+priv fn source_ref(source:Source,legacy:bool) -> SourceRef {
+    let level = "unknown"
+    let sequence:i64 = 1
+    let n:i64 = 0
+    let parts = source.match_key.split("_")
+    if parts.len() == 2 && !parts[0].is_empty() {
+        for label in ["qm","ef","qf","sf","f"] {
+            if !parts[1].starts_with(label) { continue }
+            let suffix = parts[1][label.len()..parts[1].len()].clone()
+            let indexes = suffix.split("m")
+            if indexes.len() == 0 || indexes.len() > 2 { break }
+            let num = std.num.parse_i64(indexes[indexes.len()-1]) ?? break
+            if indexes.len() == 2 { sequence = std.num.parse_i64(indexes[0]) ?? break }
+            n = num
+            level = label.clone()
+            break
+        }
+    }
+    if !source.lineup.comp_level.is_empty() { level = source.lineup.comp_level.clone() }
+    if source.lineup.set_number > 0 { sequence = source.lineup.set_number }
+    if source.lineup.match_number > 0 { n = source.lineup.match_number }
+    SourceRef {
+        match_key:source.match_key.clone(),comp_level:level,set_number:sequence,match_number:n,
+        replay_id:source.id.clone(),replay_created_at:source.created_at.clone(),legacy_labels:legacy
+    }
+}
+
+priv fn interval(frames:std.json.DocNode,clock:Clock) -> f64 {
+    let steps:Vec<f64> = []
+    let it = frames.elems()
+    let previous:Option<i64> = .None
+    while it.next(frames) is .Some(row) {
+        let next = integer_at(row,"frame_num")
+        if next is .Some(frame) {
+            if previous is .Some(prev) {
+                if frame > prev { steps.push(frame.to_f64()-prev.to_f64()) }
+            }
+        }
+        previous = next
+    }
+    if steps.len() == 0 { return 0.2 }
+    quantile(steps,0.5)/clock_fps(clock)
+}
+
+priv fn sample(row:std.json.DocNode,time:Instant,field:Field,red:bool,slot:str,confirmed:bool) -> Option<Sample> {
+    let .Some(pos) = row.get("field_pos") else { return .None }
+    let .Some(left) = pos.at(0) else { return .None }
+    let .Some(top) = pos.at(1) else { return .None }
+    let .Some(x) = number(left) else { return .None }
+    let .Some(y) = number(top) else { return .None }
+    let (ax,ay) = project(field,x,y,red)
+    .Some(Sample {time:time,slot:slot.clone(),confirmed:confirmed,red:red,x:x,y:y,ax:ax,ay:ay,
+                  det:number_at(row,"det_conf"),tracker:number_at(row,"tracker_prob")})
+}
+
+priv struct TrackPoint { s:Sample, id:Option<i64> }
+priv struct FrameObservation { idx:u64, s:Sample }
+
+priv fn load_frame(mut md:Match, mut auto:Vec<TrackPoint>, robots:std.json.DocNode, at:Instant, roster:Map<i64,bool>) {
+    let seen:Vec<FrameObservation> = []
+    let period:u64 = if at.teleop {1} else {0}
+    let it = robots.elems()
+    while it.next(robots) is .Some(rb) {
+        let id = integer_at(rb,"team_number")
+        let slot = text_at(rb,"slot")
+        let alliance = text_at(rb,"alliance")
+        let red = alliance == "red"
+        let valid = true
+        if id is .Some(t) {
+            if roster.get_cloned(t) is .Some(is_red) { red = is_red }
+            else if roster.len() > 0 { valid = false }
+        } else if alliance.is_empty() { red = slot.starts_with("R") || slot.starts_with("r") }
+        let .Some(s) = sample(rb,at,md.field,red,slot,id.is_some() && truthy(rb,"confirmed")) else { continue }
+        md.tracked[period] += md.dt
+        if !at.teleop && !slot.is_empty() {
+            auto.push(TrackPoint {s:s.clone(),id:if valid {id} else {.None}})
+        }
+        if !valid { md.off_roster += 1; continue }
+        let .Some(t) = id else {
+            if !slot.is_empty() {
+                md.unknown.push(s.clone())
+                md.unlabelled[period] += md.dt
+            }
+            continue
+        }
+        if !slot.is_empty() { md.labels.push(Label {slot:slot.clone(),id:t,frame:at.frame}) }
+        let idx = team_index(mut md,t,red)
+        let duplicate = for entry in mut seen {
+            if entry.idx == idx {
+                md.duplicates += 1
+                if !entry.s.confirmed && s.confirmed { entry.s = s.clone() }
+                break true
+            }
+        } else { false }
+        if !duplicate { seen.push(FrameObservation {idx:idx,s:s.clone()}) }
+    }
+    for entry in seen {
+        md.teams[entry.idx].samples.push(entry.s.clone())
+        md.labelled[period] += md.dt
+    }
+}
+
+priv fn load_match(event:str, year:i64, source:Source, meta:std.json.DocNode) -> Result<Match,str> {
+    let no_clock:Result<Match,str> = .Err("no match clock (summary.periods)")
+    let .Some(summary) = meta.get("summary") else { return no_clock }
+    let .Some(periods) = summary.get("periods") else { return no_clock }
+    let c = match_clock(periods)
+    if clock_fps(c) <= 0.0 { return no_clock }
+    let .Some(frames) = meta.get("frames") else { return .Err("no frames") }
+    if frames.len() < 2 { return .Err("no frames") }
+    let md = Match {
+        source:source_ref(source,!truthy(summary,"window_labels")),replay:source.clone(),
+        field:dimensions(year),year:year,event:event.clone(),clock:c.clone(),dt:interval(frames,c),periods:periods.to_value()
+    }
+    let roster = lineup_fill(source.lineup,mut md)
+    let auto:Vec<TrackPoint> = []
+    let it = frames.elems()
+    while it.next(frames) is .Some(row) {
+        let .Some(frame) = integer_at(row,"frame_num") else {continue}
+        let .Some(at) = clock_at(c,frame) else {continue}
+        let .Some(robots) = row.get("robots") else {continue}
+        load_frame(mut md,mut auto,robots,at,roster)
+    }
+    attach_paths(mut md,auto,summary)
+    md.teams.sort_by_key { t => t.id }
+    .Ok(move md)
+}

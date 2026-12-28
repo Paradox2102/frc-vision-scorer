@@ -1,0 +1,58 @@
+namespace vision
+
+// Send raw BGR without a shell. The encoder receives only our output path,
+// and stderr is inherited so errors cannot fill a second undrained pipe.
+pub linear struct Writer {
+    priv child: std.sys.IoChild
+    width: u32
+    height: u32
+    fps: f64
+    written: u64
+}
+
+pub fn Writer.open(path: str, width: u32, height: u32, fps: f64) -> Writer
+        needs { std.sys.Process } fails { Error } {
+    if width < 2 || height < 2 || width > 32768 || height > 32768 { fail .Dimensions }
+    if path.is_empty() || path.starts_with("-") || path.contains("://") { fail .Open }
+    let w = width - width%2
+    let h = height - height%2
+    let rate = if fps.is_finite() && fps > 0.0 { fps } else { 8.0 }
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-y","-loglevel","error","-f","rawvideo","-pix_fmt","bgr24",
+        "-s","${w}x$h","-r","$rate","-i","-","-an","-c:v","libx264","-pix_fmt","yuv420p",
+        "-preset","veryfast","-crf","20","-movflags","+faststart",path.clone()]
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdout = .Null
+    opts.stderr = .Inherit
+    let child = std.sys.spawn_io(cmd,opts) ?? fail .Open
+    Writer {child:move child,width:w,height:h,fps:rate,written:0}
+}
+
+pub fn Writer.write(mut writer: Writer, frame: Frame) needs { Media } fails { Error } {
+    if !frame.valid() { fail .InvalidImage }
+    if frame.width == writer.width && frame.height == writer.height {
+        writer.child.write_all(frame.bgr) ?? fail .Write
+    } else {
+        let scaled = frame.resize(writer.width,writer.height)?
+        writer.child.write_all(scaled.bgr) ?? fail .Write
+    }
+    writer.written += 1
+}
+
+pub fn Writer.abort(move writer: Writer) needs { std.sys.Process } {
+    let Writer { child, .. } = move writer
+    std.sys.IoChild.abort(move child)
+}
+
+pub fn Writer.close(move writer: Writer) needs { std.sys.Process } fails { Error } {
+    let Writer {child,..} = move writer
+    child.close_stdin()
+    let status = child.wait_within(180_000_000_000) ?? .None
+    if status.is_none() {
+        std.sys.IoChild.abort(move child)
+        fail .Encode
+    }
+    let exit = std.sys.IoChild.close_exit(move child) ?? fail .Encode
+    if exit is .Code(code) { if code == 0 { return } }
+    fail .Encode
+}

@@ -2,7 +2,7 @@ namespace domain
 
 // Use the suffix after the last underscore. Match order is independent of
 // wall-clock time, including for rescheduled qualification matches.
-priv fn rank(key: str) -> Vec<i64> {
+pub fn rank(key: str) -> Vec<i64> {
     let unknown: Vec<i64> = [99,0,0]
     let parts = key.split("_")
     if parts.len() < 2 { return unknown }

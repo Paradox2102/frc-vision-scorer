@@ -1,0 +1,9 @@
+Package {
+    name: "insights"
+    version: "0.1.0"
+    entry: "insights.main"
+    deps: [
+        Dep { name: "scouting", allow_ffi: true },
+        Dep { name: "domain", allow_ffi: true }
+    ]
+}

@@ -3,7 +3,7 @@ namespace domain
 // Input is a snapshot taken after the idempotent base schema. Legacy identity
 // tables are rebuilt before adding modern columns to avoid losing annotations.
 @derive(std.Json)
-priv struct Columns {
+pub struct Columns {
     replays: Vec<str>, gallery: Vec<str>, identity: Vec<str>, crop: Vec<str>, segment: Vec<str>
 }
 
@@ -11,7 +11,7 @@ priv fn ensure_column(mut plan: Vec<str>, names: Vec<str>, table: str, column: s
     if !names.contains(column) { plan.push("ALTER TABLE $table ADD COLUMN $column $kind") }
 }
 
-priv fn migrations(c: Columns) -> Vec<str> {
+pub fn migrations(c: Columns) -> Vec<str> {
     let plan: Vec<str> = []
     ensure_column(mut plan,c.replays,"replays","processing_sec","REAL")
     for col in ["timings","render_status","render_error"] {

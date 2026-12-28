@@ -1,0 +1,23 @@
+namespace vision
+
+priv fn verify_field() -> bool fails { Error } {
+    let modern = r#"{"field-dimensions":{"length":16,"width":8},"field-tags":[{"ID":12,"pose":{"translation":{"x":7,"y":1,"z":1},"rotation":{"quaternion":{"W":1,"X":0,"Y":0,"Z":0}}}}]}"#
+    let legacy = r#"{"field":{"length":16,"width":8},"tags":[{"ID":12,"pose":{"translation":{"x":1,"y":3,"z":1},"rotation":{"quaternion":{"W":0,"X":0,"Y":0,"Z":1}}}}]}"#
+    let a = FieldModel.from_json(modern,"2026-rebuilt-welded")?
+    let b = FieldModel.from_json(legacy,"2026-rebuilt-welded")?
+    let ac = a.tag_corners_3d(12)?
+    let bc = b.tag_corners_3d(12)?
+    assert a.source_frame == "field-centered" && b.source_frame == "blue-corner"
+    assert ac.len() == 4 && ac[0].y == 3.08255
+    for i in 0..4u64 {
+        let delta = ac[i].sub(bc[i])
+        assert delta.dot(delta) < 1e-18
+    }
+    let tag = a.tags.get(12) ?? return false
+    tag.faces(xyz(0.0,3.0,1.0)) && !tag.faces(xyz(2.0,3.0,1.0))
+}
+
+test "WPILib centered resources preserve positions and normal directions" {
+    assert verify_field() ?? false
+    assert (try FieldModel.from_json(r#"{"field-tags":[],"tags":[]}"#,"")).is_err()
+}

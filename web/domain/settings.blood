@@ -21,7 +21,7 @@ pub fn catalog(data: [u8], mut buf: [u8]) -> u64 {
     write_json(registry(models),mut buf)
 }
 
-priv fn registry(models: ModelCatalog) -> Vec<Setting> {
+pub fn registry(models: ModelCatalog) -> Vec<Setting> {
     let entries: Vec<Setting> = []
     register_tracking(mut entries)
     register_identity(mut entries,models)
@@ -36,13 +36,13 @@ test "reject an incomplete catalog" {
 
 // Only names cross for this decision. Never send the whole host environment.
 @derive(std.Json)
-priv struct Layers {
+pub struct Layers {
     models: ModelCatalog, job: Vec<str>, runtime: Vec<str>, environment: Vec<str>,
 }
 @derive(std.Json)
-priv struct Selection { source: str, key: str, environment: str }
+pub struct Selection { source: str, key: str, environment: str }
 
-priv fn select_setting(entry: Setting, layers: Layers) -> Selection {
+pub fn select_setting(entry: Setting, layers: Layers) -> Selection {
     let env = ""
     if layers.environment.contains(entry.env) { env = entry.env.clone() }
     else {
@@ -75,11 +75,11 @@ pub fn resolve_settings(data: [u8], mut buf: [u8]) -> u64 {
 }
 
 @derive(std.Json)
-priv struct Candidate {
+pub struct Candidate {
     choices: Vec<str>, text: str, number: f64, lower: Option<f64>, upper: Option<f64>
 }
 
-priv fn violation(v: Candidate) -> str {
+pub fn violation(v: Candidate) -> str {
     if !v.choices.is_empty() && !v.choices.contains(v.text) { return "choice" }
     if v.lower is .Some(x) { if v.number < x { return "low" } }
     if v.upper is .Some(x) { if v.number > x { return "high" } }
@@ -94,10 +94,15 @@ pub fn validate_settings(data: [u8], mut buf: [u8]) -> u64 {
     write_json(errors, mut buf)
 }
 
+pub fn parse_flag(value: str) -> bool {
+    let text = value.trim()
+    !text.is_empty() && text != "0" && text != "false" && text != "False"
+}
+
 @export("px_flag")
 pub fn flag(data: [u8], mut buf: [u8]) -> u64 {
     let value = decode<str>(data) ?? return 0
-    write_json(!value.is_empty() && value != "0" && value != "false" && value != "False", mut buf)
+    write_json(parse_flag(value),mut buf)
 }
 
 test "a bounded value at its limit is legal" {

@@ -4,6 +4,10 @@ namespace scouting
 // dwell. A gap erases the state, a barrier only pauses the dwell clock.
 // Output contains the gap count and rows [zone, start, dwell, return, cycle].
 @export("px_cycles")
+pub fn abi_cycles(p: [f64], mut out: [f64]) -> u32 {
+    cycles(p,mut out)
+}
+
 pub fn cycles(p: [f64], mut out: [f64]) -> u32 {
     if p.len() < 5 || (p.len()-5)%3 != 0 { return 0 }
     let n = (p.len()-5)/3
@@ -61,6 +65,10 @@ pub fn cycles(p: [f64], mut out: [f64]) -> u32 {
 // Interpolate a sorted path once, keeping the first of coincident samples.
 // The grid outside the covered time or inside a long gap stays unknown.
 @export("px_resample")
+pub fn abi_resample(p: [f64], mut out: [f64]) -> u32 {
+    resample(p,mut out)
+}
+
 pub fn resample(p: [f64], mut out: [f64]) -> u32 {
     if p.len() < 3 || (p.len()-3)%3 != 0 || out.len()%2 != 0 { return 0 }
     let n = (p.len()-3)/3
@@ -88,6 +96,10 @@ pub fn resample(p: [f64], mut out: [f64]) -> u32 {
 
 // Compare two autonomous paths under bounded positive and negative time shifts.
 @export("px_distance")
+pub fn abi_distance(p: [f64], mut out: [f64]) -> u32 {
+    distance(p,mut out)
+}
+
 pub fn distance(p: [f64], mut out: [f64]) -> u32 {
     if p.len() < 5 || (p.len()-5)%4 != 0 || out.len() != 1 || p[1] < 0.0 { return 0 }
     let n = (p.len()-5)/4

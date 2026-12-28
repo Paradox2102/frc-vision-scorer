@@ -3,10 +3,13 @@
 import argparse
 import json
 import subprocess
+import sys
 
 import pytest
 
 from deploy.runpod import gpu_plan as gpu
+from deploy.runpod import training_times
+from launcher import dev
 from launcher.dev import add_commands
 
 
@@ -131,7 +134,8 @@ def save_job(root, name, offer, seconds, **changes):
     )
 
 
-def test_linked_checkouts_share_cost_history(inventory, tmp_path, monkeypatch):
+@pytest.fixture
+def linked(tmp_path):
     first, fresh = tmp_path / "initial repo", tmp_path / "fresh checkout"
     subprocess.run(["git", "init", "-q", first], check=True)
 
@@ -154,6 +158,11 @@ def test_linked_checkouts_share_cost_history(inventory, tmp_path, monkeypatch):
 
     git("commit", "--allow-empty", "-qm", "initial")
     git("worktree", "add", "--detach", "-q", fresh)
+    return first, fresh
+
+
+def test_linked_checkouts_share_cost_history(inventory, linked, monkeypatch):
+    first, fresh = linked
     monkeypatch.setattr(gpu, "ROOT", fresh)
     jarvis, cloud = inventory
     save_job(first, "slow", jarvis[0], 3600)
@@ -202,3 +211,81 @@ def test_training_and_missing_git(inventory, tmp_path, monkeypatch):
     assert plan("inference")["basis"] == "rate"
     with pytest.raises(ValueError):
         plan("inference", "--training-profile", "model-b")
+
+
+def train(device, *cmd, profile=None):
+    parser = argparse.ArgumentParser()
+    add_commands(parser)
+    argv = ["train", "--device", device]
+    if profile is not None:
+        argv.extend(["--training-profile", profile])
+    argv.extend(["--", sys.executable, "-c", *cmd])
+    return dev.dispatch(parser.parse_args(argv), argv)
+
+
+def test_training_cost_survives_worktree_removal(linked, monkeypatch):
+    first, fresh = linked
+    monkeypatch.setattr(dev, "ROOT", fresh)
+    monkeypatch.setattr(gpu, "ROOT", first)
+    ticks = iter([0, 3600, 4000, 4600, 5000, 6200, 7000, 7100])
+    monkeypatch.setattr(training_times, "monotonic", lambda: next(ticks))
+    args = ["training", "--min-vram", "24", "--training-profile", "s4-v1"]
+    assert plan(*args)["recommendation"]["gpu"] == "L4"
+    for device in ["jarvis/L4/24", "lambda/gpu_1x_a6000/48", "lambda/gpu_1x_a6000/48"]:
+        assert (
+            train(
+                device,
+                "import sys; assert sys.argv[1:] == ['--model', 'private value']",
+                "--model",
+                "private value",
+                profile="s4-v1",
+            )
+            == 0
+        )
+    assert train("jarvis/L4/24", "pass") == 0
+    folder = training_times.directory(fresh)
+    assert folder == training_times.directory(first)
+    subprocess.run(["git", "-C", first, "worktree", "remove", fresh], check=True)
+    records = list(folder.glob("*.json"))
+    assert len(records) == 4
+    for path in records:
+        assert path.stat().st_mode & 0o077 == 0
+        assert set(json.loads(path.read_text())) == {
+            "device",
+            "training_profile",
+            "seconds",
+        }
+        assert "private value" not in path.read_text()
+    (folder / "incomplete.json").write_text("{")
+    (folder / "bad.json").write_text(
+        json.dumps(
+            {"device": "jarvis/L4/24", "seconds": -5, "training_profile": "s4-v1"}
+        )
+    )
+    result = plan(*args)
+    assert result["basis"] == "usd"
+    best = result["recommendation"]
+    assert best["gpu"] == "A6000" and best["history_samples"] == 2
+    assert best["seconds"] == 900 and best["usd"] == pytest.approx(1.09 / 4)
+    assert plan(*args, "--seconds", "jarvis/L4/24=50")["recommendation"]["gpu"] == "L4"
+    assert plan("training", "--training-profile", "s4-v2")["basis"] == "rate"
+    assert plan("training", "--min-vram", "24")["recommendation"]["seconds"] == 100
+    assert plan("inference")["basis"] == "rate"
+
+
+def test_failed_training_is_not_measured(tmp_path, monkeypatch):
+    subprocess.run(["git", "init", "-q", tmp_path], check=True)
+    monkeypatch.setattr(dev, "ROOT", tmp_path)
+    assert train("jarvis/L4/24", "raise SystemExit(7)") == 7
+    with pytest.raises(ValueError):
+        train("invalid", "pass")
+    with pytest.raises(ValueError):
+        train("jarvis/L4/24", "pass", profile="../invalid")
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(subprocess, "call", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        train("jarvis/L4/24", "pass")
+    assert not list(training_times.directory(tmp_path).iterdir())

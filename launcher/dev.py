@@ -1,5 +1,6 @@
 """Local reference matches. Reuse the server, job driver and hand-track scorer."""
 
+import argparse
 import asyncio
 import importlib.util
 import json
@@ -56,6 +57,18 @@ def add_commands(parser):
     )
     plan.add_argument("--goal", choices=("cost", "speed"), default="cost")
     plan.add_argument("--json", action="store_true")
+    train = cmds.add_parser(
+        "train", help="Run and time a training command on existing compute"
+    )
+    train.add_argument(
+        "--device",
+        required=True,
+        help="Actual provider/GPU-or-SKU/GB from dev gpu training",
+    )
+    train.add_argument(
+        "--training-profile", help="Same model, data, batch and schedule as the plan"
+    )
+    train.add_argument("command", nargs=argparse.REMAINDER, help="-- COMMAND [ARG ...]")
     prep = cmds.add_parser(
         "prepare", help="Find, copy or download footage by match key"
     )
@@ -433,6 +446,10 @@ def comparison(a, b):
 
 
 def dispatch(args, argv):
+    if args.task == "train":
+        from deploy.runpod import training_times
+
+        return training_times.run(ROOT, args)
     if args.task == "list":
         for match, note in MATCHES.items():
             print(f"{match:20} {labels(match)} labelled · {note}")

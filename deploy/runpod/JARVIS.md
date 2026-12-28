@@ -34,8 +34,8 @@ requirement (at least 24 GB). Scoring an existing replay with
 ### How the planner estimates cost
 
 The default ranking uses the current hourly rate times median rental seconds
-divided by 3600. This includes setup and transfers between rental start and
-release. It excludes storage, billing increments and interruption costs.
+divided by 3600. Cloud rental times include setup and transfers between rental start and
+release. Timed commands cover only the steps they run. It excludes storage, billing increments and interruption costs.
 Measured offers come first. Unmeasured GPUs remain visible with no estimate.
 If no eligible device has a timing, the default falls back to hourly rates.
 `--goal speed` ranks measured devices by time and never falls back to price.
@@ -45,17 +45,15 @@ The planner reads completed `.parallax-dev/cloud/*/job.json` records from
 the current checkout and other worktrees registered with the same local Git
 repository. It deduplicates job IDs and reports the sample count in
 `history_samples`. History stays local. Removing a worktree removes its
-samples from consideration. A separate clone has its own history.
+cloud job snapshots from consideration. A separate clone has its own history.
 
 - Inference and evaluation use standard, single-match rentals with default
   options. Use `--match KEY` to restrict estimates to one recording. The
   default pools matches, so check the sample count and consider differences
   in duration, settings and software. Batch and parallel runs are excluded.
-- Training requires completed rental records explicitly marked
-  `"workload": "training"`. Use `--training-profile NAME` to match a
-  `training_profile` for the same model, batch and training schedule.
-  Without a profile only unprofiled training records qualify. External
-  training commands do not automatically create these records.
+- Training uses successful `dev train` measurements and completed cloud
+  records marked `"workload": "training"`. Only the requested profile
+  qualifies. Omitting the profile selects only unprofiled runs.
 - Estimates group regions and spot modes by provider, GPU or SKU and VRAM.
   To override an estimate for this invocation, supply measured seconds
   using the printed identifier, for example `--seconds jarvis/L4/24=1800`
@@ -64,6 +62,36 @@ samples from consideration. A separate clone has its own history.
 The planner never provisions machines or changes queued jobs. On macOS,
 fresh worktrees can reuse the Jarvis CLI login and Lambda Keychain entry
 described in [AGENTS.md](../../AGENTS.md#gpu-selection).
+
+### Record training times
+
+Plan first. On an already authorized machine, wrap the existing foreground
+training workflow in `dev train`. Use the device identifier of the machine
+actually running the job, even if the recommendation was different. For
+example, on a Jarvis A100 with 40 GB and prepared S4 data:
+
+```bash
+./parallax dev gpu training --min-vram 40 --training-profile s4-robot-v1
+./parallax dev train --device jarvis/A100/40 --training-profile s4-robot-v1 -- \
+  .venv/bin/python -m scripts.teacher.students.embedder train --name s4_robot --detectors robot
+./parallax dev gpu training --min-vram 40 --training-profile s4-robot-v1
+```
+
+The middle command executes the supplied program from the checkout root.
+It does not select hardware, rent a machine or verify the device label.
+For remote jobs, run the wrapper in the scorer checkout around a blocking
+SSH command or script that returns the training exit status. Include setup,
+transfers and cleanup inside that script to estimate the whole rental.
+A background submission measures only submission time. Changing the model,
+data, batch, schedule or timed steps requires a different profile. Use a
+short nonsecret name containing letters, numbers, dots, underscores or hyphens.
+
+Only an exit status of zero publishes a timing. The recorder stores the
+device, profile and elapsed seconds in private JSON files under
+`parallax-training/` in the local Git common directory. Linked worktrees
+share these records even after the originating worktree is removed.
+Commands, credentials and output are excluded. Separate clones have separate
+histories. Direct invocations outside the wrapper are not recorded.
 
 # One reference match on Jarvis Labs
 

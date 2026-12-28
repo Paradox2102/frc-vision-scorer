@@ -8,7 +8,7 @@ import subprocess
 from collections import defaultdict
 from pathlib import Path
 
-from . import lambda_cloud
+from . import lambda_cloud, training_times
 from .cloud_provider import PROVIDERS
 from .jarvis import ROOT
 
@@ -95,6 +95,9 @@ def timings(args):
     if args.training_profile and not training:
         raise ValueError("--training-profile requires training.")
     samples = defaultdict(list)
+    if training:
+        for key, seconds in training_times.samples(ROOT, args.training_profile):
+            samples[key].append(seconds)
     for job, key, seconds in history():
         if training:
             if (

@@ -201,7 +201,7 @@ def main():
         if a.upload:
             try:
                 res["drive"] = upload_one(a.event_key, mk, out_dir)
-            except Exception as e:  # keep the result; scripts/upload_gdrive.py can re-send
+            except Exception as e:  # keep the result; ./parallax native upload can re-send
                 res["drive_error"] = f"{type(e).__name__}: {e}"
         manifest[mk] = res
         manifest_path.write_text(json.dumps(manifest, indent=2))

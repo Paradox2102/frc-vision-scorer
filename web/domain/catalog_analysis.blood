@@ -736,14 +736,14 @@ pub fn register_analysis(mut entries: Vec<Setting>) {
         name: "fuel_final_labels", env: "FUEL_FINAL_LABELS", kind: "bool", initial: "True",
         section: "Streaming & output"
     })
-    // --- uploads (web/gdrive_upload.py) ---
+    // --- uploads (web/events) ---
     // When the job completes, upload the match's scouting export file and
     // refresh the event export in a Google Drive folder via rclone
     // (GDRIVE_FOLDER_ID / GDRIVE_RCLONE_REMOTE in .env). Background, never
     // fails the job; a host without rclone or a folder id logs a skip.
     // gdrive_upload_video also uploads the HUD replay video (after the
     // post-render when hud_post_render is on); it needs gdrive_upload too.
-    // Backfill / re-send: scripts/upload_gdrive.py.
+    // Backfill / re-send: ./parallax native upload.
     entries.push(Setting {
         name: "gdrive_upload", env: "GDRIVE_UPLOAD", kind: "bool", initial: "False",
         section: "Uploads"

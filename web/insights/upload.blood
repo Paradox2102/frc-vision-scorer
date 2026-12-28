@@ -1,0 +1,26 @@
+namespace insights
+
+// Preserve competition order and the chosen replay's sidecar directory.
+// Public metric envelopes sort sources by key, losing both pieces of data.
+pub struct UploadSource {match_key:str, replay_id:str, meta_path:str}
+pub struct UploadSelection {
+    matches:Vec<UploadSource> = []
+    skipped:Map<str,str> = Map.new()
+}
+
+pub fn sources_for_upload(req:Request) -> UploadSelection needs {std.sys.Fs,std.sys.Process} {
+    let event=load_event(req)
+    let out=UploadSelection{}
+    for md in event.matches {
+        out.matches.push(UploadSource{
+            match_key:md.source.match_key.clone(),
+            replay_id:md.replay.id.clone(),meta_path:md.replay.meta_path.clone()
+        })
+    }
+    for row in event.skipped {
+        let key=row.get_view("match_key") ?? continue
+        let reason=row.get_view("reason") ?? continue
+        out.skipped.insert(key.as_str() ?? continue,reason.as_str() ?? continue)
+    }
+    out
+}

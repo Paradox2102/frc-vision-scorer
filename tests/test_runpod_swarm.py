@@ -1034,8 +1034,8 @@ class FakeUpload:
         return self.rc
 
     def tails(self):
-        """Each call's args after the script path."""
-        return [c[2:] for c, _ in self.calls]
+        """Each call after the launcher and --root option."""
+        return [c[5:] for c, _ in self.calls]
 
 
 def test_import_no_knobs_runs_no_upload(import_env, capsys):
@@ -1054,7 +1054,8 @@ def test_import_knob_driven_upload_one_call_per_event(import_env, capsys):
     assert up.tails() == [["2026tst", "--match", "2026tst_qm2", "--video-match", "2026tst_qm6"],
                           ["2026oth", "--match", "2026oth_qm1"]]
     cmd, cwd = up.calls[0]
-    assert cmd[1].endswith("scripts/upload_gdrive.py") and Path(cwd) == swarm.cli.main_checkout()
+    assert cmd[:4] == [str(swarm.cli.REPO / "parallax"), "native", "upload", "--root"]
+    assert Path(cmd[4]) == Path(cwd) == swarm.cli.main_checkout()
     out = capsys.readouterr().out
     assert "gdrive upload done for 2026tst" in out and "gdrive upload done for 2026oth" in out
     # the import itself happened
@@ -1089,7 +1090,7 @@ def test_import_gdrive_video_force(import_env, capsys):
     assert up.tails() == [["2026tst", "--match", "2026tst_qm2", "--video-match", "2026tst_qm6"]]
     out = capsys.readouterr().out
     assert "2026tst_qm2: HUD render queued and its knobs don't ask for the video" in out
-    assert "upload_gdrive.py 2026tst --match 2026tst_qm2 --video --no-event-export" in out
+    assert "native upload 2026tst --match 2026tst_qm2 --video --no-event-export" in out
 
 
 def test_import_dry_run_lists_drive_uploads_and_runs_nothing(import_env, capsys):
@@ -1099,7 +1100,7 @@ def test_import_dry_run_lists_drive_uploads_and_runs_nothing(import_env, capsys)
     assert up.calls == []
     out = capsys.readouterr().out
     assert "Google Drive upload after --apply:" in out
-    assert "would run:" in out and "upload_gdrive.py 2026tst --match 2026tst_qm2" in out
+    assert "would run:" in out and "native upload --root" in out and "2026tst --match 2026tst_qm2" in out
     assert "nothing changed (dry run)" in out
 
 

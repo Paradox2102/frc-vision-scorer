@@ -20,10 +20,10 @@ each robot is, and turns those tracks into scouting metrics. The **whole-event
 export** packs one event's results into a single JSON document:
 
 * `GET /api/scouting/{event_key}/export` on a running server, or
-* `scripts/export_scouting.py <event_key>` →
+* `./parallax native export <event_key>` →
   `data/exports/<event_key>_scouting_export.json`.
 
-Add `?paths=false` (script: `--no-paths`) to leave out every robot's
+Add `?paths=false` or use `--no-paths` at the command line to leave out every robot's
 whole-match path and the unidentified tracks, which is about three quarters
 of the file.
 
@@ -31,7 +31,7 @@ For **one match**, `GET /api/scouting/{event_key}/match/{match_key}` returns
 that match's `matches[]` entry (lineup, video timeline, robot paths,
 unidentified tracks) wrapped in a small header that also carries the
 calibrations of the cameras it used; add `?team=N` for a single robot. See
-[Robot paths](#robot-paths). `scripts/export_scouting.py <event_key>
+[Robot paths](#robot-paths). `./parallax native export <event_key>
 --per-match` writes every match's file at once, to
 `data/exports/<event_key>_matches/<match_key>.json`.
 
@@ -1329,7 +1329,7 @@ running the export script.
 `GDRIVE_FOLDER_ID` to the last part of the Drive folder's URL
 (`drive.google.com/drive/folders/<ID>`) and, if the remote isn't called
 `gdrive`, `GDRIVE_RCLONE_REMOTE=<name>:`. Check it with
-`.venv/bin/python scripts/upload_gdrive.py --check`.
+`./parallax native upload --check`.
 
 **Per job.** Turn on the `gdrive_upload` knob (settings page, section
 "Uploads"; `GDRIVE_UPLOAD=1` in `.env` makes it the default). When a match
@@ -1363,10 +1363,10 @@ after a server restart.
 **Backfill / re-send:**
 
 ```sh
-.venv/bin/python scripts/upload_gdrive.py 2026cur --dry-run
-.venv/bin/python scripts/upload_gdrive.py 2026cur                 # every match + event export
-.venv/bin/python scripts/upload_gdrive.py 2026cur --match 2026cur_qm8 --video
-.venv/bin/python scripts/upload_gdrive.py 2026cur --match 2026cur_qm8 --video-match 2026cur_qm9
+./parallax native upload 2026cur --dry-run
+./parallax native upload 2026cur                 # every match + event export
+./parallax native upload 2026cur --match 2026cur_qm8 --video
+./parallax native upload 2026cur --match 2026cur_qm8 --video-match 2026cur_qm9
 ```
 
 ## Gotchas checklist

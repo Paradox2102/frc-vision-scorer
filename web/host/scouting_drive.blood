@@ -1,0 +1,109 @@
+namespace host
+
+priv fn scouting_check(reachable:bool)
+        needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {events.Error} {
+    let cfg=events.gdrive_config()
+    if !cfg.configured {
+        let why:Vec<str> = []
+        if !cfg.folder_id_set {why.push("GDRIVE_FOLDER_ID not set")}
+        if cfg.rclone.is_none() {why.push("rclone not found")}
+        let reason=std.text.join(why," / ")
+        fail scouting_error("Google Drive upload not configured: $reason")
+    }
+    if reachable {
+        let entries=events.list_folder()?
+        let binary=cfg.rclone ?? ""
+        scouting_line("${cfg.remote} (folder set, rclone $binary): reachable, ${entries.len()} top-level entries")
+    }
+}
+
+priv struct DriveFile {label:str,relative:str,key:str="",local:str=""}
+
+priv fn scouting_hud(db:storage.Database,md:insights.UploadSource) -> str
+        needs {storage.SQLite,std.sys.Fs} fails {events.Error} {
+    let row=storage.get_replay(db,md.replay_id) ?? fail scouting_error("replay row unreadable")
+    let candidates:Vec<str> = []
+    if row is .Some(data) {
+        if optional_text(data,"render_status") is .Some(status) {
+            if status!="rendered" {fail scouting_error("HUD render $status")}
+        }
+        candidates.push(text_field(data,"video_path"))
+    }
+    candidates.push(std.path.join(std.path.parent(md.meta_path) ?? ".","hud.mp4"))
+    for path in candidates {
+        if path.is_empty() {continue}
+        let info=std.sys.Fs.stat(path) ?? continue
+        if info.kind==.File {return path.clone()}
+    }
+    fail scouting_error("no hud.mp4 for replay ${md.replay_id}")
+}
+
+priv fn scouting_send(item:DriveFile,req:insights.Request) -> std.json.Value
+        needs {std.sys.Fs,std.sys.Env,std.sys.Process} fails {events.Error} {
+    if item.label=="video" {return events.upload_video(req.event_key,item.key,item.local)?}
+    if item.label=="match" {return events.upload_match(req.event_key,item.key,scouting_match(req,item.key)?)?}
+    events.upload_event_export(req.event_key,scouting_event(req)?)?
+}
+
+priv fn scouting_label(item:DriveFile) -> str {
+    let gap=std.text.repeat(" ",13-item.label.len())
+    "${item.label}${gap}${item.relative}"
+}
+
+priv fn scouting_upload(opt:ScoutingOptions,db:storage.Database,req:insights.Request) -> u8
+        needs {storage.SQLite,std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Stdio} fails {events.Error} {
+    let selected=insights.sources_for_upload(req)
+    let ev=opt.event
+    let known:Vec<str> = []
+    for md in selected.matches {
+        if !announce_key(md.match_key) {fail scouting_error("Invalid match key '${md.match_key}'")}
+        known.push(md.match_key.clone())
+    }
+    let unknown=false
+    for key in opt.matches {
+        if known.contains(key) {continue}
+        let message="error: no analysed match '$key' in $ev"
+        if selected.skipped.lookup(key) is .Some(why) {message.push(" ($why)")}
+        std.sys.Stdio.eprintln(message)
+        unknown=true
+    }
+    if unknown {return 1}
+    let plan:Vec<DriveFile> = []
+    for md in selected.matches {
+        let key=md.match_key
+        if !opt.matches.is_empty() && !opt.matches.contains(key) {continue}
+        plan.push(DriveFile{label:"match",relative:events.match_path(ev,key),key:key.clone()})
+        if opt.video || opt.videos.contains(key) {
+            match try scouting_hud(db,md) {
+                .Ok(path)=>plan.push(DriveFile{label:"video",relative:events.video_path(ev,key),key:key.clone(),local:move path})
+                .Err(e)=>scouting_line("  skip video $key: ${e.message}")
+            }
+        }
+    }
+    if opt.event_export {plan.push(DriveFile{label:"event export",relative:events.event_export_path(ev)})}
+    if opt.dry_run {
+        let cfg=events.gdrive_config()
+        scouting_line("$ev: would upload ${plan.len()} file(s) to ${cfg.remote} (Drive folder from GDRIVE_FOLDER_ID):")
+        for item in plan {scouting_line("  ${scouting_label(item)}")}
+        return 0
+    }
+    let report=req.clone()
+    report.operation="export"
+    let failed:u64=0
+    for item in plan {
+        let path=scouting_label(item)
+        match try scouting_send(item,report) {
+            .Ok(info)=>{
+                let bytes=(info.get("bytes") ?? .Null).as_u64() ?? 0
+                let seconds=(info.get("seconds") ?? .Null).encode()
+                scouting_line("  ok    $path  (${scouting_size(bytes,2)} MB, $seconds s)")
+            }
+            .Err(e)=>{
+                failed+=1
+                scouting_line("  FAIL  $path: ${e.message}")
+            }
+        }
+    }
+    scouting_line("$ev: ${plan.len()-failed} uploaded, $failed failed")
+    if failed==0 {0}else{1}
+}

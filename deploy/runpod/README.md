@@ -828,14 +828,14 @@ rp swarm import --name cur --apply --render   # merge, then upload; :8004 upload
 ```
 
 After `--apply`, every imported `complete` match whose job had `gdrive_upload`
-goes up in one `scripts/upload_gdrive.py <event> --match ...` call per event
+goes up in one `./parallax native upload <event> --match ...` call per event
 (match files, then the event export once). Videos: a HUD mp4 that was pulled
 (`pull --with-video`) goes up in the same call. A video whose render is queued
 goes up from :8004 once it renders (its render hook re-reads the knobs), so
 pass `--render` or restart :8004. `--gdrive` uploads every imported match
 whatever its knobs; `--gdrive-video` also uploads videos. A failed upload makes
 `import` exit 1 but never undoes the import; re-send with
-`scripts/upload_gdrive.py`. `run` prints a reminder when its config has
+`./parallax native upload`. `run` prints a reminder when its config has
 `gdrive_upload`.
 
 Caveats:

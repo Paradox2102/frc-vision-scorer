@@ -2335,7 +2335,7 @@ def cmd_import(args, *, local_db: Path | None = None, replays_dir: Path | None =
 # Google Drive upload at import. Pods have no rclone and no Drive credentials
 # (GDRIVE_* is never shipped: runpod_cli.NEVER_SEND_PREFIXES), so a remote
 # run's gdrive_upload knob is honoured here, from the local checkout, after
-# the import (web/gdrive_upload.py has the Drive layout).
+# the import (web/events owns the Drive layout).
 # --------------------------------------------------------------------------
 GDRIVE_REMOTE_NOTE = ("pods have no Google Drive access: the gdrive_upload knob uploads at "
                       "`swarm import --name {name} --apply` (add --render for the HUD videos)")
@@ -2388,7 +2388,7 @@ def gdrive_import_plan(entries: list, *, force: bool = False, force_video: bool 
             p["after_render"].append(mk)
         elif e.get("render"):
             p["notes"].append(f"{mk}: HUD render queued and its knobs don't ask for the video: once "
-                              f"rendered, `scripts/upload_gdrive.py {ev} --match {mk} --video --no-event-export`")
+                              f"rendered, `./parallax native upload {ev} --match {mk} --video --no-event-export`")
         else:
             p["notes"].append(f"{mk}: no HUD video here (pull --with-video, or re-render once the "
                               f"source video is local), video not uploaded")
@@ -2396,10 +2396,8 @@ def gdrive_import_plan(entries: list, *, force: bool = False, force_video: bool 
 
 
 def gdrive_command(main: Path, event: str, p: dict) -> list:
-    """One scripts/upload_gdrive.py call for an event: every match file, the
-    listed videos, the event export once."""
-    py = Path(main) / ".venv" / "bin" / "python"
-    cmd = [str(py if py.exists() else Path(sys.executable)), str(Path(main) / "scripts" / "upload_gdrive.py"), event]
+    """Use this revision of the native uploader with the chosen import destination."""
+    cmd = [str(cli.REPO / "parallax"), "native", "upload", "--root", str(main), event]
     for mk in p["matches"]:
         cmd += ["--video-match", mk] if mk in p["video"] else ["--match", mk]
     return cmd

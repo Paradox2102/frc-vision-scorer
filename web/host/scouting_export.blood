@@ -1,0 +1,87 @@
+namespace host
+
+priv fn scouting_line(text:str) needs {std.sys.Stdio} {
+    std.sys.Stdio.write_out("$text\n") ?? ()
+}
+
+priv fn scouting_size(bytes:u64,digits:u64=1) -> str {
+    std.text.fmt_f64_fixed_ties_even(bytes.to_f64()/1e6,digits)
+}
+
+priv fn scouting_write(path:str,text:str) needs {std.sys.Fs} fails {events.Error} {
+    let parent=std.path.parent(path) ?? "."
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) ?? fail scouting_error("Cannot create directory $parent")
+    }
+    std.sys.Fs.write_atomic(path,std.bytes.of_str(text)) ?? fail scouting_error("Cannot write $path")
+}
+
+priv fn scouting_event(req:insights.Request) -> str needs {std.sys.Fs,std.sys.Process} fails {events.Error} {
+    let reply=insights.handle(req)
+    if reply.status!=200 {fail scouting_error("Event export failed (${reply.status}): ${reply.body}")}
+    move reply.body
+}
+
+priv fn scouting_match(req:insights.Request,key:str) -> std.json.Value
+        needs {std.sys.Fs,std.sys.Process} fails {events.Error} {
+    let report=insights.Request{
+        operation:"match",match_key:key.clone(),event_key:req.event_key.clone(),year:req.year,sources:[],
+        announcer_dir:req.announcer_dir.clone(),generated_at:req.generated_at.clone()
+    }
+    for src in req.sources {
+        if src.match_key==key {report.sources.push(src.clone())}
+    }
+    let reply=insights.handle(report)
+    if reply.status!=200 {fail scouting_error("Match $key export failed (${reply.status}): ${reply.body}")}
+    std.json.Value.parse(reply.body) ?? fail scouting_error("Invalid match export for $key")
+}
+
+priv fn scouting_matches(dir:str,req:insights.Request,keys:Vec<str>)
+        needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {events.Error} {
+    for key in keys {
+        if key.is_empty() || !valid_match(key) {fail scouting_error("Invalid match key '$key'")}
+        let data=scouting_match(req,key)?
+        scouting_write(std.path.join(dir,"$key.json"),events.pretty(data))?
+    }
+    let total:u64=0
+    for item in std.sys.Fs.list(dir) ?? [] {
+        if !item.name.ends_with(".json") {continue}
+        let info=std.sys.Fs.stat(std.path.join(dir,item.name)) ?? continue
+        if info.kind==.File {total+=info.len}
+    }
+    scouting_line("$dir/  ${keys.len()} match files (${scouting_size(total)} MB)")
+}
+
+priv fn scouting_export(opt:ScoutingOptions,req:insights.Request)
+        needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {events.Error} {
+    let path=if opt.out.is_empty() {"data/exports/${opt.event}_scouting_export.json"}else{opt.out.clone()}
+    let raw=scouting_event(req)?
+    let keys:Vec<str>=[]
+    {
+        let doc=std.json.Doc.parse(raw) ?? fail scouting_error("Invalid event export")
+        let matches=doc.root().get("matches") ?? fail scouting_error("Missing event export matches")
+        let skipped=doc.root().get("skipped") ?? fail scouting_error("Missing skipped list")
+        let metrics=doc.root().get("envelopes") ?? fail scouting_error("Missing metric envelopes")
+        let timelines:u64=0
+        for i in 0..matches.len() {
+            let row=matches.at(i) ?? continue
+            let key=row.get("match_key") ?? fail scouting_error("Missing match key")
+            keys.push(key.as_str() ?? fail scouting_error("Invalid match key"))
+            if row.get("timeline") is .Some(timeline) {
+                if timeline.len()>0 {timelines+=1}
+            }
+        }
+        let size=raw.len()
+        if opt.indent is .Some(width) {
+            let text=std.json.format_pretty_with(raw,std.json.PrettyOptions{indent:width,escape_non_ascii:true}) ??
+                fail scouting_error("Cannot format event export")
+            scouting_write(path,text)?
+            size=text.len()
+        } else {scouting_write(path,raw)?}
+        scouting_line("$path  (${scouting_size(size)} MB): ${keys.len()} matches ($timelines with video timeline), ${skipped.len()} skipped, ${metrics.len()} metrics")
+    }
+    if opt.per_match is .Some(value) {
+        let dir=if value.is_empty() {"data/exports/${opt.event}_matches"}else{value.clone()}
+        scouting_matches(dir,req,keys)?
+    }
+}

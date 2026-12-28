@@ -15,12 +15,12 @@ import pytest
 from web import gdrive_upload as gd
 from web.scouting import api, export
 
-REPO = Path(__file__).resolve().parents[1]
+COMMANDS = Path(gd.__file__).resolve().parents[1] / "oracle-commands"
 EV = "2026cur"
 
 
 def _load_script(name):
-    spec = importlib.util.spec_from_file_location(f"_script_{name}", REPO / "scripts" / f"{name}.py")
+    spec = importlib.util.spec_from_file_location(f"_script_{name}", COMMANDS / f"{name}.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod

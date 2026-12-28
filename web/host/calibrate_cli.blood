@@ -1,0 +1,228 @@
+namespace host
+
+// These commands use the scorer's exact video decoder, tag corner order,
+// calibration solver and version store. Neither starts the HTTP server.
+const EXTRACT_HELP:str="Usage: parallax native extract-frame --video PATH --out FRAME.png [--frame N]"
+const AGGREGATE_HELP:str="Usage: parallax native calibrate-from-match --video PATH --event KEY [--camera main] [--match-key KEY] [--window 18 1e9] [--stride-sec 1] [--mad-px 5] [--min-tags 3] [--season NAME] [--save]"
+
+priv fn footage_error(reason:str,code:u8=1) -> u8 needs {std.sys.Stdio} {
+    std.sys.Stdio.eprintln(reason)
+    code
+}
+
+priv fn footage_line(text:str) needs {std.sys.Stdio} {std.sys.Stdio.write_out("$text\n") ?? ()}
+
+priv fn footage_options(args:[str],keys:Vec<str>) -> Option<Map<str,str>> {
+    let out=Map.new<str,str>()
+    let i:u64=1
+    while i<args.len() {
+        let token=args[i]
+        i+=1
+        let split=token.find("=") ?? token.len()
+        let key=token[0..split].clone()
+        if !keys.contains(key) || out.contains(key) {return .None}
+        if key=="--save" {
+            if split!=token.len() {return .None}
+            out.insert(key.clone(),"1")
+            continue
+        }
+        let value=if split<token.len() {token[split+1..token.len()].clone()}
+            else {
+                if i>=args.len() {return .None}
+                i+=1
+                args[i-1].clone()
+            }
+        if value.is_empty() || value.starts_with("--") {return .None}
+        out.insert(key.clone(),move value)
+        if key=="--window" {
+            if i>=args.len() {return .None}
+            out.insert("end",args[i].clone())
+            i+=1
+        }
+    }
+    .Some(move out)
+}
+
+priv fn extract_frame(args:Vec<str>) -> u8 needs {std.sys.Stdio,std.sys.Fs,vision.Media} {
+    if args.contains("-h") || args.contains("--help") {footage_line(EXTRACT_HELP);return 0}
+    let options=footage_options(args,["--video","--frame","--out"]) ?? return footage_error(EXTRACT_HELP,2)
+    let path=options.get("--video") ?? return footage_error(EXTRACT_HELP,2)
+    let output=options.get("--out") ?? return footage_error(EXTRACT_HELP,2)
+    let index=std.num.parse_u64(options.get("--frame") ?? "0") ?? return footage_error("Invalid --frame",2)
+    let name=std.text.ascii_lower_str(output)
+    if !(name.ends_with(".png") || name.ends_with(".jpg") || name.ends_with(".jpeg")) {
+        return footage_error("Expected PNG or JPEG output",2)
+    }
+    let problem="could not read frame $index from $path"
+    let reader=vision.Reader.open(path) ?? return footage_error(problem)
+    defer vision.Reader.close(move reader)
+    let frame=reader.at(index) ?? return footage_error(problem)
+    let bytes=if name.ends_with(".png") {frame.png() ?? return footage_error("PNG encoding failed")}
+        else {frame.jpeg(95) ?? return footage_error("JPEG encoding failed")}
+    std.sys.Fs.write_atomic(output,bytes) ?? return footage_error("could not write $output")
+    footage_line("wrote $output  (${frame.width}x${frame.height})  frame $index of $path")
+    0
+}
+
+priv struct AggregateArgs {
+    video:str,event:str,camera:str,season:str,key:Option<str>,start:f64,stop:f64,
+    stride:f64,mad:f64,minimum:u64,save:bool
+}
+
+priv fn aggregate_args(args:[str]) -> Option<AggregateArgs> {
+    let opts=footage_options(args,["--video","--event","--camera","--season","--match-key","--window",
+                            "--stride-sec","--mad-px","--min-tags","--save"]) ?? return .None
+    let event=opts.get("--event") ?? return .None
+    let name=opts.get("--camera") ?? "main"
+    let key=opts.get("--match-key") ?? ""
+    let season=opts.get("--season") ?? ""
+    if !valid_match(event) || !valid_match(name) || !valid_match(key) || !valid_match(season) {return .None}
+    let start=std.num.parse_f64(opts.get("--window") ?? "18") ?? return .None
+    let stop=std.num.parse_f64(opts.get("end") ?? "1e9") ?? return .None
+    let stride=std.num.parse_f64(opts.get("--stride-sec") ?? "1") ?? return .None
+    let mad=std.num.parse_f64(opts.get("--mad-px") ?? "5") ?? return .None
+    let minimum=std.num.parse_u64(opts.get("--min-tags") ?? "3") ?? return .None
+    if !start.is_finite() || !stop.is_finite() || !stride.is_finite() || !mad.is_finite() ||
+       start>stop || stride<=0.0 || mad<0.0 || minimum==0 {return .None}
+    .Some(AggregateArgs{video:opts.get("--video") ?? return .None,event:move event,camera:move name,
+        season:move season,key:c_optional(key),start:start,stop:stop,stride:stride,mad:mad,
+        minimum:minimum,save:opts.contains("--save")})
+}
+
+// Use the full-video stride grid, even when the requested window starts
+// between samples. A tag can be visible on only a subset of these frames.
+priv fn aggregate_samples(mut reader:vision.Reader,opts:AggregateArgs,crop:vision.Rect,family:str,fps:f64)
+        -> vision.Aggregate needs {vision.Media} fails {vision.Error} {
+    let n=reader.info.frames
+    let step=std.num.max(1u64,std.num.min(n.to_f64(),fps*opts.stride).to_u64())
+    let hits:Vec<vision.Detection>=[]
+    let i:u64=0
+    while i<n {
+        let index=i
+        i+=step
+        let t=index.to_f64()/fps
+        if t<opts.start {continue}
+        if t>opts.stop {break}
+        let frame=reader.at(index) ?? continue
+        let tile=frame.crop(crop)?
+        let found=tile.detect_tags(family)?
+        hits.append_cloned(found)
+    }
+    vision.aggregate_tag_corners(hits,opts.mad)?
+}
+
+priv fn aggregate_drift(mut reader:vision.Reader,crop:vision.Rect,field:vision.FieldModel,cam:vision.Camera)
+        -> (f64,f64) needs {vision.Media} fails {vision.Error} {
+    let best=std.f64.INFINITY
+    let worst=0.0
+    for i in 0..12u64 {
+        let index=reader.info.frames*i/11
+        if index>=reader.info.frames {continue}
+        let frame=reader.at(index) ?? continue
+        let tile=frame.crop(crop)?
+        let hits=tile.detect_tags(field.tag_family)?
+        let (err,count)=cam.tag_alignment_error(field.correspondences(hits)?)
+        if count<2 {continue}
+        best=std.num.min(best,err)
+        worst=std.num.max(worst,err)
+    }
+    (best,if best.is_finite() {worst}else{std.f64.INFINITY})
+}
+
+priv fn aggregate_source(opts:AggregateArgs,crop:vision.Rect,hits:[vision.Detection]) -> Map<str,std.json.Value> {
+    let source=Map.new<str,std.json.Value>()
+    let tags=Map.new<str,Vec<Vec<f64>>>()
+    for hit in hits {
+        let points:Vec<Vec<f64>>=[]
+        for p in hit.corners {points.push([p.x,p.y])}
+        tags.insert("${hit.id}",move points)
+    }
+    cp_field(mut source,"method","aggregate_from_match")
+    cp_field(mut source,"auto_tags",tags)
+    cp_field(mut source,"match_key",opts.key)
+    let window:Vec<f64>=[opts.start,opts.stop]
+    cp_field(mut source,"window",window)
+    cp_field(mut source,"stride_sec",opts.stride)
+    cp_field(mut source,"crop",crop.as_vec())
+    source
+}
+
+priv fn agg_fixed(x:f64,n:u64) -> str {
+    if !x.is_finite() {return "inf"}
+    std.text.fmt_f64_fixed_ties_even(x,n)
+}
+
+priv fn calibrate_from_match(args:Vec<str>) -> u8
+        needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Random,vision.Media} {
+    if args.contains("-h") || args.contains("--help") {
+        footage_line(AGGREGATE_HELP)
+        footage_line("Aggregate AprilTag corners across a static match view. The default is a dry run. --save requires a validation error below 0.5 m.")
+        return 0
+    }
+    let opts=aggregate_args(args) ?? return footage_error(AGGREGATE_HELP,2)
+    let season=if opts.season.is_empty() {cal_season(opts.event)}else{opts.season.clone()}
+    if season.is_empty() {
+        let year=event_season(opts.event).year
+        return footage_error("no AprilTag layout for $year — calibrate manually")
+    }
+    let layout=cal_layout(opts.event,opts.camera) ?? return footage_error("unknown camera '${opts.camera}'")
+    let crop=layout.crop
+    let field=cal_field(season) ?? return footage_error("cannot load field layout '$season'")
+    let reader=vision.Reader.open(opts.video) ?? return footage_error("cannot open ${opts.video}")
+    defer vision.Reader.close(move reader)
+    let info=reader.info
+    if crop.x.to_u64()+crop.width.to_u64()>info.width.to_u64() || crop.y.to_u64()+crop.height.to_u64()>info.height.to_u64() {return footage_error("camera crop is outside the video")}
+    if !vision.has_apriltag() {return footage_error("AprilTag library is unavailable")}
+    let fps=if info.fps>0.0 {info.fps}else{30.0}
+    footage_line("field: $season")
+    let agg=aggregate_samples(mut reader,opts,crop,field.tag_family,fps) ?? return footage_error("AprilTag aggregation failed")
+    footage_line("camera '${opts.camera}' crop (${crop.x}, ${crop.y}, ${crop.width}, ${crop.height}), ${info.frames} frames @ ${agg_fixed(fps,1)}fps")
+    footage_line("tag : inlier_frames/seen : corner_std_px")
+    agg.diagnostics.sort_by_key { stat => stat.id }
+    for d in agg.diagnostics {footage_line("  ${d.id} : ${d.inliers}/${d.seen} : ${agg_fixed(d.std_px,2)}")}
+    let rows=field.correspondences(agg.corners) ?? return footage_error("invalid tag correspondences")
+    if rows.len()<opts.minimum {
+        return footage_error("only ${rows.len()} known tags aggregated (< ${opts.minimum}) — widen --window")
+    }
+    let target=vision.Target{width:crop.width,height:crop.height,field_season:season.clone(),field:.Some(field.clone())}
+    let cal=vision.solve_camera_from_tags(rows,target) ?? return footage_error("camera solve failed or was physically implausible")
+    let cam=cal.prepare() ?? return footage_error("invalid camera solution")
+    let (best,worst)=aggregate_drift(mut reader,crop,field,cam) ?? return footage_error("AprilTag validation failed")
+    footage_line("solved from ${rows.len()} tags, rms ${agg_fixed(cal.rms_error,2)}px")
+    footage_line("validation across match: best=${agg_fixed(best,3)}m worst=${agg_fixed(worst,3)}m (drift gate 0.5)")
+    let ok=best<0.5
+    footage_line(if ok {"RESULT: PASS — will clear the drift check"}else{"RESULT: FAIL — widen window / check footage"})
+    if !opts.save {footage_line("(dry-run, re-run with --save to persist)");return 0}
+    if !ok {return footage_error("refusing to save a calibration that fails validation")}
+    let prior=vision.select_version(c_versions(opts.event,opts.camera),.None)
+    preserve_settings(mut cal,prior)
+    let source=aggregate_source(opts,crop,agg.corners)
+    let id=cal_save_version(opts.event,opts.camera,move cal,opts.key,.Some("aggregated in-match tags"),source) ??
+        return footage_error("cannot save calibration version")
+    let start=opts.key ?? "None"
+    footage_line("saved version_id: $id (start_match=$start)")
+    0
+}
+
+test "aggregate command defaults to an in-match dry run and accepts a two-value window" {
+    let args:Vec<str>=["calibrate-from-match","--event","2026sim","--video","a b.mp4"]
+    let .Some(first)=aggregate_args(args) else {assert false;return}
+    assert first.camera=="main" && first.start==18.0 && first.stop==1e9
+    assert !first.save && first.minimum==3 && first.mad==5.0 && first.stride==1.0 && first.key.is_none()
+    args.append_cloned(["--camera=corner_left","--match-key","2026sim_qm3","--window","22","40.5",
+                        "--min-tags","5","--mad-px","4.2","--stride-sec","0.25","--save"])
+    let .Some(opts)=aggregate_args(args) else {assert false;return}
+    assert opts.save && opts.camera=="corner_left" && opts.video=="a b.mp4"
+    assert opts.start==22.0 && opts.stop==40.5 && opts.minimum==5 && opts.mad==4.2 && opts.stride==0.25
+    let data=aggregate_source(opts,vision.Rect{x:50,y:30,width:40,height:40},[])
+    assert text_field(data,"method")=="aggregate_from_match" && text_field(data,"match_key")=="2026sim_qm3"
+}
+
+test "invalid calibration paths and sampling arguments fail before opening footage" {
+    let args:Vec<str>=["calibrate-from-match","--video","match.mp4","--event","2026sim"]
+    for arg in ["--camera=../../oops","--season=/tmp/x","--window=2","--stride-sec=0","--mad-px=nan","--min-tags=-1","--save=0"] {
+        let test_args=args.clone()
+        test_args.push(arg.clone())
+        assert aggregate_args(test_args).is_none()
+    }
+}

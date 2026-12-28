@@ -1,0 +1,144 @@
+namespace host
+
+priv struct ScoutingOptions {
+    upload:bool,event:str="",root:str="",root_start:u64=0,root_end:u64=0
+    out:str="",per_match:Option<str> = .None,paths:bool=true,indent:Option<u64> = .None
+    check:bool=false,dry_run:bool=false,video:bool=false,event_export:bool=true
+    matches:Vec<str> = [],videos:Vec<str> = []
+}
+
+priv fn scouting_help(upload:bool) -> str {
+    if upload {
+        return r#"Usage: parallax native upload [event_key] [--root PATH] [--check] [--dry-run]
+       [--match MATCH_KEY]... [--no-event-export] [--video] [--video-match MATCH_KEY]...
+Use --check to test the Drive folder or --dry-run to list files without connecting.
+--video-match includes the requested match and its HUD video."#
+    }
+    r#"Usage: parallax native export event_key [--root PATH] [--out PATH] [--no-paths]
+       [--indent N] [--per-match [DIR]]
+Write data/exports/<event>_scouting_export.json and optionally separate match files.
+--no-paths omits robot paths and unidentified tracks from the event file."#
+}
+
+priv fn scouting_error(message:str) -> events.Error {events.Error{message:message.clone()}}
+
+priv fn scouting_parse(args:Vec<str>) -> ScoutingOptions fails {events.Error} {
+    let opt=ScoutingOptions{upload:args[0]=="upload"}
+    let index:u64=1
+    while index<args.len() {
+        let start=index
+        let raw=args[index]
+        index+=1
+        if !raw.starts_with("-") {
+            if !opt.event.is_empty() || raw.is_empty() || !valid_match(raw) {fail scouting_error("Invalid event_key '$raw'")}
+            opt.event=raw.clone()
+            continue
+        }
+        if opt.upload {
+            if raw=="--video" {opt.video=true;continue}
+            if raw=="--no-event-export" {opt.event_export=false;continue}
+            if raw=="--check" {opt.check=true;continue}
+            if raw=="--dry-run" {opt.dry_run=true;continue}
+        } else {
+            if raw=="--no-paths" {opt.paths=false;continue}
+            if raw=="--per-match" && (index==args.len() || args[index].starts_with("-")) {
+                opt.per_match=.Some("")
+                continue
+            }
+        }
+        let split=raw.find("=") ?? raw.len()
+        let flag=raw[0..split]
+        let known=if opt.upload {flag=="--match" || flag=="--video-match"}
+                  else {flag=="--out" || flag=="--indent" || flag=="--per-match"}
+        if !known && flag!="--root" {fail scouting_error("Unrecognized option '$flag'")}
+        let value=""
+        if split<raw.len() {value=raw[split+1..raw.len()].clone()}
+        else if index<args.len() && !args[index].starts_with("--") {
+            value=args[index].clone()
+            index+=1
+        }
+        if value.is_empty() {fail scouting_error("$flag requires a value")}
+        if flag=="--root" {
+            if !opt.root.is_empty() {fail scouting_error("--root specified twice")}
+            opt.root=move value
+            opt.root_start=start
+            opt.root_end=index
+        } else if flag=="--indent" {
+            let n=std.num.parse_i64(value) ?? fail scouting_error("--indent requires an integer")
+            opt.indent=.Some(if n>0 {n.to_u64()} else {0u64})
+        } else if flag=="--out" {opt.out=move value}
+        else if flag=="--per-match" {opt.per_match=.Some(move value)}
+        else {
+            if !announce_key(value) {fail scouting_error("Invalid match key '$value'")}
+            if !opt.matches.contains(value) {opt.matches.push(value.clone())}
+            if flag=="--video-match" && !opt.videos.contains(value) {opt.videos.push(move value)}
+        }
+    }
+    if !opt.check && opt.event.is_empty() {fail scouting_error("event_key is required")}
+    if opt.upload && !opt.event.is_empty() && !announce_key(opt.event) {fail scouting_error("Invalid Drive event key")}
+    opt
+}
+
+// The scorer, reports and Drive client all resolve their own sidecars
+// relative to a checkout. Enter that directory before reading any .env.
+// No shell, interpreter or external launcher is involved.
+priv fn scouting_in_directory(args:Vec<str>,opt:ScoutingOptions) -> u8
+        needs {std.sys.Process,std.sys.Env} fails {events.Error} {
+    let binary=std.sys.Process.self_path() ?? fail scouting_error("Cannot locate native scorer")
+    let cmd=std.sys.command(binary)
+    for i in 0..args.len() {
+        if i<opt.root_start || i>=opt.root_end {std.sys.arg(mut cmd,args[i])}
+    }
+    let env:Vec<str> = []
+    for (key,value) in std.sys.Env.vars() {
+        if key=="PARALLAX_DB_PATH" || key=="ANNOUNCER_DATA_DIR" || key=="PARALLAX_CALIBRATION_JOB" {continue}
+        env.push("$key=$value")
+    }
+    cmd.env=.Some(move env)
+    std.sys.in_dir(mut cmd,opt.root)
+    cmd.stdout=.Inherit
+    cmd.stderr=.Inherit
+    let result=std.sys.Process.run_status(cmd) ?? fail scouting_error("Cannot run in ${opt.root}")
+    if result.status is .Code(code) {return code}
+    fail scouting_error("Scouting command interrupted")
+}
+
+priv fn scouting_run(args:Vec<str>,opt:ScoutingOptions) -> u8
+        needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio,storage.SQLite} fails {events.Error} {
+    if !opt.root.is_empty() {return scouting_in_directory(args,opt)?}
+    if opt.upload && (opt.check || !opt.dry_run) {
+        scouting_check(opt.check)?
+        if opt.check {return 0}
+    }
+    let path=std.sys.Env.var_non_empty("PARALLAX_DB_PATH") ?? "frc_scorer.db"
+    let db=storage.open_readonly(path) ?? fail scouting_error("Cannot open replay database $path")
+    defer storage.close(move db)
+    let rows=report_sources(db,opt.event,!opt.dry_run) ?? fail scouting_error("Cannot read scouting data in $path")
+    let req=insights.Request {
+        event_key:opt.event.clone(),year:event_season(opt.event).year,announcer_dir:announce_dir(),
+        operation:if opt.upload {"metrics"}else{"export"},sources:move rows,generated_at:now()
+    }
+    if opt.upload {return scouting_upload(opt,db,req)?}
+    if !opt.paths {req.query.insert("paths","false")}
+    scouting_export(opt,req)?
+    0
+}
+
+priv fn scouting_cli(args:Vec<str>) -> u8
+        needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio,storage.SQLite} {
+    if args.contains("-h") || args.contains("--help") {
+        scouting_line(scouting_help(args[0]=="upload"))
+        return 0
+    }
+    let opt=try scouting_parse(args)
+    if opt is .Err(e) {
+        std.sys.Stdio.eprintln(scouting_help(args[0]=="upload"))
+        std.sys.Stdio.eprintln("error: ${e.message}")
+        return 2
+    }
+    let .Ok(options)=move opt else {return 2}
+    match try scouting_run(args,options) {
+        .Ok(code)=>code
+        .Err(e)=>{std.sys.Stdio.eprintln("error: ${e.message}");1}
+    }
+}

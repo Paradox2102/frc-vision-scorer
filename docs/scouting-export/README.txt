@@ -18,10 +18,10 @@ each robot is, and turns those tracks into scouting metrics. The **whole-event
 export** packs one event's results into a single JSON document:
 
 * `GET /api/scouting/{event_key}/export` on a running server, or
-* `scripts/export_scouting.py <event_key>` →
+* `./parallax native export <event_key>` →
   `data/exports/<event_key>_scouting_export.json`.
 
-Add `?paths=false` (script: `--no-paths`) to leave out every robot's
+Add `?paths=false` or use `--no-paths` at the command line to leave out every robot's
 whole-match path and the unidentified tracks, which is about three quarters
 of the file.
 
@@ -29,7 +29,7 @@ For **one match**, `GET /api/scouting/{event_key}/match/{match_key}` returns
 that match's `matches[]` entry (lineup, video timeline, robot paths,
 unidentified tracks) wrapped in a small header that also carries the
 calibrations of the cameras it used; add `?team=N` for a single robot. See
-[Robot paths](#robot-paths). `scripts/export_scouting.py <event_key>
+[Robot paths](#robot-paths). `./parallax native export <event_key>
 --per-match` writes every match's file at once, to
 `data/exports/<event_key>_matches/<match_key>.json`.
 

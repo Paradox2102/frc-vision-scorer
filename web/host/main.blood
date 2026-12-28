@@ -106,6 +106,7 @@ pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
     provide { std.sys.Host, storage.SQLite, vision.Media, hud.Draw, scoring.ImageOps, LocalTagJudge,ModelKeypoints } {
         if std.sys.Env.var("PARALLAX_CALIBRATION_JOB") is .Some(file) { return calibration_worker(file) }
         let args=std.os.args()
+        if !args.is_empty() && (args[0]=="export" || args[0]=="upload") {return scouting_cli(args)}
         let extra=domain.env_file()
         seed_worker_env(mut extra)
         let env=std.sys.Env.snapshot()
@@ -116,12 +117,14 @@ pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
         let owner=std.Uuid.v4() ?? return 2
         env=std.sys.EnvMap.set(move env,"PARALLAX_JUDGE_SCOPE",owner.text()) ?? return 2
         provide {std.sys.Env.Fixed(move env)} {
+            if !args.is_empty() && args[0]=="calibrate-from-match" {return calibrate_from_match(args)}
+            if !args.is_empty() && args[0]=="extract-frame" {return extract_frame(args)}
             if !args.is_empty() && args[0]=="boxes" {return serve_boxes(args)?}
             if !args.is_empty() && args[0]=="annotate" {return annotate(args)?}
             if !args.is_empty() && args[0]=="bench-views" {
                 provide {std.tasks.PoolTasks} {return bench_views(args)}
             }
-            if !args.is_empty() {std.sys.Stdio.eprintln("Use native, native boxes, native annotate or native bench-views");return 2}
+            if !args.is_empty() {std.sys.Stdio.eprintln("Unknown native command. See ./parallax --help.");return 2}
             defer identity.stop_warm_judge()
             let initial = read_settings()
             let addr = std.sys.Env.var("FRC_HOST") ?? "127.0.0.1"

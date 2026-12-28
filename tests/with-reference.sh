@@ -30,6 +30,14 @@ mkdir -p "$base"
         trap - EXIT
     fi
     [[ $(cat "$dest/revision") == "$rev" ]] || { echo 'Unexpected test reference revision' >&2; exit 1; }
+    if [[ ! -d "$dest/oracle-commands" ]]; then
+        tools=$(mktemp -d "$base/prepare-commands.XXXXXXXX")
+        trap 'rm -rf "$tools"' EXIT
+        git archive "$rev" -- scripts/export_scouting.py scripts/upload_gdrive.py |
+            tar --strip-components=1 -xf - -C "$tools"
+        mv "$tools" "$dest/oracle-commands"
+        trap - EXIT
+    fi
 ) 9>"$base/reference.lock"
 if [[ ${1:-} == --prepare ]]; then exit 0; fi
 if [[ $# -eq 0 ]]; then echo 'Usage: tests/with-reference.sh COMMAND [arg ...]' >&2; exit 2; fi

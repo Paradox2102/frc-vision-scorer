@@ -1,20 +1,16 @@
-"""Typed registry of per-job inference knobs.
+"""Python interface to the job settings in web/domain/catalog_*.blood.
 
-One place defining every job-scoped A/B knob: its override key, env var,
-type, default, and valid range. JobConfig resolves
-override > runtime setting > env > default at job creation and validates
-everything up front, so a bad knob fails the submit with a clear message
-instead of failing minutes into inference. Runtime settings come from the
-settings UI (/api/settings) and live only until restart.
+Blood selects per-job JSON, then runtime settings, then environment values
+and finally defaults. The host reads the environment and holds the in-memory
+settings until restart. The domain library validates settings at submission.
 
-Adding a knob is one Knob line here plus reading `job.config.<name>` at the
-consumption site. Module-level constants consumed at import time by helper
-functions are intentionally NOT registered: listing them here would falsely
-advertise them as per-job overridable.
+Add a Setting to one of the Blood catalog files and read job.config.<name>
+at the consumption site. Rebuild the libraries and refresh the reference with
+python -m scripts.contributor_docs. Leave import-time constants out of this
+registry because they cannot respond to per-job overrides.
 
-`non_defaults()` is the A/B provenance record — everything that differs from
-the code default (whether set by env or per-job override) — logged at job
-start and echoed in the `complete` payload.
+non_defaults() records changes from code defaults for the job log and the
+complete payload.
 """
 
 from __future__ import annotations
@@ -331,7 +327,7 @@ def _violations(values):
 
 
 class JobConfig:
-    """Resolved knob values for one inference job: override > env > default."""
+    """Resolved knob values for one inference job."""
 
     def __init__(self, overrides: dict | None = None):
         overrides = dict(overrides or {})

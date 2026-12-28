@@ -330,3 +330,31 @@ def test_audit_merges_nested_scopes_and_overlapping_imports():
     assert result["any_direct"] == 4
     assert result["any_scope"] == 6
     assert result["outside"] == 2
+
+
+def test_attribution_transfers_air_stream_once_per_scoring_alliance():
+    from web.field.score_attribution import attribute_match_points
+
+    # A lower read followed by recovery contributes nothing. A missing red
+    # observation leaves its earlier value intact.
+    scores = [
+        (0, {"blue": 0, "red": 3}, "auto", 15),
+        (1, {"blue": 3}, "auto", 14),
+        (2, {"blue": 1, "red": 4}, "auto", 13),
+        (3, {"blue": 3, "red": 4}, "auto", 12),
+        (4, {"blue": 5, "red": 4}, "auto", 11),
+    ]
+    native.begin()
+    result = attribute_match_points(
+        [],
+        scores,
+        air_samples=[(1, {"blue": 3, "red": 1}), (4, {"blue": 2})],
+        alliances={"blue": ["1"], "red": ["2"]},
+    )
+    assert [(e["alliance"], e["delta"]) for e in result["events"]] == [
+        ("blue", 3),
+        ("red", 1),
+        ("blue", 2),
+    ]
+    assert native.report()["calls"]["count_windows"] == 2
+    assert native.report()["calls"]["increments"] == 1

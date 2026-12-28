@@ -142,3 +142,31 @@ test "do not double count overlapping solo shot intervals" {
     assert calibrate_solo([0.0,2.0,1.0,1.0,0.8,22.0, 2.0,3.0,2.0, 3.0,3.0,2.0],mut out) == 1
     assert out[0] == 2.0
 }
+
+// Interleaved blue/red score observations. Missing scores do not reset the
+// running maximum. A recovered OCR read must not count the same points twice.
+@export("px_increments")
+pub fn increments(p:[f64], mut out:[f64]) -> u32 {
+    if p.len()%2 != 0 || out.len() != p.len() { return 0 }
+    let high = [0.0f64,0.0]
+    let seen = [false,false]
+    for i in 0..p.len() {
+        let side = i%2
+        let value = p[i]
+        out[i] = 0.0
+        if !value.is_finite() { continue }
+        if !seen[side] || value > high[side] {
+            if seen[side] { out[i] = value-high[side] }
+            high[side] = value
+            seen[side] = true
+        }
+    }
+    1
+}
+
+test "score recovery is not a second score" {
+    let out = Vec.filled<f64>(8,0.0)
+    assert increments([0.0,4.0,3.0,1.0,2.0,4.0,5.0,5.0],mut out) == 1
+    assert out[2] == 3.0 && out[4] == 0.0 && out[5] == 0.0
+    assert out[6] == 2.0 && out[7] == 1.0
+}

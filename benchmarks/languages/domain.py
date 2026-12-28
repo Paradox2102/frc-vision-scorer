@@ -1,6 +1,9 @@
 """Differential checks for attribution, obstruction and season-specific routing."""
 
+import argparse
 from random import Random
+from statistics import median
+from time import perf_counter
 
 import numpy as np
 
@@ -123,6 +126,79 @@ def check_routes(rng, trials):
     )
 
 
+def time_attribution():
+    """160 seconds of generated 10 Hz launches, 60 Hz air counts and 500 events."""
+    rng = Random(42)
+    old = original("score_attribution")
+    old.match13 = original("match13")
+    rosters = {"blue": ["1", "2", "3"], "red": ["4", "5", "6"]}
+    launch = [
+        (
+            i / 10,
+            {
+                r: {
+                    "alliance": side,
+                    "action": "shooting" if (i + int(r) * 60) % 280 < 60 else "idle",
+                    "has_box": True,
+                    "x": 4.0,
+                    "y": 4.0,
+                }
+                for side, roster in rosters.items()
+                for r in roster
+            },
+        )
+        for i in range(1600)
+    ]
+    scores = [
+        (i, {"blue": 3 * i, "red": 2 * i}, "auto" if i < 20 else "teleop", 160 - i)
+        for i in range(160)
+    ]
+    events = []
+    for i in range(500):
+        side = rng.choice(list(rosters))
+        events.append(
+            {
+                "robot": rng.choice(rosters[side]),
+                "alliance": side,
+                "t_launch": i / 3.125,
+                "hub_bound": True,
+                "kind": "shooting",
+            }
+        )
+    air = [(i / 60, {side: rng.randrange(4) for side in rosters}) for i in range(9600)]
+
+    def run(mod):
+        return mod.attribute_match_points(
+            launch, scores, ball_events=events, air_samples=air, alliances=rosters
+        )
+
+    expected = run(old)
+    assert run(score_attribution) == expected
+    order = [old, score_attribution]
+    samples = {mod: [] for mod in order}
+    for _ in range(8):
+        for mod in order:
+            start = perf_counter()
+            got = run(mod)
+            samples[mod].append((perf_counter() - start) * 1000)
+            if got != expected:
+                raise AssertionError(
+                    "Attribution benchmark produced a different report"
+                )
+        order.reverse()
+    for name, mod in (("Python", old), ("Blood branch", score_attribution)):
+        print(
+            f"{name} median for 8 synthetic attributions: {median(samples[mod]):.2f} ms"
+        )
+
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--time", action="store_true", help="Time one synthetic scoring workload on CPU"
+    )
+    args = parser.parse_args()
     check_scores(Random(42), 100)
     check_routes(Random(70), 100)
+    if args.time:
+        time_attribution()

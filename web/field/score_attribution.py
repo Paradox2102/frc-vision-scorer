@@ -99,8 +99,14 @@ def _summarize_ball_window(
     t1: float,
     alliance: str,
 ) -> dict:
+    return _ball_windows(events, air_samples, alliance, [(t0, t1)])[t0, t1]
+
+
+def _ball_windows(events, air_samples, alliance, windows):
+    if not windows:
+        return {}
     robots = {}
-    values = [t0, t1, len(events)]
+    values = [len(windows), *(v for row in windows for v in row), len(events)]
     for ev in events:
         robot = ev["robot"]
         rid = robots.setdefault(str(robot), len(robots)) if robot is not None else -1
@@ -108,7 +114,14 @@ def _summarize_ball_window(
                        rid, ev["ambiguous"], ev["mult"]])
     for ts, samples in air_samples or ():
         values.extend([ts, int(samples.get(alliance, 0))])
-    total, unattr, frac, mean, peak, *counts = native.call("counts", values, 5 + len(robots)*2)
+    width = 5 + len(robots) * 2
+    data = native.call("count_windows", values, width * len(windows))
+    return {window: _ball_summary(robots, data[i * width:(i + 1) * width])
+            for i, window in enumerate(windows)}
+
+
+def _ball_summary(robots, row):
+    total, unattr, frac, mean, peak, *counts = row
     return {
         "clean_by_r": {r: counts[i*2+1] for r, i in robots.items() if counts[i*2+1]},
         "all_by_r": {r: counts[i*2] for r, i in robots.items() if counts[i*2]},
@@ -348,35 +361,28 @@ def attribute_match_points(
         elif ev["kind"] == "passing":
             passes_counted_by_r[rb] += ev["mult"]
 
-    # Extract positive OCR score increments per alliance
-    increments: list[dict[str, Any]] = []
-    prev_scores: dict[str, Optional[int]] = {"blue": None, "red": None}
-    for t_s, sc_map, period, remaining in sc_sorted:
-        p_raw = str(period or "").lower()
-        if p_raw in ("auto", "auto_pause"):
-            p_str = "auto"
-        elif p_raw:
-            p_str = p_raw
-        else:
-            p_str = "unknown"
-        sh_name = _shift_bucket_name(p_raw, remaining)
-        for al in ("blue", "red"):
-            v = (sc_map or {}).get(al)
-            if v is None:
-                continue
-            iv = int(v)
-            pv = prev_scores[al]
-            if pv is not None and iv > pv:
-                increments.append({
-                    "t": float(t_s),
-                    "alliance": al,
-                    "delta": int(iv - pv),
-                    "score_after": iv,
-                    "period": p_str,
-                    "shift": sh_name,
-                })
-            if pv is None or iv >= pv:
-                prev_scores[al] = iv
+    sides = ("blue", "red")
+    readings = [
+        int(value) if (value := (scores or {}).get(side)) is not None else float("nan")
+        for _, scores, _, _ in sc_sorted for side in sides
+    ]
+    increments = []
+    for i, delta in enumerate(native.call("increments", readings, len(readings))):
+        if delta > 0:
+            t_s, _, period, remaining = sc_sorted[i // 2]
+            raw = str(period or "unknown").lower()
+            increments.append({
+                "t": float(t_s), "alliance": sides[i % 2], "delta": int(delta),
+                "period": "auto" if raw == "auto_pause" else raw,
+                "shift": _shift_bucket_name(raw, remaining),
+            })
+
+    lookbacks = cfg.latency_max_s, cfg.latency_expand_max_s
+    evidence = {}
+    for side in sides:
+        windows = [(inc["t"] - lag, inc["t"]) for inc in increments
+                   if inc["alliance"] == side for lag in lookbacks]
+        evidence[side] = _ball_windows(events, air_samples, side, windows)
 
     # The sorted timeline lets us send only the current latency window over the ABI.
     times = [sample[0] for sample in flat_launch]
@@ -384,10 +390,10 @@ def attribute_match_points(
     solo_samples = defaultdict(list)
     for inc in increments:
         t, al = inc["t"], inc["alliance"]
-        for lookback in (cfg.latency_max_s, cfg.latency_expand_max_s):
+        for lookback in lookbacks:
             start, stop = t - lookback, t - cfg.latency_min_s
             rows = flat_launch[bisect_left(times, start):bisect_right(times, stop if stop >= start else t)]
-            wb = _summarize_ball_window(events, air_samples, start, t, al)
+            wb = evidence[al][start, t]
             plan = _claim(rows, al, wb, cfg, roster=roster[al], explicit=has_explicit_roster[al],
                           telemetry=has_box_telemetry, shooting=shoot_s_total, inc=inc)
             if not plan["expand"]:

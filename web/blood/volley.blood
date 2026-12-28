@@ -76,17 +76,40 @@ pub fn volleys(p: [f64], mut out: [f64]) -> u32 {
 // contribute to totals but cannot be used as clean shooter evidence.
 @export("px_counts")
 pub fn counts(p: [f64], mut out: [f64]) -> u32 {
-    if p.len() < 3 || out.len() < 5 || (out.len()-5)%2 != 0 { return 0 }
-    let n = p[2].to_u64()
-    let start = 3+5*n
+    if p.len() < 3 { return 0 }
+    summarize(p[0],p[1],p[2..p.len()],mut out)
+}
+
+// Transfer the 60 Hz stream once per alliance. A batch of inclusive (lo,hi)
+// pairs shares the same events and in-air samples. Each result row uses the
+// same robot indices as all other windows, including the wider retry.
+@export("px_count_windows")
+pub fn count_windows(p:[f64], mut out:[f64]) -> u32 {
+    if p.len() < 4 || !p[0].is_finite() || p[0] < 1.0 || p[0] > ((p.len()-2)/2).to_f64() { return 0 }
+    let windows = p[0].to_u64()
+    if out.len()%windows != 0 { return 0 }
+    let width = out.len()/windows
+    let rows = p[1+2*windows..p.len()]
+    for i in 0..windows {
+        if summarize(p[1+2*i],p[2+2*i],rows,mut out[i*width..(i+1)*width]) == 0 { return 0 }
+    }
+    1
+}
+
+priv fn summarize(lo:f64, hi:f64, p:[f64], mut out:[f64]) -> u32 {
+    if p.len() < 1 || out.len() < 5 || (out.len()-5)%2 != 0 { return 0 }
+    if !p[0].is_finite() || p[0] < 0.0 || p[0] > ((p.len()-1)/5).to_f64() { return 0 }
+    let n = p[0].to_u64()
+    let start = 1+5*n
     if start > p.len() || (p.len()-start)%2 != 0 { return 0 }
     for i in 0..out.len() { out[i] = 0.0 }
     for i in 0..n {
-        let a = 3+5*i
-        if p[a] < p[0] || p[a] > p[1] || p[a+1] == 0.0 { continue }
+        let a = 1+5*i
+        if p[a] < lo || p[a] > hi || p[a+1] == 0.0 { continue }
         let weight = p[a+4]
         out[0] += weight
         if p[a+2] < 0.0 { out[1] += weight; continue }
+        if !p[a+2].is_finite() || p[a+2] >= ((out.len()-5)/2).to_f64() { return 0 }
         let index = 5+p[a+2].to_u64()*2
         if index+1 >= out.len() { return 0 }
         out[index] += weight
@@ -97,7 +120,7 @@ pub fn counts(p: [f64], mut out: [f64]) -> u32 {
     let seen: f64 = 0.0
     for j in 0..((p.len()-start)/2) {
         let a = start+2*j
-        if p[a] >= p[0] && p[a] <= p[1] {
+        if p[a] >= lo && p[a] <= hi {
             out[3] += p[a+1]
             if seen == 0.0 || p[a+1] > out[4] { out[4] = p[a+1] }
             seen += 1.0

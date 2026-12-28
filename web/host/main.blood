@@ -13,6 +13,7 @@ priv layer Server(move initial:Settings, move db_path:str): http.App needs { std
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         db_routes(mut b)?
         session_routes(mut b)?
+        report_routes(mut b)?
         b.add(.Get,"/api/event/field-season",48)?
         b.add(.Post,"/api/event/field-season",49)?
         b.add(.Get, "/", 1)?
@@ -55,6 +56,8 @@ priv layer Server(move initial:Settings, move db_path:str): http.App needs { std
             46 => open_event(req,path,session) ?? http.Response.status_json(500)
             47 => session.with_mutex { mut s => current_event(s) }
             48 | 49 => field_choice(req)
+            50 | 51 | 52 => drawing(req)
+            53 | 54 | 55 | 56 => report_request(req,path) ?? http.Response.status_json(500)
             34 => {
                 let backend = settings.with_mutex { mut s => selected(s,"robot_embedder") }
                 data_request(req,path,gallery_model(backend)) ?? http.Response.status_json(500)

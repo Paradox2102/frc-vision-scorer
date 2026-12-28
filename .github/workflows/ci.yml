@@ -40,7 +40,7 @@ jobs:
       - name: Build the Blood scorer
         run: |
           sudo apt-get update
-          sudo apt-get install -y libsqlite3-dev libopencv-dev libapriltag3 ffmpeg
+          sudo apt-get install -y libsqlite3-dev zlib1g-dev libopencv-dev libapriltag3 ffmpeg
           compiler="$RUNNER_TEMP/blood-0.0.25"
           mkdir -p "$compiler"
           curl --fail --location --retry 3 --output "$compiler/release.tgz" \

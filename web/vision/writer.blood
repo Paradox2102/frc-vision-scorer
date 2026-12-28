@@ -13,7 +13,7 @@ pub linear struct Writer {
 pub fn Writer.open(path: str, width: u32, height: u32, fps: f64) -> Writer
         needs { std.sys.Process } fails { Error } {
     if width < 2 || height < 2 || width > 32768 || height > 32768 { fail .Dimensions }
-    if path.is_empty() || path.starts_with("-") || path.contains("://") { fail .Open }
+    if path.is_empty() || path.starts_with("-") || path.contains(":") { fail .Open }
     let w = width - width%2
     let h = height - height%2
     let rate = if fps.is_finite() && fps > 0.0 { fps } else { 8.0 }
@@ -44,15 +44,20 @@ pub fn Writer.abort(move writer: Writer) needs { std.sys.Process } {
     std.sys.IoChild.abort(move child)
 }
 
-pub fn Writer.close(move writer: Writer) needs { std.sys.Process } fails { Error } {
+pub fn Writer.finish(move writer:Writer) -> i32 needs { std.sys.Process } {
     let Writer {child,..} = move writer
     child.close_stdin()
     let status = child.wait_within(180_000_000_000) ?? .None
     if status.is_none() {
         std.sys.IoChild.abort(move child)
-        fail .Encode
+        return -9
     }
-    let exit = std.sys.IoChild.close_exit(move child) ?? fail .Encode
-    if exit is .Code(code) { if code == 0 { return } }
-    fail .Encode
+    let exit = std.sys.IoChild.close_exit(move child) ?? return -1
+    if exit is .Code(code) { return code.to_i32() }
+    if exit is .Signal(n) { return -n.to_i32() }
+    -1
+}
+
+pub fn Writer.close(move writer: Writer) needs { std.sys.Process } fails { Error } {
+    if Writer.finish(move writer) != 0 { fail .Encode }
 }

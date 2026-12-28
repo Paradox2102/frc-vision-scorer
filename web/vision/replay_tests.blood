@@ -1,0 +1,67 @@
+namespace vision
+
+priv fn check_draw(mut input:GzipReader) -> bool needs { Media } fails { Error } {
+    for i in 0..4u64 {
+        let .Some(data) = input.read_line(1_000_000)? else { return false }
+        let obj = std.json.decode_bytes<std.json.Value>(data) ?? return false
+        let id = obj.get("i") ?? return false
+        if id.as_u64() != .Some(i) { return false }
+    }
+    input.read_line(10)?.is_none()
+}
+
+priv fn replay_test(video:bool,fallback:bool) -> bool needs { Media,std.sys.Fs,std.sys.Env,std.sys.Process }
+        fails { Error,std.sys.IoError,std.Malformed } {
+    let temp = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let dir = temp.join("job")?
+    let image = Frame.black(65,49)?
+    let rec = open_recorder(dir,"hud.mp4",image,0.0,video,!fallback)?
+    for i in 0..4u64 {
+        std.slice.fill(mut image.bgr,(i*30+10).to_u8())
+        let row:Map<str,std.json.Value> = Map.new()
+        row.insert("frame_num",std.json.Value.from_u64(i*3+10))
+        let draw:Map<str,std.json.Value> = Map.new()
+        draw.insert("i",std.json.Value.from_i64(-1))
+        rec.add_frame(image,move row,.Some(move draw)) ?? { Recorder.abort(move rec); fail .Write }
+    }
+    for f in [1u64,15,16,47] {
+        let event:Map<str,std.json.Value> = Map.new()
+        event.insert("frame_num",std.json.Value.from_u64(f))
+        rec.add_event(move event)
+    }
+    let replay = Recorder.close_video(move rec)?
+    if video { assert replay.encoder_returncode == .Some(0) } else { assert replay.encoder_returncode.is_none() }
+    let data = Diagnostics{jsonl:[123,125,10],summary:.Bool(true)}
+    let result = replay.finalize("done",Map.new(),.Some(move data))?
+    assert result.width == 64 && result.height == 48 && result.fps == 8.0 && result.duration_sec == 0.5
+    assert result.codec.is_some() == video
+    let meta = std.json.decode<ReplayMetadata>(std.sys.Fs.read_text(result.meta_path)?) ?? return false
+    assert meta.frames.len() == 4 && meta.events.len() == 4
+    let expected:Vec<f64> = [0.0,0.125,0.25,0.375]
+    for i in 0..expected.len() {
+        let t = meta.events[i].get("t") ?? return false
+        assert t.as_f64() == .Some(expected[i])
+    }
+    let .Some(diag) = result.diagnostics_path else { return false }
+    assert std.sys.Fs.read_text(diag)? == "{}\n"
+    let thumb = Frame.decode(std.sys.Fs.read(result.thumb_path)?)?
+    assert thumb.bgr[0] == 40
+    if video { assert probe(result.video_path)?.frames == 4 }
+    let draw = GzipReader.open(std.path.join(dir,"draw.jsonl.gz"))?
+    let valid = check_draw(mut draw) ?? false
+    GzipReader.close(move draw)?
+    valid
+}
+
+test "metadata-only replay stamps events, keeps a thumbnail and streams gzipped draw records" {
+    provide { std.sys.Host,Media } { assert replay_test(false,false) ?? false }
+}
+
+test "recorded replay contains a playable H264 video and source timestamps" {
+    provide { std.sys.Host,Media } { assert replay_test(true,false) ?? false }
+}
+
+test "OpenCV replay fallback still produces video without the ffmpeg executable" {
+    provide { std.sys.Host,Media } { assert replay_test(true,true) ?? false }
+}

@@ -5,7 +5,7 @@ Package {
         linux: Link {
             c_sources: ["media.cpp","solve.cpp", "apriltag.cpp"]
             c_flags: ["-I/usr/include/opencv4"]
-            libs: ["opencv_core", "opencv_imgproc", "opencv_imgcodecs", "opencv_videoio", "opencv_calib3d", "stdc++", "dl"]
+            libs: ["opencv_core", "opencv_imgproc", "opencv_imgcodecs", "opencv_videoio", "opencv_calib3d", "stdc++", "dl","z"]
         }
     }
 }

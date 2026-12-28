@@ -96,3 +96,44 @@ extern "C" int pxcv_decode(const uint8_t *src, size_t n, uint8_t *dst, size_t m,
         return 1;
     } catch (...) { return 0; }
 }
+
+#include <zlib.h>
+
+extern "C" cv::VideoWriter *pxcv_writer(const char *name, size_t length, uint32_t w, uint32_t h,
+                                         double fps, int h264) noexcept {
+    if (!length || std::memchr(name,0,length) || !w || !h || w > 32768 || h > 32768 ||
+        !(std::isfinite(fps) && fps > 0)) return nullptr;
+    try {
+        const auto code = h264 ? cv::VideoWriter::fourcc('a','v','c','1') :
+                                 cv::VideoWriter::fourcc('m','p','4','v');
+        auto dest = std::make_unique<cv::VideoWriter>(std::string(name,length),cv::CAP_FFMPEG,
+                                                       code,fps,cv::Size(w,h));
+        return dest->isOpened() ? dest.release() : nullptr;
+    } catch (...) { return nullptr; }
+}
+
+extern "C" int pxcv_append(cv::VideoWriter *writer, const uint8_t *src, size_t n,
+                            uint32_t w, uint32_t h) noexcept {
+    if (!size_ok(w,h,n)) return 0;
+    try { writer->write(bgr(src,w,h)); return writer->isOpened(); }
+    catch (...) { return 0; }
+}
+
+extern "C" void pxcv_finish(cv::VideoWriter *writer) noexcept { delete writer; }
+
+extern "C" gzFile pxcv_gzip(const char *name, size_t length, int write) noexcept {
+    if (!length || std::memchr(name,0,length)) return nullptr;
+    try { return gzopen(std::string(name,length).c_str(),write ? "wb9" : "rb"); }
+    catch (...) { return nullptr; }
+}
+
+extern "C" int pxcv_gzip_write(gzFile f,const uint8_t *src,size_t n) noexcept {
+    return n <= INT_MAX && gzwrite(f,src,n) == int(n);
+}
+
+extern "C" int pxcv_gzip_read(gzFile f,uint8_t *dst,size_t n) noexcept {
+    if (n > INT_MAX) return -1;
+    return gzread(f,dst,n);
+}
+
+extern "C" int pxcv_gzip_close(gzFile f) noexcept { return gzclose(f) == Z_OK; }

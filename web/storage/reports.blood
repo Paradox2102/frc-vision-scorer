@@ -1,0 +1,32 @@
+namespace storage
+
+pub fn report_events(db:Database) -> Vec<Map<str,std.json.Value>> needs { SQLite } fails { Error } {
+    query(db,r#"
+        SELECT event_key, COUNT(DISTINCT match_key) AS n_matches
+        FROM replays
+        WHERE status = 'complete' AND event_key != '' AND match_key != ''
+        GROUP BY event_key ORDER BY n_matches DESC, event_key
+    "#,[])?
+}
+
+// Keep all candidate replays. Only the report loader knows whether a newer
+// meta.json is readable and whether it covers auto alone or the full match.
+// Preserve empty stations when a lineup was only partially announced.
+pub fn report_sources(db:Database,event:str) -> Vec<Map<str,std.json.Value>> needs { SQLite } fails { Error } {
+    query(db,r#"
+        SELECT r.id,r.match_key,r.created_at,r.meta_path,r.source_video_path,
+            m.comp_level,m.match_number,m.set_number,m.tba_video_key,
+            m.tba_red_hub_auto,m.tba_blue_hub_auto,
+            MAX(CASE WHEN b.alliance='red' AND b.position=1 THEN b.team_number END) AS red1,
+            MAX(CASE WHEN b.alliance='red' AND b.position=2 THEN b.team_number END) AS red2,
+            MAX(CASE WHEN b.alliance='red' AND b.position=3 THEN b.team_number END) AS red3,
+            MAX(CASE WHEN b.alliance='blue' AND b.position=1 THEN b.team_number END) AS blue1,
+            MAX(CASE WHEN b.alliance='blue' AND b.position=2 THEN b.team_number END) AS blue2,
+            MAX(CASE WHEN b.alliance='blue' AND b.position=3 THEN b.team_number END) AS blue3
+        FROM replays r
+        LEFT JOIN matches m ON m.tba_match_key=r.match_key
+        LEFT JOIN match_robots b ON b.match_id=m.id
+        WHERE r.event_key=? AND r.status='complete' AND r.match_key!=''
+        GROUP BY r.id ORDER BY r.created_at DESC
+    "#,[text(event)])?
+}

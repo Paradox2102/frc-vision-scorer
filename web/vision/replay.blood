@@ -1,0 +1,205 @@
+namespace vision
+
+@repr(transparent)
+priv struct VideoSink { priv raw:u64 }
+
+@derive(std.Json)
+pub struct ReplayMetadata {
+    frames:Vec<Map<str,std.json.Value>> = []
+    events:Vec<Map<str,std.json.Value>> = []
+    summary:Map<str,std.json.Value>
+}
+
+pub struct Replay {
+    width:u32
+    height:u32
+    fps:f64
+    codec:Option<str>
+    encoder_returncode:Option<i32> = .None
+    dir:str
+    video_name:str
+    metadata:ReplayMetadata
+    priv thumbnail:Option<Frame> = .None
+}
+
+pub linear struct Recorder {
+    priv writer:Option<Writer>
+    priv sink:Option<VideoSink>
+    priv draw:Option<Compressed>
+    priv broken:bool
+    replay:Replay
+}
+
+pub fn Recorder.open(dir:str,name:str,first:Frame,fps:f64,video:bool) -> Recorder
+        needs { Media,std.sys.Process,std.sys.Fs,std.sys.Env } fails { Error } {
+    open_recorder(dir,name,first,fps,video,video && std.sys.which("ffmpeg",.AllowScripts).is_some())?
+}
+
+priv fn open_recorder(dir:str,name:str,first:Frame,fps:f64,video:bool,ffmpeg:bool) -> Recorder
+        needs { Media,std.sys.Process,std.sys.Fs } fails { Error } {
+    if !first.valid() || first.width < 2 || first.height < 2 { fail .Dimensions }
+    if name.contains("/") || name.contains(":") || !name.ends_with(".mp4") ||
+       name.starts_with("-") || dir.is_empty() { fail .Open }
+    std.sys.Fs.make_dir_all(dir) ?? fail .Open
+    let output = std.path.join(dir,name)
+    let w = first.width - first.width%2
+    let h = first.height - first.height%2
+    let rate = if fps.is_finite() && fps > 0.0 { fps } else { 8.0 }
+    let info = Replay {
+        width:w,height:h,fps:rate,codec:.None,dir:dir.clone(),video_name:name.clone(),
+        metadata:ReplayMetadata {summary:Map.new()}
+    }
+    if !video { return Recorder{writer:.None,sink:.None,draw:.None,broken:false,replay:move info} }
+    if ffmpeg {
+        let child = Writer.open(output,w,h,rate)?
+        info.codec = .Some("h264")
+        return Recorder{writer:.Some(move child),sink:.None,draw:.None,broken:false,replay:move info}
+    }
+    for codec in ["avc1","mp4v"] {
+        let avc:i32 = if codec == "avc1" { 1 } else { 0 }
+        if Media.writer(output,w,h,rate,avc) is .Some(sink) {
+            info.codec = .Some(codec.clone())
+            return Recorder{writer:.None,sink:.Some(move sink),draw:.None,broken:false,replay:move info}
+        }
+    }
+    fail .Open
+}
+
+priv fn write_video(mut rec:Recorder,frame:Frame) needs { Media,std.sys.Process } {
+    if rec.broken { return }
+    if rec.sink is .Some(dest) {
+        if Media.append(dest,frame.bgr,frame.width,frame.height) == 0 { rec.broken = true }
+    }
+    let child = rec.writer.take()
+    if move child is .Some(writer) {
+        rec.broken = (try writer.write(frame)).is_err()
+        let prev = std.mem.replace(mut rec.writer,.Some(move writer))
+        if move prev is .Some(stale) { Writer.abort(move stale) }
+    }
+}
+
+priv fn timestamp(index:u64, fps:f64) -> std.json.Value {
+    std.json.Value.from_f64((index.to_f64()/fps*10000.0).round_ties_even()/10000.0)
+}
+
+priv fn record_frame(mut rec:Recorder,frame:Frame,move row:Map<str,std.json.Value>,move draw:Option<Map<str,std.json.Value>>)
+        needs { Media,std.sys.Process } fails { Error } {
+    let i = rec.replay.metadata.frames.len()
+    write_video(mut rec,frame)
+    row.insert("i",std.json.Value.from_u64(i))
+    row.insert("t",timestamp(i,rec.replay.fps))
+    rec.replay.metadata.frames.push(move row)
+    // Preserve the legacy streaming thumbnail choice (frame 1 when present).
+    if i <= 1 { rec.replay.thumbnail = .Some(frame.clone()) }
+    if move draw is .Some(line) {
+        if rec.draw.is_none() {
+            rec.draw = Media.gzip(std.path.join(rec.replay.dir,"draw.jsonl.gz"),1)
+        }
+        let .Some(stream) = rec.draw else { fail .Write }
+        line.insert("i",std.json.Value.from_u64(i))
+        let body = std.json.encode(line)
+        if Media.gzip_write(stream,body) == 0 || Media.gzip_write(stream,"\n") == 0 { fail .Write }
+    }
+}
+
+pub fn Recorder.add_frame(mut rec:Recorder,frame:Frame,move row:Map<str,std.json.Value>,move draw:Option<Map<str,std.json.Value>>)
+        needs { Media,std.sys.Process } fails { Error } {
+    if !frame.valid() { fail .InvalidImage }
+    let w = rec.replay.width
+    let h = rec.replay.height
+    if frame.width == w && frame.height == h {
+        record_frame(mut rec,frame,move row,move draw)?
+    } else {
+        let scaled = frame.resize(w,h)?
+        record_frame(mut rec,scaled,move row,move draw)?
+    }
+}
+
+pub fn Recorder.add_event(mut rec:Recorder,move event:Map<str,std.json.Value>) {
+    rec.replay.metadata.events.push(move event)
+}
+
+pub fn Recorder.abort(move rec:Recorder) needs { Media,std.sys.Process } {
+    let Recorder {writer,sink,draw,..} = move rec
+    if move writer is .Some(child) { Writer.abort(move child) }
+    if sink is .Some(dest) { Media.finish(dest) }
+    if draw is .Some(stream) { let _ = Media.gzip_close(stream) }
+}
+
+pub fn Recorder.close_video(move rec:Recorder) -> Replay needs { Media,std.sys.Process } fails { Error } {
+    let Recorder {writer,sink,draw,broken,replay} = move rec
+    if move writer is .Some(child) { replay.encoder_returncode = .Some(Writer.finish(move child)) }
+    if sink is .Some(dest) { Media.finish(dest); replay.encoder_returncode = .Some(0) }
+    if broken && replay.encoder_returncode == .Some(0) { replay.encoder_returncode = .Some(-1) }
+    if draw is .Some(stream) { if Media.gzip_close(stream) == 0 { fail .Write } }
+    replay
+}
+
+pub fn ReplayMetadata.stamp_event_times(mut meta:ReplayMetadata,fps:f64) {
+    let indices:Vec<u64> = []
+    let frames:Vec<u64> = []
+    for i in 0..meta.frames.len() {
+        let v = meta.frames[i].get("frame_num") ?? continue
+        if v.as_u64() is .Some(number) { frames.push(number); indices.push(i) }
+    }
+    for i in 0..meta.events.len() {
+        let number = meta.events[i].get("frame_num") ?? std.json.Value.Null
+        let index:u64 = 0
+        if number.as_u64() is .Some(frame) {
+            let hi = frames.len()
+            let lo:u64 = 0
+            while lo < hi {
+                let j = lo+(hi-lo)/2
+                if frames[j] <= frame { lo = j+1 } else { hi = j }
+            }
+            if lo > 0 { index = indices[lo-1] }
+        }
+        meta.events[i].insert("t",timestamp(index,fps))
+    }
+}
+
+@derive(std.Json)
+pub struct ReplayResult {
+    video_path:str
+    meta_path:str
+    thumb_path:str
+    diagnostics_path:Option<str>
+    width:u32
+    height:u32
+    fps:f64
+    frame_count:u64
+    duration_sec:f64
+    codec:Option<str>
+    status:str
+}
+
+pub struct Diagnostics { jsonl:Vec<u8>, summary:std.json.Value }
+
+pub fn Replay.finalize(mut replay:Replay,status:str,move summary:Map<str,std.json.Value>,diagnostics:Option<Diagnostics>)
+        -> ReplayResult needs { Media,std.sys.Fs } fails { Error } {
+    let thumb_path = std.path.join(replay.dir,"thumb.jpg")
+    let thumb = if replay.thumbnail is .Some(image) { image.jpeg(80)? } else {
+        Frame.black(replay.width,replay.height)?.jpeg(80)?
+    }
+    std.sys.Fs.write_atomic(thumb_path,thumb) ?? fail .Write
+    replay.metadata.stamp_event_times(replay.fps)
+    let count = replay.metadata.frames.len()
+    let duration = (count.to_f64()/replay.fps*10000.0).round_ties_even()/10000.0
+    summary.insert("fps",std.json.Value.from_f64(replay.fps))
+    summary.insert("frame_count",std.json.Value.from_u64(count))
+    summary.insert("duration_sec",std.json.Value.from_f64(duration))
+    let diag:Option<str> = .None
+    if diagnostics is .Some(data) {
+        let path = std.path.join(replay.dir,"diagnostics.jsonl")
+        std.sys.Fs.write_atomic(path,data.jsonl) ?? fail .Write
+        summary.insert("diagnostics_path",.Str(path.clone()))
+        summary.insert("diagnostics_summary",data.summary.clone())
+        diag = .Some(move path)
+    }
+    replay.metadata.summary = move summary
+    let meta_path = std.path.join(replay.dir,"meta.json")
+    std.sys.Fs.write_atomic(meta_path,std.json.encode(replay.metadata)) ?? fail .Write
+    ReplayResult { video_path:std.path.join(replay.dir,"hud.mp4"),meta_path:move meta_path,thumb_path:move thumb_path,
+        width:replay.width,height:replay.height,fps:replay.fps,codec:replay.codec.clone(),status:status.clone(),
+        diagnostics_path:move diag,frame_count:count,duration_sec:duration }
+}

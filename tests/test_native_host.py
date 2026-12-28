@@ -381,3 +381,80 @@ def test_native_field_override(native_server, tmp_path):
     load_fixture(client, tmp_path)
     assert data["season"] == client.get("/api/event/current").json()["field_season"]
     assert client.post(url, json={"event": "2026sim", "clear": True}).json() == before
+
+
+def test_native_field_drawings(native_server, tmp_path):
+    client, _ = native_server
+    fields = ROOT / "data/field"
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data/field").symlink_to(fields, target_is_directory=True)
+    image = fields / "advantagescope/2026_field2d.jpg"
+    metadata = json.loads(image.with_suffix(".json").read_text())
+    url = "/api/scouting/field-image/2026"
+    info = client.get(url + "/meta").json()
+    assert info["url"] == url and info["image_size"] == metadata["image_size"]
+    assert info["field_m"] == [metadata["field_length_m"], metadata["field_width_m"]]
+    for path in (url, "/api/field2d/2026_field2d.jpg"):
+        assert client.get(path).content == image.read_bytes()
+    for path in (
+        "/api/field2d/2026_field2d.json",
+        "/api/field2d/../../other.jpg",
+        "/api/scouting/field-image/9999",
+    ):
+        assert client.get(path).status_code == 404
+
+
+def test_native_replay_reports(native_server, tmp_path):
+    client, db = native_server
+    load_fixture(client, tmp_path)
+    base = "/api/scouting"
+    event = f"{base}/2026sim"
+    assert client.get(f"{base}/events").json() == []
+    meta = {
+        "summary": {
+            "periods": [
+                {
+                    "label": "auto",
+                    "start_frame": 0,
+                    "end_frame": 200,
+                    "start_seconds": 20,
+                    "end_seconds": 0,
+                }
+            ]
+        },
+        "frames": [
+            {
+                "frame_num": f,
+                "robots": [{"team_number": "3128", "field_pos": [1 + f / 100, 3]}],
+            }
+            for f in range(100)
+        ],
+    }
+    (tmp_path / "meta.json").write_text(json.dumps(meta))
+    with sqlite3.connect(db) as connection:
+        for job, path, status in [
+            ("one", "meta.json", "complete"),
+            ("new", "missing.json", "complete"),
+            ("skip", "meta.json", "failed"),
+        ]:
+            connection.execute(
+                """
+            INSERT INTO replays(id,event_key,match_key,created_at,meta_path,status)
+            VALUES (?,'2026sim','2026sim_qm8',?,?,?)
+            """,
+                (job, "2026-01-01" if job == "one" else "2026-02-01", path, status),
+            )
+    events = client.get(f"{base}/events").json()
+    assert len(events) == 1 and events[0]["n_matches"] == 1
+    metrics = client.get(event + "/metrics").json()
+    assert metrics["metrics"] == events[0]["metrics"]
+    assert metrics["sources"][0]["replay_id"] == "one"
+    teams = client.get(event + "/teams").json()["teams"]
+    assert [r["team_number"] for r in teams] == [1, 2, 3, 3128, 6773]
+    assert [r["team_number"] for r in teams if r["n_labelled"]] == [3128]
+    assert client.get(event + "/metric/fake").status_code == 404
+    assert client.get(event + "/metric/movement?team=invalid").status_code == 422
+    movement = client.get(event + "/metric/movement?team=3128").json()
+    assert movement["sources"] == metrics["sources"]
+    assert movement["metric"] == "movement"
+    assert movement["schema"] == "frc-vision-scorer.scouting"

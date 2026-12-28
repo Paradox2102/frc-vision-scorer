@@ -1,0 +1,130 @@
+namespace host
+
+priv fn report_routes(mut b:http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get,"/api/field2d/{image}",50)?
+    b.add(.Get,"/api/scouting/field-image/{year}",51)?
+    b.add(.Get,"/api/scouting/field-image/{year}/meta",52)?
+    b.add(.Get,"/api/scouting/events",53)?
+    b.add(.Get,"/api/scouting/{event_key}/metrics",54)?
+    b.add(.Get,"/api/scouting/{event_key}/teams",55)?
+    b.add(.Get,"/api/scouting/{event_key}/metric/{key}",56)?
+}
+
+@derive(std.Json)
+priv struct Problem { detail:str }
+
+priv fn drawing(req:http.Request) -> http.Response needs {std.sys.Fs} {
+    let raw = req.param(0) ?? ""
+    let plain = req.route_id() == 50
+    let year:i64 = 0
+    let name = ""
+    if plain {
+        if !raw.ends_with("_field2d.jpg") { return missing() }
+        name = raw[0..raw.len()-4].clone()
+    } else {
+        year = std.num.parse_i64(raw) ?? return http.Response.status_json(422)
+        name = "${year}_field2d"
+    }
+    let root = "data/field/advantagescope"
+    let error = if plain { not_found("no field drawing '$name'") }
+                else { http.Response.json(404,Problem {detail:"no field image for $year"}) }
+    if safe_key(name) != name { return error }
+    let meta = regular_path(root,"$name.json") ?? return error
+    let image = regular_path(root,"$name.jpg") ?? return error
+    if req.route_id() == 52 {
+        let fields = load_object(meta) ?? return error
+        let info:Map<str,std.json.Value> = Map.new()
+        for key in ["image_size","field_top_left_px","field_bottom_right_px"] {
+            info.insert(key.clone(),fields.get(key) ?? .Null)
+        }
+        let dims = std.buf.new<std.json.Value>()
+        dims.push(fields.get("field_length_m") ?? .Null)
+        dims.push(fields.get("field_width_m") ?? .Null)
+        info.insert("field_m",.List(move dims))
+        info.insert("year",std.json.Value.from_i64(year))
+        info.insert("url",.Str("/api/scouting/field-image/$year"))
+        return http.Response.json(200,info)
+    }
+    let data = std.sys.Fs.read(image) ?? return error
+    let resp = http.Response.bytes(200,move data).with_content_type("image/jpeg")
+    if plain { return resp.with_header("Cache-Control","max-age=86400") }
+    resp
+}
+
+priv fn optional_int(row:Map<str,std.json.Value>,key:str) -> Option<i64> {
+    let raw = optional_text(row,key) ?? return .None
+    .Some(std.num.parse_i64(raw) ?? return .None)
+}
+
+priv fn report_events(db:storage.Database) -> http.Response
+    needs {storage.SQLite,std.sys.Fs} fails {storage.Error} {
+    let rows = storage.report_events(db)?
+    let out:Vec<Map<str,std.json.Value>> = []
+    for row in rows {
+        let season = event_season(text_field(row,"event_key"))
+        let entry = row.clone()
+        entry.insert("year",std.json.Value.from_i64(season.year))
+        entry.insert("metrics",std.json.Value.parse(insights.metric_info(season.year)) ?? .Null)
+        out.push(move entry)
+    }
+    http.Response.json(200,out)
+}
+
+priv fn report_sources(db:storage.Database,event:str) -> Vec<insights.Source>
+    needs {storage.SQLite} fails {storage.Error} {
+    let rows = storage.report_sources(db,event)?
+    let out:Vec<insights.Source> = []
+    for row in rows {
+        let lineup = insights.Lineup {
+            red:[optional_int(row,"red1"),optional_int(row,"red2"),optional_int(row,"red3")],
+            blue:[optional_int(row,"blue1"),optional_int(row,"blue2"),optional_int(row,"blue3")],
+            red_hub_auto:optional_int(row,"tba_red_hub_auto"),
+            blue_hub_auto:optional_int(row,"tba_blue_hub_auto"),
+            comp_level:text_field(row,"comp_level"), match_number:optional_int(row,"match_number") ?? 0,
+            set_number:optional_int(row,"set_number") ?? 1, video_key:optional_text(row,"tba_video_key")
+        }
+        out.push(insights.Source {
+            match_key:text_field(row,"match_key"),id:text_field(row,"id"),
+            meta_path:text_field(row,"meta_path"),created_at:optional_text(row,"created_at"),
+            source_video_path:optional_text(row,"source_video_path"),lineup:move lineup
+        })
+    }
+    out
+}
+
+priv fn query_params(req:http.Request) -> Map<str,str> {
+    let params:Map<str,str> = Map.new()
+    let raw = std.text.from_utf8_slice(req.query()) ?? return params
+    let at:u64 = 0
+    while at < raw.len() {
+        let pair = std.url.next_param(raw,mut at) ?? break
+        params.insert(pair.key.clone(),pair.value.clone())
+    }
+    params
+}
+
+priv fn report_request(req:http.Request,path:str) -> http.Response
+    needs {storage.SQLite,std.sys.Fs,std.sys.Clock,std.sys.Process} fails {storage.Error} {
+    let db = storage.open(path)?
+    defer storage.close(move db)
+    if req.route_id() == 53 { return report_events(db)? }
+    let key = req.param(0) ?? ""
+    let op = match req.route_id() {
+        54 => "metrics"
+        55 => "teams"
+        56 => "metric"
+        _ => return missing()
+    }
+    let season = event_season(key)
+    let query = query_params(req)
+    let team:Option<i64> = .None
+    if query.lookup("team") is .Some(raw) {
+        team = .Some(std.num.parse_i64(raw) ?? return http.Response.status_json(422))
+    }
+    let request = insights.Request {
+        event_key:key.clone(),year:season.year,operation:move op,sources:report_sources(db,key)?,
+        query:move query,team:team,metric:req.param(1) ?? "",generated_at:now()
+    }
+    let reply = insights.handle(request)
+    http.Response.text(reply.status,move reply.body).with_content_type("application/json")
+}

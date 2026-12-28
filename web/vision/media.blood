@@ -1,10 +1,17 @@
 namespace vision
 
-// No OpenCV objects except a linear decoder cross the ABI.
+// Opaque native handles are confined to linear resource owners.
 @repr(transparent)
 priv struct Capture { priv raw: u64 }
 
 pub extern service Media {
+    fn writer(path:[u8],w:u32,h:u32,fps:f64,h264:i32) -> Option<VideoSink> = "pxcv_writer"
+    fn append(writer:VideoSink,src:[u8],w:u32,h:u32) -> i32 = "pxcv_append"
+    fn finish(writer:VideoSink) = "pxcv_finish"
+    fn gzip(path:[u8],writing:i32) -> Option<Compressed> = "pxcv_gzip"
+    fn gzip_write(f:Compressed,data:[u8]) -> i32 = "pxcv_gzip_write"
+    fn gzip_read(f:Compressed,mut data:[u8]) -> i32 = "pxcv_gzip_read"
+    fn gzip_close(f:Compressed) -> i32 = "pxcv_gzip_close"
     fn open(path: [u8], mut props: [f64]) -> Option<Capture> = "pxcv_open"
     fn close(cap: Capture) = "pxcv_close"
     fn seek(cap: Capture, pos: f64, millis: i32) -> i32 = "pxcv_seek"

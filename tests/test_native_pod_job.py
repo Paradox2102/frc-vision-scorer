@@ -142,6 +142,8 @@ esac
                     pod.publish()
                 return
             pod.publish(pod.mode != "no-labels")
+            if pod.mode == "solve":
+                self.frame({"type": "status", "status": "finalizing", "message": "Solving paths", "progress": 99})
             self.frame({"type": "complete"})
             self.wfile.write(b"\x88\x02\x03\xe8")
 
@@ -304,6 +306,14 @@ def test_pod_job_help_and_invalid_options(tmp_path, machine, pod):
     for flag in ("--label=../bad", "--typo", "--config-json=[]", "--pyspy-rate=0"):
         run(tmp_path, machine, *pod.args(flag), code=2)
     assert not pod.progress.exists() and not pod.requests
+
+
+def test_pod_job_records_solver_stage_between_progress_ticks(tmp_path, machine, pod):
+    pod.mode = "solve"
+    run(tmp_path, machine, *pod.args())
+    report = pod.result()
+    assert report["status"] == "done"
+    assert report["message"] == "Solving paths" and report["progress"] == 99
 
 
 def test_native_driver_tracks_and_evaluates_with_real_server(tmp_path, native_server):

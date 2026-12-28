@@ -225,10 +225,13 @@ priv fn drive(plan:TimedJob,id:str,signals:std.sys.SignalWatcher,mut profile:Pod
                 return "error"
             }
             if kind != "status" {continue}
-            if now >= log {
+            let line=jstr(v,"message")
+            let stage=line[0..std.text.floor_char_boundary(line,std.num.min(line.len(),200u64))]
+            // Never skip a stage transition just because the last camera
+            // reported progress shortly before it released the GPU.
+            if now >= log || stage!=text(job.get("message") ?? .Null) {
                 job.insert("progress",child(v,"progress"))
-                let line=jstr(v,"message")
-                put(mut job,"message",line[0..std.text.floor_char_boundary(line,std.num.min(line.len(),200u64))])
+                put(mut job,"message",stage)
                 if plan.profile {job.insert("profiler",pod_profile_status(profile))}
                 record(plan.path,job)?
                 log = now+5000000000

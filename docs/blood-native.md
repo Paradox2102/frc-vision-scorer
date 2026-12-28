@@ -35,7 +35,21 @@ Follow the [hardware instructions](installation.md) for model access, LFS and th
 
 The [first match](development.md#first-match) uses a second terminal in the same checkout. The direct foreground command `./parallax native` bypasses the profile resolver and reads the process environment and project `.env`. It binds to `127.0.0.1:8004` by default. The scorer has no login. Keep the ports private.
 
+## From detections to team paths
+
+New jobs run `tracking_backend=detector` and `whole_match=true`. The [whole-match guide](whole-match-jobs.md) explains the comparison commands, optional masks and how to interpret measured and estimated positions.
+
+1. [Camera tracking](../web/host/tracking.blood) detects and links robots in each view. The preview uses live slots. The scorer saves each fused detection and its assignment, including evidence without a live assignment.
+2. [Evidence gathering](../web/host/whole_evidence.blood) decodes the selected source frames again, using the calibration active at each timestamp. It shares that decode between the bumper detector, PARSeq and S4. The model worker returns boxes, digit scores, token IDs and appearance vectors.
+3. [The solver](../web/identity/whole_solver.blood) scores competing paths across the match. The [delivery pass](../web/host/whole_delivery.blood) maps solved paths to roster stations. It uses the original detection coordinates for fuel attribution and translates each score event from its processed index to the corresponding source frame.
+4. [Finalization](../web/host/results.blood) writes the replay, review evidence, autonomous paths and sidecars before rendering. The default deferred renderer uses the corrected labels. With both deferred rendering and orientation off, the recorded video retains the live preview. Review the final paths in the replay data.
+5. The [scouting loader](../web/insights/) uses the solved positions and the same replay's fuel data. The saved `whole_match.json` retains the solver's original segment IDs and survives later manual corrections.
+
+Check `summary.whole_match.status` and `summary.path_source` after completion. A stopped job or a missing match selection skips the solve. Missing roster teams, checkpoints or evidence leave the tracker replay usable with a warning. An explicit `"whole_match":true` in a `pod-job` config requires the result for a successful benchmark. Select `"whole_match":false` for tracker-only analysis.
+
 ## Model boundary
+
+At `79d1f58aa` on main, `web/` contained 94,002 Python lines and `launcher/` contained 3,748. The native branch at `b53821743` has 2,942 Python lines across 16 model files and no Python launcher modules. That removes 97.0% of the Python lines in those two directories, including comments and blank lines. The count includes tracked source only. Feature coverage requires separate tests. The minimum size of the bindings depends on the model libraries.
 
 The authoritative list is [model-files.txt](../web/host/model-files.txt). Each process receives a specific operation, tensors or image bytes and the relevant model settings. A fixture can replace that transport and run through the same native tracking, scoring, SQLite and rendering code. The manifest test checks both tracked Python files under `web/` and `launcher/` and the contents of a clean distribution.
 

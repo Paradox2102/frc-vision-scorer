@@ -40,6 +40,15 @@ Run `(cd web && blood check && blood test && blood lint)` for the native package
 
 `tests/with-reference.sh` extracts the Python scorer, launcher and benchmark code at `79d1f58aad4f007879eb049f907a1a24117bedbf` into an ignored directory. This revision includes the detector and whole-match defaults. Use `bash tests/with-reference.sh python -m pytest -q tests/test_gt_scoring.py` for an offline comparison.
 
+The [native two-camera job](../tests/test_native_whole_match.py) checks the detector default, a complete solve and a missing-model fallback. The [paired replay test](../tests/test_whole_match_oracle.py) verifies that changing the roster slot moves the review labels and draw log with the physical observation. Run both comparisons against a current native build.
+
+```sh
+python -m pytest -q tests/test_native_whole_match.py tests/test_native_student_worker.py
+bash tests/with-reference.sh python -m pytest -q tests/test_whole_match_oracle.py
+```
+
+The PARSeq tensor test needs the model environment. It creates a small temporary network with random weights. For the historical application checks, use `bash tests/with-reference.sh /path/to/reference/bin/python -m pytest -q tests/test_whole_match_scorer.py`.
+
 For the shared library ABI tests, run `bash tests/with-reference.sh --blood-abi python -m pytest -q tests/test_blood_pipeline.py`. That suite uses the Python adapters from `24efc1efbc08eb3929cd4118ae0ad53027cf16dd` with the current Blood libraries. The CPU suite runs both references in separate processes. A fresh checkout needs both commits in local Git history to run it.
 
 The optional full Python reference needs the model packages and [additional historical dependencies](../tests/requirements-reference.txt), including FastAPI. Keep those in a separate reference environment. For instance, run `bash tests/with-reference.sh /path/to/reference/bin/python -m pytest -q tests/test_gdrive_upload.py` to check the old uploader against its fake Drive transport. The native application and the CPU allowlist do not need that environment.

@@ -1,6 +1,8 @@
 # SAM 3 tracking
 
-Parallax defaults to **base SAM 3**, selective mask propagation and 10 fps in Balanced. The optional SAM 3.1 multiplex builder uses different weights. SAM 2 is a legacy backend.
+New jobs use [detector tracking and whole-match paths](whole-match-jobs.md). To add masks after scoring, choose **Render SAM 3 overlay** on a saved detector replay. The scorer keeps the existing paths and events.
+
+To run mask propagation during tracking, set `{"tracking_backend":"sam3"}` in the job configuration. This selects base SAM 3 with selective mask propagation and 10 fps in Balanced. The optional SAM 3.1 multiplex builder uses different weights. SAM 2 is a legacy backend.
 
 ## Setup
 

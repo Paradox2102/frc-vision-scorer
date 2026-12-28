@@ -44,7 +44,7 @@ priv struct Episode {
 }
 
 priv fn track_chunk(mut w:Worker,inputs:TrackingInputs,tr:TbdTracker,mut episode:Episode,lo:u64,hi:u64)
-        needs {std.sys.Fs} fails {Error} {
+        needs {std.sys.Fs,MaskProgress} fails {Error} {
     let folder=std.path.join(inputs.folder,"chunk")
     defer { std.sys.Fs.remove_tree(folder) ?? () }
     open_chunk(mut w,inputs,lo,hi,folder)?
@@ -71,6 +71,7 @@ priv fn track_chunk(mut w:Worker,inputs:TrackingInputs,tr:TbdTracker,mut episode
             let index=frame.index+lo
             if index<seg {continue}
             if index>=stop {break}
+            if !MaskProgress.sample(inputs.frames[index]) {fail problem("Stopped by user")}
             for j in 0..episode.live.len() {
                 let id=episode.live[j].id
                 let mask=frame.masks.get_view(id) ?? continue
@@ -97,7 +98,7 @@ priv fn track_chunk(mut w:Worker,inputs:TrackingInputs,tr:TbdTracker,mut episode
 
 priv fn run_episode(mut w:Worker,inputs:TrackingInputs,tr:TbdTracker,group:[WindowSpec],
                     s:Map<str,std.json.Value>,budget:u64,mut stats:EpisodeStats)
-    -> Vec<WindowOutcome> needs {std.sys.Fs} fails {Error} {
+    -> Vec<WindowOutcome> needs {std.sys.Fs,MaskProgress} fails {Error} {
     if group.len()==0 {return []}
     let cfg=tr.cfg
     let start=group[0].seed_frame
@@ -152,7 +153,7 @@ priv fn count_outcome(mut counts:Map<str,u64>,name:str) {
 }
 
 pub fn selective(mut w:Worker,inputs:TrackingInputs,s:Map<str,std.json.Value>) -> TrackingOutput
-    needs {std.sys.Fs} fails {Error} {
+    needs {std.sys.Fs,MaskProgress} fails {Error} {
     let cfg=selective_config(s,inputs.fps)
     let tr=TbdTracker.new(cfg)
     let colors:Map<u64,str>=Map.new()

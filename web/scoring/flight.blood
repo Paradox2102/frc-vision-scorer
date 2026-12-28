@@ -1,0 +1,191 @@
+namespace scoring
+
+priv fn set_position(mut e:Flight,f:Field,x:f64,y:f64) {
+    e.pos = pair(x,y)
+    e.aligned = if e.source.side == "red" {pair(f.length-x,f.width-y)} else {pair(x,y)}
+}
+
+priv fn dedup(mut log:AirLog,tr:Path,o:Point,v:View,s:Sky,c:AirConfig,fusion:bool) -> bool {
+    let n = log.events.len()
+    let start = if n > 32 {n-32} else {0u64}
+    for i in start..n {
+        let same = log.events[i].view == v.id
+        if !same && fusion {continue}
+        let dt = (o.t-log.events[i].first.t).abs()
+        if !same && dt <= c.dedup_window_s {
+            if tr.source.id == "" && log.events[i].source.side == tr.source.side {return true}
+            if tr.source.id != "" && log.events[i].source.id == tr.source.id {return true}
+        } else if same && dt <= 0.035 && tr.source.id != "" && log.events[i].source.id == tr.source.id {
+            let du = o.u-log.events[i].first.u
+            let dv = o.v-log.events[i].first.v
+            let sep = du.hypot(dv)/std.num.max(1e-6,c.ball_diam_m*s.scale)
+            if sep >= c.volley_min_sep_bd {
+                log.events[i].volley += 1
+                log.events[i].sep = std.num.max(log.events[i].sep,sep)
+            } else {log.events[i].frag += 1}
+            return true
+        }
+    }
+    false
+}
+
+priv fn finish_path(mut log:AirLog,move tr:Path,s:Sky,v:View,f:Field,c:AirConfig,hits:u64,fusion:bool) {
+    if tr.hits < hits || tr.points.len() < 2 {return}
+    let n = tr.points.len()
+    let o = tr.points[0]
+    let last = tr.points[n-1]
+    if (last.u-o.u).hypot(last.v-o.v) < c.min_displacement_px {return}
+    let top = o.v
+    for p in tr.points {top = std.num.min(top,p.v)}
+    if o.v-top < c.min_launch_rise_px && launch_velocity(tr).y > -c.min_launch_rise_px_s {return}
+    let moved = visitor(mut tr,s,f,c,mut log.visitor)
+    if tr.source.id == "" {
+        if !tr.bound {return}
+        for h in s.hoppers {
+            if h.side == tr.side && (o.u-h.u).abs() < 0.75*h.rx && o.v > h.v+0.35*h.ry {return}
+        }
+    }
+    if dedup(mut log,tr,o,v,s,c,fusion) {return}
+    let radius = 0.5*c.ball_diam_m*s.scale
+    let size = std.num.max(18.0,3.141592653589793*radius*radius)
+    let count = if tr.area >= 2.4*size {std.num.min(3u64,(tr.area/size).round_ties_even().to_u64())} else {1u64}
+    let pts:Vec<Vec<i64>> = []
+    for i in 0..std.num.min(10u64,n) {
+        let k = if n <= 10 {i} else {(i.to_f64()*(n-1).to_f64()/9.0).round_ties_even().to_u64()}
+        pts.push([tr.points[k].u.round_ties_even().to_i64(),tr.points[k].v.round_ties_even().to_i64()])
+    }
+    let obs:Vec<Vec<i64>> = []
+    for p in tr.obs {
+        obs.push([((p.t-o.t)*1000.0).round_ties_even().to_i64(),p.u.round_ties_even().to_i64(),p.v.round_ties_even().to_i64()])
+    }
+    let candidates:Vec<Origin> = []
+    for row in tr.candidates {
+        candidates.push(Origin {id:row.id.clone(),side:row.side.clone(),cost:rounded(row.cost,3),x:rounded(row.x,2),y:rounded(row.y,2)})
+    }
+    let e = Flight {id:log.next,view:v.id.clone(),first:o,last:last,source:tr.source.clone(),dist:tr.distance,
+        candidates:candidates,hidden:tr.hidden.clone(),visitor:moved,bound:tr.bound,count:count,hits:tr.hits,points:pts,obs:obs}
+    if e.source.id == "" {e.source.ambiguous = true} else {set_position(mut e,f,tr.source.x,tr.source.y)}
+    log.next += 1
+    if fusion && v.id != "main" {log.corners.push(e)}
+    else {apply_gate(mut e,v,f,c); log.events.push(e)}
+}
+
+priv fn update_flight(mut tr:Path,b:Blob,p:vision.XY,t:f64,c:AirConfig) -> bool {
+    let dt = std.num.max(0.001,t-tr.last)
+    let du = (b.u-tr.u)/dt
+    let dv = (b.v-tr.v)/dt
+    if du.hypot(dv) > c.max_speed_px_s {return false}
+    if tr.hits == 1 {tr.du = du; tr.dv = dv}
+    else {
+        tr.du = (1.0-c.vel_alpha)*tr.du+c.vel_alpha*du
+        tr.dv = (1.0-c.vel_alpha)*(tr.dv+tr.g*dt)+c.vel_alpha*dv
+    }
+    tr.u = (1.0-c.pos_alpha)*p.x+c.pos_alpha*b.u
+    tr.v = (1.0-c.pos_alpha)*p.y+c.pos_alpha*b.v
+    tr.area = 0.6*tr.area+0.4*b.area
+    tr.hits += 1
+    tr.missed = 0
+    tr.last = t
+    tr.points.push(Point {t:t,u:tr.u,v:tr.v})
+    tr.obs.push(Point {t:t,u:b.u,v:b.v})
+    true
+}
+
+priv fn associate(mut s:Sky,blobs:Vec<Blob>,t:f64,dt:f64,v:View,c:AirConfig,l:LaunchState,f:Field,mut log:AirLog) {
+    let predictions:Vec<vision.XY> = []
+    let cost:Vec<f64> = []
+    for tr in s.tracks {
+        let p = vision.xy(tr.u+tr.du*dt,tr.v+tr.dv*dt+0.5*tr.g*dt*dt)
+        predictions.push(p)
+        let gate = if tr.hits == 1 {
+            std.num.min(c.max_speed_px_s*dt,std.num.max(c.base_gate_px,c.base_gate_px*(dt*60.0)))
+        } else {std.num.max(c.base_gate_px,c.speed_gate_frac*tr.du.hypot(tr.dv)*dt+16.0)}
+        for b in blobs {
+            let d = (p.x-b.u).hypot(p.y-b.v)
+            cost.push(if d <= gate {d} else {1e6})
+        }
+    }
+    let n = blobs.len()
+    let chosen = assign(cost,s.tracks.len(),n)
+    let used = Vec.filled<bool>(n,false)
+    for i in 0..s.tracks.len() {
+        let j = chosen[i]
+        let p = predictions[i]
+        if j < n && cost[i*n+j] < 1e6 && update_flight(mut s.tracks[i],blobs[j],p,t,c) {
+            used[j] = true
+            if c.stream_floor && s.tracks[i].dv < -c.stream_floor_min_rise_px_s {
+                s.rising.push(Point {t:t,u:blobs[j].u,v:blobs[j].v})
+                let first:u64 = 0
+                while first < s.rising.len() && s.rising[first].t < t-2.0 {first += 1}
+                if first > 0 {s.rising = s.rising.slice(first,s.rising.len())}
+            }
+            let tr = s.tracks[i].clone()
+            if tr.hits == 2 || (tr.source.id == "" && tr.hits <= 4) {
+                attribute_origin(mut tr,s,v,l,c,f,mut log.hidden)
+            }
+            check_hopper(mut tr,s,f,c)
+            s.tracks[i] = tr
+        } else {
+            s.tracks[i].missed += 1
+            s.tracks[i].u = p.x
+            s.tracks[i].v = p.y
+            s.tracks[i].dv += s.tracks[i].g*dt
+        }
+    }
+    for j in 0..n {
+        if used[j] {continue}
+        let b = blobs[j]
+        let p = Point {t:t,u:b.u,v:b.v}
+        s.tracks.push(Path {u:b.u,v:b.v,g:c.gravity_mps2*s.scale,area:b.area,last:t,points:[p],obs:[p]})
+    }
+}
+
+priv fn retire(mut s:Sky,mut log:AirLog,v:View,f:Field,c:AirConfig,hits:u64,coast:u64,fusion:bool,flush:bool) {
+    let keep:Vec<Path> = []
+    for tr in s.tracks {
+        if flush || tr.missed > coast {finish_path(mut log,move tr.clone(),s,v,f,c,hits,fusion)}
+        else {keep.push(tr.clone())}
+    }
+    s.tracks = keep
+}
+
+priv fn flight_info(e:Flight,full:bool) -> std.json.Value {
+    let row:Map<str,std.json.Value> = Map.new()
+    if full {
+        num(mut row,"t_launch",e.first.t,3)
+        num(mut row,"t_end",e.last.t,3)
+    } else {
+        put(mut row,"t_launch",e.first.t)
+        put(mut row,"t_end",e.last.t)
+    }
+    put(mut row,"kind",e.source.kind)
+    if e.source.side != "" {put(mut row,"alliance",e.source.side)} else {row.insert("alliance",.Null)}
+    if e.source.id != "" {put(mut row,"robot",e.source.id)} else {row.insert("robot",.Null)}
+    put(mut row,"ambiguous",e.source.ambiguous)
+    put(mut row,"hub_bound",e.bound)
+    put(mut row,"mult",e.count)
+    if !full {return json(row)}
+    put(mut row,"id",e.id)
+    put(mut row,"view",e.view)
+    num(mut row,"hopper_dist",e.dist,3)
+    put(mut row,"hits",e.hits)
+    if !e.pos.is_empty() {put(mut row,"robot_pos",e.pos); put(mut row,"robot_pos_alliance",e.aligned)}
+    if !e.points.is_empty() {put(mut row,"pts",e.points)}
+    if !e.obs.is_empty() {put(mut row,"obs",e.obs)}
+    if !e.candidates.is_empty() {
+        let list:Vec<Vec<std.json.Value>> = []
+        for r in e.candidates {list.push([json(r.id),json(r.cost),json(r.x),json(r.y),json(r.side)])}
+        put(mut row,"cands",list)
+    }
+    if e.fusion != "" {
+        put(mut row,"fusion",e.fusion)
+        if e.main == "" {row.insert("robot_main",.Null)} else {put(mut row,"robot_main",e.main)}
+    }
+    if e.live != "" {put(mut row,"robot_live",e.live)}
+    if e.gate != "" {put(mut row,"pass_gate",e.gate)}
+    if !e.hidden.is_empty() {put(mut row,"hidden",e.hidden)}
+    if e.volley > 0 {put(mut row,"volley",e.volley); num(mut row,"volley_sep_bd",e.sep,2)}
+    if e.frag > 0 {put(mut row,"frag",e.frag)}
+    if e.visitor != "" {put(mut row,"visitor",e.visitor)}
+    json(row)
+}

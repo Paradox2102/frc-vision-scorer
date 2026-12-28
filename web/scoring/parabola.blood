@@ -1,0 +1,187 @@
+namespace scoring
+
+// Seed-zero PCG64 for reproducible sampling of triples in long arcs.
+// Short tracks use every distinct triple, including both end points.
+@derive(Copy)
+priv struct Sampler {
+    hi:u64 = 1919014152682489133,lo:u64 = 673392287158723043
+    buffered:Option<u64> = .None
+}
+
+priv fn upper_prod(x:u64,y:u64) -> u64 {
+    let a = x >> 32
+    let b = x & 4294967295
+    let c = y >> 32
+    let d = y & 4294967295
+    let t = a*d+((b*d) >> 32)
+    a*c+(t >> 32)+(((t & 4294967295)+b*c) >> 32)
+}
+
+priv fn draw(mut s:Sampler) -> u64 {
+    if s.buffered is .Some(n) {s.buffered = .None; return n}
+    let m:u64 = 4865540595714422341
+    let high = upper_prod(s.lo,m).wrapping_add(s.hi.wrapping_mul(m)).wrapping_add(s.lo.wrapping_mul(2549297995355413924))
+    let low = s.lo.wrapping_mul(m)
+    s.lo = low.wrapping_add(6377435431028945833)
+    let carry:u64 = if s.lo < low {1} else {0}
+    s.hi = high.wrapping_add(4723672219303484034).wrapping_add(carry)
+    let value = (s.hi ^ s.lo).rotate_right(s.hi >> 58)
+    s.buffered = .Some(value >> 32)
+    value & 4294967295
+}
+
+priv fn bounded(mut s:Sampler,n:u64) -> u64 {
+    let m = draw(mut s)*n
+    let limit = 4294967296u64%n
+    while (m & 4294967295) < limit {m = draw(mut s)*n}
+    m >> 32
+}
+
+@derive(Copy)
+priv struct Triple {a:u64,b:u64,c:u64}
+
+priv fn triples(n:u64) -> Vec<Triple> {
+    let out:Vec<Triple> = []
+    if n < 3 {return out}
+    if n <= 18 {
+        for i in 0..n {
+            for j in (i+1)..n {for k in (j+1)..n {out.push(Triple {a:i,b:j,c:k})}}
+        }
+        return out
+    }
+    let sampler = Sampler {}
+    for _ in 0..300u64 {
+        let chosen:Vec<u64> = []
+        for j in (n-3)..n {
+            let k = bounded(mut sampler,j+1)
+            if chosen.contains(k) {chosen.push(j)} else {chosen.push(k)}
+        }
+        // Uniform sample without replacement shuffles its three picks.
+        let _ = bounded(mut sampler,3)
+        let _ = bounded(mut sampler,2)
+        chosen.sort()
+        out.push(Triple {a:chosen[0],b:chosen[1],c:chosen[2]})
+    }
+    out
+}
+
+test "long arc subsampling follows the seeded reference sampler" {
+    let rows = triples(25)
+    assert rows[0].a == 12 && rows[0].b == 15 && rows[0].c == 19
+    assert rows[1].a == 0 && rows[1].b == 1 && rows[1].c == 24
+    assert rows[2].a == 12 && rows[2].b == 14 && rows[2].c == 21
+}
+
+// Incremental QR by Givens rotations. Keep an upper triangular R with
+// the observations as extra columns, avoiding normal equations.
+priv fn add_equation(mut r:Vec<f64>,n:u64,move row:Vec<f64>) {
+    let m = row.len()
+    for j in 0..n {
+        if row[j] == 0.0 {continue}
+        let k = j*m
+        let norm = r[k+j].hypot(row[j])
+        let a = r[k+j]/norm
+        let b = row[j]/norm
+        for i in j..m {
+            let x = r[k+i]
+            let y = row[i]
+            r[k+i] = a*x+b*y
+            row[i] = a*y-b*x
+        }
+    }
+}
+
+priv fn solve_upper(r:Vec<f64>,n:u64,col:u64) -> Option<Vec<f64>> {
+    let x = zeros(n)
+    let m = r.len()/n
+    let i = n
+    while i > 0 {
+        i -= 1
+        let d = r[i*m+i]
+        if d.abs() < 1e-12 {return .None}
+        let sum = r[i*m+col]
+        for j in (i+1)..n {sum -= x[j]*r[i*m+j]}
+        x[i] = sum/d
+    }
+    .Some(x)
+}
+
+priv struct Fit2 {mask:Vec<bool>,count:u64,curvature:f64}
+
+priv fn parabola(pts:Vec<Point>) -> Option<Fit2> {
+    if pts.len() < 3 {return .None}
+    let mask = Vec.filled<bool>(pts.len(),false)
+    let best:u64 = 0
+    let best_error:f64 = 1e99
+    for tri in triples(pts.len()) {
+        let a = pts[tri.a]
+        let b = pts[tri.b]
+        let c = pts[tri.c]
+        let det = (a.t-b.t)*(b.t-c.t)*(c.t-a.t)
+        if det.abs() < 1e-12 {continue}
+        let count:u64 = 0
+        let error:f64 = 0.0
+        let keep:Vec<bool> = []
+        for p in pts {
+            let x = (p.t-b.t)*(p.t-c.t)/((a.t-b.t)*(a.t-c.t))
+            let y = (p.t-a.t)*(p.t-c.t)/((b.t-a.t)*(b.t-c.t))
+            let z = 1.0-x-y
+            let d = (x*a.u+y*b.u+z*c.u-p.u).hypot(x*a.v+y*b.v+z*c.v-p.v)
+            if d <= 10.0 {count += 1}
+            keep.push(d <= 10.0)
+            error += std.num.min(10.0,d)
+        }
+        if count > best || (count == best && error < best_error) {
+            best = count; best_error = error; mask = keep
+        }
+    }
+    if best < 3 {return .None}
+    let curvature:f64 = 0.0
+    for _ in 0..3u64 {
+        let r = zeros(15)
+        for i in 0..pts.len() {
+            if !mask[i] {continue}
+            let p = pts[i]
+            let t = p.t-pts[0].t
+            add_equation(mut r,3,[t*t,t,1.0,p.u,p.v])
+        }
+        let x = solve_upper(r,3,3) ?? return .None
+        let y = solve_upper(r,3,4) ?? return .None
+        curvature = y[0]
+        let keep:Vec<bool> = []
+        let count:u64 = 0
+        let same = true
+        for i in 0..pts.len() {
+            let t = pts[i].t-pts[0].t
+            let du = x[0]*t*t+x[1]*t+x[2]-pts[i].u
+            let dv = y[0]*t*t+y[1]*t+y[2]-pts[i].v
+            let valid = du.hypot(dv) <= 10.0
+            if valid {count += 1}
+            if valid != mask[i] {same = false}
+            keep.push(valid)
+        }
+        if count < 3 || same {break}
+        best = count
+        mask = keep
+    }
+    .Some(Fit2 {mask:mask,count:best,curvature:curvature})
+}
+
+priv fn best_span(mask:Vec<bool>) -> (u64,u64) {
+    let start:u64 = 0
+    let end:u64 = 0
+    let score:i64 = -1
+    for i in 0..mask.len() {
+        if !mask[i] {continue}
+        let n:i64 = 0
+        for j in i..mask.len() {
+            if !mask[j] {continue}
+            n += 1
+            let width = (j-i).to_i64()
+            if n*10 < 7*(width+1) {continue}
+            let rank = n*100000-width
+            if rank > score {score = rank; start = i; end = j+1}
+        }
+    }
+    (start,end)
+}

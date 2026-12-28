@@ -48,6 +48,7 @@ pub struct CameraData {
 }
 pub struct Scene {
     observations:Vec<Observation>=[], cameras:Map<str,CameraData>=Map.new()
+    bands:Map<str,Vec<Detection>>=Map.new()
     names:Map<str,str>=Map.new()
 }
 
@@ -86,6 +87,7 @@ priv fn corner_weight(name:str,pt:vision.XY,length:f64,center:Option<vision.XYZ>
 
 pub fn Scene.add(mut scene:Scene,v:View,objects:Objects,length:f64,width:f64,config:Map<str,std.json.Value>) {
     let data=CameraData{}
+    scene.bands.insert(v.view.name.clone(),objects.bumpers.clone())
     let panel=v.view.physical_camera()
     for i in 0..objects.balls.len() {
         data.balls.push(Piece{box:objects.balls[i].coords(),conf:objects.ball_conf[i]})

@@ -88,6 +88,7 @@ priv fn calibration_request(req:http.Request,path:str,event:Map<str,std.json.Val
         124 => c_preview("${layout_prefix(ctx.event)}.jpg","no layout preview")
         125 => layout_frame(ctx.event,param(req,"t"),param(req,"saved"))
         126 => layout_save(ctx)
+        127 => layout_redetect(ctx,event)
         132 => http.Response.json(200,cal_options(ctx,ctx.key))
         133 => solve_tags(ctx,event)
         134 | 135 => field_map(ctx,param(req,"season"))

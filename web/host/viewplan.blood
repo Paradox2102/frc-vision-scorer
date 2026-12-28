@@ -1,0 +1,115 @@
+namespace host
+
+// Keep the recording-specific evidence even for uncalibrated panels. The
+// replay renderer can then reproduce the exact pixels used for inference.
+priv struct ViewPlan {
+    views:Vec<inference.View>
+    report:Map<str,std.json.Value> = Map.new()
+    mirrors:Vec<vision.CameraLayout> = []
+}
+
+priv fn camera_summary(mut summary:Map<str,std.json.Value>,report:Map<str,std.json.Value>) {
+    for key in report.keys_view() { summary.insert(key.clone(),c_item(report,key)) }
+}
+
+priv fn orient_job(mut frame:vision.Frame,mirrors:[vision.CameraLayout])
+        needs {vision.Media} fails {inference.Error} {
+    for layout in mirrors {
+        frame.orient(layout) ?? fail inference.Error{message:"Could not correct the mirrored ${layout.name} panel"}
+    }
+}
+
+priv fn mid_read(values:Vec<f64>) -> f64 {
+    let sorted = values.clone()
+    sorted.sort()
+    let m = sorted.len()/2
+    if sorted.len()%2 == 0 { (sorted[m-1]+sorted[m])/2.0 } else { sorted[m] }
+}
+
+@derive(std.Json)
+priv struct Endgame {
+    cutoff_s:f64,cutoff_frame:u64,method:str,endgame_t_s:Option<f64> = .None
+}
+
+priv fn clock_endgame(season:domain.Season,samples:[inference.Sample],fps:f64,periods:[inference.Period])
+        -> Option<(f64,str)> {
+    if samples.is_empty() || fps <= 0.0 { return .None }
+    for period in periods {
+        if period.label != "teleop" { continue }
+        let top = std.num.min(if period.start_seconds > 0 { period.start_seconds.to_f64() } else { season.teleop_s },
+                              season.endgame_s+60.0)
+        let times:Vec<f64> = []
+        for sample in samples {
+            let .Some(s) = sample.value else { continue }
+            if sample.frame.to_i64() < period.start_frame || sample.frame.to_i64() > period.end_frame { continue }
+            if s.to_f64() < season.endgame_s || s.to_f64() > top { continue }
+            times.push(sample.frame.to_f64()/fps + s.to_f64()-season.endgame_s)
+        }
+        if times.len() < 5 { continue }
+        let middle = mid_read(times)
+        let kept:Vec<f64> = []
+        for t in times { if (t-middle).abs() <= 3.0 { kept.push(t) } }
+        if !kept.is_empty() { return .Some(((mid_read(kept)*100.0).round_ties_even()/100.0,"match_clock")) }
+    }
+    for period in periods {
+        if period.label != "auto" { continue }
+        let offset = if period.start_seconds > 0 { std.num.max(0.0,season.auto_s-period.start_seconds.to_f64()) } else { 0.0 }
+        let start = period.start_frame.to_f64()/fps-offset
+        let time = start+season.auto_s+season.teleop_s-season.endgame_s
+        return .Some(((time*100.0).round_ties_even()/100.0,"match_clock_auto"))
+    }
+    .None
+}
+
+priv fn layout_cutoff(season:domain.Season,video:str,info:vision.VideoInfo,plan:inference.Windows)
+        -> Option<Endgame> needs {std.sys.Fs} {
+    if !season.endgame_layout_switch || plan.ranges.is_empty() || info.fps <= 0.0 { return .None }
+    let lo = plan.ranges[0].first.to_f64()/info.fps
+    let hi = plan.ranges[plan.ranges.len()-1].last.to_f64()/info.fps
+    let step = std.num.max(1u64,(info.fps*0.5).round_ties_even().to_u64())
+    let path = inference.clock_cache(video,step,(0.67*info.height.to_f64()).to_u64()) ?? ""
+    let samples = inference.cached_clock(path) ?? []
+    let result = Endgame{method:"estimate",cutoff_s:endgame_estimate(season),cutoff_frame:0}
+    if clock_endgame(season,samples,info.fps,plan.periods) is .Some(entry) {
+        let (start,method) = entry
+        if start-3.0-lo >= 30.0 {
+            result.method = method.clone()
+            result.cutoff_s = start-3.0
+            result.endgame_t_s = .Some(start)
+        }
+    }
+    result.cutoff_s = (std.num.min(hi,result.cutoff_s)*100.0).round_ties_even()/100.0
+    result.cutoff_frame = (result.cutoff_s*info.fps).round_ties_even().to_u64()
+    .Some(move result)
+}
+
+priv fn job_views(job:Job,info:vision.VideoInfo,plan:inference.Windows,field:vision.FieldModel)
+        -> ViewPlan needs {std.sys.Fs,std.sys.Env,vision.Media} fails {inference.Error} {
+    let event = text_field(job.event.data,"event_key")
+    let cameras = vision.load_layout(CAL_LAYOUT,CAL_UPLOADS,event) ?? []
+    let selected:Map<str,str> = Map.new()
+    let states:Map<str,vision.Orientation> = Map.new()
+    let images = vision.video_samples(job.input.video) ?? []
+    for camera in cameras {
+        let pick = vision.select_epoch(c_versions(event,camera.name),job.input.key,true)
+        if pick is .Some(version) { selected.insert(camera.name.clone(),version.version_id.clone()) }
+        let decision = vision.inspect_frames(images,camera,field) ?? continue
+        states.insert(camera.name.clone(),move decision)
+    }
+    let views = inference.views(event,info.width,info.height,selected)?
+    let oriented = cj(states)
+    let out = ViewPlan{views:move views,mirrors:hud.mirrored_layouts(oriented)}
+    out.report.insert("camera_orientation",move oriented)
+    cp_field(mut out.report,"view_selection",selected)
+    if selected.lookup("main") is .Some(id) { cp_field(mut out.report,"calibration_version",id) }
+    let season = event_season(event)
+    if layout_cutoff(season,job.input.video,info,plan) is .Some(endgame) {
+        cp_field(mut out.report,"endgame_cutoff",endgame)
+        for i in 0..out.views.len() {
+            if vision.is_main_camera(out.views[i].view.name) { continue }
+            let prior = out.views[i].view.active_until_frame ?? endgame.cutoff_frame
+            out.views[i].view.active_until_frame = .Some(std.num.min(prior,endgame.cutoff_frame))
+        }
+    }
+    out
+}

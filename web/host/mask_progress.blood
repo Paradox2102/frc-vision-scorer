@@ -1,0 +1,31 @@
+namespace host
+
+priv layer CameraProgress(move shared:std.sync.Shared<std.sync.Mutex<Jobs>>,id:str,name:str,
+                          percent:f64):inference.MaskProgress needs {std.sys.Clock} {
+    let queue:std.sync.Shared<std.sync.Mutex<Jobs>>=job_queue(move shared)
+    fn sample(frame:u64) -> bool {
+        if !job_control(queue,id,frame.to_i64()) {return false}
+        let t=std.sys.Clock.now()
+        queue.with_mutex {mut jobs =>
+            if locate(jobs,id) is .Some(i) {
+                if jobs.items[i].heartbeat<=t {
+                    jobs.items[i].heartbeat=t+3000000000
+                    mark_progress(mut jobs.items[i],"Propagating masks in $name (frame $frame)",percent)
+                }
+            }
+        }
+        true
+    }
+}
+
+priv fn propagate(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,id:str,name:str,pct:f64,
+                  mut worker:inference.Worker,camera:inference.TrackingInputs,s:Map<str,std.json.Value>)
+        -> inference.TrackingOutput needs {std.sys.Clock,std.sys.Fs,std.sys.Env,vision.Media} fails {inference.Error} {
+    let shared=queue.share()
+    provide {CameraProgress(move shared,id,name,pct)} {
+        if inference.enabled(s,"selective_mask_prop",true) {
+            return inference.selective(mut worker,camera,s)?
+        }
+        return inference.uniform(mut worker,camera,s)?
+    }
+}

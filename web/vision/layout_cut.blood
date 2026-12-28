@@ -1,0 +1,366 @@
+namespace vision
+
+@derive(Copy)
+priv struct Section { lo:u64, hi:u64, c0:u64, c1:u64, cols:bool }
+
+@derive(Copy)
+priv struct Seam { at:u64, strength:f64 }
+
+@derive(Copy)
+priv struct Band { a:u64,b:u64,ca:f64 = -1.0,cb:f64 = -1.0 }
+
+priv struct AxisProfile {
+    part:Section
+    full:u64
+    minimum:u64
+    mean:Vec<XYZ>
+    edge:Vec<f64>
+    position:Vec<u64>
+    decor:Vec<f64>
+    active:Vec<f64>
+    graphic:Vec<f64>
+    peaks:Vec<u64>
+}
+
+priv fn before_px(value:u64,d:u64) -> u64 { std.num.max(d,value)-d }
+priv fn diff_px(a:u64,b:u64) -> u64 { std.num.max(a,b)-std.num.min(a,b) }
+priv fn span_avg(values:[f64],a:u64,b:u64) -> f64 {
+    if b <= a { return 0.0 }
+    let sum = 0.0
+    for i in a..b { sum += values[i] }
+    sum/(b-a).to_f64()
+}
+
+priv fn seam_at(st:LayoutStats,s:Section,r:u64) -> Seam {
+    let step = if s.cols { 1u64 } else { st.w }
+    let flag:u8 = if s.cols { 2 } else { 1 }
+    let n = if s.cols { st.w } else { st.h }
+    if r == 0 || r+1 >= n { return Seam{at:r,strength:0.0} }
+    let count:u64 = 0
+    let a:u64 = 0
+    let b:u64 = 0
+    let c:u64 = 0
+    for j in s.c0..s.c1 {
+        let i = layout_axis_index(s.cols,st.w,r,j)
+        let left = st.edges[i-step] & flag
+        let mid = st.edges[i] & flag
+        let right = st.edges[i+step] & flag
+        if left != 0 { a += 1 }
+        if mid != 0 { b += 1 }
+        if right != 0 { c += 1 }
+        if (left | mid | right) != 0 { count += 1 }
+    }
+    let at = if b >= a && b >= c { r } else if a >= c { r-1 } else { r+1 }
+    Seam{at:at,strength:(count.to_f64()/(s.c1-s.c0).to_f64()).to_f32().to_f64()}
+}
+
+priv fn decor_fraction(st:LayoutStats,s:Section,r:u64) -> f64 {
+    let a = s.c0/2
+    let b = std.num.max(a+1,s.c1/2)
+    let active:u8 = if s.cols { 4 } else { 1 }
+    let weak:u8 = if s.cols { 8 } else { 2 }
+    let n:u64 = 0
+    let k:u64 = 0
+    for j in a..b {
+        let i = layout_axis_index(s.cols,st.w,r,j*2)
+        if st.decor[i] & active != 0 { n += 1 }
+        if st.decor[i] & weak != 0 { k += 1 }
+    }
+    if n < 12 || n*100 < (b-a)*8 { return 0.0 }
+    (k.to_f64()/n.to_f64()).to_f32().to_f64()
+}
+
+@derive(Copy)
+priv struct RankedSeam { index:u64, strength:f64 }
+
+priv fn axis_profile(st:LayoutStats,s:Section) -> AxisProfile {
+    let n = if s.cols { st.w } else { st.h }
+    let frac = 1.0/(s.c1-s.c0).to_f64()
+    let active = Vec.filled<f64>(n,0.0)
+    let graphic = Vec.filled<f64>(n,0.0)
+    let means = Vec.filled<XYZ>(n,xyz(0.0,0.0,0.0))
+    let edge = Vec.filled<f64>(n,0.0)
+    let pos = Vec.filled<u64>(n,0)
+    let decor = Vec.filled<f64>(n,0.0)
+    let ranked:Vec<RankedSeam> = []
+    for r in s.lo..s.hi {
+        let count:u64 = 0
+        let fixed:u64 = 0
+        let mean = xyz(0.0,0.0,0.0)
+        for j in s.c0..s.c1 {
+            let i = layout_axis_index(s.cols,st.w,r,j)
+            count += st.active[i].to_u64()
+            fixed += st.graphic[i].to_u64()
+            mean.x += st.median.bgr[3*i].to_f64()
+            mean.y += st.median.bgr[3*i+1].to_f64()
+            mean.z += st.median.bgr[3*i+2].to_f64()
+        }
+        active[r] = count.to_f64()*frac
+        graphic[r] = fixed.to_f64()*frac
+        means[r] = mean.scale(frac)
+        let seam = seam_at(st,s,r)
+        edge[r] = seam.strength
+        pos[r] = seam.at
+        if r >= s.lo+2 && r+1 < s.hi && seam.strength >= 0.4 {
+            ranked.push(RankedSeam{index:r,strength:seam.strength})
+        }
+    }
+    for r in std.num.max(1u64,before_px(s.lo,1))..std.num.min(n,s.hi+1) {
+        let value = decor_fraction(st,s,r)
+        for k in (r-1)..std.num.min(n,r+2) { decor[k] = std.num.max(decor[k],value) }
+    }
+    ranked.sort_by { a,b =>
+        if a.strength > b.strength || a.strength == b.strength && a.index < b.index { .Less }
+        else if a.strength == b.strength && a.index == b.index { .Equal }
+        else { .Greater }
+    }
+    let peaks:Vec<u64> = []
+    for seam in ranked {
+        let close = for other in peaks { if diff_px(seam.index,other) <= 3 { break true } } else { false }
+        if !close { peaks.push(seam.index) }
+    }
+    peaks.sort()
+    AxisProfile{part:s,full:n,minimum:std.num.max(8u64,(0.12*n.to_f64()).to_u64()),mean:move means,
+                edge:move edge,position:move pos,decor:move decor,active:move active,graphic:move graphic,peaks:move peaks}
+}
+
+priv fn layout_strip(st:LayoutStats,s:Section,a:u64,b:u64) -> bool {
+    if b < a+2 { return false }
+    let fixed:u64 = 0
+    let quiet:u64 = 0
+    for c in s.c0..s.c1 {
+        let g:u64 = 0
+        let motion:u64 = 0
+        for r in a..b {
+            let i = layout_axis_index(s.cols,st.w,r,c)
+            g += st.graphic[i].to_u64()
+            motion += st.active[i].to_u64()
+        }
+        if g*4 >= b-a { fixed += 1 }
+        if motion*100 < b-a { quiet += 1 }
+    }
+    fixed*10 >= 9*(s.c1-s.c0) || (b-a)*100 <= 6*(s.hi-s.lo) && quiet*100 >= 95*(s.c1-s.c0)
+}
+
+priv fn mean_jump(p:AxisProfile,i:u64) -> f64 {
+    let a = std.num.max(p.part.lo,before_px(i,5))
+    let b = std.num.min(p.part.hi,i+5)
+    if i <= a+1 || i+1 >= b { return 0.0 }
+    let x = xyz(0.0,0.0,0.0)
+    let y = x
+    for j in a..(i-1) { x = x.add(p.mean[j]) }
+    for j in (i+1)..b { y = y.add(p.mean[j]) }
+    let delta = x.scale(1.0/(i-1-a).to_f64()).sub(y.scale(1.0/(b-i-1).to_f64()))
+    delta.x.abs()+delta.y.abs()+delta.z.abs()
+}
+
+priv fn span_runs(mask:[bool],a:u64,b:u64,length:u64,merge:u64) -> Vec<Band> {
+    let out:Vec<Band> = []
+    let i = a
+    while i < b {
+        if !mask[i] { i += 1; continue }
+        let start = i
+        while i < b && mask[i] { i += 1 }
+        if i-start < length { continue }
+        let n = out.len()
+        if n > 0 && start <= out[n-1].b+merge { out[n-1].b = i }
+        else { out.push(Band{a:start,b:i}) }
+    }
+    out
+}
+
+priv fn strongest_peak(p:AxisProfile,peaks:[u64],a:u64,b:u64) -> Option<Seam> {
+    let best:Option<Seam> = .None
+    let strength = -1.0
+    for k in peaks {
+        if k < a || k > b || p.edge[k] <= strength { continue }
+        strength = p.edge[k]
+        best = .Some(Seam{at:p.position[k],strength:strength})
+    }
+    best
+}
+
+priv fn weak_edge(p:AxisProfile,x:u64,lower:bool) -> Seam {
+    strongest_peak(p,p.peaks,before_px(x,8),x+8) ?? Seam{at:if lower { before_px(x,2) } else { x+2 },strength:0.3}
+}
+
+priv fn snap_to(p:AxisProfile,peaks:[u64],x:u64) -> Seam {
+    strongest_peak(p,peaks,before_px(x,6),x+6) ?? Seam{at:x,strength:0.6}
+}
+
+priv fn hidden_side(st:LayoutStats,s:Section,x:u64) -> Option<Seam> {
+    let best:Option<Seam> = .None
+    let v = 0.0
+    for i in std.num.max(s.lo+2,before_px(x,16))..std.num.min(s.hi-1,x+17) {
+        let trial = seam_at(st,s,i)
+        if trial.strength >= 0.8 && trial.strength > v { v = trial.strength; best = .Some(trial) }
+    }
+    best
+}
+
+priv fn beside_overlay(st:LayoutStats,s:Section,skip:Section,a:u64,b:u64) -> bool {
+    if a >= b { return false }
+    let total:u64 = 0
+    let count:u64 = 0
+    for i in a..b {
+        for j in s.c0..s.c1 {
+            if j >= skip.c0 && j < skip.c1 { continue }
+            total += 1
+            count += st.active[layout_axis_index(s.cols,st.w,i,j)].to_u64()
+        }
+    }
+    total > 0 && count*10 <= total
+}
+
+priv fn hidden_edges(st:LayoutStats,s:Section,band:Band) -> Option<Band> {
+    let n = s.c1-s.c0
+    if !s.cols || n < 160 { return .None }
+    for k in 0..4u64 {
+        let sub = Section{lo:s.lo,hi:s.hi,c0:s.c0+n*k/4,c1:s.c0+n*(k+1)/4,cols:true}
+        let .Some(a) = hidden_side(st,sub,band.a) else { continue }
+        let .Some(b) = hidden_side(st,sub,band.b) else { continue }
+        if b.at < a.at+16 || !beside_overlay(st,s,sub,std.num.max(s.lo,before_px(a.at,40)),a.at) ||
+           !beside_overlay(st,s,sub,b.at,std.num.min(s.hi,b.at+40)) { continue }
+        return .Some(Band{a:a.at,b:b.at,ca:a.strength,cb:b.strength})
+    }
+    .None
+}
+
+priv fn separator(st:LayoutStats,p:AxisProfile,run:Band,quiet:[bool]) -> Option<Band> {
+    let s = p.part
+    let a = run.a
+    let b = run.b
+    let lo = std.num.max(s.lo,before_px(a,40))
+    let hi = std.num.min(s.hi,b+40)
+    if a < lo+4 || hi < b+4 || span_avg(p.graphic,lo,a) >= 0.45 || span_avg(p.graphic,b,hi) >= 0.45 { return .None }
+    let level = std.num.min(span_avg(p.active,lo,a),span_avg(p.active,b,hi))
+    if level < 0.03 || span_avg(p.active,a,b) > 0.35*level { return .None }
+    let candidates:Vec<u64> = []
+    for i in p.peaks { if i+16 >= a && i <= b+16 && p.edge[i] >= 0.65 { candidates.push(i) } }
+    let core = Band{a:a,b:a}
+    for dark in span_runs(quiet,a,b,8,0) { if dark.b-dark.a > core.b-core.a { core = dark } }
+    let present = core.b > core.a
+    if candidates.is_empty() && (!present || span_avg(p.graphic,core.a,core.b) >= 0.35) { return hidden_edges(st,s,run) }
+    let left = weak_edge(p,a,true)
+    let right = weak_edge(p,b,false)
+    if s.cols {
+        left = if present && core.a > a+12 {
+            strongest_peak(p,candidates,0,core.a) ?? weak_edge(p,core.a,true)
+        } else { snap_to(p,candidates,before_px(a,3)) }
+        right = if present && b > core.b+12 {
+            strongest_peak(p,candidates,core.b,s.hi) ?? weak_edge(p,core.b,false)
+        } else { snap_to(p,candidates,b+3) }
+    } else {
+        if strongest_peak(p,candidates,0,(a+b)/2) is .Some(edge) { left = edge }
+        else if left.at+3 > a && left.at+3 <= a+10 { left.at = before_px(a,3) }
+        let after:Vec<u64> = []
+        let largest = 0.0
+        for k in candidates {
+            if k > left.at+3 && k <= left.at+std.num.max(16u64,p.full/10) {
+                after.push(k)
+                largest = std.num.max(largest,mean_jump(p,k))
+            }
+        }
+        if b+3 > right.at && b+3 <= right.at+10 { right.at = b+3 }
+        for k in after {
+            let jump = mean_jump(p,k)
+            if jump > 0.0 && jump >= 0.8*largest { right = Seam{at:p.position[k],strength:p.edge[k]}; break }
+        }
+    }
+    if right.at < left.at+3 { return .None }
+    .Some(Band{a:std.num.max(s.lo,left.at),b:std.num.min(s.hi,right.at),ca:left.strength,cb:right.strength})
+}
+
+priv fn static_bands(st:LayoutStats,p:AxisProfile) -> Vec<Band> {
+    let s = p.part
+    let lo = s.lo
+    let hi = s.hi
+    let span = s.hi-s.lo
+    let bands:Vec<Band> = []
+    let cross = if s.cols { st.h } else { st.w }
+    if s.c0 == 0 && s.c1 == cross {
+        for i in 0..p.peaks.len() {
+            let k = p.peaks[p.peaks.len()-1-i]
+            let pos = p.position[k]
+            if p.edge[k] >= 0.8 && (k-s.lo)*100 <= 45*span && layout_strip(st,s,s.lo,pos) {
+                bands.push(Band{a:s.lo,b:pos,cb:p.edge[k]})
+                lo = pos
+                break
+            }
+        }
+        for k in p.peaks {
+            let pos = p.position[k]
+            if p.edge[k] >= 0.8 && (s.hi-k)*100 <= 45*span && layout_strip(st,s,pos,s.hi) {
+                bands.push(Band{a:pos,b:s.hi,ca:p.edge[k]})
+                hi = pos
+                break
+            }
+        }
+    }
+    let quiet = Vec.filled<bool>(p.full,false)
+    let fixed = Vec.filled<bool>(p.full,false)
+    let dark = Vec.filled<bool>(p.full,false)
+    let count:u64 = 0
+    for i in s.lo..s.hi {
+        fixed[i] = p.active[i] < 0.06 || p.graphic[i] >= 0.6
+        if i >= lo && i < hi && fixed[i] { count += 1 }
+        quiet[i] = p.active[i] <= 0.012
+        let mean = p.mean[i]
+        dark[i] = mean.x < 14.0 && mean.y < 14.0 && mean.z < 14.0
+    }
+    if hi >= lo+8 && count*100 > (hi-lo)*97 { bands.push(Band{a:lo,b:hi}) }
+    else {
+        for run in span_runs(fixed,lo,hi,2,6) {
+            if run.a < lo+p.minimum || run.b+p.minimum > hi { continue }
+            if separator(st,p,run,quiet) is .Some(band) { bands.push(band) }
+        }
+    }
+    for run in span_runs(dark,s.lo,s.hi,3,0) {
+        let a = run.a
+        let b = run.b
+        if b-a > 6 || a*100 < lo*100+p.full*12 || b*100+p.full*12 > hi*100 { continue }
+        if std.num.min(p.edge[a],p.edge[b]) < 0.4 || std.num.max(p.edge[a],p.edge[b]) < 0.65 { continue }
+        let l = p.mean[a-1]
+        let r = p.mean[b]
+        if std.num.min(l.x+l.y+l.z,r.x+r.y+r.z) >= 96.0 { bands.push(Band{a:a,b:b,ca:p.edge[a],cb:p.edge[b]}) }
+    }
+    bands.sort_by_key { b => b.a }
+    let merged:Vec<Band> = []
+    for band in bands {
+        let n = merged.len()
+        if n == 0 || band.a > merged[n-1].b { merged.push(band); continue }
+        if band.b > merged[n-1].b { merged[n-1].b = band.b; merged[n-1].cb = band.cb }
+    }
+    merged
+}
+
+priv fn cut_axis(st:LayoutStats,s:Section) -> Vec<Band> {
+    let p = axis_profile(st,s)
+    let gaps:Vec<Band> = []
+    let a = s.lo
+    let ca = -1.0
+    for strip in static_bands(st,p) {
+        if strip.a >= a+8 { gaps.push(Band{a:a,b:strip.a,ca:ca,cb:strip.ca}) }
+        a = strip.b
+        ca = strip.cb
+    }
+    if s.hi >= a+8 { gaps.push(Band{a:a,b:s.hi,ca:ca}) }
+    let cams:Vec<Band> = []
+    for gap in gaps {
+        let start = gap.a
+        let strength = gap.ca
+        for k in p.peaks {
+            if k < gap.a+p.minimum || k+p.minimum > gap.b { continue }
+            let edge = p.edge[k]
+            if edge < 0.85 && (edge < 0.5 || p.decor[k] < 0.8) { continue }
+            let pos = p.position[k]
+            if pos < start+p.minimum || pos+p.minimum > gap.b { continue }
+            let conf = if edge >= 0.85 { edge } else { std.num.max(edge,p.decor[k]) }
+            cams.push(Band{a:start,b:pos,ca:strength,cb:conf})
+            start = pos
+            strength = conf
+        }
+        cams.push(Band{a:start,b:gap.b,ca:strength,cb:gap.cb})
+    }
+    cams
+}

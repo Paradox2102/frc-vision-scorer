@@ -1,0 +1,130 @@
+namespace scoring
+
+@derive(std.Json,Copy)
+priv struct FusionCounts {
+    main_balls:u64 = 0,with_corner_evidence:u64 = 0,confirmed:u64 = 0,reassigned:u64 = 0,corner_balls:u64
+}
+
+priv struct Cost {id:str,x:f64,y:f64,per_view:Map<str,f64> = Map.new()}
+
+// A corner can improve a launch assignment or break a tie. It cannot
+// introduce a new counted ball while a main camera is present.
+priv fn collect_costs(mut costs:Vec<Cost>,view:str,candidates:Vec<Origin>,side:str) {
+    for r in candidates {
+        if !r.side.is_empty() && r.side != side {continue}
+        let found = false
+        for i in 0..costs.len() {
+            if costs[i].id != r.id {continue}
+            found = true
+            if view == "main" {costs[i].x = r.x; costs[i].y = r.y}
+            let cost = std.num.min(r.cost,costs[i].per_view.get(view) ?? 9e9)
+            costs[i].per_view.insert(view.clone(),cost)
+            break
+        }
+        if !found {
+            let cost = Cost {id:r.id.clone(),x:r.x,y:r.y}
+            cost.per_view.insert(view.clone(),r.cost)
+            costs.push(cost)
+        }
+    }
+}
+
+priv fn by_launch(a:Flight,b:Flight) -> std.Ordering {compare_float(a.first.t,b.first.t)}
+
+priv fn fuse_one(mut e:Flight,corners:Vec<Flight>,floor:Floor,c:AirConfig,mut n:FusionCounts) {
+    let al = e.source.side
+    if e.view != "main" || e.fusion != "" || (al != "blue" && al != "red") {return}
+    n.main_balls += 1
+    let costs:Vec<Cost> = []
+    collect_costs(mut costs,"main",e.candidates,al)
+    let views:Vec<str> = []
+    for ce in corners {
+        if ce.first.t < e.first.t-c.corner_fusion_window_s {continue}
+        if ce.first.t > e.first.t+c.corner_fusion_window_s {break}
+        if ce.source.side != al || ce.candidates.is_empty() {continue}
+        let _ = add_id(mut views,ce.view)
+        collect_costs(mut costs,ce.view,ce.candidates,al)
+    }
+    if views.is_empty() {return}
+    n.with_corner_evidence += 1
+    if costs.is_empty() {return}
+    let f = floor.field
+    let best:f64 = 9e9
+    let second:f64 = 9e9
+    let pick:u64 = 0
+    for i in 0..costs.len() {
+        let r = costs[i]
+        let score = r.per_view.get("main") ?? (c.origin_max_d_norm+0.25)
+        let ax = if al == "blue" {r.x} else {f.length-r.x}
+        if e.bound && ax > f.az+1.65 {score += c.fusion_zone_penalty}
+        for id in views {
+            if r.per_view.get_view(id) is .Some(x) {score += x; continue}
+            let visible = for v in floor.views {
+                if v.id == id && v.cam.visible_point(vision.xyz(r.x,r.y,0.5),.Some(0.0)) is .Some(_) {
+                    break true
+                }
+            } else {false}
+            score += if visible {c.corner_miss_cost} else {c.corner_unseen_cost}
+        }
+        if score < best {pick = i; second = best; best = score}
+        else {second = std.num.min(second,score)}
+    }
+    let winner = costs[pick]
+    e.main = e.source.id.clone()
+    e.source.ambiguous = second-best < c.origin_ambig_margin
+    if e.source.id == winner.id {
+        e.fusion = "confirmed"
+        n.confirmed += 1
+        return
+    }
+    e.fusion = "reassigned"
+    n.reassigned += 1
+    e.source.id = winner.id.clone()
+    e.source.x = winner.x
+    e.source.y = winner.y
+    set_position(mut e,f,winner.x,winner.y)
+    e.source.kind = shot_kind(al,winner.x,e.bound,f)
+    if e.gate != "" || e.source.kind == "passing" {
+        e.gate = ""
+        for v in floor.views {
+            if v.id == e.view {apply_gate(mut e,v,f,c); break}
+        }
+    }
+}
+
+priv fn fuse_corners(mut log:AirLog,f:Floor,c:AirConfig) -> FusionCounts {
+    let stats = FusionCounts {corner_balls:log.corners.len()}
+    if log.corners.is_empty() {return stats}
+    let sorted = log.corners.clone()
+    sorted.sort_by(by_launch)
+    for i in 0..log.events.len() {fuse_one(mut log.events[i],sorted,f,c,mut stats)}
+    stats
+}
+
+@derive(std.Json,Copy)
+priv struct BallLabels {balls:u64 = 0,relabelled:u64 = 0,slot_to_team:u64 = 0}
+
+priv fn relabel_balls(mut events:Vec<Flight>,labels:Vec<LabeledFrame>,mut n:BallLabels) {
+    for i in 0..events.len() {
+        n.balls += 1
+        let t = events[i].first.t
+        let al = events[i].source.side
+        let ids:Map<str,str> = Map.new()
+        for j in 0..events[i].candidates.len() {
+            let r = events[i].candidates[j].clone()
+            let id = ids.get(r.id) ?? fallback(team_at(labels,t,r.x,r.y,fallback(r.side,al)).id,r.id)
+            ids.insert(r.id.clone(),id.clone())
+            events[i].candidates[j].id = id
+        }
+        if ids.get_view(events[i].main) is .Some(main) {events[i].main = main.to_owned()}
+        let old = events[i].source.id.clone()
+        if old.is_empty() {continue}
+        let id = if events[i].pos.len() == 2 {team_at(labels,t,events[i].pos[0],events[i].pos[1],al).id}
+                 else {ids.get(old) ?? ""}
+        if id == old || id == "" {continue}
+        n.relabelled += events[i].count
+        if (std.num.parse_i64(old) ?? -1) < 0 {n.slot_to_team += events[i].count}
+        events[i].live = old
+        events[i].source.id = id
+    }
+}

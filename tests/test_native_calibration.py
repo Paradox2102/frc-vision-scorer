@@ -1,6 +1,8 @@
 """Black-box coverage of calibration endpoints on the isolated native host."""
 
 import json
+import shutil
+import subprocess
 import time
 
 import pytest
@@ -254,3 +256,41 @@ def test_layout_edits_keep_crop_provenance_and_invalidate_stale_candidates(calib
     saved = client.get(f"{root}/frame", params={**params, "saved": True})
     assert saved.content == frame.read_bytes()
     assert saved.headers["X-Frame-Source"] == "saved"
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg is required for the video fixture")
+def test_layout_redetection_respects_confirmation_and_preserves_the_median_frame(calibration):
+    client, uploads = calibration
+    layout = f"{API}/layout"
+    params = {"event": EVENT}
+    assert client.post(f"{layout}/redetect", json=params).status_code == 400
+    footage = uploads.parents[1] / "data/test_footage"
+    footage.mkdir()
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+        "nullsrc=size=320x180:rate=6:duration=5,geq=lum='mod(3*X+5*Y+19*N,100)+70':cb=128:cr=128",
+        "-c:v", "mpeg4", "-q:v", "2", str(footage / f"{EVENT}_qm1.mp4"),
+    ], check=True)
+    detected = client.post(f"{layout}/redetect", json=params)
+    assert detected.status_code == 200, detected.text
+    initial = detected.json()
+    assert initial["record"]["status"] == "auto"
+    assert initial["frame_size"] == [320, 180]
+    assert initial["has_preview"]
+    frame = client.get(f"{layout}/frame", params={**params, "t": 4})
+    assert frame.headers["X-Frame-Source"] == "video"
+    assert frame.headers["X-Video-Time"] == "4.00"
+    assert frame.headers["X-Video-Duration"] == "5.00"
+    saved = client.get(f"{layout}/frame", params={**params, "saved": 1})
+    assert saved.headers["X-Frame-Source"] == "saved"
+    assert saved.content.startswith(b"\xff\xd8")
+    manual = {"main": {"crop": [13, 10, 220, 150], "masks": []}}
+    client.post(layout, json={**params, "cameras": manual}).raise_for_status()
+    kept = client.post(f"{layout}/redetect", json=params).json()
+    assert kept["record"]["source"] == "manual"
+    assert kept["record"]["status"] == "confirmed"
+    assert kept["effective"]["cameras"] == manual
+    assert kept["record"]["detected"] == initial["effective"]["cameras"]
+    reused = client.post(f"{layout}/redetect", json={**params, "replace_confirmed": True}).json()
+    assert reused["record"]["status"] == "auto"
+    assert reused["effective"] == initial["effective"]

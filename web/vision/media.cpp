@@ -219,3 +219,37 @@ extern "C" int pxcv_components(const uint8_t *src,size_t n,uint32_t w,uint32_t h
         return int(used);
     } catch (...) { return -1; }
 }
+
+extern "C" int pxcv_resize_gray(const uint8_t *src,size_t n,uint32_t w,uint32_t h,
+                                uint8_t *dst,size_t m,uint32_t width,uint32_t height,
+                                int blur) noexcept {
+    if (!size_ok(w,h,n*3) || !size_ok(width,height,m*3) || blur < 0 || blur > 99) return 0;
+    try {
+        cv::Mat img(int(h),int(w),CV_8UC1,const_cast<uint8_t *>(src));
+        cv::Mat out(int(height),int(width),CV_8UC1,dst);
+        cv::resize(img,out,out.size(),0,0,cv::INTER_AREA);
+        if (blur) cv::blur(out,out,{blur,blur});
+        return out.data==dst;
+    } catch (...) { return 0; }
+}
+
+// Morphological opening and closing followed by filled external contours.
+extern "C" int pxcv_external(uint8_t *src,size_t n,uint32_t w,uint32_t h,
+                             int opening,int closing,int32_t *boxes,size_t m) noexcept {
+    if (!size_ok(w,h,n*3) || opening<1 || opening>255 || closing<1 || closing>255) return -1;
+    try {
+        cv::Mat img(int(h),int(w),CV_8UC1,src);
+        cv::morphologyEx(img,img,cv::MORPH_OPEN,cv::getStructuringElement(cv::MORPH_RECT,{opening,opening}));
+        cv::morphologyEx(img,img,cv::MORPH_CLOSE,cv::getStructuringElement(cv::MORPH_RECT,{closing,closing}));
+        std::vector<std::vector<cv::Point>> contours;
+        cv::findContours(img,contours,cv::RETR_EXTERNAL,cv::CHAIN_APPROX_SIMPLE);
+        if (contours.size()*4>m) return -1;
+        img.setTo(0);
+        for (size_t i=0;i<contours.size();++i) {
+            const cv::Rect box=cv::boundingRect(contours[i]);
+            boxes[i*4]=box.x; boxes[i*4+1]=box.y; boxes[i*4+2]=box.width; boxes[i*4+3]=box.height;
+            cv::drawContours(img,contours,int(i),cv::Scalar(1),cv::FILLED);
+        }
+        return int(contours.size());
+    } catch (...) { return -1; }
+}

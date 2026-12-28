@@ -208,6 +208,8 @@ priv fn c_run_camera(video:CalVideo,event:str,layout:vision.CameraLayout,field:v
         }
     }
     let cfg = c_auto_cfg(name)
+    let season = event_season(event)
+    if season.endgame_layout_switch { cfg.t_hi = std.num.min(cfg.t_hi,endgame_estimate(season)) }
     let orientation = vision.inspect_frames(samples,layout,field)?
     if orientation.status == "mirrored" { cfg.flip = .Some(layout.clone()) }
     let req = vision.AutoRequest{match_key:video.key.clone(),camera:name.clone(),created_at:now(),epoch:move epoch,
@@ -250,6 +252,7 @@ priv fn perform_calibration(job:CalJob)
         for name in todo { cal_progress(event,name,"failed",message,.None) }
         return
     } }
+    if !exists("${layout_prefix(event)}.json") { let _ = adopt_layout(event,video.path,false) }
     let samples = vision.video_samples(video.path) ?? []
     let ready:Vec<str> = []
     let failed:Vec<str> = []

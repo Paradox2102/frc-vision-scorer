@@ -1,0 +1,125 @@
+namespace host
+
+priv struct ReferencePhoto {team:str,side:str,vector:Vec<f64>,verified:bool}
+priv struct Gallery {
+    model:str="",entries:Vec<ReferencePhoto>=[],enabled:bool=false
+    threshold:f64=0.865,gap:f64=0.023,supplement:f64=0.753,dedup:f64=0.95
+}
+
+priv fn vector_bytes(data:Vec<f64>) -> Vec<u8> {
+    let out=Vec.filled<u8>(data.len()*4,0)
+    for j in 0..data.len() {out.put_u32_le(j*4,data[j].to_f32().to_bits())}
+    out
+}
+
+priv fn vector_values(data:Vec<u8>) -> Vec<f64> {
+    if data.len()%4!=0 || data.len()>65536 {return []}
+    let out:Vec<f64>=[]
+    for j in 0..(data.len()/4) {
+        let value=std.f32.from_bits(std.bytes.load_u32_le(data,j*4))
+        if !value.is_finite() {return []}
+        out.push(value.to_f64())
+    }
+    out
+}
+
+priv fn image_gallery(job:Job,event:str,path:str) -> Gallery needs {std.sys.Fs,std.sys.Env,storage.SQLite}
+    fails {inference.Error} {
+    let g=Gallery{}
+    if text_field(job.input.config,"robot_embedder")=="dinov3" {
+        g.model=storage.DEFAULT_EMBED_MODEL.clone()
+        g.threshold=0.88
+        g.gap=0.06
+        g.supplement=0.80
+        g.dedup=0.92
+    } else {
+        let checkpoint=std.path.join(inference.model_root(),"data/teacher/models/s4_embedder.pt")
+        let data=std.sys.Fs.read(checkpoint) ?? return g
+        let sha=std.crypto.sha256(data)
+        let digest=std.enc.hex_str([sha[0],sha[1],sha[2],sha[3],sha[4]])
+        g.model="s4:s4_embedder:$digest"
+    }
+    if event.is_empty() || job.input.key.is_empty() || job.roster.all.is_empty() ||
+        !inference.enabled(job.input.config,"gallery_enabled",true) {return g}
+    let db=storage.open(path) ?? fail inference.Error{message:"Cannot open gallery"}
+    defer storage.close(move db)
+    let verified=inference.enabled(job.input.config,"gallery_verified_only",true)
+    let rows=storage.get_previous_gallery_exemplars(db,event,job.input.key,job.roster.all,verified,g.model) ??
+        fail inference.Error{message:"Cannot read previous gallery"}
+    g.enabled=true
+    for row in rows {
+        let v=vector_values(row.embedding ?? continue)
+        if v.is_empty() {continue}
+        g.entries.push(ReferencePhoto{team:text_field(row.fields,"team"),side:text_field(row.fields,"alliance_color"),
+            vector:move v,verified:(optional_int(row.fields,"verified") ?? 0)!=0})
+    }
+    g
+}
+
+priv fn vote_for(mut robot:inference.RobotIdentity,team:str,weight:f64,strong:bool,source:str,live:Vec<str>) {
+    if robot.confirmed || team.is_empty() || weight<=0.0 {return}
+    robot.votes.insert(team.clone(),(robot.votes.get(team) ?? 0.0)+weight)
+    if !strong {return}
+    robot.streak=if robot.last_vote==.Some(team.clone()){robot.streak+1}else{1}
+    robot.last_vote=.Some(team.clone())
+    if robot.streak>=3 && !live.contains(team) {
+        robot.team=.Some(team.clone())
+        robot.source=source.clone()
+        robot.confirmed=true
+    }
+}
+
+priv fn candidate(r:inference.RobotIdentity) -> (Option<str>,f64) {
+    let choice:Option<str>=.None
+    let best:f64=0.0
+    for team in r.votes.keys_view() {
+        let weight=r.votes.get(team) ?? continue
+        if weight>best {choice=.Some(team.clone());best=weight}
+    }
+    (move choice,best)
+}
+
+priv fn gallery_vote(g:Gallery,mut robot:inference.RobotIdentity,locked:Vec<str>) {
+    if robot.confirmed || g.entries.is_empty() {return}
+    let model=robot.appearances.get_view("") ?? return
+    let best:f64= -1.0
+    let runner:f64= -1.0
+    let team=""
+    let verified=false
+    for item in g.entries {
+        if item.side!=robot.alliance {continue}
+        let sim=inference.similarity(model.average,item.vector)
+        if sim>best {
+            if item.team!=team {runner=best}
+            team=item.team.clone()
+            best=sim
+            verified=item.verified
+        }else if item.team!=team {runner=std.num.max(runner,sim)}
+    }
+    if best<g.supplement {return}
+    let strong=best>=g.threshold && best-runner>=g.gap
+    let weight:f64=if verified {2.0}else if strong {1.0}else{0.4}
+    vote_for(mut robot,team,weight,strong,"gallery",locked)
+}
+
+// A match can only contribute to a later match. The snapshot used for votes
+// is never mutated, and an automated label never receives the verified flag.
+priv fn gallery_deposits(a:Analysis,job:Job,db:storage.Database) needs {storage.SQLite} fails {storage.Error} {
+    if !a.gallery.enabled || a.stopped {return}
+    let rows:Vec<storage.Exemplar>=[]
+    for r in a.ids.live {
+        if !r.confirmed {continue}
+        let team=r.team ?? continue
+        let vectors:Vec<Vec<f64>>=[]
+        for item in r.examples {
+            if item.embedding.is_empty() {continue}
+            let duplicate=for x in vectors {if inference.similarity(item.embedding,x)>=a.gallery.dedup {break true}}else{false}
+            if duplicate {continue}
+            vectors.push(item.embedding.clone())
+            rows.push(storage.Exemplar{team:team.clone(),event_key:a.event.clone(),source_match_key:.Some(job.input.key.clone()),
+                alliance_color:r.alliance.clone(),embedding:vector_bytes(item.embedding),legibility:.Some(item.quality),
+                image:.Some(item.jpeg.clone()),job_id:.Some(job.id.clone()),embed_model:.Some(a.gallery.model.clone())})
+        }
+    }
+    storage.insert_gallery_exemplars(db,rows)?
+}

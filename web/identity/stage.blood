@@ -1,0 +1,65 @@
+namespace identity
+
+priv struct Abort {why:str}
+priv fn abort(reason:str) -> Abort { Abort {why:reason.clone()} }
+
+priv struct Params {
+    id:str,db_path:str,roster:Roster,model:str,reader:str,
+    event:str,match_key:str,start:u64,fps:f64,offset:f64,min_p:f64,slack:i64,
+    deinterlace:bool,fill:bool,eliminate:bool,alliance:bool,event_lineup:bool
+}
+
+priv struct Shots {
+    ks:Vec<u64> = [],images:Vec<vision.Frame> = [],
+    ranges:Vec<(u64,u64)> = [],colours:Vec<Option<str>> = [],
+    student:Vec<Option<Map<str,f64>>> = [],calls:Vec<Option<Map<str,f64>>> = [],
+    source:str = "",fingerprint:std.json.Value = .Null,
+    wide:Map<u64,Map<str,f64>> = Map.new()
+}
+
+priv struct Stage {
+    windows:Vec<Window> = [],shots:Vec<Shots> = [],
+    digits:Map<u64,Decision> = Map.new(),lineup:Map<u64,Decision> = Map.new(),
+    stats:Map<str,std.json.Value> = Map.new(),student:Map<str,std.json.Value> = Map.new(),
+    cards:Map<str,Vec<u8>> = Map.new(),anchors:Vec<storage.Anchor> = []
+}
+
+priv fn elapsed(start:u64) -> f64 needs {std.sys.Clock} {
+    let now = std.sys.Clock.now()
+    if now < start { return 0.0 }
+    (now-start).to_f64()/1e9
+}
+priv fn timed(start:u64) -> std.json.Value needs {std.sys.Clock} {
+    real((elapsed(start)*1000.0).round_ties_even()/1000.0)
+}
+priv fn check(p:Params,where_:str) needs {std.sys.Clock} fails {Abort} {
+    if elapsed(p.start) >= 360.0 { fail abort("deadline $where_") }
+}
+
+priv fn count(stats:Map<str,std.json.Value>,key:str) -> u64 { (stats.get(key) ?? .Null).as_u64() ?? 0 }
+priv fn add(mut stats:Map<str,std.json.Value>,key:str,n:u64) {
+    let total = count(stats,key)+n
+    stats.insert(key.clone(),num(total))
+}
+priv fn stage(p:Params) -> Stage {
+    let st = Stage {}
+    for key in ["windows","digit_named","lineup_named","cleared_by_uniqueness","unlabelled","lineup_rows","samples","tiles","requests","input_tokens","request_errors"] {
+        st.stats.insert(key.clone(),num(0))
+    }
+    st.stats.insert("cost_cents",real(0.0)); st.stats.insert("aborted",.Null)
+    if p.event_lineup {
+        for key in ["rows_own","rows_borrowed","rows_elim","anchors_written","elim_anchors_written"] { st.stats.insert(key.clone(),num(0)) }
+        st.stats.insert("borrow_fetch_error",.Null)
+    }
+    if p.deinterlace { st.stats.insert("tiles_deinterlaced",num(0)) }
+    if p.fill { for key in ["fill_frames","fill_windows","fill_chains_bridged"] { st.stats.insert(key.clone(),num(0)) } }
+    if p.eliminate { for key in ["elim_frames","elim_chains","elim_chains_colour_skipped"] { st.stats.insert(key.clone(),num(0)) } }
+    if p.reader != "jev" {
+        st.student.insert("reader",opt(p.reader))
+        st.student.insert("fallback",.Null); st.student.insert("model",.Null)
+        for key in ["samples","bumper_found","crops","named_samples","conflict_samples","windows_s1","windows_jev","jev_digit_calls","detect_s","read_s"] {
+            st.student.insert(key.clone(),num(0))
+        }
+    }
+    st
+}

@@ -32,13 +32,12 @@ priv fn nms(move candidates:Vec<Detection>,radius:f64,yolo:bool) -> Vec<Detectio
     let out:Vec<Detection> = []
     let r2 = radius*radius
     for d in candidates {
-        let duplicate = false
-        for p in out {
+        let duplicate = for p in out {
             let dx = d.x-p.x
             let dy = d.y-p.y
             let dist = dx*dx+dy*dy
-            if dist < r2 || (yolo && dist == r2) {duplicate = true; break}
-        }
+            if dist < r2 || (yolo && dist == r2) {break true}
+        } else {false}
         if !duplicate {out.push(Detection {x:d.x,y:d.y,confidence:std.num.min(1.0,d.confidence)})}
     }
     out
@@ -165,7 +164,7 @@ priv fn piece_step(mut pieces:Pieces,t:f64,a:Fusion,f:Field,c:FloorConfig,robots
     for d in filtered {
         if d.x < 0.0 || d.y < 0.0 || d.x > f.length || d.y > f.width {continue}
         if a.yolo && occupied(robots,d.x,d.y,c.robot_footprint_m) {continue}
-        det.push(d.clone())
+        det.push(d)
     }
     update_pieces(mut pieces,t,det,seen,f,c)
 }

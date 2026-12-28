@@ -1,0 +1,171 @@
+namespace identity
+
+priv struct Spec { wid:u64,kind:str,k:u64,index:u64 }
+
+priv fn specs_for(wid:u64,ks:[u64]) -> Vec<Spec> {
+    let specs:Vec<Spec> = []
+    for i in 0..ks.len() {
+        for kind in ["wide","zoom"] {specs.push(Spec {wid:wid,kind:kind.clone(),k:ks[i],index:i})}
+    }
+    specs.push(Spec {wid:wid,kind:"grid",k:0,index:0})
+    specs
+}
+
+priv fn fingerprint(frames:[Frame],w:Window,specs:[Spec],deinterlace:bool) -> std.json.Value {
+    let requests = std.buf.new<std.json.Value>()
+    for s in specs {
+        let item = std.buf.new<std.json.Value>()
+        item.push(.Str(s.kind.clone())); item.push(num(s.k))
+        requests.push(.List(move item))
+    }
+    let samples = std.buf.new<std.json.Value>()
+    for i in w.samples {samples.push(int(frames[i].number ?? 0))}
+    let fp = std.json.object()
+    fp.push("slot",opt(w.slot))
+    fp.push("first_frame",int(frames[w.idx[0]].number ?? 0))
+    fp.push("samples",.List(move samples)); fp.push("requests",.List(move requests))
+    if deinterlace {fp.push("deinterlace",.Bool(true))}
+    std.json.ObjectBuilder.finish(move fp)
+}
+
+priv fn from_cache(cache:std.json.Value,id:u64,fp:std.json.Value,count:u64) -> Option<Vec<Option<Map<str,f64>>>> {
+    let .Some(fps) = cache.get_view("fingerprints") else {return .None}
+    if field(fps,"$id") != fp {return .None}
+    let .Some(all) = cache.get_view("calls") else {return .None}
+    let .Some(row) = all.get_view("$id") else {return .None}
+    if row.len() != count {return .None}
+    .Some(std.json.decode<Vec<Option<Map<str,f64>>>>(row.encode()) ?? return .None)
+}
+
+priv fn cache_matches(cache:std.json.Value,p:Params) -> bool {
+    if string(cache,"model_key") != p.model || (field(cache,"reader").as_str() ?? "jev") != p.reader {return false}
+    field(cache,"roster") == (std.json.Value.parse(std.json.encode(p.roster.teams())) ?? .Null)
+}
+
+priv fn cache_json(st:Stage,p:Params) -> std.json.Value {
+    let student = p.reader != "jev"
+    let calls = std.json.object()
+    let fingerprints = std.json.object()
+    let sources = std.json.object()
+    let s1 = std.json.object()
+    let colours = std.json.object()
+    for wid in 0..st.shots.len() {
+        let shot = st.shots[wid]
+        if shot.ks.is_empty() { continue }
+        calls.push("$wid",std.json.Value.parse(std.json.encode(shot.calls)) ?? .Null)
+        if !shot.fingerprint.is_null() { fingerprints.push("$wid",shot.fingerprint.clone()) }
+        if student {
+            sources.push("$wid",opt(shot.source))
+            s1.push("$wid",std.json.Value.parse(std.json.encode(shot.student)) ?? .Null)
+            colours.push("$wid",std.json.Value.parse(std.json.encode(shot.colours)) ?? .Null)
+        }
+    }
+    let result = std.json.object()
+    result.push("calls",std.json.ObjectBuilder.finish(move calls))
+    result.push("fingerprints",std.json.ObjectBuilder.finish(move fingerprints))
+    result.push("roster",std.json.Value.parse(std.json.encode(p.roster.teams())) ?? .Null)
+    result.push("model_key",opt(p.model))
+    if student {
+        result.push("reader",opt(p.reader))
+        result.push("s1_model",st.student.get("model") ?? .Null)
+        result.push("sources",std.json.ObjectBuilder.finish(move sources))
+        result.push("s1_calls",std.json.ObjectBuilder.finish(move s1))
+        result.push("s1_colours",std.json.ObjectBuilder.finish(move colours))
+    }
+    std.json.ObjectBuilder.finish(move result)
+}
+
+priv fn digit_image(shot:Shots,s:Spec) -> Vec<u8> needs {vision.Media} fails {vision.Error} {
+    if s.kind == "grid" {return grid_image(shot.images)?.jpeg(92)?}
+    if s.kind == "wide" {return shot.images[s.index].resize_cubic(480,480)?.jpeg(92)?}
+    zoom_tile(shot.images[s.index])?.jpeg(92)?
+}
+
+priv fn error_limit(errors:u64,sent:u64,total:u64,pass:str) fails {Abort} {
+    if errors*10 > sent && (errors > 20 || sent == total) {
+        fail abort("request errors: $errors of $sent in the $pass pass")
+    }
+}
+
+priv fn request_digits(mut st:Stage,mut judge:Judge,p:Params,specs:[Spec])
+    needs {vision.Media,std.sys.Clock,std.sys.Process,std.sys.Env,std.tasks.Tasks} fails {Abort} {
+    let first:u64 = 0
+    let before = count(st.stats,"request_errors")
+    while first < specs.len() {
+        check(p,"in the digit pass")?
+        let stop = std.num.min(first+32,specs.len())
+        let bodies:Vec<str> = []
+        for s in specs[first..stop] {
+            let jpeg = digit_image(st.shots[s.wid],s) ?? fail abort("cannot encode judge image")
+            bodies.push(window_payload(p.model,jpeg,s.kind,p.roster))
+        }
+        let answers = ask(mut judge,mut st.stats,bodies,"team",p.start)?
+        if answers.len() != bodies.len() {fail abort("reader returned invalid answer count")}
+        for i in 0..answers.len() { st.shots[specs[first+i].wid].calls.push(answers[i].clone()) }
+        first = stop
+        error_limit(count(st.stats,"request_errors")-before,first,specs.len(),"digit")?
+    }
+}
+
+priv fn digits(mut st:Stage,mut judge:Judge,p:Params,frames:[Frame],cache:std.json.Value)
+    needs {vision.Media,std.sys.Clock,std.sys.Process,std.sys.Env,std.tasks.Tasks} fails {Abort} {
+    let todo:Vec<Spec> = []
+    let cached = cache_matches(cache,p)
+    let teams = p.roster.teams()
+    for wid in 0..st.shots.len() {
+        if st.shots[wid].ks.is_empty() {continue}
+        if p.reader != "jev" {
+            let decision = digit_decision(st.shots[wid].student,teams)
+            if decision.is_some() || p.reader == "student_only" {
+                st.shots[wid].source = "s1"
+                st.shots[wid].calls = st.shots[wid].student.clone()
+                if decision.is_some() {add(mut st.student,"windows_s1",1)}
+                continue
+            }
+            add(mut st.student,"windows_jev",1)
+        }
+        let specs = specs_for(wid,st.shots[wid].ks)
+        let fp = fingerprint(frames,st.windows[wid],specs,p.deinterlace)
+        st.shots[wid].source = "jev"
+        st.shots[wid].fingerprint = fp.clone()
+        if cached && from_cache(cache,wid,fp,specs.len()) is .Some(old) {
+            st.shots[wid].calls = old.clone()
+        } else { todo.append_cloned(specs) }
+    }
+    if p.reader != "jev" {st.student.insert("jev_digit_calls",num(todo.len()))}
+    request_digits(mut st,mut judge,p,todo)?
+    for wid in 0..st.shots.len() {
+        let decision = digit_decision(st.shots[wid].calls,teams)
+        if decision is .Some(d) {st.digits.insert(wid,d.clone())}
+        let student = st.shots[wid].source == "s1"
+        if student && decision.is_none() {continue}
+        for j in 0..st.shots[wid].ks.len() {
+            let k = st.shots[wid].ks[j]
+            let index = if student {j} else {2*j}
+            let probs = st.shots[wid].calls[index].clone() ?? continue
+            if probs.is_empty() {continue}
+            if student {
+                let named = for team in teams {if (probs.get(team) ?? 0.0) > 0.0 {break true}} else {false}
+                if !named {continue}
+            }
+            st.shots[wid].wide.insert(k,move probs)
+        }
+    }
+    st.stats.insert("digit_named",num(st.digits.len()))
+}
+
+priv fn fill_signals(st:Stage) -> Signals {
+    let signals = Signals {}
+    for wid in 0..st.shots.len() {
+        let shot = st.shots[wid]
+        if !shot.colours.is_empty() { signals.colours.insert(wid,shot.colours.clone()) }
+        if shot.source == "s1" {
+            let row = Map.new<u64,Map<str,f64>>()
+            for j in 0..shot.ks.len() {
+                if shot.calls[j] is .Some(probs) { row.insert(shot.ks[j],probs.clone()) }
+            }
+            signals.points.insert(wid,move row)
+        } else if !shot.wide.is_empty() { signals.points.insert(wid,shot.wide.clone()) }
+    }
+    signals
+}

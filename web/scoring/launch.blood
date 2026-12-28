@@ -163,19 +163,48 @@ priv fn attribute_strokes(mut rows:Vec<Robot>,v:View,scan:Scan,c:LaunchConfig) {
     }
 }
 
-priv fn camera_frame(frame:vision.Frame,id:str,cfg:Config) -> Option<vision.Frame> {
+// Keep camera projection and all image coordinates on the calibration grid.
+// Avoid copying the common case where the caller already supplies sized crops.
+priv fn resized_views(cfg:Config,frame:vision.Frame,views:Map<str,vision.Frame>) -> Option<Map<str,vision.Frame>> needs {vision.Media} {
+    let result:Map<str,vision.Frame> = Map.new()
+    if views.len() == 0 {
+        let main = cfg.calibrations.get("main") ?? return .None
+        if main.image_size.len() != 2 || !frame.valid() {return .None}
+        if main.image_size[0] != frame.width || main.image_size[1] != frame.height {
+            let img = camera_frame(frame,"main",cfg) ?? return .None
+            result.insert("main",img)
+        }
+    } else {
+        for id in views.keys() {
+            let .Some(img) = views.get_view(id) else {continue}
+            let .Some(cal) = cfg.calibrations.get_view(id) else {continue}
+            if !img.valid() || cal.image_size.len() != 2 {continue}
+            if img.width == cal.image_size[0] && img.height == cal.image_size[1] {continue}
+            if result.len() == 0 {result = views.clone()}
+            result.insert(id.clone(),img.resize_area(cal.image_size[0],cal.image_size[1]) ?? continue)
+        }
+    }
+    if result.len() == 0 {.None} else {.Some(result)}
+}
+
+priv fn camera_frame(frame:vision.Frame,id:str,cfg:Config) -> Option<vision.Frame> needs {vision.Media} {
     let cal = cfg.calibrations.get(id) ?? return .None
+    if cal.image_size.len() != 2 {return .None}
+    let w = cal.image_size[0]
+    let h = cal.image_size[1]
     let crop = cfg.crops.get(id) ?? (cal.crop_region.clone() ?? [])
     if crop.len() == 4 {
         let rect = vision.Rect.from_array(crop) ?? return .None
         let out = frame.crop(rect) ?? return .None
+        if out.width != w || out.height != h {return .Some(out.resize_area(w,h) ?? return .None)}
         return .Some(out)
     }
-    if cal.image_size.len() == 2 && frame.width == cal.image_size[0] && frame.height == cal.image_size[1] {return .Some(frame.clone())}
+    if frame.width == w && frame.height == h {return .Some(frame.clone())}
+    if id == "main" {return .Some(frame.resize_area(w,h) ?? return .None)}
     .None
 }
 
-priv fn previous_view(recent:Vec<RawFrame>,frame:vision.Frame,cfg:Config,id:str,n:i64) -> Option<vision.Frame> {
+priv fn previous_view(recent:Vec<RawFrame>,frame:vision.Frame,cfg:Config,id:str,n:i64) -> Option<vision.Frame> needs {vision.Media} {
     let k = recent.len()
     if k == 0 || recent[k-1].n != n-1 {return .None}
     let prev = camera_frame(recent[k-1].frame,id,cfg) ?? return .None
@@ -208,7 +237,9 @@ priv fn scan_view(mut l:LaunchState,f:Floor,v:View,frame:vision.Frame,prev:Optio
     if v.id != "main" {corner_robots(mut l.rows,v,m,otherwise(jnum(cfg.settings,"ground_center_offset_m"),0.0))}
     let dt = 1.0/std.num.max(cfg.fps,1.0)
     let prior = prev.clone()
-    if prior.is_none() && l.previous.get_view(v.id) is .Some(last) {
+    // Identical cached frames contain no new temporal information. Keep
+    // the woven field pair usable when no adjacent frame was supplied.
+    if prior.is_none() && l.previous.get_view(v.id) is .Some(last) && frame.bgr != last.frame.bgr {
         prior = .Some(last.frame.clone())
         dt *= (data.frame_num-last.n).to_f64()
     }
@@ -222,7 +253,7 @@ priv fn scan_view(mut l:LaunchState,f:Floor,v:View,frame:vision.Frame,prev:Optio
     l.masks.insert(v.id.clone(),m)
 }
 
-priv fn prepare(mut game:Game,frame:vision.Frame,data:FrameData,views:Map<str,vision.Frame>,net:bool) needs {ImageOps} {
+priv fn prepare(mut game:Game,frame:vision.Frame,data:FrameData,views:Map<str,vision.Frame>,net:bool) needs {ImageOps,vision.Media} {
     if game.launch.at == data.frame_num || game.floor.views.is_empty() {return}
     game.launch.at = data.frame_num
     game.launch.rows = robot_list(data,game.floor.field,game.launch.cfg,game.cfg.alliances)

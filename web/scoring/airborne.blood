@@ -1,0 +1,190 @@
+namespace scoring
+
+@derive(Copy)
+pub struct Point {t:f64,u:f64,v:f64}
+
+pub struct Origin {
+    id:str = "",side:str = "",cost:f64 = 9.99,kind:str = "airborne"
+    x:f64 = 0.0,y:f64 = 0.0,ambiguous:bool = false
+}
+
+pub struct Path {
+    u:f64,v:f64,du:f64 = 0.0,dv:f64 = 0.0,g:f64,area:f64
+    hits:u64 = 1,missed:u64 = 0,last:f64,points:Vec<Point>,obs:Vec<Point>
+    source:Origin = Origin {},candidates:Vec<Origin> = [],hidden:Vec<str> = []
+    bound:bool = false,side:str = "",distance:f64 = 99.0,home_distance:f64 = 99.0
+}
+
+pub struct Flight {
+    id:u64,view:str,first:Point,last:Point,source:Origin,dist:f64
+    candidates:Vec<Origin>,hidden:Vec<str>,visitor:str
+    bound:bool,count:u64,hits:u64,points:Vec<Vec<i64>>,obs:Vec<Vec<i64>>
+    pos:Vec<f64> = [],aligned:Vec<f64> = []
+    fusion:str = "",live:str = "",main:str = "",gate:str = ""
+    volley:u64 = 0,sep:f64 = 0.0,frag:u64 = 0
+}
+
+pub struct Hopper {side:str,u:f64,v:f64,rx:f64,ry:f64,sign:f64}
+
+pub struct Sky {
+    hoppers:Vec<Hopper> = [],scale:f64
+    silhouettes:Map<str,Vec<vision.XY>> = Map.new()
+    tracks:Vec<Path> = [],rising:Vec<Point> = []
+    raw:Option<RawFrame> = .None,odd:Option<vision.Frame> = .None,odd_t:f64 = 0.0
+    votes:u64 = 0,interlaced:u64 = 0
+}
+
+@derive(std.Json,Copy)
+pub struct Visitor {
+    hub_balls:u64 = 0,reassigned:u64 = 0,left_zone:u64 = 0,no_home_candidate:u64 = 0,balls:u64 = 0
+}
+
+@derive(std.Json,Copy)
+pub struct Hidden {cands:u64 = 0,won:u64 = 0}
+
+pub struct AirLog {
+    events:Vec<Flight> = [],corners:Vec<Flight> = []
+    next:u64 = 1,visitor:Visitor = Visitor {},hidden:Hidden = Hidden {}
+}
+
+pub struct Air {
+    cfg:AirConfig, thresholds:Motion, fps:f64,hz:f64
+    min_hits:u64,max_missed:u64,main:bool,fusion:bool
+    cameras:Vec<Sky> = [],log:AirLog = AirLog {}
+    until:f64 = -1e9,active:Vec<str> = [],was_active:bool = false
+    summary:std.json.Value = .Null
+}
+
+priv fn init_air(cfg:Config,f:Floor) -> Air {
+    let settings = cfg.settings
+    let c = AirConfig {main_only_high_hz:!enabled(settings,"airborne_corner_views",true),
+        stream_floor:enabled(settings,"airborne_stream_floor",false),
+        pass_gate:enabled(settings,"airborne_pass_gate",true),
+        hidden_shooter:enabled(settings,"airborne_hidden_shooter",false),
+        zone_visitor_rule:enabled(settings,"airborne_zone_visitor",true)}
+    let hz = std.num.max(1.0,std.num.min(cfg.fps,c.target_hz))
+    let hits = c.min_track_hits
+    let coast = c.max_missed_steps
+    if hz < 55.0 {
+        hits = std.num.max(2u64,std.num.min(hits,1+(hz*(hits-1).to_f64()/60.0-1e-6).ceil().to_u64()))
+        coast = std.num.max(2u64,std.num.min(coast,(hz*coast.to_f64()/60.0-1e-6).ceil().to_u64()))
+    }
+    let main = false
+    let cameras:Vec<Sky> = []
+    for v in f.views {
+        if v.id == "main" {main = true}
+        cameras.push(sky(v,c,f.field))
+    }
+    let multi = main && f.views.len() > 1 && !c.main_only_high_hz
+    Air {cfg:c.clone(),thresholds:air_motion(c),fps:std.num.max(1.0,cfg.fps),hz:hz,
+         min_hits:hits,max_missed:coast,main:main,fusion:multi,cameras:cameras}
+}
+
+priv fn sky(v:View,c:AirConfig,f:Field) -> Sky {
+    let scales:Vec<f64> = []
+    let result = Sky {scale:c.default_px_per_m}
+    for side in ["blue","red"] {
+        let target = hub_target(f,side,c.hub_rim_z_m)
+        let x = target.x
+        let y = target.y
+        let z = target.z
+        if v.cam.visible_point(vision.xyz(x,y,0.5),.Some(300.0)) is .Some(a) &&
+           v.cam.visible_point(vision.xyz(x,y,1.5),.Some(300.0)) is .Some(b) {
+            let d = (a.y-b.y).abs()
+            if d >= 15.0 && d <= 300.0 {scales.push(d)}
+        }
+        let center = v.cam.visible_point(target,.Some(250.0)) ?? continue
+        let left = center.x
+        let right = center.x
+        let top = center.y
+        let bottom = center.y
+        for i in 0..12u64 {
+            let ang = i.to_f64()*3.141592653589793/6.0
+            let u = x+c.hub_rim_radius_m*ang.cos()
+            let w = y+c.hub_rim_radius_m*ang.sin()
+            for dz in [-0.18f64,0.25] {
+                let p = v.cam.visible_point(vision.xyz(u,w,z+dz),.Some(300.0)) ?? continue
+                left = std.num.min(left,p.x); right = std.num.max(right,p.x)
+                top = std.num.min(top,p.y); bottom = std.num.max(bottom,p.y)
+            }
+        }
+        let step_x = if x < f.length*0.5 {x+2.0} else {x-2.0}
+        let sign:f64 = 0.0
+        if v.cam.visible_point(vision.xyz(step_x,y,z),.Some(600.0)) is .Some(mid) && (mid.x-center.x).abs() > 1.0 {
+            sign = if mid.x > center.x {1.0} else {-1.0}
+        }
+        result.hoppers.push(Hopper {side:side.clone(),u:center.x,v:center.y,sign:sign,
+            rx:std.num.max(c.hopper_min_radius_px,0.5*(right-left)*c.hopper_tol_mult),
+            ry:std.num.max(c.hopper_min_radius_px,0.5*(bottom-top)*c.hopper_tol_mult)})
+    }
+    if !scales.is_empty() {result.scale = median(scales)}
+    if c.hidden_shooter {
+        for prism in f.hubs {
+            let pts:Vec<vision.XY> = []
+            for p in prism.footprint {
+                for z in [0.0f64,c.hub_rim_z_m] {
+                    let uv = v.cam.visible_point(vision.xyz(p.x,p.y,z),.Some(400.0)) ?? continue
+                    pts.push(vision.xy(uv.x.to_f32().to_f64(),uv.y.to_f32().to_f64()))
+                }
+            }
+            if pts.len() >= 3 {
+                let side = if prism.footprint[0].x < f.length*0.5 {"blue"} else {"red"}
+                result.silhouettes.insert(side,vision.convex_hull(pts))
+            }
+        }
+    }
+    result
+}
+
+priv fn action(st:std.json.Value,c:AirConfig,factor:f64) -> bool {
+    let kind = jstr(st,"action")
+    kind == "shooting" || kind == "passing" || jnum(st,"shoot_score") >= c.trigger_shoot_thresh*factor ||
+    jnum(st,"pass_score") >= c.trigger_pass_thresh*factor
+}
+
+priv fn activate(mut a:Air,t:f64,states:std.json.Value) -> bool {
+    if states is .Object {keys,values} {
+        for i in 0..keys.len() {
+            let row = values.get(i)
+            if !action(row,a.cfg,1.0) {continue}
+            let al = jstr(row,"alliance")
+            if al == "red" || al == "blue" {let _ = add_id(mut a.active,al)}
+            a.until = std.num.max(a.until,t+a.cfg.hold_after_s)
+        }
+    }
+    t <= a.until
+}
+
+priv fn roi(v:View,s:Sky,l:LaunchState,c:AirConfig,active:Vec<str>) -> Option<vision.Rect> {
+    let x0:f64 = 1e9
+    let y0:f64 = 1e9
+    let x1:f64 = -1e9
+    let y1:f64 = -1e9
+    let sides = active.clone()
+    let w = v.cam.width.to_f64()
+    let h = v.cam.height.to_f64()
+    for r in l.rows {
+        let row = l.states.get(r.id) ?? .Null
+        if !action(row,c,0.75) && !(c.roi_alliance_wide && sides.contains(r.side)) {continue}
+        let box = r.boxes.get(v.id) ?? (fallback_box(v.cam,r.x,r.y) ?? continue)
+        let bw = std.num.max(16.0,box.x1-box.x0)
+        let bh = std.num.max(16.0,box.y1-box.y0)
+        x0 = std.num.min(x0,box.x0-2.2*bw)
+        x1 = std.num.max(x1,box.x1+2.2*bw)
+        let top = if v.cam.visible_point(vision.xyz(r.x,r.y,c.corridor_up_m),.Some(200.0)) is .Some(p) {
+            std.num.min(box.y0-2.6*bh,p.y-30.0)
+        } else {box.y0-2.8*bh}
+        y0 = std.num.min(y0,top)
+        y1 = std.num.max(y1,box.y0+0.35*bh)
+        let _ = add_id(mut sides,r.side)
+    }
+    for hop in s.hoppers {
+        if !sides.contains(hop.side) {continue}
+        x0 = std.num.min(x0,hop.u-hop.rx*1.35); x1 = std.num.max(x1,hop.u+hop.rx*1.35)
+        y0 = std.num.min(y0,hop.v-hop.ry*1.65); y1 = std.num.max(y1,hop.v+hop.ry*1.15)
+    }
+    x0 = std.num.max(0.0,x0.floor()); x1 = std.num.min(w,x1.ceil())
+    y0 = std.num.max(0.0,(y0*0.5).floor()*2.0); y1 = std.num.min(h,(y1*0.5).ceil()*2.0)
+    if x1-x0 < 24.0 || y1-y0 < 24.0 {return .None}
+    .Some(vision.Rect {x:x0.to_u32(),y:y0.to_u32(),width:(x1-x0).to_u32(),height:(y1-y0).to_u32()})
+}

@@ -1,0 +1,41 @@
+namespace host
+
+// Local TBA fixtures must win over live data. Avoid a second round trip for
+// 2026 matches, whose breakdown was read when the event was loaded.
+priv fn match_context(mut config:scoring.Config,job:Job)
+    needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
+    let key=job.input.key.clone()
+    if key.is_empty() || config.event_key.is_empty() {return}
+    if config.year==2025 {
+        let local=events.load_local_event(config.event_key) ?? .None
+        if local is .Some(doc) {
+            let list=doc.get("matches") ?? .Null
+            for i in 0..list.len() {
+                let row=list.at_view(i) ?? continue
+                if (row.get("key") ?? .Null).as_str()!=.Some(key.clone()) {continue}
+                config.score_breakdown=row.get("score_breakdown") ?? .Null
+                break
+            }
+        } else if !events.get_api_key().is_empty() {
+            let row=events.get_match(key) ?? .Null
+            config.score_breakdown=row.get("score_breakdown") ?? .Null
+        }
+        return
+    }
+    let matches=c_item(job.event.data,"matches")
+    for i in 0..matches.len() {
+        let match_row=matches.at_view(i) ?? continue
+        if (match_row.get("key") ?? .Null).as_str()!=.Some(key.clone()) {continue}
+        let hubs:Map<str,std.json.Value>=Map.new()
+        for side in ["blue","red"] {
+            let hub=match_row.get("${side}_hub") ?? continue
+            if !hub.is_null() && hub.len()>0 {hubs.insert(side.clone(),hub.clone())}
+        }
+        if !hubs.is_empty() {config.tba_hub_scores=cj(hubs)}
+        break
+    }
+    let cache=events.match13()
+    cache.allow_network= !events.match13_api_key().is_empty()
+    let xp=events.get_match_team_xp(mut cache,config.event_key,.Some(key.clone()),true)
+    if !xp.is_empty() {config.match13=cj(xp)}
+}

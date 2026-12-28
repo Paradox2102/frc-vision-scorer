@@ -33,7 +33,7 @@ priv fn hud_layout(event:str,views:Vec<inference.View>,roi:inference.Regions,hei
 
 @derive(std.Json)
 priv struct RobotRow {
-    slot:str, alliance:str, team_number:Option<str>=.None, confirmed:bool=false,
+    slot:str, alliance:str, identity_id:Option<u64>=.None, team_number:Option<str>=.None, confirmed:bool=false,
     field_pos:Vec<f64>, state:str, tracker_prob:Option<f64>,det_conf:f64,box:Option<Vec<f64>>=.None
 }
 @derive(std.Json)
@@ -64,27 +64,42 @@ priv struct WsFrame {
     ocr_crops:std.json.Value=.Null,vlm_status:str=""
 }
 
-priv fn robot_rows(tr:inference.Tracker) -> Vec<RobotRow> {
+priv fn robot_rows(tr:inference.Tracker,ids:inference.Registry) -> Vec<RobotRow> {
     let rows:Vec<RobotRow>=[]
     for t in tr.slots {
         if t.vector.is_empty() {continue}
         let row=RobotRow{slot:hud.slot_label(t.id.to_i64()),alliance:t.alliance.clone(),
             field_pos:[t.vector[0],t.vector[1]],state:if t.missed>0 {"coasting"}else{"visible"},
             tracker_prob:t.probability,det_conf:(t.confidence*10000.0).round_ties_even()/10000.0}
+        if ids.canonical.get_view(t.id) is .Some(i) {
+            if ids.live[i].slot==.Some(t.id) {
+                row.identity_id=.Some(ids.live[i].id)
+                row.team_number=ids.live[i].team.clone()
+                row.confirmed=ids.live[i].confirmed
+            }
+        }
         if t.box is .Some(b) {row.box=.Some(b.coords())}
         rows.push(move row)
     }
     rows
 }
 
-priv fn live_rows(tr:inference.Tracker,points:Map<str,i64>) -> Vec<LiveRow> {
+priv fn live_rows(tr:inference.Tracker,ids:inference.Registry,points:Map<str,i64>) -> Vec<LiveRow> {
     let rows:Vec<LiveRow>=[]
     for t in tr.slots {
         let slot=hud.slot_label(t.id.to_i64())
         let row=LiveRow{slot:slot.clone(),slot_id:t.id,alliance:t.alliance.clone(),scores:points.get(slot) ?? 0}
         if !t.vector.is_empty() {
             row.position=.Some([t.vector[0],t.vector[1]])
-            row.id=.Some(t.id.to_i64())
+        }
+        if ids.canonical.get_view(t.id) is .Some(i) {
+            let r=ids.live[i]
+            row.id=.Some(r.id.to_i64())
+            row.team_number=r.team.clone()
+            row.confirmed=r.confirmed
+            let (choice,weight)=candidate(r)
+            row.team_candidate=move choice
+            row.team_candidate_votes=weight
         }
         rows.push(move row)
     }

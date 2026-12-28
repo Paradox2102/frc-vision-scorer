@@ -134,6 +134,7 @@ priv fn exclusions(mut roi:Region,boxes:Vec<Rect>,lip:bool) {
     }
 }
 
+@derive(Copy)
 priv struct Shape {
     area:u64 = 0,x:u64 = 0,y:u64 = 0,x0:u64,y0:u64,x1:u64 = 0,y1:u64 = 0
 }

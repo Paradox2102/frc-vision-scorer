@@ -14,6 +14,8 @@ pub struct Config {
     calibration_version:Option<str> = .None
     alliances:std.json.Value = .Null
     tba_hub_scores:std.json.Value = .Null
+    score_breakdown:std.json.Value = .Null
+    reef_faces:ReefLayout = ReefLayout {}
     match13:std.json.Value = .Null
 }
 

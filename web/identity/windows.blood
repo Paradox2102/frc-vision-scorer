@@ -96,7 +96,10 @@ pub fn digit_decision(calls:[Option<Map<str,f64>>],roster:[str]) -> Option<Decis
 }
 
 pub fn lineup_decision(probs:Map<str,f64>,letters:Map<str,str>,minimum:f64) -> Option<Decision> {
-    let .Some((label,prob)) = top(probs,minimum) else { return .None }
+    if probs.is_empty() { return .None }
+    let rows = Map.new<str,f64>()
+    for key in letters.keys_view() { rows.insert(key.clone(),probs.get(key) ?? 0.0) }
+    let .Some((label,prob)) = top(rows,minimum) else { return .None }
     let team = letters.get(label) ?? return .None
     .Some(Decision {team:move team,rank:1,p:prob})
 }

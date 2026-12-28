@@ -1,10 +1,10 @@
 namespace scoring
 
 pub struct Game {
-    cfg:Config, floor:Floor, launch:LaunchState
+    cfg:Config, floor:Floor, launch:LaunchState, air:Air
     recent:Vec<RawFrame> = []
     blue:ScoreFilter = ScoreFilter {}, red:ScoreFilter = ScoreFilter {}
-    points:Map<str,i64> = Map.new()
+    points:Map<str,i64> = Map.new(), deferred:Vec<Deferred> = []
     solo_points:Map<str,f64> = Map.new(), solo_s:Map<str,f64> = Map.new()
     tracks:Tracks = Tracks {}
     hubs:Vec<Hub> = [], seen:i64 = 0
@@ -18,7 +18,9 @@ pub struct Game {
 pub fn start(cfg:Config) -> Game {
     let t = Timeline {tba_hub_scores:cfg.tba_hub_scores.clone(),match13_xp:cfg.match13.clone(),
                       alliances:cfg.alliances.clone()}
-    Game {cfg:cfg.clone(),timeline:t,floor:begin_floor(cfg),launch:new_launch()}
+    let floor = begin_floor(cfg)
+    let air = init_air(cfg,floor)
+    Game {cfg:cfg.clone(),timeline:t,floor:floor,launch:new_launch(),air:air}
 }
 
 pub struct Hub {side:str,x:f64,y:f64,x0:f64,y0:f64,x1:f64,y1:f64}
@@ -163,49 +165,61 @@ priv fn award(mut game:Game,mut events:Vec<std.json.Value>,robots:Vec<Player>,in
         let left = inc.delta.to_i64()
         while left > 0 {
             let j = take_goal(mut game.tracks,inc.side,frame,robots) ?? break
-            if !robots[j].ambiguous {winners.push(Award {idx:j,pts:1,from_goal:true})}
+            if robots[j].ambiguous {defer_points(mut game,robots[j],inc,frame,1)}
+            else {winners.push(Award {idx:j,pts:1,from_goal:true})}
             left -= 1
         }
-        if left > 0 && !robots[i].ambiguous {winners.push(Award {idx:i,pts:left})}
+        if left > 0 {
+            if robots[i].ambiguous {defer_points(mut game,robots[i],inc,frame,left)}
+            else {winners.push(Award {idx:i,pts:left})}
+        }
         conf = "low"
     }
     for win in winners {
         if win.pts <= 0 {continue}
         let r = robots[win.idx]
-        let current = game.points.get(r.id) ?? 0
-        game.points.insert(r.id.clone(),current+win.pts)
-        let event:Map<str,std.json.Value> = Map.new()
-        put(mut event,"frame_num",frame)
-        put(mut event,"alliance",inc.side)
-        put(mut event,"slot",r.slot)
-        event.insert("team_number",r.team.clone())
-        put(mut event,"confidence",if win.from_goal {"high"} else {conf})
-        put(mut event,"robot_label",fallback(text(r.team),r.slot))
-        let value = json(event)
-        for _ in 0..win.pts.to_u64() {events.push(value.clone())}
+        credit_event(mut game.points,mut events,r,frame,inc.side,win.pts,if win.from_goal {"high"} else {conf})
     }
 }
 
 /// Feed skipped video frames to the adaptive high-frequency tracker.
-pub fn observe(mut game:Game,frame:vision.Frame,frame_num:i64) needs {ImageOps} {
+pub fn observe(mut game:Game,frame:vision.Frame,frame_num:i64) needs {ImageOps,vision.Media} {
+    if game.floor.views.is_empty() || !frame.valid() {return}
+    let t = frame_num.to_f64()/game.air.fps
+    if t <= game.air.until {raw_step(mut game.air,game.floor,game.launch,mut game.timeline,game.cfg,frame,frame_num,Map.new())}
+    remember(mut game,frame,frame_num,t > game.air.until)
+}
+
+priv fn remember(mut game:Game,frame:vision.Frame,frame_num:i64,skipped:bool) {
     if game.floor.views.is_empty() || !frame.valid() {return}
     if game.recent.len() > 0 && game.recent[game.recent.len()-1].n >= frame_num {return}
     let limit = std.num.max(3.0,(0.22*std.num.min(60.0,game.cfg.fps)).round_ties_even()).to_u64()
     if game.recent.len() >= limit {let _ = game.recent.remove(0) ?? return}
-    game.recent.push(RawFrame {n:frame_num,frame:frame.clone()})
+    game.recent.push(RawFrame {n:frame_num,frame:frame.clone(),skipped:skipped})
 }
 
 /// Source frame and calibrated BGR crops, keyed by camera identifier.
-pub fn step_views(mut game:Game,frame:vision.Frame,data:FrameData,views:Map<str,vision.Frame>) -> Update needs {ImageOps} {
+pub fn step_views(mut game:Game,frame:vision.Frame,data:FrameData,views:Map<str,vision.Frame>) -> Update needs {ImageOps,vision.Media} {
+    if resized_views(game.cfg,frame,views) is .Some(adjusted) {
+        return score_views(mut game,frame,data,adjusted)
+    }
+    score_views(mut game,frame,data,views)
+}
+
+priv fn score_views(mut game:Game,frame:vision.Frame,data:FrameData,views:Map<str,vision.Frame>) -> Update needs {ImageOps,vision.Media} {
     let t = data.frame_num.to_f64()/std.num.max(1.0,game.cfg.fps)
     let input = data.clone()
-    if input.launches is .Null && !game.floor.views.is_empty() {
+    if !game.floor.views.is_empty() {
         prepare(mut game,frame,data,views,false)
-        input.launches = resolve_launch(mut game.launch,game.floor.field,t,data.launch_net)
+        if input.launches is .Null {input.launches = resolve_launch(mut game.launch,game.floor.field,t,data.launch_net)}
     }
     let update = step(mut game,frame,input)
     floor_step(mut game.floor,t,input,frame,views)
-    observe(mut game,frame,data.frame_num)
+    if !game.floor.views.is_empty() {
+        game.launch.states = input.launches.clone()
+        track_air(mut game,frame,data.frame_num,views)
+    }
+    remember(mut game,frame,data.frame_num,false)
     update
 }
 
@@ -217,6 +231,7 @@ pub fn step(mut game:Game,frame:vision.Frame,data:FrameData) -> Update {
     let robots = players(data.robots)
     track(mut game,n,frame.width,robots,data.cameras)
     let events:Vec<std.json.Value> = []
+    backfill(mut game,robots,mut events)
     for side in ["blue","red"] {
         let previous = if side == "blue" {game.blue.last} else {game.red.last}
         let next = if side == "blue" {accept(mut game.blue,data.blue_score,.Some(t))}
@@ -242,11 +257,19 @@ pub fn finish(mut game:Game,replay:std.json.Value) -> std.json.Value {
     game.complete = fallback(jstr(replay,"status"),"complete") == "complete"
     game.frames = replay.get("frames") ?? .Null
     let summary:Map<str,std.json.Value> = Map.new()
-    if game.floor.snapshots.len() > 0 {put(mut summary,"floor_fuel_snapshots",game.floor.snapshots.len())}
+    let labels:Option<Vec<LabeledFrame>> = .None
+    if game.frames.len() > 0 && enabled(game.cfg.settings,"fuel_final_labels",true) {
+        labels = .Some(final_labels(game.frames,game.cfg))
+    }
+    if game.floor.snapshots.len() > 0 {
+        put(mut summary,"floor_fuel_snapshots",game.floor.snapshots.len())
+        game.air.summary = air_summary(mut game.air,game.floor,mut game.timeline,labels)
+        summary.insert("airborne_high_hz_steps",game.air.summary.get("high_hz_steps") ?? .Null)
+        summary.insert("airborne_hub_balls",game.air.summary.get("hub_balls_by_alliance") ?? .Null)
+    }
     if !game.timeline.launches.is_empty() {
-        if game.frames.len() > 0 && enabled(game.cfg.settings,"fuel_final_labels",true) {
-            let labels = final_labels(game.frames,game.cfg)
-            game.relabelled = .Some(remap(mut game.timeline.launches,mut game.match_launches,labels))
+        if labels is .Some(l) {
+            game.relabelled = .Some(remap(mut game.timeline.launches,mut game.match_launches,l))
         }
         game.attribution = attribute_match_points(game.timeline)
         let offset = game.timeline.launches[0].t-game.match_launches[0].t
@@ -270,7 +293,7 @@ pub fn write_sidecars(game:Game,dir:str) needs {std.sys.Fs} {
 }
 
 test "OCR credit uses launch evidence before proximity, then honors a correction" {
-    provide {ImageOps} {
+    provide {ImageOps,vision.Media} {
     let game = start(Config {event_key:"event",match_key:"match",replay_id:"id",fps:30.0,year:2026})
     let robots = std.json.Value.parse(r#"[{"slot":"B1","alliance":"blue"},{"slot":"B2","alliance":"blue","robot_id":7,"team_number":"3128"}]"#) ?? .Null
     let l = std.json.Value.parse(r#"{"3128":{"action":"shooting","alliance":"blue"}}"#) ?? .Null

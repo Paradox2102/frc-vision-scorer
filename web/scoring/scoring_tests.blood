@@ -1,0 +1,142 @@
+namespace scoring
+
+priv fn side_camera() -> vision.CameraCalibration {
+    vision.CameraCalibration {image_size:[1280,720],mode:"pinhole",
+        k:.Some([[900.0,0.0,640.0],[0.0,900.0,360.0],[0.0,0.0,1.0]]),
+        d:.Some(zeros(5)),rvec:.Some([1.8622531212727638,0.0,0.0]),
+        tvec:.Some([-8.27,1.6283046848759573,6.752675310809116])}
+}
+
+priv fn side_config() -> Config {
+    let c = Config {year:2026,fps:60.0,event_key:"example",match_key:"qm1",replay_id:"test",
+                    field_m:[16.54,8.07],prisms:.Some([])}
+    c.calibrations.insert("main",side_camera())
+    c
+}
+
+priv fn draw_ball(mut frame:vision.Frame,x:i64,y:i64,parity:i64,radius:i64) {
+    for j in 0..15u64 {
+        let dy = j.to_i64()-7
+        if parity >= 0 && (y+dy)%2 != parity {continue}
+        for i in 0..15u64 {
+            let dx = i.to_i64()-7
+            if dx*dx+dy*dy > radius*radius {continue}
+            let k = 3*(frame.width.to_u64()*(y+dy).to_u64()+(x+dx).to_u64())
+            frame.bgr[k] = 20; frame.bgr[k+1] = 225; frame.bgr[k+2] = 240
+        }
+    }
+}
+
+test "a repeated woven broadcast frame supports a shot and a pass on distinct robots" {
+    provide {ImageOps,vision.Media} {
+        let game = start(side_config())
+        game.launch.cfg.smooth_window_s = 0.4
+        game.launch.cfg.shoot_thresh = 0.4
+        game.launch.cfg.pass_thresh = 0.4
+        let robots = std.json.Value.parse(r#"[{"team_number":"3128","alliance":"blue","field_pos":[2.5,4],"box":[109.646,337.334,179.646,407.334]},{"team_number":"6773","alliance":"blue","field_pos":[9.5,4],"box":[710.595,337.334,780.595,407.334]}]"#) ?? .Null
+        let frame = vision.Frame {width:1280,height:720,bgr:Vec.filled<u8>(1280*720*3,45)}
+        draw_ball(mut frame,152,312,0,7)
+        draw_ball(mut frame,166,286,1,7)
+        draw_ball(mut frame,737,312,0,7)
+        draw_ball(mut frame,721,288,1,7)
+        for i in 0..6u64 {
+            let data = FrameData {frame_num:i.to_i64()*6,robots:robots.clone()}
+            let _ = step_views(mut game,frame,data,Map.new())
+        }
+        let _ = finish(mut game,.Null)
+        assert (child(game.launch.states,"3128","action").as_str() ?? "") == "shooting"
+        assert (child(game.launch.states,"6773","action").as_str() ?? "") == "passing"
+        assert game.volleys.len() == 2
+        for v in game.volleys {
+            let row = json(v)
+            let expected = if jstr(row,"robot") == "3128" {"shooting"} else {"passing"}
+            assert jstr(row,"action") == expected
+        }
+    }
+}
+
+priv fn example_flight(view:str,x:f64) -> Flight {
+    let o = Point {u:500.0,v:325.0,t:0.05}
+    Flight {id:1,view:view.clone(),first:o,last:o,source:Origin {kind:"passing",side:"blue",id:"B1",x:x,y:4.0},
+            pos:[x,4.0],dist:0.5,candidates:[],hidden:[],visitor:"",bound:true,count:1,hits:49,points:[],obs:[]}
+}
+
+test "the calibrated pass gate requires a clean ballistic path landing in the alliance zone" {
+    let game = start(side_config())
+    let v = game.floor.views[0]
+    let f = game.floor.field
+    for x in [7.0f64,13.0] {
+        for rolling in [true,false] {
+            let e = example_flight("main",x)
+            for i in 0..49u64 {
+                let dt = i.to_f64()/60.0
+                let t = 0.05+dt
+                let pt = if rolling {vision.xyz(x-2.0*t,4.0,0.075)}
+                         else {vision.xyz(x-5.65685*t,4.0,0.6+5.65685*t-4.905*t*t)}
+                let uv = v.cam.visible_point(pt,.Some(0.0)) ?? continue
+                e.obs.push([(1000.0*dt).round_ties_even().to_i64(),uv.x.round_ties_even().to_i64(),uv.y.round_ties_even().to_i64()])
+                if i == 4 {assert pass_verdict(e,v,f) == "brief"}
+            }
+            apply_gate(mut e,v,f,game.air.cfg)
+            if rolling {assert e.gate == "not_flying"}
+            else if x > 8.0 {assert e.gate == "lands_outside"}
+            else {assert e.gate == "pass" && !e.bound && e.source.kind == "passing"}
+        }
+    }
+}
+
+test "corners refine the selected shooter before the final identity pass without double counting" {
+    let c = side_config()
+    c.calibrations.insert("corner",side_camera())
+    let game = start(c)
+    let e = example_flight("main",7.0)
+    let alt = example_flight("corner",2.0)
+    e.candidates = [Origin {id:"B1",side:"blue",cost:0.6,x:7.0,y:4.0},Origin {id:"B2",side:"blue",cost:0.7,x:2.0,y:4.0}]
+    alt.candidates = [Origin {id:"B2",side:"blue",cost:0.1,x:2.0,y:4.0}]
+    game.air.log.events.push(e)
+    game.air.log.corners.push(alt)
+    let l = LabeledFrame {t:0.04,labels:[Label {team:"3128",x:2.05,y:4.1,side:"blue"}]}
+    let result = air_summary(mut game.air,game.floor,mut game.timeline,.Some([l]))
+    assert game.timeline.ball_events.len() == 1
+    let event = game.timeline.ball_events[0]
+    assert jstr(event,"robot") == "3128" && jstr(event,"kind") == "shooting"
+    assert jint(result.get("shots_by_robot") ?? .Null,"3128") == 1
+    assert jint(result.get("corner_fusion") ?? .Null,"reassigned") == 1
+    assert jint(result.get("final_labels") ?? .Null,"slot_to_team") == 2
+}
+
+test "an actual 60 Hz arc remains a counted pass through skipped video frames" {
+    provide {ImageOps,vision.Media} {
+        let cfg = side_config()
+        let cal = side_camera()
+        cal.image_size = [320,180]
+        cal.k = .Some([[225.0,0.0,160.0],[0.0,225.0,90.0],[0.0,0.0,1.0]])
+        cfg.calibrations.insert("main",cal)
+        let game = start(cfg)
+        let cam = game.floor.views[0].cam
+        let robots = std.json.Value.parse(r#"[{"team_number":"42","alliance":"blue","field_pos":[7,4],"box":[123.74,83.08,141.74,103.08]}]"#) ?? .Null
+        let states = std.json.Value.parse(r#"{"42":{"alliance":"blue","action":"passing","x":7,"y":4,"shoot_score":0,"pass_score":1}}"#) ?? .Null
+        let cameras = std.json.Value.parse(r#"{"main":{"persons":[],"robot_xyxy":[[123.74,83.08,141.74,103.08]],"pieces":null}}"#) ?? .Null
+        for i in 0..51u64 {
+            let t = i.to_f64()/60.0+0.05
+            let frame = vision.Frame {width:320,height:180,bgr:Vec.filled<u8>(320*180*3,50)}
+            let p = cam.visible_point(vision.xyz(7.0-5.65*t,4.0,0.75+t*(5.5-4.905*t)),.Some(0.0)) ?? continue
+            draw_ball(mut frame,p.x.round_ties_even().to_i64(),p.y.round_ties_even().to_i64(),-1,3)
+            if i%6 != 0 {observe(mut game,frame,i.to_i64()); continue}
+            let input = FrameData {frame_num:i.to_i64(),launches:states.clone(),robots:robots.clone(),cameras:cameras.clone()}
+            let clips = launch_inputs(mut game,frame,input,Map.new())
+            if i >= 12 {
+                assert clips.len() == 1 && clips[0].clip.len() == 18*96*96
+                assert clips[0].id == "42" && clips[0].scalars.len() == 8 && clips[0].scalars[5] == 1.0
+            }
+            let _ = step_views(mut game,frame,input,Map.new())
+        }
+        let result = finish(mut game,.Null)
+        assert jint(result,"airborne_high_hz_steps") == 29
+        let tracking = fuel_document(game).get("ball_tracking") ?? .Null
+        assert jint(tracking,"total_events") == 1
+        let e = (tracking.get("events") ?? .Null).at(0) ?? .Null
+        assert jstr(e,"pass_gate") == "pass" && jstr(e,"robot") == "42"
+        assert jint(e,"hits") == 27 && jnum(e,"t_launch") == 0.017 && jnum(e,"t_end") == 0.767
+    }
+}

@@ -1,1 +1,163 @@
 namespace identity
+
+priv fn parameters(settings:Map<str,std.json.Value>,summary:Map<str,std.json.Value>,roster:Roster,
+                   fps:f64,db_path:str,id:str) -> Params needs {std.sys.Clock,std.sys.Env} {
+    let rate = inference.number(settings,"sam3_track_fps",10.0)
+    let slack = if inference.enabled(settings,"frame_knobs_fps_relative",true) {std.num.max(1.0,(2.0*rate/5.0).round_ties_even()).to_i64()} else {2i64}
+    let local = local_address((std.sys.Env.var("JEV_URL") ?? LOCAL_JUDGE).trim()).is_some()
+    Params {
+        id:id.clone(),db_path:db_path.clone(),roster:roster.clone(),fps:fps,
+        event:str_at(summary,"event_key"),match_key:str_at(summary,"match_key"),start:std.sys.Clock.now(),
+        model:(settings.get("jev_model") ?? .Null).as_str() ?? "jev-1.14.0",
+        reader:(settings.get("window_labels_reader") ?? .Null).as_str() ?? "student_only",
+        offset:inference.number(settings,"ground_center_offset_m",0.0),
+        min_p:inference.number(settings,"window_labels_lineup_min_p",if local {0.90} else {0.80}),slack:slack,
+        deinterlace:inference.enabled(settings,"window_labels_deinterlace",true),
+        fill:inference.enabled(settings,"window_labels_fill",true),
+        eliminate:inference.enabled(settings,"window_labels_eliminate",true),
+        alliance:inference.enabled(settings,"window_labels_alliance_rows",false),
+        event_lineup:inference.enabled(settings,"event_lineup",false)
+    }
+}
+
+priv fn decisions(mut st:Stage,p:Params,frames:[Frame]) -> Labels {
+    let evidence = st.digits.clone()
+    for wid in st.lineup.keys_view() { evidence.insert(wid,st.lineup.get(wid) ?? continue) }
+    let lab = assemble_labels(frames.len(),st.windows,evidence)
+    st.stats.insert("cleared_by_uniqueness",num(lab.cleared))
+    if p.fill || p.eliminate {
+        let chains = fill_chains(frames,st.windows,p.fps)
+        let signals = fill_signals(st)
+        if p.fill {
+            let counts = fill_runs(frames,st.windows,mut lab,chains,signals,p.roster,p.slack)
+            st.stats.insert("fill_frames",num(counts.frames))
+            st.stats.insert("fill_windows",num(counts.windows))
+            st.stats.insert("fill_chains_bridged",num(counts.bridged))
+        }
+        if p.eliminate {
+            let counts = eliminate_chains(frames,st.windows,mut lab,chains,signals,p.roster)
+            st.stats.insert("elim_frames",num(counts.frames))
+            st.stats.insert("elim_chains",num(counts.chains))
+            st.stats.insert("elim_chains_colour_skipped",num(counts.skipped))
+        }
+    }
+    st.stats.insert("unlabelled",num(st.windows.len()-evidence.len()))
+    lab
+}
+
+priv fn run_windows(mut worker:inference.Worker,mut st:Stage,mut p:Params,video:str,views:[inference.View],
+                    frames:[Frame],summary:Map<str,std.json.Value>) -> Labels
+        needs {vision.Media,hud.Draw,std.sys.Clock,std.sys.Fs,std.sys.Env,std.sys.Process,storage.SQLite,std.tasks.Tasks} fails {Abort} {
+    if p.reader != "jev" {
+        if p.reader != "student" && p.reader != "student_only" {
+            st.student.insert("fallback",.Str("unknown reader"))
+            p.reader = "jev"
+        } else if !student_ready(mut st) { p.reader = "jev" }
+    }
+    if p.model != "jev-1.14.0" && p.model != "jev-latest" {fail abort("unsupported Jev model")}
+    let judge = open_judge()
+    defer {release_judge(judge)}
+    st.windows = build_windows(frames,p.fps)
+    st.stats.insert("windows",num(st.windows.len()))
+    if st.windows.is_empty() { fail abort("no windows") }
+    if p.reader == "jev" && !judge.disabled.is_empty() { fail abort("reader unavailable: ${judge.disabled}") }
+    if p.roster.teams().is_empty() {fail abort("no roster: the match has no red or blue teams")}
+    if views.is_empty() || video.is_empty() {fail abort("no main calibration or source video")}
+    for _ in 0..st.windows.len() { st.shots.push(Shots {}) }
+    let mirrors = hud.mirrored_layouts(summary.get("camera_orientation") ?? .Null)
+    collect(mut worker,mut st,p,video,frames,views,mirrors)?
+    let cache = summary.get("window_labels_digit_calls") ?? .Null
+    digits(mut st,mut judge,p,frames,cache)?
+    lineup(mut st,mut judge,p,frames)?
+    decisions(mut st,p,frames)
+}
+
+priv fn prior_segments(path:str,id:str) -> Vec<Segment> needs {storage.SQLite} {
+    let db = storage.open(path) ?? return []
+    defer storage.close(move db)
+    let rows = storage.get_match_identity_segments(db,id) ?? return []
+    let segments:Vec<Segment> = []
+    for row in rows {
+        segments.push(Segment {
+            slot:(row.get("slot") ?? .Null).as_i64() ?? continue,
+            start_frame:(row.get("start_frame") ?? .Null).as_i64() ?? continue,
+            end_frame:(row.get("end_frame") ?? .Null).as_i64() ?? continue,
+            team_number:key_of(row.get("team_number") ?? .Null),source:str_at(row,"source"),
+            confirmed:(row.get("confirmed") ?? .Null).as_i64() == .Some(1),
+            score:(row.get("score") ?? .Null).as_f64()
+        })
+    }
+    segments
+}
+
+priv fn persist_segments(path:str,id:str,rows:[Segment]) -> bool needs {storage.SQLite} {
+    let db = storage.open(path) ?? return false
+    defer storage.close(move db)
+    write_segments(db,id,rows) ?? return false
+    true
+}
+
+// Whole-match identities have already been assigned. A successful window pass
+// only replaces segment-level labels. On failure the tracker is still usable.
+pub fn run(mut worker:inference.Worker,mut replay:vision.Replay,video_path:str,views:Vec<inference.View>,
+           roster:Roster,settings:Map<str,std.json.Value>,fps:f64,db_path:str,id:str) -> Map<str,std.json.Value>
+        needs {vision.Media,hud.Draw,std.sys.Clock,std.sys.Fs,std.sys.Env,std.sys.Process,storage.SQLite,std.tasks.Tasks}
+        fails {inference.Error} {
+    let result = Map.new<str,std.json.Value>()
+    let summary = replay.metadata.summary.clone()
+    if (summary.get("stopped") ?? .Null).as_bool() ?? false {return result}
+    let enabled = inference.enabled(settings,"window_labels",true)
+    let mode = (settings.get("label_fill") ?? .Null).as_str() ?? "bracketed"
+    if !enabled && mode == "off" {return result}
+    let frames = read_frames(replay.metadata.frames)
+    let segments:Vec<Segment> = []
+    let changed = false
+    let windowed = false
+    if enabled {
+        let p = parameters(settings,summary,roster,fps,db_path,id)
+        let st = stage(p)
+        let status = try run_windows(mut worker,mut st,mut p,video_path,views,frames,summary)
+        match move status {
+            .Ok(lab) => {
+                apply_labels(mut frames,lab,p.roster)
+                let _ = restamp_events(mut replay.metadata.events,frames)
+                segments = window_segments(frames,lab)
+                changed = true
+                windowed = true
+                result.insert("window_labels_digit_calls",cache_json(st,p))
+                commit_anchors(mut st,p)
+            }
+            .Err(why) => {st.stats.insert("aborted",opt(why.why))}
+        }
+        if !st.student.is_empty() {st.stats.insert("student",json_map(st.student))}
+        let cents = (st.stats.get("cost_cents") ?? .Null).as_f64() ?? 0.0
+        st.stats.insert("cost_cents",real((cents*100.0).round_ties_even()/100.0))
+        st.stats.insert("seconds",real((elapsed(p.start)*100.0).round_ties_even()/100.0))
+        result.insert("window_labels",json_map(st.stats))
+    }
+    if mode != "off" {
+        let start = std.sys.Clock.now()
+        let final_ = apply_label_fill(mut frames,mode)
+        let n = restamp_filled_events(mut replay.metadata.events,frames,final_.fills)
+        final_.stats.insert("events_restamped",num(n))
+        if !final_.fills.is_empty() {
+            changed = true
+            if !windowed && !db_path.is_empty() {segments = prior_segments(db_path,id)}
+            if !segments.is_empty() {
+                let source = "label_fill_$mode"
+                segments = patch_segments(segments,frames,final_.fills,source)
+                final_.stats.insert("segment_rows",.Str(if windowed {"window_segments"} else {"slot_segments"}))
+                let count:u64 = 0
+                for row in segments {if row.source == source {count += 1}}
+                final_.stats.insert("segment_rows_filled",num(count))
+            }
+        }
+        final_.stats.insert("seconds",timed(start))
+        result.insert("label_fill",json_map(final_.stats))
+    }
+    if changed { write_frames(mut replay.metadata.frames,frames) }
+    if !segments.is_empty() && !db_path.is_empty() && !persist_segments(db_path,id,segments) {
+        result.insert("identity_segments_error",.Str("Could not persist match identity segments"))
+    }
+    result
+}

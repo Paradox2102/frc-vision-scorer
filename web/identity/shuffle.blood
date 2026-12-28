@@ -1,0 +1,59 @@
+namespace identity
+
+// CPython Random(seed).shuffle uses MT19937 seeded by a one-word integer
+// array for a CRC32. Keeping this draw order makes cached lineup cards and
+// the corresponding letter answers reproducible across runtimes.
+priv struct Twister { words:Vec<u32>,cursor:u64 = 624 }
+
+priv fn twister(seed:u32) -> Twister {
+    let mt = Vec.filled<u32>(624,0)
+    mt[0] = 19650218
+    for i in 1..624u64 {
+        let n = mt[i-1]
+        mt[i] = std.u32.wrapping_add(std.u32.wrapping_mul(n ^ (n >> 30),1812433253),i.to_u32())
+    }
+    let i:u64 = 1
+    for step in 0..1247u64 {
+        let n = mt[i-1]
+        let mixed = mt[i] ^ std.u32.wrapping_mul(n ^ (n >> 30),if step < 624 {1664525u32} else {1566083941u32})
+        mt[i] = if step < 624 { std.u32.wrapping_add(mixed,seed) } else { std.u32.wrapping_sub(mixed,i.to_u32()) }
+        i += 1
+        if i == 624 {mt[0] = mt[623]; i = 1}
+    }
+    mt[0] = 2147483648
+    Twister {words:move mt}
+}
+
+priv fn next_word(mut rng:Twister) -> u32 {
+    if rng.cursor == 624 {
+        for i in 0..624u64 {
+            let joined = (rng.words[i] & 2147483648) | (rng.words[(i+1)%624] & 2147483647)
+            let mag = if (joined & 1) == 1 {2567483615u32} else {0u32}
+            rng.words[i] = rng.words[(i+397)%624] ^ (joined >> 1) ^ mag
+        }
+        rng.cursor = 0
+    }
+    let y = rng.words[rng.cursor]
+    rng.cursor += 1
+    y = y ^ (y >> 11)
+    y = y ^ ((y << 7) & 2636928640)
+    y = y ^ ((y << 15) & 4022730752)
+    y ^ (y >> 18)
+}
+
+priv fn shuffled(id:str,teams:[str]) -> Vec<str> {
+    let rng = twister(std.hash.crc32(id))
+    let order:Vec<str> = []
+    for team in teams {order.push(team.clone())}
+    let n = order.len()
+    while n > 1 {
+        let bits:u32 = 0
+        let size = n
+        while size > 0 {bits += 1; size /= 2}
+        let pick = n
+        while pick >= n { pick = (next_word(mut rng) >> (32-bits)).to_u64() }
+        order.swap(n-1,pick)
+        n -= 1
+    }
+    order
+}

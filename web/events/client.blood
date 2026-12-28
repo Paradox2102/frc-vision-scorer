@@ -104,7 +104,7 @@ pub fn get_match(key:str) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std
 
 // The caller supplies only trusted program names and arguments. Stdin
 // supports large binary payloads without temp files or command-line limits.
-priv fn pipe_input(command:std.sys.Command, bytes:[u8]) -> std.sys.Output
+pub fn pipe_input(command:std.sys.Command, bytes:[u8]) -> std.sys.Output
     needs { std.sys.Process } fails { Error } {
     let child = std.sys.spawn_io(command,std.sys.SpawnOptions.piped()) ?? fail problem("Unable to start child process")
     let sent = try child.write_all(bytes)

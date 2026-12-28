@@ -1,0 +1,78 @@
+namespace host
+
+priv fn endgame_estimate(season:domain.Season) -> f64 {
+    season.auto_s+season.teleop_s-season.endgame_s-3.0
+}
+
+// Some broadcasts re-tile the lower cameras at endgame. Keep the earlier
+// detection only if it simplifies the split and preserves every named camera.
+priv fn layout_detect(event:str,path:str) -> vision.DetectedLayout needs {std.sys.Fs,vision.Media} fails {vision.Error} {
+    let found = vision.detect_layout_video(path)?
+    let season = event_season(event)
+    if season.endgame_layout_switch && found.diag.leaves.len() > found.cameras.len() {
+        let early = vision.detect_layout_video(path,.Some(endgame_estimate(season))) ?? return move found
+        if early.diag.leaves.len() < found.diag.leaves.len() {
+            let names = crop_map(early.cameras)
+            for c in found.cameras { if !names.contains(c.name) { return move found } }
+            return move early
+        }
+    }
+    found
+}
+
+priv fn adopt_layout(event:str,path:str,replace_confirmed:bool) -> bool
+        needs {std.sys.Fs,std.sys.Clock,vision.Media,hud.Draw} {
+    let found = layout_detect(event,path) ?? return false
+    let prefix = layout_prefix(event)
+    let file = "$prefix.json"
+    let prior = c_read(file)
+    let active = vision.load_layout(CAL_LAYOUT,CAL_UPLOADS,event) ?? return false
+    let existing = text_field(prior,"status")
+    let usable = existing == "auto" || existing == "confirmed"
+    let protected = usable && !replace_confirmed && (existing == "confirmed" || text_field(prior,"source") == "manual")
+    let names = crop_map(found.cameras).keys()
+    names.sort()
+    let has_main = names.contains("main")
+    let conflicts = layout_conflicts(event,found.cameras)
+    let keep = if !has_main { "layout detection found no main view" }
+               else if protected { "the event's confirmed layout is kept (re-detection stored under 'detected')" }
+               else if !conflicts.is_empty() { "existing calibrations were solved in other crops (${std.text.join(conflicts,"; ")})" }
+               else { "" }
+    let w = found.preview.width
+    let h = found.preview.height
+    let candidate = layout_shape(found.cameras,w,h)
+    let record = if keep.is_empty() || (!usable && !has_main) { candidate.clone() }
+                 else if usable { prior.clone() } else { layout_shape(active,w,h) }
+    if keep.is_empty() || !usable {
+        let status = if keep.is_empty() { "auto" } else if has_main { "kept_default" } else { "rejected" }
+        cp_field(mut record,"status",status)
+        record.insert("source",.Str("detect"))
+        cp_field(mut record,"confidence",found.confidence)
+        cp_field(mut record,"diag",found.diag)
+    }
+    let reason = if keep.is_empty() { "detected ${names.len()} view(s): ${std.text.join(names,", ")}" }
+                 else if usable { "$keep — current layout kept" } else { "$keep — default layout kept" }
+    cp_field(mut record,"event_key",event)
+    record.insert("reason",.Str(move reason))
+    record.insert("saved_at",.Str(now()))
+    record.insert("detected",c_item(candidate,"cameras"))
+    c_save(file,record) ?? return false
+    if keep.is_empty() { invalidate_ready(event,active,found.cameras) }
+    if (try found.preview.jpeg(90)) is .Ok(bytes) {
+        std.sys.Fs.write_atomic("${prefix}_frame.jpg",bytes) ?? return true
+        refresh_layout(event,record)
+    }
+    true
+}
+
+priv fn layout_redetect(ctx:CalContext,event:Map<str,std.json.Value>) -> http.Response
+        needs {std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Process,vision.Media,hud.Draw} {
+    if cal_job_active(ctx.event) { return c_conflict("Calibration is running for ${ctx.event}") }
+    let video = reference_video(ctx.event,cal_matches(ctx.event,event)) catch {
+        events.Error{message} => return bad("layout detection failed: $message")
+    }
+    if !adopt_layout(ctx.event,video.path,c_flag(ctx.body,"replace_confirmed")) {
+        return bad("layout detection failed: could not read frames or store camera layout")
+    }
+    layout_payload(ctx.event,true)
+}

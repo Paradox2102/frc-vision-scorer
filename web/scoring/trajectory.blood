@@ -20,8 +20,7 @@ pub struct Tracks {
 
 priv fn update_hubs(mut hubs:Vec<Hub>,observed:Vec<Hub>) {
     for b in observed {
-        let found = false
-        for i in 0..hubs.len() {
+        let found = for i in 0..hubs.len() {
             if (hubs[i].x-b.x).abs() >= 100.0 {continue}
             hubs[i].x = 0.7*hubs[i].x+0.3*b.x
             hubs[i].y = 0.7*hubs[i].y+0.3*b.y
@@ -29,9 +28,8 @@ priv fn update_hubs(mut hubs:Vec<Hub>,observed:Vec<Hub>) {
             hubs[i].y0 = 0.7*hubs[i].y0+0.3*b.y0
             hubs[i].x1 = 0.7*hubs[i].x1+0.3*b.x1
             hubs[i].y1 = 0.7*hubs[i].y1+0.3*b.y1
-            found = true
-            break
-        }
+            break true
+        } else {false}
         if !found && hubs.len() < 2 {hubs.push(b.clone())}
     }
     if hubs.len() == 2 && hubs[0].x > hubs[1].x {hubs.swap(0,1)}
@@ -164,7 +162,7 @@ priv fn track(mut game:Game,frame:i64,width:u32,robots:Vec<Player>,cameras:std.j
         if !r.visible {continue}
         let history = game.tracks.history.get(r.id) ?? []
         history.push(Pixel {n:frame,x:r.x,y:r.y})
-        if history.len() > limit {let _ = history.remove(0) ?? continue}
+        if history.len() > limit {history = history.slice(history.len()-limit,history.len())}
         game.tracks.history.insert(r.id.clone(),history)
     }
     if join_detections(mut game.tracks.paths,child(cameras,"main","balls"),frame) {

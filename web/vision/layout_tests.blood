@@ -1,0 +1,34 @@
+namespace vision
+
+priv fn fixture_layout() -> bool needs {Media} fails {Error} {
+    let frames:Vec<Frame> = []
+    for t in 0..12u64 {
+        let image = Frame.black(320,192)?
+        for y in 0..192u64 {
+            for x in 0..320u64 {
+                if y >= 120 && (y < 128 || (x >= 148 && x < 172)) { continue }
+                let value = ((t*19+x*3+y*5)%100 + 70).to_u8()
+                let i = (320*y+x)*3
+                for j in i..(i+3) { image.bgr[j] = value }
+            }
+        }
+        frames.push(move image)
+    }
+    let layout = detect_layout_from_frames(frames)?
+    assert layout.cameras.len() == 3
+    assert layout.cameras[0].name == "main" && layout.cameras[0].crop.height == 121
+    assert layout.cameras[1].name == "corner_left" && layout.cameras[1].crop.width == 149
+    assert layout.cameras[2].name == "corner_right" && layout.cameras[2].crop.x == 173
+    layout.diag.n_used == 12 && layout.diag.leaves.len() == 3
+}
+
+test "broadcast layout follows moving panels around a static divider" {
+    provide {Media} { assert fixture_layout() ?? false }
+}
+
+test "supplementary layout samples stay between adjacent inlier times" {
+    let times = [0.0f64,9.0,18.0,27.0,36.0]
+    assert topup_times(times,[0,2,4]).is_empty()
+    assert topup_times(times,[0,1,3]) == [3.0,6.0]
+    assert topup_times(times,[1,2,3]) == [12.0,15.0,21.0,24.0]
+}

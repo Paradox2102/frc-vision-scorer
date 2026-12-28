@@ -158,7 +158,8 @@ priv fn net_batch(mut l:LaunchState,v:View,t:f64) -> Vec<LaunchInput> needs {Ima
 /// Optional pre-pass when the LaunchNet checkpoint is available. Call
 /// step_views once on this same frame with the returned model scores.
 pub fn launch_inputs(mut game:Game,frame:vision.Frame,data:FrameData,views:Map<str,vision.Frame>) -> Vec<LaunchInput> needs {ImageOps,vision.Media} {
-    prepare(mut game,frame,data,views,true)
+    if resized_views(game.cfg,frame,views) is .Some(adjusted) {prepare(mut game,frame,data,adjusted,true)}
+    else {prepare(mut game,frame,data,views,true)}
     let t = data.frame_num.to_f64()/std.num.max(1.0,game.cfg.fps)
     for v in game.floor.views {if v.id == "main" {return net_batch(mut game.launch,v,t)}}
     []

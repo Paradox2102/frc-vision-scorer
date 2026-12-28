@@ -116,3 +116,24 @@ pub fn write_segments(db:storage.Database,id:str,rows:[Segment]) needs {storage.
     }
     storage.replace_match_identity_segments(db,id,records)?
 }
+
+// The whole-match assignment and window labels have distinct evidence. A
+// window change must never replace the canonical team's runner-up scores.
+pub fn label_share(scores:Map<str,f64>,team:Option<str>) -> Map<str,std.json.Value> {
+    let votes = scores.clone()
+    if team is .Some(t) { if !votes.contains(t) {votes.insert(t.clone(),0.0)} }
+    let names = votes.keys()
+    names.sort()
+    let args:Vec<f64> = [1e-9,-1.0]
+    for i in 0..names.len() {
+        if team == .Some(names[i].clone()) {args[1] = i.to_f64()}
+        args.push(votes.get(names[i]) ?? 0.0)
+    }
+    let result = [-1.0f64,-1.0,-1.0]
+    let _ = scorer.label_share(args,mut result)
+    let out = Map.new<str,std.json.Value>()
+    out.insert("label_share",if result[0] < 0.0 {.Null} else {real((result[0]*10000.0).round_ties_even()/10000.0)})
+    out.insert("runner_up_team",if result[1] < 0.0 {.Null} else {opt(names[result[1].to_u64()])})
+    out.insert("runner_up_share",if result[2] < 0.0 {.Null} else {real((result[2]*10000.0).round_ties_even()/10000.0)})
+    out
+}

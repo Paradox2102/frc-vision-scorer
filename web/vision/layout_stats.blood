@@ -1,0 +1,196 @@
+namespace vision
+
+priv struct LayoutStats {
+    w:u64
+    h:u64
+    active:Vec<u8>
+    graphic:Vec<u8>
+    edges:Vec<u8>
+    decor:Vec<u8>
+    median:Frame
+}
+
+priv fn resized_gray(gray:[u8],w:u32,h:u32,width:u32,height:u32,blur:i32) -> Vec<u8> needs {Media} fails {Error} {
+    let out = Vec.filled<u8>(width.to_u64()*height.to_u64(),0)
+    if Media.resize_gray(gray,w,h,mut out,width,height,blur) != 1 { fail .InvalidImage }
+    out
+}
+
+priv fn layout_inliers(frames:[Frame]) -> Vec<u64> needs {Media} fails {Error} {
+    let thumbs:Vec<Vec<u8>> = []
+    for f in frames { thumbs.push(resized_gray(f.gray()?,f.width,f.height,192,108,0)?) }
+    let n = thumbs.len()
+    let keep = Vec.filled<bool>(n,true)
+    let dist = Vec.filled<f64>(n,0.0)
+    for _ in 0..2u64 {
+        let mids:Vec<f64> = []
+        let taken:Vec<u64> = []
+        for j in 0..n { if keep[j] { taken.push(j) }; dist[j] = 0.0 }
+        let values = Vec.filled<u8>(taken.len(),0)
+        for i in 0..(192u64*108) {
+            for k in 0..taken.len() { values[k] = thumbs[taken[k]][i] }
+            values.sort()
+            let count = values.len()
+            let v = (values[count/2].to_f64()+values[(count-1)/2].to_f64())*0.5
+            for j in 0..n { dist[j] += (thumbs[j][i].to_f64()-v).abs() }
+        }
+        for j in 0..n {
+            dist[j] = dist[j]/(192.0*108.0)
+            if keep[j] { mids.push(dist[j]) }
+        }
+        let center = median_number(mut mids)
+        let threshold = std.num.max(center*2.0,center+6.0)
+        let included:u64 = 0
+        for j in 0..n { keep[j] = dist[j] <= threshold; if keep[j] { included += 1 } }
+        if included < std.num.max(3u64,n/3) { keep = Vec.filled<bool>(n,true); break }
+    }
+    let ids:Vec<u64> = []
+    for j in 0..n { if keep[j] { ids.push(j) } }
+    ids
+}
+
+pub fn shot_groups(frames:[Frame]) -> Vec<Vec<u64>> needs {Media} fails {Error} {
+    let thumbs:Vec<Vec<u8>> = []
+    for f in frames { thumbs.push(resized_gray(f.gray()?,f.width,f.height,64,36,0)?) }
+    let n = frames.len()
+    let near = Vec.filled<bool>(n*n,true)
+    for i in 0..n { for j in 0..i {
+        let sum:u64 = 0
+        for k in 0..(64u64*36) { sum += (thumbs[i][k].to_i32()-thumbs[j][k].to_i32()).abs().to_u64() }
+        near[i*n+j] = sum <= 20*64*36
+        near[j*n+i] = near[i*n+j]
+    } }
+    let left = Vec.filled<bool>(n,true)
+    let groups:Vec<Vec<u64>> = []
+    loop {
+        let best:Vec<u64> = []
+        for i in 0..n {
+            if !left[i] { continue }
+            let members:Vec<u64> = []
+            for j in 0..n { if left[j] && near[i*n+j] { members.push(j) } }
+            if members.len() > best.len() { best = move members }
+        }
+        if best.len() < 2 { break }
+        for j in best { left[j] = false }
+        groups.push(move best)
+    }
+    groups
+}
+
+priv fn layout_axis_index(cols:bool,w:u64,r:u64,c:u64) -> u64 {
+    if cols { c*w+r } else { r*w+c }
+}
+
+// Three-pixel colour gradient with non-maximum suppression. Bits 0 and
+// 1 hold row and column edges respectively.
+priv fn layout_edges(image:Frame,w:u64,h:u64,cols:bool,mut edges:Vec<u8>) {
+    let n = if cols { w } else { h }
+    if n <= 4 { return }
+    let stride = if cols { 1u64 } else { w }
+    let flag:u8 = if cols { 2 } else { 1 }
+    let strength = Vec.filled<u8>(w*h,0)
+    for i in 0..(w*h) {
+        let r = if cols { i%w } else { i/w }
+        if r < 2 || r+1 >= n { continue }
+        let a = (i-2*stride)*3
+        let b = (i+stride)*3
+        for k in 0..3u64 {
+            let delta = (image.bgr[a+k].to_i32()-image.bgr[b+k].to_i32()).abs().to_u8()
+            strength[i] = std.num.max(strength[i],delta)
+        }
+    }
+    for i in 0..(w*h) {
+        let v = strength[i]
+        if v <= 12 { continue }
+        let r = if cols { i%w } else { i/w }
+        if strength[i-stride] > v || strength[i-2*stride] > v ||
+           strength[i+stride] > v || r+2 < n && strength[i+2*stride] > v { continue }
+        edges[i] = edges[i] | flag
+    }
+}
+
+// Compare the time traces five pixels apart. Suppress decorrelation due
+// to noise by requiring strong correlation within both adjacent views.
+priv fn layout_decor(gray:[Vec<u8>],w:u64,h:u64,cols:bool,mut decor:Vec<u8>) {
+    let n = if cols { w } else { h }
+    let length = if cols { h } else { w }
+    if n <= 15 || gray.len() < 3 { return }
+    let stride = (length+1)/2
+    let size = n*stride
+    let mean = Vec.filled<f64>(size,0.0)
+    let variance = Vec.filled<f64>(size,0.0)
+    let cross = Vec.filled<f64>(size,0.0)
+    for image in gray {
+        for i in 0..size {
+            let r = i/stride
+            let c = (i%stride)*2
+            let a = image[layout_axis_index(cols,w,r,c)].to_f64()
+            mean[i] += a
+            variance[i] += a*a
+            if r+5 < n { cross[i] += a*image[layout_axis_index(cols,w,r+5,c)].to_f64() }
+        }
+    }
+    let v = gray.len().to_f64()
+    for i in 0..size {
+        mean[i] = mean[i]/v
+        variance[i] = std.num.max(0.0,variance[i]/v-mean[i]*mean[i]).sqrt()
+    }
+    let d = stride*5
+    for i in 0..(size-d) {
+        cross[i] = (cross[i]/v-mean[i]*mean[i+d])/(std.num.max(variance[i],0.001)*std.num.max(variance[i+d],0.001))
+    }
+    for i in d..(size-2*d) {
+        if variance[i] <= 4.0 || variance[i+d] <= 4.0 || cross[i-d] <= 0.5 || cross[i+d] <= 0.5 { continue }
+        let key = layout_axis_index(cols,w,i/stride+3,(i%stride)*2)
+        let bits:u8 = if cross[i] < 0.4 { 3 } else { 1 }
+        decor[key] = decor[key] | (if cols { bits << 2 } else { bits })
+    }
+}
+
+priv fn layout_stats(frames:[Frame]) -> LayoutStats needs {Media} fails {Error} {
+    if frames.len() < 3 { fail .Dimensions }
+    let median = median_of_frames(frames)?
+    let w = median.width.to_u64()
+    let h = median.height.to_u64()
+    let nx = std.num.max(1u64,w/2)
+    let ny = std.num.max(1u64,h/2)
+    let small:Vec<Vec<u8>> = []
+    let gray:Vec<Vec<u8>> = []
+    for frame in frames {
+        let g = frame.gray()?
+        small.push(resized_gray(g,frame.width,frame.height,nx.to_u32(),ny.to_u32(),3)?)
+        gray.push(move g)
+    }
+    let n = frames.len()
+    let samples = Vec.filled<u8>(n,0)
+    let motion = Vec.filled<u8>(nx*ny,0)
+    for i in 0..motion.len() {
+        for j in 0..n { samples[j] = small[j][i] }
+        let mid = upper_middle(mut samples)
+        let delta:u64 = 0
+        for sample in samples { delta += (sample.to_i32()-mid.to_i32()).abs().to_u64() }
+        if delta > n*6 { motion[i] = 1 }
+    }
+    let sx = (w+1)/2
+    let sy = (h+1)/2
+    let identical = Vec.filled<u8>(sx*sy,0)
+    for i in 0..identical.len() {
+        let k = (i/sx)*2*w+(i%sx)*2
+        let count:u64 = 0
+        for j in 1..n { if (gray[j][k].to_i32()-gray[j-1][k].to_i32()).abs() <= 2 { count += 1 } }
+        if count*100 >= (n-1)*85 { identical[i] = 1 }
+    }
+    let graphic = Vec.filled<u8>(w*h,0)
+    let active = Vec.filled<u8>(w*h,0)
+    for y in 0..h { for x in 0..w {
+        active[y*w+x] = motion[(y*ny/h)*nx+x*nx/w]
+        graphic[y*w+x] = identical[(y*sy/h)*sx+x*sx/w]
+    } }
+    let edges = Vec.filled<u8>(w*h,0)
+    let decor = Vec.filled<u8>(w*h,0)
+    for cols in [false,true] {
+        layout_edges(median,w,h,cols,mut edges)
+        layout_decor(gray,w,h,cols,mut decor)
+    }
+    LayoutStats{w:w,h:h,active:move active,graphic:move graphic,edges:move edges,decor:move decor,median:move median}
+}

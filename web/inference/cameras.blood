@@ -106,8 +106,17 @@ pub fn CapturePlan.record(mut plan:CapturePlan,inputs:TrackingInputs,output:Trac
             if weight<=0.0 {continue}
             let col=output.colors.get(id) ?? ""
             let color=if col.is_empty(){"unknown"}else{col.clone()}
+            let vector:Vec<f64>=[]
+            let best:f64=0.3
+            if i<inputs.seeds.len() {
+                for d in inputs.seeds[i] {
+                    if d.emb.is_empty() {continue}
+                    let overlap=expanded_iou(hit.box,d.box,0.0)
+                    if overlap>best {best=overlap;vector=d.emb.clone()}
+                }
+            }
             obs.push(Observation{point:p,camera:name.clone(),box:.Some(b),color:move color,
-                confidence:hit.evidence.det_conf ?? 1.0,tracking:hit.evidence.tracker_prob,
+                appearance:move vector,confidence:hit.evidence.det_conf ?? 1.0,tracking:hit.evidence.tracker_prob,
                 weight:weight,center:cam.center,object:.Some(id.to_i64()),
                 occluded:vision.main_shadow(cam,plan.prisms,p)})
         }

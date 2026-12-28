@@ -1,0 +1,135 @@
+namespace vision
+
+@derive(Copy)
+priv struct OverlayBox { x:u64,y:u64,u:u64,v:u64 }
+
+priv fn side_mean(gray:[u8],w:u64,vertical:bool,at:u64,a:u64,b:u64) -> f64 {
+    let sum:u64 = 0
+    for k in a..b { sum += gray[layout_axis_index(vertical,w,at,k)].to_u64() }
+    sum.to_f64()/(b-a).to_f64()
+}
+
+priv fn side_edges(gray:[u8],w:u64,h:u64,vertical:bool,at:u64,a:u64,b:u64) -> f64 {
+    let extent = if vertical { w } else { h }
+    if at <= 1 || at+1 >= extent { return 1.0 }
+    let n:u64 = 0
+    for k in a..b {
+        for i in std.num.max(2u64,at-2)..std.num.min(extent-1,at+3) {
+            let x = gray[layout_axis_index(vertical,w,i-2,k)].to_i32()
+            let y = gray[layout_axis_index(vertical,w,i+1,k)].to_i32()
+            if (x-y).abs() > 20 { n += 1; break }
+        }
+    }
+    n.to_f64()/(b-a).to_f64()
+}
+
+priv fn grow_overlay(gray:[u8],w:u64,h:u64,r:OverlayBox,v:f64) -> OverlayBox {
+    let b = r
+    for _ in 0..8u64 {
+        if b.y > 0 && (side_mean(gray,w,false,b.y-1,b.x,b.u)-v).abs() < 8.0 { b.y -= 1 }
+        if b.v < h && (side_mean(gray,w,false,b.v,b.x,b.u)-v).abs() < 8.0 { b.v += 1 }
+        if b.x > 0 && (side_mean(gray,w,true,b.x-1,b.y,b.v)-v).abs() < 8.0 { b.x -= 1 }
+        if b.u < w && (side_mean(gray,w,true,b.u,b.y,b.v)-v).abs() < 8.0 { b.u += 1 }
+    }
+    b
+}
+
+priv fn trim_overlay(filled:[u8],w:u64,original:OverlayBox) -> OverlayBox {
+    let b = original
+    while b.u >= b.x+16 && b.v >= b.y+10 {
+        let sides = [side_mean(filled,w,false,b.y,b.x,b.u),side_mean(filled,w,false,b.v-1,b.x,b.u),
+                     side_mean(filled,w,true,b.x,b.y,b.v),side_mean(filled,w,true,b.u-1,b.y,b.v)]
+        let k:u64 = 0
+        for i in 1..4u64 { if sides[i] < sides[k] { k = i } }
+        if sides[k] >= 0.6 { break }
+        if k == 0 { b.y += 1 }
+        else if k == 1 { b.v -= 1 }
+        else if k == 2 { b.x += 1 }
+        else { b.u -= 1 }
+    }
+    b
+}
+
+priv fn overlay_candidate(gray:[u8],filled:[u8],w:u64,h:u64,original:OverlayBox) -> Option<OverlayBox> {
+    let area = (original.u-original.x)*(original.v-original.y)
+    if area*500 < w*h || area*100 > w*h*35 { return .None }
+    let b = trim_overlay(filled,w,original)
+    let width = b.u-b.x
+    let height = b.v-b.y
+    if width < 16 || height < 10 || width*height*500 < w*h { return .None }
+    let values:Vec<f64> = []
+    let sum = 0.0
+    let sq = 0.0
+    for j in b.y..b.v { for i in b.x..b.u {
+        let p = j*w+i
+        if filled[p] == 0 { continue }
+        let v = gray[p].to_f64()
+        sum += v
+        sq += v*v
+        values.push(v)
+    } }
+    if values.len()*10 < width*height*7 { return .None }
+    let n = values.len().to_f64()
+    let flat = sq/n-sum*sum/(n*n) < 144.0
+    if flat {
+        if b.x > 2 && b.y > 2 && b.u+2 < w && b.v+2 < h || height*10 > 3*h { return .None }
+        b = grow_overlay(gray,w,h,b,median_number(mut values))
+    }
+    let support = side_edges(gray,w,h,false,b.y,b.x,b.u)+side_edges(gray,w,h,false,b.v,b.x,b.u)+
+                  side_edges(gray,w,h,true,b.x,b.y,b.v)+side_edges(gray,w,h,true,b.u,b.y,b.v)
+    if flat && support < 2.8 || support < 2.4 { return .None }
+    .Some(OverlayBox{x:before_px(b.x,2),y:before_px(b.y,2),u:std.num.min(w,b.u+2),v:std.num.min(h,b.v+2)})
+}
+
+priv fn merge_masks(move boxes:Vec<OverlayBox>) -> Vec<Rect> {
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..boxes.len() {
+            for j in (i+1)..boxes.len() {
+                let a = boxes[i]
+                let b = boxes[j]
+                if a.x > b.u+2 || b.x > a.u+2 || a.y > b.v+2 || b.y > a.v+2 { continue }
+                boxes[i] = OverlayBox{x:std.num.min(a.x,b.x),y:std.num.min(a.y,b.y),
+                                      u:std.num.max(a.u,b.u),v:std.num.max(a.v,b.v)}
+                let _ = try boxes.remove(j)
+                changed = true
+                break
+            }
+            if changed { break }
+        }
+    }
+    boxes.sort_by { a,b =>
+        let x = (a.u-a.x)*(a.v-a.y)
+        let y = (b.u-b.x)*(b.v-b.y)
+        if x > y { .Less } else if x < y { .Greater } else { .Equal }
+    }
+    let masks:Vec<Rect> = []
+    for b in boxes {
+        masks.push(Rect{x:b.x.to_u32(),y:b.y.to_u32(),width:(b.u-b.x).to_u32(),height:(b.v-b.y).to_u32()})
+        if masks.len() == 8 { break }
+    }
+    masks
+}
+
+priv fn overlay_masks(st:LayoutStats,crop:Rect) -> Vec<Rect> needs {Media} fails {Error} {
+    let w = crop.width.to_u64()
+    let h = crop.height.to_u64()
+    let gray = st.median.crop(crop)?.gray()?
+    let seed = Vec.filled<u8>(w*h,0)
+    for j in 0..h { seed.copy_from_slice(j*w,st.graphic,(j+crop.y.to_u64())*st.w+crop.x.to_u64(),w) }
+    let k = std.num.max(5i32,(std.num.min(w,h).to_f64()*0.015).round_ties_even().to_i32() | 1)
+    let raw = Vec.filled<i32>(4*(1+w*h/9),0)
+    let n = Media.external(mut seed,crop.width,crop.height,3,k,mut raw)
+    if n < 0 { fail .InvalidImage }
+    let boxes:Vec<OverlayBox> = []
+    for i in 0..n.to_u64() {
+        let x = raw[4*i].to_u64()
+        let y = raw[4*i+1].to_u64()
+        let u = x+raw[4*i+2].to_u64()
+        let v = y+raw[4*i+3].to_u64()
+        let b = OverlayBox{x:x,y:y,u:u,v:v}
+        if overlay_candidate(gray,seed,w,h,b) is .Some(value) { boxes.push(value) }
+    }
+    merge_masks(move boxes)
+}

@@ -69,6 +69,7 @@ priv fn save_results(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut rep
     metadata.insert("status",.Str(status.clone()))
     cp_field(mut metadata,"frames",replay.metadata.frames)
     let summary=c_map(scoring.finish(mut a.game,cj(metadata)))
+    camera_summary(mut summary,a.camera_report)
     let label=std.path.file_name(job.input.video) ?? job.input.key.clone()
     let config=job_config(job.input.config)
     let spans:Vec<Vec<u64>>=[]
@@ -84,11 +85,15 @@ priv fn save_results(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut rep
     }
     let engine:Map<str,str>=Map.new()
     engine.insert("name","blood")
+    for key in a.labels.keys_view() {summary.insert(key.clone(),a.labels.get(key) ?? continue)}
+    cp_field(mut summary,"identity_churn",a.ids.stats)
+    cp_field(mut summary,"match_key",job.input.key)
+    cp_field(mut summary,"event_key",a.event)
     cp_field(mut summary,"engine",engine)
     cp_field(mut summary,"match_label",label)
     cp_field(mut summary,"blue_score",a.scores.blue)
     cp_field(mut summary,"red_score",a.scores.red)
-    cp_field(mut summary,"robots",robot_rows(a.tr))
+    cp_field(mut summary,"robots",robot_rows(a.tr,a.ids))
     cp_field(mut summary,"timings",a.times)
     cp_field(mut summary,"processing_sec",a.times.get("total") ?? 0.0)
     cp_field(mut summary,"periods",a.plan.periods)
@@ -118,7 +123,7 @@ priv fn save_results(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut rep
     let complete:Map<str,std.json.Value>=Map.new()
     complete.insert("type",.Str("complete"))
     cp_field(mut complete,"total_frames",info.frames)
-    cp_field(mut complete,"robots",live_rows(a.tr,a.points))
+    cp_field(mut complete,"robots",live_rows(a.tr,a.ids,a.points))
     cp_field(mut complete,"scoring_events",replay.metadata.events)
     cp_field(mut complete,"final_scores",a.scores)
     cp_field(mut complete,"periods",a.plan.periods)

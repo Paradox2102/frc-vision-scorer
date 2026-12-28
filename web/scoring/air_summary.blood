@@ -1,0 +1,91 @@
+namespace scoring
+
+priv fn increase(mut counts:Map<str,u64>,key:str,n:u64) {
+    let total = (counts.get(key) ?? 0)+n
+    counts.insert(key.clone(),total)
+}
+
+priv fn air_summary(mut a:Air,f:Floor,mut timeline:Timeline,labels:Option<Vec<LabeledFrame>>) -> std.json.Value {
+    if a.summary.len() > 0 {return a.summary.clone()}
+    flush(mut a,f,mut timeline)
+    let row:Map<str,std.json.Value> = Map.new()
+    if a.fusion {put(mut row,"corner_fusion",fuse_corners(mut a.log,f,a.cfg))}
+    if labels is .Some(l) {
+        let counts = BallLabels {}
+        relabel_balls(mut a.log.events,l,mut counts)
+        relabel_balls(mut a.log.corners,l,mut counts)
+        put(mut row,"final_labels",counts)
+    }
+    timeline.ball_events.clear()
+    publish_new(a,mut timeline)
+    let shots:Map<str,u64> = Map.new()
+    let clean:Map<str,u64> = Map.new()
+    let passes:Map<str,u64> = Map.new()
+    let hub:Map<str,u64> = Map.new()
+    hub.insert("blue",0)
+    hub.insert("red",0)
+    let amb = hub.clone()
+    let events:Vec<std.json.Value> = []
+    let reasons:Map<str,u64> = Map.new()
+    let checked:u64 = 0
+    let visitor = a.log.visitor
+    visitor.balls = 0
+    for e in a.log.events {
+        let r = e.source
+        if e.bound && hub.contains(r.side) {
+            increase(mut hub,r.side,e.count)
+            if r.ambiguous {increase(mut amb,r.side,e.count)}
+        }
+        if r.id != "" {
+            if r.kind == "shooting" && e.bound {
+                increase(mut shots,r.id,e.count)
+                if !r.ambiguous {increase(mut clean,r.id,e.count)}
+            } else if r.kind == "passing" {increase(mut passes,r.id,e.count)}
+        }
+        if e.gate != "" {increase(mut reasons,e.gate,1); checked += 1}
+        if e.visitor != "" {visitor.balls += 1}
+        events.push(flight_info(e,true))
+    }
+    let compact:Vec<Vec<std.json.Value>> = []
+    let last:f64 = -1e9
+    for s in timeline.air_samples {
+        if s.t-last >= 0.18 {
+            compact.push([json(rounded(s.t,2)),json(s.blue),json(s.red)])
+            last = s.t
+        }
+    }
+    let regions:Map<str,Vec<f64>> = Map.new()
+    for i in 0..a.cameras.len() {
+        if f.views[i].id != "main" {continue}
+        for h in a.cameras[i].hoppers {
+            regions.insert(h.side.clone(),[rounded(h.u,1),rounded(h.v,1),rounded(h.rx,1),rounded(h.ry,1)])
+        }
+    }
+    num(mut row,"video_fps",a.fps,2)
+    num(mut row,"effective_hz",a.hz,2)
+    put(mut row,"high_hz_steps",timeline.air_samples.len())
+    put(mut row,"total_events",events.len())
+    put(mut row,"hub_balls_by_alliance",hub)
+    put(mut row,"ambiguous_hub_balls_by_alliance",amb)
+    put(mut row,"shots_by_robot",shots)
+    put(mut row,"clean_shots_by_robot",clean)
+    put(mut row,"passes_by_robot",passes)
+    put(mut row,"hopper_regions",regions)
+    put(mut row,"air_samples",compact)
+    put(mut row,"events",events)
+    if a.fusion {
+        let corner:Vec<std.json.Value> = []
+        for e in a.log.corners {corner.push(flight_info(e,true))}
+        put(mut row,"corner_events",corner)
+    }
+    if a.cfg.hidden_shooter {put(mut row,"hidden_shooter",a.log.hidden)}
+    if a.cfg.pass_gate {
+        let gate:Map<str,std.json.Value> = Map.new()
+        put(mut gate,"checked",checked)
+        put(mut gate,"passed",reasons.get("pass") ?? 0)
+        put(mut gate,"reasons",reasons)
+        put(mut row,"pass_gate",gate)
+    }
+    if a.cfg.zone_visitor_rule {put(mut row,"zone_visitor",visitor)}
+    json(row)
+}

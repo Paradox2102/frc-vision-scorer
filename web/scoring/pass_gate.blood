@@ -1,0 +1,143 @@
+namespace scoring
+
+@derive(Copy)
+priv struct Arc {p:vision.XYZ,v:vision.XYZ}
+
+priv fn at_time(a:Arc,t:f64) -> vision.XYZ {
+    vision.xyz(a.p.x+t*a.v.x,a.p.y+t*a.v.y,a.p.z+t*a.v.z-4.905*t*t)
+}
+
+@derive(Copy)
+priv struct Observation {dt:f64,uv:vision.XY,normal:vision.XY}
+
+priv fn fit_arc(cam:vision.Camera,points:Vec<Observation>,anchor:vision.XYZ,tau:f64,w:Vec<f64>) -> Option<Arc> {
+    let focal = (cam.lens ?? return .None).k.a.x
+    let depth = Vec.filled<f64>(points.len(),10.0)
+    let solution:Option<Arc> = .None
+    for _ in 0..3u64 {
+        let r = zeros(42)
+        for i in 0..points.len() {
+            if w[i] <= 0.0 {continue}
+            let p = points[i]
+            let weight = focal/3.0/std.num.max(1.0,depth[i])*w[i]
+            let dt = p.dt
+            for horizontal in [true,false] {
+                let scale = if horizontal {p.normal.x} else {p.normal.y}
+                let row = if horizontal {cam.forward.a} else {cam.forward.b}
+                let a = row.sub(cam.forward.c.scale(scale))
+                let k = (if horizontal {cam.t.x} else {cam.t.y})-scale*cam.t.z
+                let b = weight*(-k+4.905*dt*dt*a.z)
+                add_equation(mut r,6,[weight*a.x,weight*a.y,weight*a.z,weight*a.x*dt,weight*a.y*dt,weight*a.z*dt,b])
+            }
+        }
+        let pos = [anchor.x,anchor.y,anchor.z+4.905*tau*tau]
+        for j in 0..3u64 {
+            let eq = zeros(7)
+            eq[j] = 1.0/0.45
+            eq[3+j] = -tau/0.45
+            eq[6] = pos[j]/0.45
+            add_equation(mut r,6,move eq)
+        }
+        let x = solve_upper(r,6,6) ?? return .None
+        let a = Arc {p:vision.xyz(x[0],x[1],x[2]),v:vision.xyz(x[3],x[4],x[5])}
+        for i in 0..points.len() {
+            let d = cam.to_camera(at_time(a,points[i].dt)).z
+            if d <= 0.5 || !d.is_finite() {return .None}
+            depth[i] = d
+        }
+        solution = .Some(a)
+    }
+    solution
+}
+
+priv struct Fit3 {p:vision.XYZ,v:vision.XYZ,cost:f64,miss:f64,fraction:f64,rms:f64,in_band:bool}
+
+priv fn robust_fit(cam:vision.Camera,pts:Vec<Observation>,anchor:vision.XYZ,tau:f64,valid:Vec<bool>) -> Option<Fit3> {
+    let w:Vec<f64> = []
+    for h in valid {w.push(flag(h))}
+    let best:Option<Fit3> = .None
+    for _ in 0..5u64 {
+        let a = fit_arc(cam,pts,anchor,tau,w) ?? break
+        let launch = at_time(a,-tau)
+        let velocity = vision.xyz(a.v.x,a.v.y,a.v.z+9.81*tau)
+        let d = launch.sub(anchor)
+        let cost = 0.5*d.dot(d)/(0.45*0.45)
+        let kept:f64 = 0.0
+        let count:f64 = 0.0
+        let sq:f64 = 0.0
+        let changed = false
+        for i in 0..pts.len() {
+            let uv = cam.field_to_image(at_time(a,pts[i].dt))
+            let error = otherwise(uv.distance(pts[i].uv),1e6)
+            if error <= 12.0 {count += 1.0; sq += error*error}
+            let loss = if error <= 4.0 {0.5*error*error} else {4.0*(std.num.min(20.0,error)-2.0)}
+            cost += loss/9.0
+            let weight = if error > 20.0 {0.0} else if error <= 4.0 {1.0} else {(4.0/error).sqrt()}
+            if (weight-w[i]).abs() > 0.001+1e-5*w[i].abs() {changed = true}
+            w[i] = weight
+            if weight > 0.0 {kept += 1.0}
+        }
+        best = .Some(Fit3 {p:launch,v:velocity,cost:cost,miss:d.x.hypot(d.y),fraction:count/pts.len().to_f64(),
+            rms:if count > 0.0 {(sq/count).sqrt()} else {1e9},in_band:launch.z >= 0.2 && launch.z <= 1.7})
+        if kept < 4.0 || !changed {break}
+    }
+    best
+}
+
+priv fn pass_verdict(e:Flight,v:View,f:Field) -> str {
+    if e.obs.is_empty() || e.pos.len() != 2 {return "nofit"}
+    let points:Vec<Point> = []
+    for p in e.obs {
+        if p.len() == 3 {points.push(Point {t:e.first.t+p[0].to_f64()/1000.0,u:p[1].to_f64(),v:p[2].to_f64()})}
+    }
+    let n = points.len()
+    if n < 8 || points[n-1].t-points[0].t < 0.25 {return "brief"}
+    let lens = v.cam.lens ?? return "nofit"
+    let anchor = vision.xyz(e.pos[0],e.pos[1],0.6)
+    let low = v.cam.visible_point(vision.xyz(anchor.x,anchor.y,0.5),.None) ?? return "nofit"
+    let high = v.cam.visible_point(vision.xyz(anchor.x,anchor.y,1.5),.None) ?? return "nofit"
+    let ppm = (high.y-low.y).abs()
+    if ppm <= 1e-6 {return "nofit"}
+    let first = parabola(points) ?? return "nofit"
+    let (left,right) = best_span(first.mask)
+    let width = right-left
+    if width < 8 || width*2 < n || points[right-1].t-points[left].t < 0.25 {return "jumpy"}
+    let slice = points.slice(left,right)
+    let fit = parabola(slice) ?? return "nofit"
+    if fit.count*10 < width*7 {return "jumpy"}
+    let ratio = 2.0*fit.curvature/(9.81*ppm)
+    if ratio < 0.4 || ratio > 3.0 {return "not_flying"}
+    let pts:Vec<Observation> = []
+    for p in slice {
+        let uv = vision.xy(p.u,p.v)
+        pts.push(Observation {dt:p.t-slice[0].t,uv:uv,normal:lens.normal_precise(uv)})
+    }
+    let best:Option<Fit3> = .None
+    for tau in [0.0f64,0.04,0.08,0.12,0.18,0.25,0.35,0.5,0.65,0.8] {
+        let candidate = robust_fit(v.cam,pts,anchor,tau,fit.mask) ?? continue
+        if best is .Some(prev) {
+            if prev.in_band && !candidate.in_band {continue}
+            if prev.in_band == candidate.in_band && prev.cost <= candidate.cost {continue}
+        }
+        best = .Some(candidate)
+    }
+    let arc = best ?? return "nofit"
+    if !arc.in_band || arc.fraction < 0.5 || arc.rms > 8.0 || arc.miss > 1.5 {return "not_from_robot"}
+    let speed = arc.v.dot(arc.v).sqrt()
+    if speed < 3.0 || speed > 14.0 {return "speed"}
+    if arc.v.z < 2.0 {return "flat"}
+    let time = (arc.v.z+std.num.max(0.0,arc.v.z*arc.v.z+19.62*(arc.p.z-0.08)).sqrt())/9.81
+    let x = arc.p.x+arc.v.x*time
+    let land = if e.source.side == "red" {f.length-x} else {x}
+    if land > f.az+1.0 {"lands_outside"} else {"pass"}
+}
+
+priv fn apply_gate(mut e:Flight,v:View,f:Field,c:AirConfig) {
+    if !c.pass_gate || e.source.kind != "passing" {return}
+    if v.cam.center.is_none() {
+        if e.bound {e.source.kind = "airborne"; e.gate = "hub_bound"}
+        return
+    }
+    e.gate = pass_verdict(e,v,f)
+    if e.gate == "pass" {e.bound = false} else {e.source.kind = "airborne"}
+}

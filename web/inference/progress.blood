@@ -1,0 +1,11 @@
+namespace inference
+
+// Preview clients must still be able to stop or pause a long SAM session.
+// Keep the inference package independent of HTTP and job queue ownership.
+pub service MaskProgress default MaskProgress.Offline {
+    fn sample(frame:u64) -> bool
+}
+
+pub layer MaskProgress.Offline:MaskProgress {
+    fn sample(frame:u64) -> bool {true}
+}

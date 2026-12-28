@@ -1,0 +1,247 @@
+namespace scoring
+
+priv fn top_edge(s:Sky,side:str,u:f64) -> Option<f64> {
+    let hull = s.silhouettes.get(side) ?? return .None
+    let best:f64 = 1e9
+    for i in 0..hull.len() {
+        let a = hull[i]
+        let b = hull[(i+1)%hull.len()]
+        if std.num.min(a.x,b.x) > u || std.num.max(a.x,b.x) < u {continue}
+        let v = if a.x == b.x {std.num.min(a.y,b.y)} else {a.y+(b.y-a.y)*(u-a.x)/(b.x-a.x)}
+        best = std.num.min(best,v)
+    }
+    if best < 1e9 {.Some(best)} else {.None}
+}
+
+priv fn concealed(cam:vision.Camera,f:Field,r:Robot) -> bool {
+    let center = cam.center ?? return false
+    for h in f.hubs {
+        if h.footprint.len() < 3 || (h.footprint[0].x < f.length*0.5) != (r.side == "blue") {continue}
+        return vision.occluded_by_hub(center,h,vision.xy(r.x,r.y))
+    }
+    false
+}
+
+priv fn along_order(a:Point,b:Point) -> std.Ordering {compare_float(a.t,b.t)}
+
+priv fn stream_base(s:Sky,origin:Point,du:f64,dv:f64,c:AirConfig) -> Point {
+    let length = du.hypot(dv)
+    if length < 1e-6 {return origin}
+    let x = -du/length
+    let y = -dv/length
+    let pts:Vec<Point> = []
+    for p in s.rising {
+        if p.t < origin.t-c.stream_floor_window_s || p.t > origin.t+0.05 {continue}
+        let dx = p.u-origin.u
+        let dy = p.v-origin.v
+        let along = dx*x+dy*y
+        if along <= 0.0 || (dx*y-dy*x).abs() > c.stream_floor_corridor_px+c.stream_floor_corridor_frac*along {continue}
+        pts.push(Point {t:along,u:p.u,v:p.v})
+    }
+    pts.sort_by(along_order)
+    let best = origin
+    let reach:f64 = 0.0
+    for p in pts {
+        if p.t-reach > c.stream_floor_gap_px {break}
+        reach = p.t
+        if p.v > best.v {best = p}
+    }
+    best
+}
+
+priv fn origin_order(a:Origin,b:Origin) -> std.Ordering {compare_float(a.cost,b.cost)}
+
+priv fn launch_velocity(tr:Path) -> vision.XY {
+    let first = tr.points[0]
+    let last = tr.points[std.num.min(2u64,tr.points.len()-1)]
+    let dt = std.num.max(0.001,last.t-first.t)
+    vision.xy((last.u-first.u)/dt,(last.v-first.v)/dt-0.5*tr.g*dt)
+}
+
+priv fn distance_to(h: Hopper,u:f64,v:f64) -> f64 {((u-h.u)/h.rx).hypot((v-h.v)/h.ry)}
+
+priv fn origin_distance(origins:Vec<Point>,d:vision.XY,g:f64,box:Rect,low:f64) -> f64 {
+    let cx = 0.5*(box.x0+box.x1)
+    let w = std.num.max(16.0,box.x1-box.x0)
+    let h = std.num.max(16.0,box.y1-box.y0)
+    let best:f64 = 1e9
+    for o in origins {
+        for tau in [0.0f64,0.03,0.06,0.1,0.14,0.18,0.24,0.32,0.42] {
+            let u = o.u-d.x*tau
+            let v = o.v-d.y*tau+0.5*g*tau*tau
+            if v > box.y1+0.25*h {continue}
+            let du = (u-cx).abs()/w
+            let dv = if low <= v && v <= box.y0 {0.0} else {std.num.min((v-box.y0).abs(),(v-low).abs())/h}
+            best = std.num.min(best,du.hypot(0.65*dv))
+        }
+    }
+    best
+}
+
+priv fn attribute_origin(mut tr:Path,s:Sky,v:View,l:LaunchState,c:AirConfig,f:Field,mut stats:Hidden) {
+    if tr.points.len() < 2 || l.rows.is_empty() {return}
+    let p = tr.points[0]
+    let d = launch_velocity(tr)
+    let origins:Vec<Point> = [p]
+    let floor_v:f64 = -1e9
+    if c.stream_floor && d.y < -c.stream_floor_min_rise_px_s {
+        let base = stream_base(s,p,d.x,d.y,c)
+        floor_v = base.v
+        if base.v > p.v+4.0 {origins.push(base)}
+    }
+    let candidates:Vec<Origin> = []
+    let keys:Vec<str> = []
+    for r in l.rows {
+        let b = r.boxes.get(v.id) ?? (fallback_box(v.cam,r.x,r.y) ?? continue)
+        let h = std.num.max(16.0,b.y1-b.y0)
+        let x = (b.x0+b.x1)*0.5
+        if b.y0 < floor_v-c.stream_floor_margin_frac*h {continue}
+        let hidden = false
+        let low = b.y0
+        if c.hidden_shooter && r.shooting && concealed(v.cam,f,r) {
+            if top_edge(s,r.side,p.u) is .Some(first) && p.v <= first+c.hidden_shooter_emerge_px {
+                let edge = std.num.min(first,top_edge(s,r.side,x) ?? first)
+                hidden = true
+                low = std.num.min(low,edge-c.hidden_shooter_top_margin_frac*h)
+            }
+        }
+        if !hidden && r.shooting && p.v < b.y0-0.9*h {
+            let rim = for hop in s.hoppers {
+                if hop.side == r.side && distance_to(hop,p.u,p.v) <= 1.35 {break true}
+            } else {false}
+            if rim {continue}
+        }
+        let dx = if v.cam.visible_point(r.target,.Some(600.0)) is .Some(pixel) {pixel.x-x}
+                 else if r.side == "blue" {-100.0} else {100.0}
+        if !hidden && dx.abs() >= 35.0 && d.x*(if dx > 0.0 {1.0} else {-1.0}) < -120.0 {continue}
+        let cost = origin_distance(origins,d,tr.g,b,low)
+        if cost > c.origin_max_d_norm {continue}
+        let st = l.states.get(r.id) ?? .Null
+        let score = jnum(st,if r.shooting {"shoot_score"} else {"pass_score"})
+        cost -= 0.35*std.num.min(1.0,otherwise(score,0.0)/0.45)
+        if hidden {
+            cost += c.hidden_shooter_penalty
+            stats.cands += 1
+            keys.push(r.id.clone())
+        }
+        candidates.push(Origin {id:r.id.clone(),side:r.side.clone(),kind:if r.shooting {"shooting"} else {"passing"},
+                                cost:cost,x:r.x,y:r.y})
+    }
+    if candidates.is_empty() {return}
+    candidates.sort_by(origin_order)
+    tr.source = candidates[0].clone()
+    for i in 1..candidates.len() {
+        if candidates[i].side == tr.source.side {
+            tr.source.ambiguous = candidates[i].cost-tr.source.cost < c.origin_ambig_margin
+            break
+        }
+    }
+    if keys.contains(tr.source.id) {stats.won += 1}
+    keys.sort()
+    tr.hidden = keys
+    tr.candidates.clear()
+    for row in candidates {
+        if row.cost <= c.corner_cand_max_cost && tr.candidates.len() < 6 {tr.candidates.push(row.clone())}
+    }
+}
+
+priv fn hopper_min(tr:Path,h:Hopper,c:AirConfig) -> f64 {
+    let best:f64 = 99.0
+    for p in tr.points {best = std.num.min(best,distance_to(h,p.u,p.v))}
+    let dx = h.u-tr.u
+    if dx.abs() < h.rx*1.1 || tr.du*dx > -40.0*dx.abs() {
+        for dt in [0.04f64,0.08,0.14,0.2,0.28,0.36,0.46,0.58,c.hopper_extrap_s] {
+            let u = tr.u+tr.du*dt
+            let v = tr.v+tr.dv*dt+0.5*tr.g*dt*dt
+            best = std.num.min(best,distance_to(h,u,v))
+        }
+    }
+    best
+}
+
+priv fn visited(r:Origin,f:Field,c:AirConfig) -> str {
+    if r.id.is_empty() || (r.side != "blue" && r.side != "red") {return ""}
+    let dist = if r.side == "blue" {f.length-r.x} else {r.x}
+    if dist > f.az+c.zone_visitor_margin_m {return ""}
+    if r.side == "blue" {"red"} else {"blue"}
+}
+
+priv fn shot_kind(side:str,x:f64,bound:bool,f:Field) -> str {
+    let ax = if side == "blue" {x} else {f.length-x}
+    if ax <= f.az+0.85 || (bound && ax <= f.az+1.65) {"shooting"} else {"passing"}
+}
+
+priv fn check_hopper(mut tr:Path,s:Sky,f:Field,c:AirConfig) {
+    let home = visited(tr.source,f,c)
+    let any = for hop in s.hoppers {if hop.side == tr.source.side {break false}} else {true}
+    let side = tr.side.clone()
+    for h in s.hoppers {
+        if !any && h.side != tr.source.side && h.side != home {continue}
+        let d = hopper_min(tr,h,c)
+        if home == h.side && c.zone_visitor_rule {tr.home_distance = std.num.min(tr.home_distance,d)}
+        if (any || h.side == tr.source.side) && d < tr.distance {tr.distance = d; side = h.side.clone()}
+    }
+    if tr.distance <= 1.0 {
+        tr.bound = true
+        tr.side = side
+        if tr.source.side.is_empty() {tr.source.side = tr.side.clone()}
+        if tr.source.kind == "airborne" {tr.source.kind = "shooting"}
+        else if tr.source.kind == "passing" && !tr.source.id.is_empty() {
+            tr.source.kind = shot_kind(tr.source.side,tr.source.x,true,f)
+        }
+    }
+}
+
+// Regress the horizontal and gravity-compensated vertical positions
+// against elapsed time to estimate where the arc reaches its apex.
+priv fn apex(tr:Path) -> Option<f64> {
+    let n = tr.obs.len()
+    if n < 4 || tr.g <= 0.0 || tr.obs[n-1].t-tr.obs[0].t < 0.04 {return .None}
+    let t:f64 = 0.0
+    let u:f64 = 0.0
+    let v:f64 = 0.0
+    let tt:f64 = 0.0
+    let tu:f64 = 0.0
+    let tv:f64 = 0.0
+    for p in tr.obs {
+        let dt = p.t-tr.obs[0].t
+        let y = p.v-0.5*tr.g*dt*dt
+        t += dt; u += p.u; v += y
+        tt += dt*dt; tu += dt*p.u; tv += dt*y
+    }
+    let size = n.to_f64()
+    let det = size*tt-t*t
+    if det <= 0.0 {return .None}
+    let du = (size*tu-t*u)/det
+    let dv = (size*tv-t*v)/det
+    .Some((u-du*t)/size+du*std.num.max(0.0,-dv/tr.g))
+}
+
+priv fn visitor(mut tr:Path,s:Sky,f:Field,c:AirConfig,mut stats:Visitor) -> str {
+    let home = visited(tr.source,f,c)
+    if !c.zone_visitor_rule || home == "" || tr.home_distance > 1.0 {return ""}
+    stats.hub_balls += 1
+    for h in s.hoppers {
+        if h.side != home || h.sign == 0.0 {continue}
+        let past = (tr.points[tr.points.len()-1].u-h.u)*h.sign/h.rx
+        let high = if apex(tr) is .Some(x) {(x-h.u)*h.sign/h.rx} else {-99.0}
+        if past > c.zone_visitor_past_hub_frac || high > c.zone_visitor_apex_past_frac {
+            stats.left_zone += 1
+            return ""
+        }
+    }
+    let candidates:Vec<Origin> = []
+    for row in tr.candidates {
+        if row.side == home && shot_kind(home,row.x,true,f) == "shooting" {candidates.push(row.clone())}
+    }
+    if candidates.is_empty() {stats.no_home_candidate += 1; return ""}
+    let id = tr.source.id.clone()
+    tr.source = candidates[0].clone()
+    tr.source.kind = "shooting"
+    tr.source.ambiguous = candidates.len() > 1 && candidates[1].cost-tr.source.cost < c.origin_ambig_margin
+    tr.bound = true
+    tr.side = home
+    tr.distance = tr.home_distance
+    stats.reassigned += 1
+    id
+}

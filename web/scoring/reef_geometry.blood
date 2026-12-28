@@ -1,0 +1,101 @@
+namespace scoring
+
+@derive(std.Json)
+pub struct ReefFace {
+    side:str, letters:str, tag_id:u32, center:vision.XYZ, normal:vision.XYZ
+}
+
+@derive(std.Json)
+pub struct ReefLayout {
+    faces:Vec<ReefFace> = [], processors:Map<str,f64> = Map.new()
+}
+
+/// Project the 2025 season layout from the same calibrated field as the
+/// tracker. A and B are the pipes on the face nearest each alliance wall.
+pub fn reef_faces(field:vision.FieldModel) -> ReefLayout {
+    let layout = ReefLayout {}
+    if !field.season.starts_with("2025") {return layout}
+    let names = ["AB","CD","EF","GH","IJ","KL"]
+    for side in ["blue","red"] {
+        let tags:Vec<u32> = if side == "blue" {[18,17,22,21,20,19]} else {[7,8,9,10,11,6]}
+        for i in 0..tags.len() {
+            let tag = field.tags.get(tags[i]) ?? continue
+            let m = tag.matrix() ?? continue
+            let a = m.transpose().a
+            let length = a.x.hypot(a.y)
+            if length < 1e-9 {continue}
+            let normal = vision.xyz(a.x/length,a.y/length,0.0)
+            layout.faces.push(ReefFace {side:side.clone(),letters:names[i].clone(),tag_id:tags[i],center:tag.position,normal:normal})
+        }
+        let processor = field.tags.get(if side == "blue" {16u32} else {3u32}) ?? continue
+        layout.processors.insert(side.clone(),processor.position.x)
+    }
+    layout
+}
+
+pub struct ReefSlot {
+    key:str, face:u64, branch:str, level:str, tip:vision.XYZ, center:vision.XYZ
+    axis:vision.XYZ, normal:vision.XYZ
+}
+
+priv fn slots(faces:Vec<ReefFace>) -> Vec<ReefSlot> {
+    let out:Vec<ReefSlot> = []
+    for i in 0..faces.len() {
+        let f = faces[i]
+        let n = f.normal
+        let left = vision.xyz(n.y,-n.x,0.0)
+        for j in 0..2u64 {
+            if f.letters.len() != 2 {continue}
+            let letter = f.letters[j..(j+1)]
+            let half = if j == 0 {0.1651} else {-0.1651}
+            for level in ["L2","L3","L4"] {
+                let high = level == "L4"
+                let xy = f.center.add(left.scale(half)).sub(n.scale(if high {0.029} else {0.041}))
+                let z = if high {1.83} else if level == "L3" {1.21} else {0.81}
+                let tip = vision.xyz(xy.x,xy.y,z)
+                // L4 sits 19 degrees out from vertical. The other two
+                // cylinders rest along the 35-degree branch axes.
+                let angle = (if high {71.0f64} else {35.0})*3.141592653589793/180.0
+                let axis = n.scale(angle.cos()).add(vision.xyz(0.0,0.0,angle.sin()))
+                let center = tip.sub(axis.scale(if high {0.16} else {0.10})).add(n.scale(if high {0.03} else {0.0}))
+                out.push(ReefSlot {key:"${f.side}_${letter}${level}",face:i,branch:letter.clone(),level:level.clone(),
+                                   tip:tip,center:center,axis:axis,normal:n})
+            }
+        }
+    }
+    out
+}
+
+priv fn coral_cylinder(r:ReefSlot) -> Vec<vision.XYZ> {
+    let a = r.axis
+    let ref = if a.z.abs() < 0.9 {vision.xyz(0.0,0.0,1.0)} else {vision.xyz(1.0,0.0,0.0)}
+    let x = a.cross(ref)
+    let u = x.scale(1.0/x.dot(x).sqrt())
+    let v = a.cross(u)
+    let points:Vec<vision.XYZ> = []
+    for half in [0.1508125f64,-0.1508125] {
+        let c = r.center.add(a.scale(half))
+        for i in 0..12u64 {
+            let angle = i.to_f64()*3.141592653589793/6.0
+            points.push(c.add(u.scale(0.05715*angle.cos())).add(v.scale(0.05715*angle.sin())))
+        }
+    }
+    points
+}
+
+priv fn trough_box(f:ReefFace) -> Vec<vision.XYZ> {
+    let half = vision.xyz(f.normal.y,-f.normal.x,0.0).scale(0.48)
+    let back = f.center.sub(f.normal.scale(0.245))
+    let pts:Vec<vision.XYZ> = []
+    for z in [0.46f64,0.66] {
+        for p in [f.center.add(half),f.center.sub(half),back.sub(half),back.add(half)] {
+            pts.push(vision.xyz(p.x,p.y,z))
+        }
+    }
+    pts
+}
+
+priv fn face_angle(point:vision.XYZ,n:vision.XYZ,eye:vision.XYZ) -> f64 {
+    let d = eye.sub(point)
+    (d.x*n.x+d.y*n.y)/(d.x.hypot(d.y)*n.x.hypot(n.y)+1e-9)
+}

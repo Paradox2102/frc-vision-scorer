@@ -85,23 +85,37 @@ priv fn diagnostic(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,a:Analysi
     cp_field(mut data,"t_ms",(std.sys.Clock.wall().ns.to_f64()/1e6-job.started_at*1000.0).to_i64())
     data.insert("type",.Str("snapshot"))
     let rows:Vec<Map<str,std.json.Value>>=[]
+    let known=ScoreRoster{red:[],blue:[]}
     for t in a.tr.slots {
         if t.vector.is_empty(){continue}
         let row:Map<str,std.json.Value>=Map.new()
-        cp_field(mut row,"robot_id",t.id)
+        let i=a.ids.canonical.get(t.id) ?? continue
+        let r=a.ids.live[i]
+        cp_field(mut row,"robot_id",r.id)
         cp_field(mut row,"alliance",t.alliance)
         cp_field(mut row,"last_seen_frame",index-(a.stride*t.missed).to_i64())
-        row.insert("confirmed",.Bool(false))
-        row.insert("team",.Null)
-        cp_field(mut row,"votes",Map.new<str,f64>())
-        cp_field(mut row,"red_votes",if t.alliance=="red"{t.hits}else{0})
-        cp_field(mut row,"blue_votes",if t.alliance=="blue"{t.hits}else{0})
-        cp_field(mut row,"embedding",Map.new<str,f64>())
+        cp_field(mut row,"confirmed",r.confirmed)
+        cp_field(mut row,"team",r.team)
+        cp_field(mut row,"votes",r.votes)
+        cp_field(mut row,"red_votes",r.colors.get("red") ?? 0)
+        cp_field(mut row,"blue_votes",r.colors.get("blue") ?? 0)
+        cp_field(mut row,"identity_confidence",r.confidence)
+        let sims:Map<str,f64>=Map.new()
+        if r.appearances.get_view("") is .Some(m) {
+            for item in a.gallery.entries {
+                let sim=inference.similarity(m.average,item.vector)
+                sims.insert(item.team.clone(),std.num.max(sims.get(item.team) ?? -1.0,sim))
+            }
+        }
+        cp_field(mut row,"embedding",sims)
+        if r.team is .Some(team) {
+            if r.alliance=="red" {known.red.push(team.clone())}else{known.blue.push(team.clone())}
+        }
         rows.push(move row)
     }
     cp_field(mut data,"robots",rows)
     cp_field(mut data,"roster",ScoreRoster{red:job.roster.red.clone(),blue:job.roster.blue.clone()})
-    cp_field(mut data,"identified",ScoreRoster{red:[],blue:[]})
+    cp_field(mut data,"identified",known)
     let record=std.json.encode(data)
     let path="web/uploads/diagnostic_${job.id}.jsonl"
     let fd=std.sys.Fs.open(path,.Append) ?? return

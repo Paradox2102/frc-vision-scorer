@@ -1,0 +1,56 @@
+namespace scoring
+
+pub struct Deferred {side:str,slot:str,frame:i64,points:i64}
+
+priv fn defer_points(mut game:Game,r:Player,inc:Increment,frame:i64,points:i64) {
+    game.deferred.push(Deferred {side:inc.side.clone(),slot:r.slot.clone(),frame:frame,points:points})
+}
+
+// When a co-occlusion resolves, the identity bound to a slot may have
+// changed. Do not backfill to the old identity or to a different alliance.
+priv fn backfill(mut game:Game,robots:Vec<Player>,mut events:Vec<std.json.Value>) {
+    if game.deferred.is_empty() {return}
+    let keep:Vec<Deferred> = []
+    for d in game.deferred {
+        let resolved = for r in robots {
+            if r.slot != d.slot || r.side != d.side || r.ambiguous || !r.visible {continue}
+            credit_event(mut game.points,mut events,r,d.frame,d.side,d.points,"high")
+            break true
+        } else {false}
+        if !resolved {keep.push(d.clone())}
+    }
+    game.deferred = keep
+}
+
+priv fn credit_event(mut points:Map<str,i64>,mut events:Vec<std.json.Value>,r:Player,frame:i64,side:str,n:i64,confidence:str) {
+    let current = points.get(r.id) ?? 0
+    points.insert(r.id.clone(),current+n)
+    let event:Map<str,std.json.Value> = Map.new()
+    put(mut event,"frame_num",frame)
+    put(mut event,"alliance",side)
+    put(mut event,"slot",r.slot)
+    event.insert("team_number",r.team.clone())
+    put(mut event,"confidence",confidence)
+    put(mut event,"robot_label",fallback(text(r.team),r.slot))
+    let value = json(event)
+    for _ in 0..n.to_u64() {events.push(value.clone())}
+}
+
+test "unresolved scoring credits follow the slot once the identity becomes visible again" {
+    let game = start(Config {year:2026,match_key:"m",event_key:"e",fps:30.0,replay_id:"test"})
+    let a = Player {id:"old",slot:"s1",side:"red",ambiguous:true,x:2.0,y:1.0,visible:true,team:.Null}
+    let ev:Vec<std.json.Value> = []
+    let inc = Increment {side:"red",delta:3.0,t:1.0,bucket:Phase {period:"auto",shift:""}}
+    award(mut game,mut ev,[a.clone()],inc,30)
+    assert ev.is_empty() && game.points.len() == 0
+    a.ambiguous = false
+    a.side = "blue"
+    a.id = "new"
+    backfill(mut game,[a.clone()],mut ev)
+    assert ev.is_empty()
+    a.side = "red"
+    backfill(mut game,[a.clone()],mut ev)
+    assert ev.len() == 3 && jint(ev[2],"frame_num") == 30 && (game.points.get("new") ?? 0) == 3
+    backfill(mut game,[a],mut ev)
+    assert ev.len() == 3 && game.deferred.is_empty()
+}

@@ -3,6 +3,7 @@ namespace scorer
 // Combine positive, negative and missing evidence, preserving the audit trail.
 // Output after confidence is a reason bitmap in the order used in replay logs.
 @export("px_confidence")
+pub fn abi_confidence(p:[f64],mut out:[f64]) -> u32 { confidence(p,mut out) }
 pub fn confidence(p: [f64], mut out: [f64]) -> u32 {
     if p.len() != 16 || out.len() != 8 { return 0 }
     let value = p[0]

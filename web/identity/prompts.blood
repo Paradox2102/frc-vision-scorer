@@ -1,0 +1,88 @@
+namespace identity
+
+// Preserve the measured wording and the question option order.
+
+priv const WINDOW_MARK:str = "White triangular tick marks on the four edges of each crop point at the tracked spot: it is where the line between the top and bottom ticks crosses the line between the left and right ticks. Other robots, people, balls and field structures may also be visible; consider only the robot at the marked spot, and there may be no robot there at all. "
+priv const WINDOW_BUMPER:str = "An FRC robot bumper is a solid RED or BLUE fabric band around the base of a robot with a WHITE team number (1 to 5 digits) printed on it; the digits can appear rotated or upside down. "
+priv const WINDOW_NOT_ROBOT:str = "No robot at the marked spot: balls, field structures, signs, people or empty floor"
+priv const WINDOW_QUESTION:str = "Which option matches the white team-number digits on the bumper of the robot at the marked spot? Choose an escape option unless you can actually see a listed team's digits on that bumper."
+priv const LINEUP_QUESTION:str = "Which lineup robot is at the marked spot in the query crops? Use bumper colour, any visible digits and the robot's body. Choose `unsure` unless the evidence fits one lineup row and not the others."
+priv const BALL_NOTE_2026:str = "Yellow balls are game pieces; ignore how many a robot carries. "
+priv const LINEUP_COLOUR_NOTE:str = "Photos in a lineup row may come from other matches, so the robot's bumper colour in a photo can differ from this match; the coloured bar under each row's letter shows the robot's bumper colour in this match. "
+priv const WIDE_OPENING:str = "`crop` is cut from FRC (FIRST Robotics Competition) match video around a spot where a tracker believes one robot is. "
+priv const ZOOM_OPENING:str = "`crop` is cut from FRC (FIRST Robotics Competition) match video, centred on a spot where a tracker believes one robot is. Consider only the robot nearest the centre of the image (the marked spot); other robots, people, balls and field structures may also be visible, and there may be no robot there at all. "
+priv const GRID_OPENING:str = "`crops` is a 2x2 grid of up to four crops cut from FRC (FIRST Robotics Competition) match video, about one second apart, around a spot where a tracker believes one robot is (grey cells are empty). "
+priv const UNREADABLE_TEXT:str = "A robot bumper, but the digits can't be read: blurred, cut off, turned away or too small"
+priv const PRINTED_TEXT:str = "The digits are printed on a crate, bin, sign or field structure, not a robot bumper"
+priv const OTHER_TEXT:str = "Legible bumper digits that are NOT any of the listed teams"
+
+priv fn asset(jpeg:[u8]) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("type",.Str("image"))
+    obj.push("format",.Str("jpg"))
+    obj.push("data_base64",.Str(std.enc.base64_str(jpeg,.Standard)))
+    std.json.ObjectBuilder.finish(move obj)
+}
+
+priv fn payload(model:str,state:std.json.Value,assets:std.json.Value,name:str,instructions:str,criteria:std.json.Value) -> str {
+    let question = std.json.object()
+    question.push("type",.Str("choice"))
+    question.push("instructions",.Str(instructions.clone()))
+    question.push("criteria",criteria)
+    let questions = std.json.object()
+    questions.push(name.clone(),std.json.ObjectBuilder.finish(move question))
+    let whole = std.json.object()
+    whole.push("model",.Str(model.clone()))
+    whole.push("state",state)
+    whole.push("assets",assets)
+    whole.push("questions",std.json.ObjectBuilder.finish(move questions))
+    std.json.ObjectBuilder.finish(move whole).encode()
+}
+
+pub fn window_payload(model:str,jpeg:[u8],kind:str,roster:Roster) -> str {
+    let criteria = std.json.object()
+    for t in roster.red { criteria.push(t.clone(),.Str("Team $t (red bumper)")) }
+    for t in roster.blue { criteria.push(t.clone(),.Str("Team $t (blue bumper)")) }
+    criteria.push("not_robot",.Str(WINDOW_NOT_ROBOT))
+    criteria.push("unreadable",.Str(UNREADABLE_TEXT))
+    criteria.push("printed",.Str(PRINTED_TEXT))
+    criteria.push("other",.Str(OTHER_TEXT))
+    let red = std.text.join(roster.red.clone(),", ")
+    let blue = std.text.join(roster.blue.clone(),", ")
+    let match_text = "Teams in this match: red alliance $red; blue alliance $blue. The team list is only for matching partially visible digits. Never pick a team unless you can see its digits on the bumper of the robot at the marked spot."
+    let opening = if kind == "zoom" {ZOOM_OPENING} else {if kind == "grid" {GRID_OPENING} else {WIDE_OPENING}}
+    let mark = if kind == "zoom" {""} else {WINDOW_MARK}
+    let key = if kind == "grid" {"crops"} else {"crop"}
+    let image = "${key}_image"
+    let state = std.json.object()
+    state.push(key,.Str(image.clone()))
+    state.push("context",.Str("${opening}${mark}${WINDOW_BUMPER}${match_text}"))
+    let assets = std.json.object()
+    assets.push(image,asset(jpeg))
+    payload(model,std.json.ObjectBuilder.finish(state),std.json.ObjectBuilder.finish(assets),
+        "team",WINDOW_QUESTION,std.json.ObjectBuilder.finish(criteria))
+}
+
+priv fn lineup_payload(model:str,card:std.json.Value,grid:[u8],n:u64,colours:bool) -> str {
+    let choices = std.json.object()
+    let alphabet = "ABCDEF"
+    if n < 2 || n > 6 {return ""}
+    for i in 0..n {
+        let key = alphabet[i..i+1].clone()
+        choices.push(key.clone(),.Str("The robot in lineup row $key"))
+    }
+    choices.push("none",.Str("No robot at the marked spot, or a robot that is not in the lineup"))
+    choices.push("unsure",.Str("A lineup robot may be there but it is not clear which one"))
+    let last = alphabet[n-1..n].clone()
+    let opening = "`lineup` shows $n FRC robots, one per row, labelled A to $last at the left; each row shows the SAME robot at six different moments (its bumper colour and team number are often visible). `crops` is a 2x2 grid of up to four query crops of one tracked spot, about a second apart. "
+    let note = if colours {LINEUP_COLOUR_NOTE} else {""}
+    let state = std.json.object()
+    state.push("lineup",.Str("lineup_image"))
+    state.push("crops",.Str("crops_image"))
+    state.push("context",.Str("${opening}${WINDOW_MARK}${note}${BALL_NOTE_2026}"))
+    let assets = std.json.object()
+    assets.push("lineup_image",card.clone())
+    assets.push("crops_image",asset(grid))
+    payload(model,std.json.ObjectBuilder.finish(state),std.json.ObjectBuilder.finish(assets),
+        "who",LINEUP_QUESTION,std.json.ObjectBuilder.finish(move choices))
+}

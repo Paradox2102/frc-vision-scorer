@@ -27,6 +27,7 @@ pub fn fuel_document(game:Game) -> std.json.Value {
     put(mut meta,"event_key",game.cfg.event_key)
     put(mut meta,"match_key",game.cfg.match_key)
     put(mut out,"meta",meta)
+    if game.air.summary.len() > 0 {out.insert("ball_tracking",game.air.summary.clone())}
     if game.relabelled is .Some(n) {
         let labels:Map<str,std.json.Value> = Map.new()
         put(mut labels,"states_relabelled",n)
@@ -45,7 +46,7 @@ priv fn save_fuel(game:Game,dir:str) needs {std.sys.Fs} {
 }
 
 test "a calibrated camera drives density, cluster and model-piece snapshots" {
-    provide {ImageOps} {
+    provide {ImageOps,vision.Media} {
         let cfg = Config {event_key:"e",match_key:"m",replay_id:"test",fps:30.0,year:2026,
                           field_m:[4.0,3.0],prisms:.Some([])}
         let cal = vision.CameraCalibration {image_size:[40,30],mode:"homography",

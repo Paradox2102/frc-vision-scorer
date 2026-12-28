@@ -695,6 +695,8 @@ while line:=source.readline():
         print(json.dumps({'names':{'0':'robot','1':'blue_bumper','2':'red_bumper'},
                           'boxes':[[80*s,80*s,160*s,160*s,.94,0],
                                    [80*s,130*s,160*s,160*s,.95,1]]}),flush=True)
+    elif q['op']=='read':
+        print(json.dumps({'readings':[{'text':'3128','confidence':.96,'points':[]}]}),flush=True)
     else:
         assert q['op']=='sam_load', q
         print('{}',flush=True)
@@ -749,6 +751,13 @@ while line:=source.readline():
     meta = client.get(f"/api/replays/{key}/download/data").json()
     assert [r["frame_num"] for r in meta["frames"]] == list(range(6))
     assert meta["frames"][0]["robots"][0]["field_pos"] == pytest.approx([3.0, 4.0])
+    assert {row["robots"][0]["identity_id"] for row in meta["frames"]} == {0}
+    assert meta["summary"]["identity_churn"]["births"] == 1
+    identities = client.get(f"/api/replays/{key}/identities").json()["robots"]
+    assert [r["identity_id"] for r in identities] == [0]
+    assert identities[0]["slot_label"] == "B1"
+    assert len(identities[0]["crops"]) == 3
+    assert identities[0]["crops"][0].startswith("data:image/jpeg;base64,")
     assert meta["summary"]["selective_stats"]["main"]["sam_frames"] == 0
     assert meta["summary"]["timer_gate_fallback"]
     assert not list(folder.glob("tracking-*"))

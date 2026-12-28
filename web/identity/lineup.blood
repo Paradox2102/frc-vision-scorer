@@ -1,0 +1,82 @@
+namespace identity
+
+priv fn identify_rows(mut st:Stage,mut judge:Judge,p:Params,letters:Map<str,str>,image:std.json.Value,todo:[u64])
+        -> Map<u64,Decision> needs {vision.Media,std.sys.Process,std.sys.Env,std.sys.Clock,std.tasks.Tasks} fails {Abort} {
+    let first:u64 = 0
+    let before = count(st.stats,"request_errors")
+    let named = Map.new<u64,Decision>()
+    while first < todo.len() {
+        if elapsed(p.start) >= 360.0 {
+            st.stats.insert("deadline_partial",.Str("lineup"))
+            add(mut st.stats,"lineup_skipped",todo.len()-first)
+            break
+        }
+        let stop = std.num.min(first+32,todo.len())
+        let bodies:Vec<str> = []
+        for i in first..stop {
+            let grid = grid_image(st.shots[todo[i]].images) ?? fail abort("cannot build query grid")
+            let jpeg = grid.jpeg(92) ?? fail abort("cannot encode query grid")
+            bodies.push(lineup_payload(p.model,image,jpeg,letters.len(),p.event_lineup))
+        }
+        let answers = ask(mut judge,mut st.stats,bodies,"who",p.start)?
+        if answers.len() != bodies.len() {fail abort("reader returned invalid lineup count")}
+        for j in 0..answers.len() {
+            let .Some(probs) = answers[j] else {continue}
+            let decision = lineup_decision(probs,letters,p.min_p) ?? continue
+            named.insert(todo[first+j],move decision)
+        }
+        first = stop
+        error_limit(count(st.stats,"request_errors")-before,first,todo.len(),"lineup")?
+    }
+    named
+}
+
+priv fn row_card(mut st:Stage,mut judge:Judge,p:Params,rows:Map<str,Row>,name:str,teams:[str])
+        needs {vision.Media,hud.Draw,std.sys.Process,std.sys.Env,std.sys.Clock,std.tasks.Tasks} fails {Abort} {
+    let have:Vec<str> = []
+    for t in teams {if rows.contains(t) {have.push(t.clone())}}
+    let order = shuffled(p.id,have)
+    let images:Vec<Vec<vision.Frame>> = []
+    let sides:Vec<str> = []
+    let letters = Map.new<str,str>()
+    let keys = "ABCDEF"
+    for i in 0..std.num.min(6u64,order.len()) {
+        let team = order[i]
+        let .Some(row) = rows.get_view(team) else {continue}
+        letters.insert(keys[i..i+1].clone(),team.clone())
+        images.push(row.images.clone())
+        if p.event_lineup {
+            sides.push(p.roster.side(team))
+            add(mut st.stats,if row.elim > 0 {"rows_elim"} else {if row.borrowed > 0 {"rows_borrowed"} else {"rows_own"}},1)
+        }
+    }
+    add(mut st.stats,"lineup_rows",letters.len())
+    if letters.len() < 2 || p.min_p > 1.0 {return}
+    let card = lineup_card(images,sides) ?? fail abort("cannot build lineup card")
+    let jpeg = card.jpeg(92) ?? fail abort("cannot encode lineup card")
+    st.cards.insert(name.clone(),jpeg.clone())
+    if st.stats.contains("lineup_failed") {return}
+    let todo:Vec<u64> = []
+    for w in st.windows {
+        if st.digits.contains(w.wid) || st.shots[w.wid].ks.is_empty() {continue}
+        if name == "all" || name == slot_side(w.slot) {todo.push(w.wid)}
+    }
+    if todo.is_empty() {return}
+    // A failed lineup does not undo successful digit decisions.
+    let accepted = identify_rows(mut st,mut judge,p,letters,asset(jpeg),todo) catch {
+        Abort {why} => { st.stats.insert("lineup_failed",.Str(why.clone())); return }
+    }
+    for wid in accepted.keys_view() {
+        if accepted.lookup(wid) is .Some(d) {st.lineup.insert(wid,d.clone())}
+    }
+}
+
+priv fn lineup(mut st:Stage,mut judge:Judge,p:Params,frames:[Frame])
+    needs {vision.Media,hud.Draw,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Fs,std.tasks.Tasks,storage.SQLite} fails {Abort} {
+    let rows = rows_for(mut st,p,frames)?
+    if p.alliance {
+        row_card(mut st,mut judge,p,rows,"red",p.roster.red)?
+        row_card(mut st,mut judge,p,rows,"blue",p.roster.blue)?
+    } else { row_card(mut st,mut judge,p,rows,"all",p.roster.teams())? }
+    st.stats.insert("lineup_named",num(st.lineup.len()))
+}

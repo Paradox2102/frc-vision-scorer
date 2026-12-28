@@ -1,6 +1,6 @@
 namespace scoring
 
-pub struct RawFrame {n:i64,frame:vision.Frame}
+pub struct RawFrame {n:i64,frame:vision.Frame,skipped:bool = false}
 
 pub struct Floor {
     cfg:FloorConfig, field:Field, views:Vec<View> = [], lut:Chroma

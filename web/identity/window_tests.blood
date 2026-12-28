@@ -37,3 +37,10 @@ test "bracketed fill blocks a team occupied by another slot and persists on a cl
     let persisted = apply_label_fill(mut more,"persist")
     assert persisted.fills.len() == 4 && more[0].robots[0].team == "254" && more[4].robots[0].team == "254"
 }
+
+test "lineup letters match the CRC seeded replay ordering" {
+    let teams = ["A","B","C","D","E","F"]
+    assert std.text.join(shuffled("2026cur_qm8",teams),"") == "EFCBDA"
+    assert std.text.join(shuffled("",teams),"") == "ECBAFD"
+    assert std.text.join(shuffled("fake-id",teams),"") == "CDFAEB"
+}

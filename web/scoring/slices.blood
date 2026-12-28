@@ -1,0 +1,163 @@
+namespace scoring
+
+priv fn same_exposure(prev:vision.Frame,now:vision.Frame,threshold:f64) -> bool {
+    if prev.width != now.width || prev.height != now.height {return false}
+    let n:u64 = 0
+    let sum:f64 = 0.0
+    let w = now.width.to_u64()
+    for y in 0..((now.height.to_u64()+7)/8) {
+        for x in 0..((w+7)/8) {
+            let k = (y*w+x)*24
+            for j in k..(k+3) {
+                let d = (prev.bgr[j].to_i64()-now.bgr[j].to_i64()).abs()
+                if d >= 90 {return false}
+                sum += d.to_f64()
+                n += 1
+            }
+        }
+    }
+    sum < threshold*n.to_f64()
+}
+
+priv fn interlace(mut s:Sky,current:vision.Frame) -> bool {
+    if current.height < 9 {return false}
+    if s.votes >= 3 {return s.interlaced*2 > s.votes}
+    let inter = fields(current)
+    let mask = Vec.filled<bool>(inter.even.width.to_u64()*inter.even.height.to_u64(),false)
+    let w = current.width.to_u64()
+    let motion:u64 = 0
+    for i in 0..mask.len() {
+        let k = (i+(i/w)*w)*3
+        if s.raw is .Some(prev) && prev.frame.width == current.width && prev.frame.height == current.height {
+            let b = k+w*3
+            if change(current.bgr,prev.frame.bgr,k,k) < 12 && change(current.bgr,prev.frame.bgr,b,b) < 12 {continue}
+            motion += 1
+        }
+        let d = change(inter.even.bgr,inter.odd.bgr,i*3,i*3)
+        if d >= 24 && d > change(current.bgr,current.bgr,k,k+w*6)+14 {mask[i] = true}
+    }
+    let count:u64 = 0
+    for i in 0..mask.len() {
+        if !mask[i] {continue}
+        let x = i%w
+        if (x > 0 && !mask[i-1]) || (x+1 < w && !mask[i+1]) {continue}
+        if i >= w && (!mask[i-w] || (x > 0 && !mask[i-w-1]) || (x+1 < w && !mask[i-w+1])) {continue}
+        count += 1
+    }
+    let yes = count.to_f64() >= mask.len().to_f64()*0.00015
+    if motion.to_f64() >= 0.002*mask.len().to_f64() {
+        s.votes += 1
+        if yes {s.interlaced += 1}
+    }
+    if s.votes > 0 {s.interlaced*2 > s.votes} else {yes}
+}
+
+@derive(Copy)
+priv struct Slice {t:f64,dt:f64,bounds:vision.Rect,scale:f64,offset:f64}
+
+priv fn handle_slice(mut air:Air,i:u64,sl:Slice,a:vision.Frame,b:vision.Frame,v:View,f:Field,l:LaunchState) needs {ImageOps} {
+    let r = Region {x:sl.bounds.x.to_u64(),y:sl.bounds.y.to_u64(),scale:sl.scale,offset:sl.offset}
+    exclusions(mut r,v.masks,false)
+    if l.masks.get_view(v.id) is .Some(m) {
+        exclusions(mut r,m.persons,true)
+        exclusions(mut r,m.robots,true)
+    }
+    let blobs = moving(a,b,r,air.thresholds)
+    associate(mut air.cameras[i],blobs.fresh,sl.t,sl.dt,v,air.cfg,l,f,mut air.log)
+    retire(mut air.cameras[i],mut air.log,v,f,air.cfg,air.min_hits,air.max_missed,air.fusion,false)
+}
+
+priv fn air_frame(mut a:Air,i:u64,v:View,f:Field,l:LaunchState,frame:vision.Frame,n:i64) -> bool needs {ImageOps} {
+    if !frame.valid() || (v.id != "main" && a.main && a.cfg.main_only_high_hz) {return false}
+    if v.id != "main" && l.rows.is_empty() {return false}
+    let t = n.to_f64()/a.fps
+    let bounds = roi(v,a.cameras[i],l,a.cfg,a.active) ?? return false
+    let crop = frame.crop(bounds) ?? return false
+    let dt:f64 = 0.0
+    if a.cameras[i].raw is .Some(raw) {
+        dt = t-raw.n.to_f64()/a.fps
+        if dt >= 0.0 && dt < 0.85/a.hz {return false}
+        if a.fps >= 45.0 && dt < 0.03 && same_exposure(raw.frame,frame,a.cfg.duplicate_frame_diff_max) {return false}
+    }
+    let use_fields = a.hz >= 45.0 && interlace(mut a.cameras[i],frame)
+    let prev:Option<vision.Frame> = .None
+    if !use_fields && a.cameras[i].raw is .Some(raw) {
+        let img = raw.frame.crop(bounds) ?? return false
+        prev = .Some(img)
+    }
+    a.cameras[i].raw = .Some(RawFrame {n:n,frame:frame.clone()})
+    if use_fields {
+        let halves = fields(crop)
+        let period = 1.0/a.hz
+        let since = t-a.cameras[i].odd_t
+        if a.cameras[i].odd is .Some(old) && old.width == halves.even.width && old.height == halves.even.height &&
+            since >= 0.005 && since <= std.num.max(0.06,3.2*period) {
+            let first = old.clone()
+            handle_slice(mut a,i,Slice {t:t,dt:since,bounds:bounds,scale:2.0,offset:0.0},first,halves.even,v,f,l)
+        }
+        handle_slice(mut a,i,Slice {t:t+period,dt:period,bounds:bounds,scale:2.0,offset:1.0},halves.even,halves.odd,v,f,l)
+        a.cameras[i].odd = .Some(halves.odd.clone())
+        a.cameras[i].odd_t = t+period
+        return true
+    }
+    let previous = prev ?? return false
+    if dt < 0.004 || dt > std.num.max(0.12,3.2/std.num.max(a.hz,10.0)) {return false}
+    handle_slice(mut a,i,Slice {t:t,dt:dt,bounds:bounds,scale:1.0,offset:0.0},previous,crop,v,f,l)
+    true
+}
+
+priv fn publish_new(a:Air,mut timeline:Timeline) {
+    for i in timeline.ball_events.len()..a.log.events.len() {timeline.ball_events.push(flight_info(a.log.events[i],false))}
+}
+
+priv fn raw_step(mut a:Air,f:Floor,l:LaunchState,mut timeline:Timeline,cfg:Config,
+                 frame:vision.Frame,n:i64,views:Map<str,vision.Frame>) needs {ImageOps,vision.Media} {
+    let changed = false
+    for i in 0..f.views.len() {
+        let v = f.views[i]
+        if views.get_view(v.id) is .Some(img) {
+            if air_frame(mut a,i,v,f.field,l,img,n) {changed = true}
+        } else if views.len() == 0 {
+            let img = camera_frame(frame,v.id,cfg) ?? continue
+            if air_frame(mut a,i,v,f.field,l,img,n) {changed = true}
+        }
+    }
+    if !changed {return}
+    let sample = InAir {t:n.to_f64()/a.fps}
+    for s in a.cameras {
+        for tr in s.tracks {
+            if tr.hits < 2 || tr.missed > 0 || !tr.bound {continue}
+            if tr.source.side == "blue" {sample.blue += 1}
+            if tr.source.side == "red" {sample.red += 1}
+        }
+    }
+    timeline.air_samples.push(sample)
+    publish_new(a,mut timeline)
+}
+
+priv fn flush(mut a:Air,f:Floor,mut timeline:Timeline) {
+    for i in 0..a.cameras.len() {
+        retire(mut a.cameras[i],mut a.log,f.views[i],f.field,a.cfg,a.min_hits,a.max_missed,a.fusion,true)
+        a.cameras[i].raw = .None
+        a.cameras[i].odd = .None
+    }
+    publish_new(a,mut timeline)
+}
+
+priv fn track_air(mut game:Game,frame:vision.Frame,n:i64,views:Map<str,vision.Frame>) needs {ImageOps,vision.Media} {
+    let t = n.to_f64()/game.air.fps
+    let active = activate(mut game.air,t,game.launch.states)
+    if !active {
+        if game.air.was_active {flush(mut game.air,game.floor,mut game.timeline)}
+        game.air.active.clear()
+    } else {
+        if !game.air.was_active {
+            for prev in game.recent {
+                if !prev.skipped {continue}
+                raw_step(mut game.air,game.floor,game.launch,mut game.timeline,game.cfg,prev.frame,prev.n,Map.new())
+            }
+        }
+        raw_step(mut game.air,game.floor,game.launch,mut game.timeline,game.cfg,frame,n,views)
+    }
+    game.air.was_active = active
+}

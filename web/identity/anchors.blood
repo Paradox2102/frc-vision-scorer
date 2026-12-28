@@ -1,0 +1,145 @@
+namespace identity
+
+priv struct Row { images:Vec<vision.Frame> = [],own:u64 = 0,borrowed:u64 = 0,elim:u64 = 0,keys:Vec<str> = [] }
+priv struct AnchorPick {wid:u64,frame:i64,k:u64,p:f64}
+
+priv fn earlier_anchor(a:AnchorPick,b:AnchorPick) -> Ordering {
+    if a.frame != b.frame {return if a.frame < b.frame {.Less} else {.Greater}}
+    if a.wid != b.wid {return if a.wid < b.wid {.Less} else {.Greater}}
+    if a.k != b.k {return if a.k < b.k {.Less} else {.Greater}}
+    .Equal
+}
+
+priv fn best_k(s:Shots,team:str) -> u64 {
+    let k = s.ks[0]
+    let high = -1.0
+    for key in s.ks {
+        let .Some(probs) = s.wide.get_view(key) else { continue }
+        let score = probs.get(team) ?? 0.0
+        if score > high { k = key; high = score }
+    }
+    k
+}
+
+priv fn digit_anchors(st:Stage,frames:[Frame],team:str) -> Vec<AnchorPick> {
+    let strong:Vec<AnchorPick> = []
+    for w in st.windows {
+        let .Some(d) = st.digits.get_view(w.wid) else {continue}
+        if d.team != team || d.p < 0.85 || st.shots[w.wid].ks.is_empty() {continue}
+        strong.push(AnchorPick {wid:w.wid,frame:frames[w.idx[0]].number ?? 0,k:best_k(st.shots[w.wid],team),p:d.p})
+    }
+    strong.sort_by(earlier_anchor)
+    let out:Vec<AnchorPick> = []
+    for j in even_picks(strong.len(),6) {out.push(strong[j].clone())}
+    out
+}
+
+priv fn store_anchor(frames:[Frame],w:Window,tile:vision.Frame,pick:AnchorPick,kind:str,team:str,side:str)
+    -> storage.Anchor needs {vision.Media} fails {Abort} {
+    let number = frames[w.samples[pick.k-1]].number ?? fail abort("missing anchor frame")
+    let bytes = tile.jpeg(92) ?? fail abort("cannot encode anchor")
+    storage.Anchor {team:team.clone(),kind:kind.clone(),p:(pick.p*10000.0).round_ties_even()/10000.0,
+                    frame_num:number,alliance_color:.Some(side.clone()),tile:move bytes}
+}
+
+priv fn borrow_order(a:storage.Anchor,b:storage.Anchor,side:str) -> Ordering {
+    let same:Option<str> = .Some(side.clone())
+    if (a.kind == "digits") != (b.kind == "digits") { return if a.kind == "digits" {.Less} else {.Greater} }
+    if (a.alliance_color == same) != (b.alliance_color == same) { return if a.alliance_color == same {.Less} else {.Greater} }
+    if a.p != b.p {return if a.p > b.p {.Less} else {.Greater}}
+    let ma = a.match_number ?? 0
+    let mb = b.match_number ?? 0
+    if ma != mb {return if ma > mb {.Less} else {.Greater}}
+    if a.frame_num != b.frame_num {return if a.frame_num < b.frame_num {.Less} else {.Greater}}
+    let ka = a.match_key.clone() ?? ""
+    let kb = b.match_key.clone() ?? ""
+    if ka != kb {return if ka < kb {.Less} else {.Greater}}
+    let ia = a.id ?? 0
+    let ib = b.id ?? 0
+    if ia != ib {return if ia < ib {.Less} else {.Greater}}
+    .Equal
+}
+
+priv fn selected(n:u64,items:[storage.Anchor],side:str) -> Vec<u64> {
+    if n >= 6 || items.is_empty() {return []}
+    let order:Vec<u64> = []
+    for i in 0..items.len() { order.push(i) }
+    order.sort_by { a,b => borrow_order(items[a],items[b],side) }
+    let params:Vec<f64> = [n.to_f64(),6.0,2.0,2.0,1.0]
+    let matches = Map.new<str,u64>()
+    for i in order {
+        let key = items[i].match_key.clone() ?? ""
+        let group = matches.get(key) ?? matches.len()
+        matches.insert(move key,group)
+        params.push(if items[i].kind == storage.KIND_DIGITS {1.0} else {if items[i].kind == storage.KIND_ELIM {2.0} else {0.0}})
+        params.push(group.to_f64())
+    }
+    let kept = Vec.filled<f64>(order.len(),0.0)
+    if scorer.borrow(params,mut kept) != 1 {return []}
+    let result:Vec<u64> = []
+    for j in 0..kept.len() { if kept[j] != 0.0 {result.push(order[j])} }
+    result
+}
+
+priv fn borrow_images(mut row:Row,items:[storage.Anchor],side:str) needs {vision.Media} {
+    for i in selected(row.own,items,side) {
+        let image = vision.Frame.decode(items[i].tile) ?? continue
+        if image.width != 240 || image.height != 240 { image = image.resize_area(240,240) ?? continue }
+        row.images.push(move image)
+        if items[i].kind == storage.KIND_ELIM {row.elim += 1} else { row.borrowed += 1 }
+        if items[i].match_key is .Some(key) {row.keys.push(key.clone())}
+    }
+    row.keys = distinct(row.keys)
+}
+
+priv fn anchor_store(p:Params) -> storage.AnchorStore {
+    storage.AnchorStore {root:"data/event_anchors",scope:storage.LIVE,event_key:p.event.clone()}
+}
+
+priv fn fetch_anchors(p:Params,mut st:Stage) -> Map<str,Vec<storage.Anchor>> needs {std.sys.Fs,storage.SQLite} {
+    if !p.event_lineup { return Map.new() }
+    if p.event.is_empty() || p.match_key.is_empty() {
+        st.stats.insert("borrow_fetch_error",.Str("no event_key or match_key")); return Map.new()
+    }
+    storage.fetch(p.db_path,anchor_store(p),p.roster.teams(),.Some(p.match_key.clone()),.None) ?? {
+        st.stats.insert("borrow_fetch_error",.Str("event anchor lookup failed"))
+        Map.new()
+    }
+}
+
+priv fn rows_for(mut st:Stage,p:Params,frames:[Frame]) -> Map<str,Row>
+    needs {vision.Media,std.sys.Fs,storage.SQLite} fails {Abort} {
+    let borrowed = fetch_anchors(p,mut st)
+    let rows = Map.new<str,Row>()
+    for team in p.roster.teams() {
+        let side = p.roster.side(team)
+        let row = Row {}
+        let picks = digit_anchors(st,frames,team)
+        for pick in picks {
+            let tiles = st.shots[pick.wid]
+            for j in 0..tiles.ks.len() {
+                if tiles.ks[j] != pick.k {continue}
+                row.images.push(tiles.images[j].clone())
+                row.own += 1
+                if p.event_lineup {
+                    let anchor = store_anchor(frames,st.windows[pick.wid],tiles.images[j],pick,storage.KIND_DIGITS,team,side)?
+                    st.anchors.push(move anchor)
+                }
+                break
+            }
+        }
+        if borrowed.get_view(team) is .Some(items) { borrow_images(mut row,items[0..items.len()],side) }
+        if row.images.len() >= 2 { rows.insert(team.clone(),move row) }
+    }
+    rows
+}
+
+priv fn commit_anchors(mut st:Stage,p:Params) needs {std.sys.Fs,storage.SQLite} {
+    if !p.event_lineup || p.event.is_empty() || p.match_key.is_empty() {return}
+    let source = storage.AnchorSource {match_key:p.match_key.clone(),replay_id:.Some(p.id.clone())}
+    let _ = storage.replace(p.db_path,anchor_store(p),source,st.anchors) ?? {
+        st.stats.insert("anchor_write_error",.Str("event anchor write failed"))
+        return
+    }
+    for a in st.anchors { add(mut st.stats,if a.kind == "digits" {"anchors_written"} else {"elim_anchors_written"},1) }
+}

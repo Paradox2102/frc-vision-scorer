@@ -1,0 +1,168 @@
+namespace host
+
+priv fn robot_crop(frame:vision.Frame,b:inference.Box) -> Option<vision.Frame> {
+    let rect=b.rect(frame) ?? return .None
+    if rect.width<8 || rect.height<8 {return .None}
+    .Some(frame.crop(rect) ?? return .None)
+}
+
+priv fn retain_example(mut r:inference.RobotIdentity,image:vision.Frame,quality:f64,index:i64,view:str)
+    needs {vision.Media} {
+    let pos=for i in 0..r.examples.len() {if quality>r.examples[i].quality {break i}}else{r.examples.len()}
+    if pos>=3 {return}
+    let thumb=if image.height>128 {
+        image.resize_area(std.num.max(1u32,(image.width.to_u64()*128/image.height.to_u64()).to_u32()),128) ?? return
+    }else{image.clone()}
+    let jpeg=thumb.jpeg(80) ?? return
+    let vec:Vec<f64>=[]
+    if r.appearances.get_view(view) is .Some(m) {vec=m.average.clone()}
+    else if r.appearances.get_view("") is .Some(m) {vec=m.average.clone()}
+    let ex=inference.Example{quality:quality,frame:index,jpeg:move jpeg,embedding:move vec}
+    r.examples.insert(pos,move ex) ?? return
+    if r.examples.len()>3 {let _=r.examples.pop() ?? return}
+}
+
+priv fn claimed(ids:inference.Registry) -> Vec<str> {
+    let teams:Vec<str>=[]
+    for r in ids.live {if r.confirmed {teams.push((r.team ?? continue).clone())}}
+    teams
+}
+
+priv fn read_robots(mut a:Analysis,mut worker:inference.Worker,job:Job,scene:inference.Scene,
+        crops:Map<str,vision.Frame>,fused:Vec<inference.Fused>,index:i64,fps:f64)
+    needs {vision.Media,std.sys.Env,std.sys.Fs} fails {inference.Error} {
+    let scans:Vec<u64>=[]
+    let digits:Vec<vision.Frame>=[]
+    let sides:Vec<Option<str>>=[]
+    for t in a.tr.slots {
+        let j=a.ids.canonical.get(t.id) ?? continue
+        let k=t.detection ?? continue
+        if t.missed!=0 || a.ids.live[j].slot!=.Some(t.id) {continue}
+        let scan=index>=a.ids.live[j].next_read && !a.ids.live[j].confirmed
+        let best:f64= -1.0
+        let panel=""
+        let full:Option<vision.Frame>=.None
+        let band:Option<vision.Frame>=.None
+        for d in fused[k].members {
+            let view=crops.get_view(d.camera) ?? continue
+            let box=d.box ?? continue
+            let image=robot_crop(view,box) ?? continue
+            let selected:Option<inference.Box>=.None
+            let score:f64=0.0
+            if scene.bands.get_view(d.camera) is .Some(items) {
+                for b in items {
+                    let overlap=b.box.intersection(box)/std.num.max(1.0,b.box.area())
+                    if overlap<0.55 || b.confidence*overlap<=score {continue}
+                    selected=.Some(b.box)
+                    score=overlap*b.confidence
+                }
+            }
+            let strip:Option<vision.Frame>=.None
+            if selected is .Some(b) {strip=robot_crop(view,b)}
+            let quality=if strip is .Some(c) {inference.legibility(c)}else{inference.legibility(image)}
+            if quality<=best {continue}
+            best=quality
+            panel=d.camera.clone()
+            full=.Some(move image)
+            band=move strip
+        }
+        if full is .Some(image) {retain_example(mut a.ids.live[j],image,best,index,panel)}
+        if !scan {continue}
+        let locked=claimed(a.ids)
+        gallery_vote(a.gallery,mut a.ids.live[j],locked)
+        if a.ids.live[j].confirmed {continue}
+        if inference.enabled(job.input.config,"window_labels",true) || job.roster.all.is_empty() {
+            a.ids.live[j].next_read=index+std.num.max(1i64,fps.round().to_i64())
+            continue
+        }
+        let strip=band ?? continue
+        a.ids.live[j].next_read=index+std.num.max(1i64,(fps*0.75).round().to_i64())
+        sides.push(.Some(t.alliance.clone()))
+        scans.push(j)
+        digits.push(vision.deinterlace_crop(strip))
+    }
+    if scans.is_empty() {return}
+    let student=std.path.join(inference.model_root(),"data/teacher/models/s1_digits.pt")
+    if std.sys.Fs.exists(student) ?? false {
+        let rows=inference.student_read(mut worker,digits,job.roster.red,job.roster.blue,sides)?
+        if rows.len()!=scans.len() {fail inference.Error{message:"Invalid team reader result count"}}
+        for i in 0..rows.len() {
+            let team=rows[i].team ?? continue
+            let j=scans[i]
+            let allowed=if a.ids.live[j].alliance=="blue" {job.roster.blue.contains(team)}else{job.roster.red.contains(team)}
+            if !allowed {continue}
+            let locked=claimed(a.ids)
+            vote_for(mut a.ids.live[j],team,rows[i].probs.get(team) ?? 1.0,true,"student",locked)
+        }
+    }else{
+        for i in 0..digits.len() {
+            let j=scans[i]
+            let raw=inference.bumper_digits(mut worker,digits[i])?
+            let teams=if a.ids.live[j].alliance=="blue" {job.roster.blue.clone()}else{job.roster.red.clone()}
+            let (team,score)=inference.ocr_match(raw,teams)
+            let locked=claimed(a.ids)
+            vote_for(mut a.ids.live[j],team ?? continue,score,score>=0.85,"ocr",locked)
+        }
+    }
+}
+
+priv fn store_identities(a:Analysis,job:Job,db:storage.Database) needs {storage.SQLite} fails {storage.Error} {
+    let rows:Vec<Map<str,std.json.Value>>=[]
+    let crops:Vec<storage.BinaryRow>=[]
+    for slot in 0..6u64 {
+        let j=a.ids.canonical.get(slot) ?? continue
+        let robot=a.ids.live[j]
+        let row:Map<str,std.json.Value>=Map.new()
+        cp_field(mut row,"job_id",job.id)
+        cp_field(mut row,"identity_id",robot.id)
+        cp_field(mut row,"slot",slot)
+        cp_field(mut row,"slot_label",hud.slot_label(slot.to_i64()))
+        cp_field(mut row,"alliance",robot.alliance)
+        cp_field(mut row,"team_number",robot.team)
+        cp_field(mut row,"confirmed",robot.confirmed)
+        cp_field(mut row,"source",robot.source)
+        if !robot.examples.is_empty() {cp_field(mut row,"confidence",robot.examples[0].quality)}
+        if inference.enabled(job.input.config,"global_identity_resolve",true) {
+            let shares=identity.label_share(robot.votes,robot.team)
+            for key in shares.keys_view() {row.insert(key.clone(),shares.get(key) ?? continue)}
+        }
+        rows.push(move row)
+        for item in robot.examples {
+            let crop=storage.BinaryRow{fields:Map.new(),image:.Some(item.jpeg.clone())}
+            cp_field(mut crop.fields,"job_id",job.id)
+            cp_field(mut crop.fields,"identity_id",robot.id)
+            cp_field(mut crop.fields,"legibility",item.quality)
+            if !item.embedding.is_empty() && !a.gallery.model.is_empty() {
+                crop.embedding=.Some(vector_bytes(item.embedding))
+                cp_field(mut crop.fields,"embed_model",a.gallery.model)
+            }
+            crops.push(move crop)
+        }
+    }
+    storage.upsert_match_robot_identities(db,rows)?
+    storage.insert_match_robot_crops(db,crops)?
+    for binding in a.ids.history {
+        let row:Map<str,std.json.Value>=Map.new()
+        cp_field(mut row,"job_id",job.id)
+        cp_field(mut row,"identity_id",binding.identity_id)
+        cp_field(mut row,"slot",binding.slot)
+        cp_field(mut row,"start_frame",binding.start_frame)
+        cp_field(mut row,"end_frame",binding.end_frame)
+        storage.insert_match_robot_binding(db,row)?
+    }
+}
+
+priv fn final_labels(mut a:Analysis,job:Job,path:str) needs {storage.SQLite} fails {inference.Error} {
+    let db=storage.open(path) ?? fail inference.Error{message:"Cannot open identity results"}
+    defer storage.close(move db)
+    let rows=storage.get_match_identities(db,job.id) ?? fail inference.Error{message:"Cannot retrieve identity results"}
+    for row in rows {
+        let slot=optional_int(row,"slot") ?? continue
+        if slot<0 {continue}
+        let j=a.ids.canonical.get(slot.to_u64()) ?? continue
+        a.ids.live[j].team=c_item(row,"team_number").as_str()
+        a.ids.live[j].confirmed=(optional_int(row,"confirmed") ?? 0)!=0
+        a.ids.live[j].source=text_field(row,"source")
+    }
+    gallery_deposits(a,job,db) ?? fail inference.Error{message:"Cannot save match gallery"}
+}

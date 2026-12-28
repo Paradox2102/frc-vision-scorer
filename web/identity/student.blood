@@ -1,0 +1,194 @@
+namespace identity
+
+priv struct NearBumper {distance:f64,index:u64}
+
+// Preserve detector order for equal distances. A second bumper can veto a read.
+priv fn near_bumpers(items:[inference.Bumper],t:Target) -> Vec<u64> {
+    let nearest:Vec<NearBumper> = []
+    for i in 0..items.len() {
+        let b = items[i].box
+        if items[i].conf < 0.4 || b.len() != 4 || std.num.min(b[2]-b[0],b[3]-b[1]) < 20.0 { continue }
+        let d = vision.xy(t.u,t.v).distance(vision.xy((b[0]+b[2])*0.5,(b[1]+b[3])*0.5))/std.num.max(1.0,t.side.to_f64())
+        if d <= 0.45 {
+            let k = nearest.len()
+            nearest.push(NearBumper {distance:d,index:i})
+            while k > 0 && nearest[k-1].distance > d { nearest.swap(k,k-1); k -= 1 }
+        }
+    }
+    let out:Vec<u64> = []
+    for c in nearest {
+        if out.len() == 3 || c.distance > nearest[0].distance+0.15 { break }
+        out.push(c.index)
+    }
+    out
+}
+
+priv fn padded(box:[f64],width:u32,height:u32) -> Option<vision.Rect> {
+    if box.len() != 4 { return .None }
+    let dx = (box[2]-box[0])*0.25
+    let dy = (box[3]-box[1])*0.25
+    let x = std.num.max(0.0,(box[0]-dx).floor())
+    let y = std.num.max(0.0,(box[1]-dy).floor())
+    let right = std.num.min(width.to_f64(),(box[2]+dx).ceil())
+    let bottom = std.num.min(height.to_f64(),(box[3]+dy).ceil())
+    if !(right > x && bottom > y) { return .None }
+    .Some(vision.Rect {x:x.to_u32(),y:y.to_u32(),width:(right-x).to_u32(),height:(bottom-y).to_u32()})
+}
+
+priv fn sample_call(reads:[inference.Read],teams:[str],mut stats:Map<str,std.json.Value>) -> Option<Map<str,f64>> {
+    if reads.is_empty() { return .None }
+    let first:Option<u64> = .None
+    let probs = Map.new<str,f64>()
+    for i in 0..reads.len() {
+        if reads[i].team.is_none() { continue }
+        if first is .Some(j) && reads[j].team != reads[i].team {
+            add(mut stats,"conflict_samples",1)
+            probs.insert("other",1.0)
+            return .Some(move probs)
+        }
+        if first.is_none() { first = .Some(i) }
+    }
+    if first is .Some(i) {
+        add(mut stats,"named_samples",1)
+        for team in teams { probs.insert(team.clone(),reads[i].probs.get(team) ?? 0.0) }
+        probs.insert("other",reads[i].probs.get("other") ?? 0.0)
+    } else { probs.insert("other",1.0) }
+    .Some(move probs)
+}
+
+priv struct Request {wid:u64,k:u64,target:Target,crop:vision.Rect}
+priv struct Batch {crops:Vec<vision.Frame> = [],colours:Vec<Option<str>> = []}
+
+priv fn requests(windows:[Window],frames:[Frame],views:[inference.View],offset:f64) -> Map<u64,Vec<Request>> {
+    let out = Map.new<u64,Vec<Request>>()
+    for w in windows {
+        for j in 0..w.samples.len() {
+            let i = w.samples[j]
+            let frame = frames[i].number ?? continue
+            if frame < 0 {continue}
+            let n = frame.to_u64()
+            let pos = slot_xy(frames[i],w.slot) ?? continue
+            for v in views {
+                if !vision.is_main_camera(v.view.name) || !v.view.active_at(n) { continue }
+                let cam = v.calibration ?? continue
+                let t = target(cam,pos,offset) ?? continue
+                if !t.in_view(v.view.crop) { continue }
+                let bucket = out.get(n) ?? []
+                bucket.push(Request {wid:w.wid,k:j+1,target:t,crop:v.view.crop})
+                out.insert(n,move bucket)
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn student_ready(mut st:Stage) -> bool needs {std.sys.Env,std.sys.Fs} {
+    let root = inference.model_root()
+    let path = std.path.join(root,"data/teacher/models/s1_digits.pt")
+    let file = std.sys.Fs.stat(path) ?? {
+        st.student.insert("fallback",.Str("S1 checkpoint missing"))
+        return false
+    }
+    if !(std.sys.Fs.exists(std.path.join(root,"runs/train/frc_bumpers_2026cur_v3/weights/best.pt")) ?? false) {
+        st.student.insert("fallback",.Str("bumper detector weights missing"))
+        return false
+    }
+    let seconds = file.modified.ns/1000000000
+    st.student.insert("model",.Str("s1:s1_digits.pt@$seconds"))
+    true
+}
+
+priv fn detect(mut worker:inference.Worker,img:vision.Frame,deinterlace:bool) -> Vec<inference.Bumper>
+        needs {vision.Media,std.sys.Fs,std.sys.Env} fails {Abort} {
+    let frames:Vec<vision.Frame> = []
+    if deinterlace { frames.push(vision.field_frame(img) ?? fail abort("field extraction failed")) }
+    else { frames.push(img.clone()) }
+    let found = inference.student_detect(mut worker,frames) catch { inference.Error {message} => fail abort(message) }
+    if found.len() != 1 { fail abort("bumper detector returned invalid frame count") }
+    found[0].clone()
+}
+
+priv fn harvest(mut st:Stage,mut batch:Batch,img:vision.Frame,request:Request,boxes:[inference.Bumper],deinterlace:bool)
+        needs {vision.Media} fails {Abort} {
+    let near = near_bumpers(boxes,request.target)
+    let start = batch.crops.len()
+    add(mut st.student,"samples",1)
+    if !near.is_empty() { add(mut st.student,"bumper_found",1) }
+    st.shots[request.wid].colours.push(if near.is_empty() { .None } else {boxes[near[0]].colour.clone()})
+    for i in near {
+        let rect = padded(boxes[i].box,img.width,img.height) ?? continue
+        let crop = img.crop(rect) ?? fail abort("bumper crop failed")
+        if deinterlace { crop = vision.deinterlace_crop(crop) }
+        batch.crops.push(move crop)
+        batch.colours.push(boxes[i].colour.clone())
+    }
+    st.shots[request.wid].ranges.push((start,batch.crops.len()))
+}
+
+priv fn read_student(mut worker:inference.Worker,mut st:Stage,batch:Batch,roster:Roster)
+        needs {vision.Media,std.sys.Fs,std.sys.Env,std.sys.Clock} fails {Abort} {
+    let start = std.sys.Clock.now()
+    let reads = inference.student_read(mut worker,batch.crops,roster.red.clone(),roster.blue.clone(),batch.colours) catch {
+        inference.Error {message} => fail abort(message)
+    }
+    if reads.len() != batch.crops.len() { fail abort("S1 returned invalid crop count") }
+    st.student.insert("crops",num(reads.len()))
+    st.student.insert("read_s",timed(start))
+    let teams = roster.teams()
+    for wid in 0..st.shots.len() {
+        let calls:Vec<Option<Map<str,f64>>> = []
+        for range in st.shots[wid].ranges {
+            let (begin,end) = range
+            calls.push(sample_call(reads[begin..end],teams,mut st.student))
+        }
+        st.shots[wid].student = move calls
+    }
+}
+
+// Decode source frames in presentation order, retaining only the handful of
+// square samples per window and the padded crops consumed by the digit model.
+priv fn collect(mut worker:inference.Worker,mut st:Stage,p:Params,video:str,frames:[Frame],views:[inference.View],mirrors:[vision.CameraLayout])
+    needs {vision.Media,hud.Draw,std.sys.Clock,std.sys.Fs,std.sys.Env} fails {Abort} {
+    let want = requests(st.windows,frames,views,p.offset)
+    let last:u64 = 0
+    for n in want.keys_view() {
+        last = std.num.max(last,n)
+        if want.get_view(n) is .Some(items) { add(mut st.stats,"samples",items.len()) }
+    }
+    if want.is_empty() {fail abort("no window sample is in the main view")}
+    let reader = vision.Reader.open(video) ?? fail abort("no main calibration or source video")
+    defer vision.Reader.close(move reader)
+    let batch = Batch {}
+    let student = p.reader != "jev"
+    let detect_s = 0.0
+    while reader.position() <= last {
+        let n = reader.position()
+        if n%50 == 0 { check(p,"during the video pass")? }
+        if !(reader.grab() ?? fail abort("video decode failed")) { break }
+        let .Some(items) = want.get_view(n) else { continue }
+        let composite = reader.retrieve() ?? fail abort("video frame unavailable")
+        for mirror in mirrors { composite.orient(mirror) ?? fail abort("video orientation failed") }
+        let img = composite.crop(items[0].crop) ?? fail abort("invalid main view dimensions")
+        for r in items {
+            let (tile,fired) = wide_tile(img,r.target,p.deinterlace) ?? fail abort("window tile failed")
+            st.shots[r.wid].ks.push(r.k)
+            st.shots[r.wid].images.push(move tile)
+            add(mut st.stats,"tiles",1)
+            if fired { add(mut st.stats,"tiles_deinterlaced",1) }
+        }
+        if student {
+            let start = std.sys.Clock.now()
+            let boxes = detect(mut worker,img,p.deinterlace)?
+            for r in items { harvest(mut st,mut batch,img,r,boxes,p.deinterlace)? }
+            detect_s += elapsed(start)
+        }
+    }
+    if count(st.stats,"tiles") == 0 {fail abort("no frames decoded from the source video")}
+    check(p,"after the video pass")?
+    if student {
+        st.student.insert("detect_s",real((detect_s*1000.0).round_ties_even()/1000.0))
+        read_student(mut worker,mut st,batch,p.roster)?
+        check(p,"after the student pass")?
+    }
+}

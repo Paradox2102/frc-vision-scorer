@@ -705,7 +705,7 @@ def _orientation_render(tracker, frames, ctx, width, fps, final, result):
             "observations": sum(len(d["robots"]) for d in data)}
 
 
-def render_replay(replay_id: str, db_path=None) -> dict:
+def render_replay(replay_id: str, db_path=None, *, sam3_overlay=False) -> dict:
     """Render ``replay_id`` and replace its hud.mp4; returns the render stats
     (also written to render.json). Raises RenderError with the reason."""
     from web import database
@@ -789,6 +789,12 @@ def render_replay(replay_id: str, db_path=None) -> dict:
     radar = Radar(field_model.length_m, field_model.width_m, field_model=field_model)
     if refs:
         radar.set_reference_paths([SimpleNamespace(**r) for r in refs])
+    masks = None
+    if sam3_overlay:
+        from dataclasses import replace
+        from web.field.sam3_overlay import Overlay
+        flags = replace(flags, robot_mask=True)
+        masks = Overlay()
     src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 60.0)
     cal_sz = tuple(wire_cal.image_size) if wire_cal is not None else None
     fuel_lookup = _load_floor_fuel_lookup(
@@ -875,6 +881,9 @@ def render_replay(replay_id: str, db_path=None) -> dict:
                     warnings.append(f"Orientation tracking failed at frame {target}: {exc}")
                     orientation["reason"] = "Orientation tracking failed. Standard replay available."
                     tracker = None
+            if masks is not None and line:
+                masks.apply(hud_draw.main_surface(img[:overhead_height], ctx.main_crop),
+                            line, rows_by_slot)
             composed = draw_frame(img, line, rows_by_slot, corr_by_label, ctx,
                                   frame_num=target)
             if not rec.is_open:
@@ -882,6 +891,8 @@ def render_replay(replay_id: str, db_path=None) -> dict:
             rec.add_frame(composed, {})
             if idx == len(frames) // 2:
                 thumb = composed.copy()
+        if masks is not None and not masks.count:
+            raise RenderError("No usable robot masks for this replay")
         rc = rec.close_video()
         if rc not in (None, 0):
             raise RenderError(f"encoder exited {rc}")
@@ -934,6 +945,7 @@ def render_replay(replay_id: str, db_path=None) -> dict:
         "seconds": round(time.perf_counter() - t0, 2),
         "frames": len(frames),
         "source": "approx" if approx else "draw_list",
+        "sam3_overlay_masks": masks.count if masks is not None else 0,
         "decode_checked": checked, "decode_mismatches": mismatches,
         "decode_colour": decode_colour,
         "draw_lines_missing": missing if not approx else 0,
@@ -1029,7 +1041,7 @@ def _remove_leftovers(out_dir: Path) -> None:
         (out_dir / name).unlink(missing_ok=True)
 
 
-def run(replay_id: str, db_path=None, deadline_s: Optional[float] = None) -> tuple:
+def run(replay_id: str, db_path=None, deadline_s: Optional[float] = None, *, sam3_overlay=False) -> tuple:
     """Lock, render and record the outcome in the DB (render_status
     rendering -> rendered | render_failed + render_error, and the new video
     columns). Returns (exit code, result): 0 rendered (result = stats), 1
@@ -1058,7 +1070,7 @@ def run(replay_id: str, db_path=None, deadline_s: Optional[float] = None) -> tup
         database.set_render_status_sync(replay_id, "rendering", None, db_path=db_path)
         try:
             with _Deadline(deadline_s):
-                stats = render_replay(replay_id, db_path)
+                stats = render_replay(replay_id, db_path, sam3_overlay=sam3_overlay)
         except Exception as e:
             return failed(str(e) if isinstance(e, RenderError) else f"{type(e).__name__}: {e}")
         database.set_render_status_sync(
@@ -1081,6 +1093,7 @@ def read_stats(out_dir) -> Optional[dict]:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Render a replay's HUD video with the final labels.")
     ap.add_argument("replay_id")
+    ap.add_argument("--sam3-overlay", action="store_true", help="Generate SAM 3 masks from recorded main-view boxes")
     ap.add_argument("--db", default=None, help="SQLite DB (default: web.database.DB_PATH)")
     ap.add_argument("--deadline-s", type=float, default=None,
                     help="fail the render past this many seconds (default: render_timeout_s "
@@ -1094,7 +1107,7 @@ def main(argv=None) -> int:
     if deadline is None:
         from web import database
         deadline = render_timeout_s(database.get_replay_sync(args.replay_id, args.db))
-    code, result = run(args.replay_id, args.db, deadline_s=deadline)
+    code, result = run(args.replay_id, args.db, deadline_s=deadline, sam3_overlay=args.sam3_overlay)
     print(json.dumps(result))
     return code
 

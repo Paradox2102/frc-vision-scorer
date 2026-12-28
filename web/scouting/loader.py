@@ -110,7 +110,8 @@ def pick_replay(rows: list) -> tuple:
         meta = _read_meta(path) if path else None
         if not meta:
             continue
-        wl = bool((meta.get("summary") or {}).get("window_labels"))
+        summary = meta.get("summary") or {}
+        wl = bool(summary.get("window_labels") or summary.get("path_source") == "whole_match")
         rank = 2 * _is_full_match(meta) + wl
         if rank > best_rank:
             best, best_rank = (row, meta, not wl), rank
@@ -188,7 +189,7 @@ def build_match(event_key: str, match_key: str, replay: dict, meta: dict, legacy
         match_number=int(lineup.get("match_number") or num),
         set_number=int(lineup.get("set_number") or set_no), year=year,
         replay_id=str(replay["id"]), replay_created_at=replay.get("created_at"),
-        legacy_labels=bool(legacy), alliances=alliances,
+        legacy_labels=bool(legacy), alliances=alliances, path_source=summary.get("path_source"),
         hub_auto=lineup.get("hub_auto") or {"red": None, "blue": None},
         frame_period_s=float(dt),
         labelled_s={"auto": 0.0, "teleop": 0.0}, tracked_s={"auto": 0.0, "teleop": 0.0},
@@ -261,7 +262,10 @@ def build_match(event_key: str, match_key: str, replay: dict, meta: dict, legacy
         if labels:
             md.frame_labels[int(fr["frame_num"])] = tuple(labels)
 
-    _attach_auto_paths(md, summary.get("autonomous_paths") or {}, slot_auto_labels,
+    # Solved paths already assign each sample to a team, including short gaps.
+    # Skip the legacy slot vote, which discards short runs and can bridge gaps.
+    paths = {} if md.path_source == "whole_match" else summary.get("autonomous_paths")
+    _attach_auto_paths(md, paths or {}, slot_auto_labels,
                        slot_auto_xy, clock, roster, team_match, sample)
     # An auto slot span is attributed whole to its team (_slot_spans hands the
     # unlabelled frames between label runs to the nearer run), so those frames
@@ -410,6 +414,7 @@ def load_event(event_key: str, db_path=None) -> tuple:
                 md.fuel_attribution = _load_fuel_attribution(
                     event_key, match_key, mp.parent if mp else None, md.floor_fuel,
                     ball_px_at=ball_px_at,
+                    replay_only=md.path_source == "whole_match",
                 )
                 md.robot_height = _load_robot_height(event_key, match_key, year)
                 md.announcer = _load_announcer(event_key, match_key)
@@ -488,6 +493,7 @@ def _load_fuel_attribution(
     replay_dir: Optional[Path],
     floor_fuel: Optional[dict],
     ball_px_at=None,
+    *, replay_only=False,
 ) -> Optional[dict]:
     """Load shooting/passing & point attribution for one match.
 
@@ -506,7 +512,8 @@ def _load_fuel_attribution(
         floor_fuel.get("point_attribution") or floor_fuel.get("volleys")
     )
     ff_p = _floor_fuel_path(replay_dir) if replay_dir is not None else None
-    fa_p = _fuel_attr_path(event_key, match_key)
+    # A match-level backfill may name live slots from a different run.
+    fa_p = None if replay_only else _fuel_attr_path(event_key, match_key)
 
     use_fa = False
     if fa_p is not None:
@@ -637,7 +644,12 @@ def attach_floor_fuel(event_key: str, matches: list) -> None:
     caches are built in parallel first."""
     from web.scouting import floor_fuel_store
     for md in matches:
-        p = floor_fuel_store.resolve(md.replay_dir, event_key, md.match_key)
+        # A batch backfill can contain different robot identities. For a solved
+        # replay the only matching attribution is in the replay directory.
+        if getattr(md, "path_source", None) == "whole_match":
+            p = _floor_fuel_path(Path(md.replay_dir)) if md.replay_dir else None
+        else:
+            p = floor_fuel_store.resolve(md.replay_dir, event_key, md.match_key)
         md.floor_fuel_path = str(p) if p else None
     floor_fuel_store.prebuild(md.floor_fuel_path for md in matches
                               if md.floor_fuel is None and md.floor_fuel_path)

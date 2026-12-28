@@ -1294,11 +1294,6 @@ ZONE_RAY_GATE_CAM_Z_M = float(os.environ.get("ZONE_RAY_GATE_CAM_Z_M", "1.5") or 
 # `SAM2_MODEL_SIZE=large python web/app.py` when maximum mask fidelity is needed.
 # All variants resize every frame to a 1024² square, so per-frame VRAM (and thus the
 # SAM3_MAX_GPU_FRAMES budget below) is identical across sizes — only compute differs.
-# sam3 default since the June 10 A/B: better identity (qm24 6/6, qm72 5/6 vs
-# 4/3 and 4/4), identical scores, half the wall-clock on both matches.
-TRACKING_BACKEND = os.environ.get("TRACKING_BACKEND", "sam3").lower()
-if TRACKING_BACKEND not in {"sam2", "sam3"}:
-    TRACKING_BACKEND = "sam2"
 SAM2_MODEL_SIZE = os.environ.get("SAM2_MODEL_SIZE", "small").lower()
 # Config paths are resolved by SAM2's hydra search path (package-relative); the
 # checkpoint paths are OURS and must be absolute — a CWD-relative path silently
@@ -2161,7 +2156,7 @@ class InferenceJob:
         self.tracking_backend = self.config.tracking_backend
         # Display tag for log lines / status messages / degradation
         # components, so SAM3 runs no longer label themselves "[SAM2]".
-        self.tracker_tag = "SAM3" if self.tracking_backend == "sam3" else "SAM2"
+        self.tracker_tag = self.tracking_backend.upper()
 
         # Detection state
         self.hubs: List[DetectedHub] = []
@@ -3074,6 +3069,8 @@ class InferenceJob:
                 source_frame = view_plan.source_frames[local_idx]
                 img = cv2.imread(frame_path)
                 if img is None:
+                    if getattr(self, "tracking_backend", None) == "detector":
+                        raise ValueError(f"Missing detector frame {local_idx}")
                     return []
                 # Payload: per-box detector confidence (never read by TBD).
                 det_confs: dict = {}
@@ -3158,6 +3155,8 @@ class InferenceJob:
                     pass  # telemetry must never break detection
                 return out
             except Exception as e:
+                if getattr(self, "tracking_backend", None) == "detector":
+                    raise
                 # Phase A silences per-call errors; surface the first once.
                 if not err_state["warned"]:
                     err_state["warned"] = True
@@ -3260,16 +3259,9 @@ class InferenceJob:
     async def _run_view_tracking(self, mask_tracker, view, track_kwargs,
                                  frame_detect_fn, progress_cb, *,
                                  call_lock=None, cuda_stream=None):
-        """Run one view's SAM propagation, honoring ``selective_mask_prop``.
-
-        With the knob OFF this is byte-for-byte the historical
-        ``await asyncio.to_thread(mask_tracker.track, **track_kwargs)`` call.
-        With it ON, ``track_selective`` (per-frame TBD, SAM only inside
-        ambiguous windows) runs in its place; ANY failure logs
-        ``[selective] FALLBACK`` and falls through to the identical uniform
-        ``track`` call, so a bad selective run can never lose a view. Timing
-        accrues to ``timings['sam3_tracking']`` for whichever path produced the
-        tracks, and the per-view ms/frame line is printed here.
+        """Track one view. SAM can fall back from selective to uniform masks.
+        The experimental detector backend always runs the detection stage
+        alone and reports failures directly.
 
         ``call_lock`` / ``cuda_stream`` are the sam3_parallel_views hooks
         (both None on the sequential path, which then runs exactly as
@@ -3284,7 +3276,8 @@ class InferenceJob:
 
         t0 = time.perf_counter()
         view_tracks = None
-        if self.config.selective_mask_prop:
+        detector_only = getattr(mask_tracker, "detector_only", False) is True
+        if detector_only or self.config.selective_mask_prop:
             try:
                 cfg = self._selective_config()
                 view_tracks = await _in_thread(
@@ -3304,6 +3297,8 @@ class InferenceJob:
                 # uniform propagation the user asked to abort.
                 raise
             except Exception as e:
+                if detector_only:
+                    raise
                 print(f"  [selective] FALLBACK view={view.name}: {e}")
                 view_tracks = None
             else:
@@ -3313,11 +3308,14 @@ class InferenceJob:
                 # rather than trip a spurious [selective] FALLBACK plus a wasted
                 # full-uniform re-run of the whole view.
                 self._record_selective_view(mask_tracker, view)
+        if detector_only and view_tracks is None:
+            raise RuntimeError("Detector tracking returned no result")
         if view_tracks is None:
             view_tracks = await _in_thread(
                 mask_tracker.track, **track_kwargs)
         elapsed = time.perf_counter() - t0
-        self.timings["sam3_tracking"] = self.timings.get("sam3_tracking", 0.0) + elapsed
+        timer = "detector_tracking" if detector_only else "sam3_tracking"
+        self.timings[timer] = self.timings.get(timer, 0.0) + elapsed
         n = len(view_tracks)
         print(f"  [{self.tracker_tag}] View {view.name}: propagated {n} frames "
               f"in {elapsed:.2f}s ({elapsed / max(1, n) * 1000:.1f} ms/frame)")
@@ -4500,7 +4498,8 @@ class InferenceJob:
             self._request_immediate_read(ident, IMMEDIATE_CONTRADICTION)
             self._mf_flush(ident.identity_id, "contradiction")
 
-    def _capture_slot_crop(self, slot_id, crop_b64, quality, embedding, robot_crop_b64=None):
+    def _capture_slot_crop(self, slot_id, crop_b64, quality, embedding, robot_crop_b64=None,
+                           *, frame=None, tracking_slot=None):
         """Keep the top-3 (by quality) crops per slot for post-match review.
         Defensive copy: the live track's appearance_embedding is rebound by the EMA
         each frame, so we snapshot a stable copy here to persist at finalize.
@@ -4513,6 +4512,7 @@ class InferenceJob:
         emb = None if embedding is None else np.array(embedding, dtype=np.float32, copy=True)
         bucket = self._slot_crops.setdefault(slot_id, [])
         bucket.append({"quality": float(quality), "crop_b64": crop_b64,
+                       "frame": frame, "tracking_slot": tracking_slot,
                        "robot_crop_b64": robot_crop_b64, "embedding": emb})
         bucket.sort(key=lambda c: c["quality"], reverse=True)
         del bucket[3:]
@@ -5276,7 +5276,8 @@ class InferenceJob:
             team = res.get("team_number")
             conf = float(res.get("confidence", 0.0))
             self._capture_slot_crop(robot.robot_id, crop_b64, conf, robot.appearance_embedding,
-                                    robot_crop_b64=robot.appearance_crop_b64)
+                                    robot_crop_b64=robot.appearance_crop_b64,
+                                    frame=crop_frame, tracking_slot=self._slot_label(slot_id))
             # Confidence tier (tentative jev reads: p, below 0.5) x camera.
             vote_weight = read_vote_base(res) * source_weight
             vote_weight *= prob_vote_multiplier(
@@ -7335,7 +7336,7 @@ class InferenceJob:
                         "(browser, games) and re-run this match")
             await self._warn_degraded("floor_fuel", msg)
 
-    def _final_fuel_labels(self, replay_frames):
+    def _final_fuel_labels(self, replay_frames, *, solved=False):
         """FinalLabels over the finalized replay rows (fuel_final_labels knob),
         or None: off, no rows, or a failure (live keys are kept)."""
         if not replay_frames or not bool(getattr(self.config, "fuel_final_labels", True)):
@@ -7346,7 +7347,7 @@ class InferenceJob:
             roster = hud_labels.roster_alliance_map(
                 getattr(self, "match_blue_teams", None) or (),
                 getattr(self, "match_red_teams", None) or ())
-            return FinalLabels(replay_frames, float(self.video_fps or 30.0), roster)
+            return FinalLabels(replay_frames, float(self.video_fps or 30.0), roster, solved=solved)
         except Exception as e:
             print(f"  [floor-fuel] final labels skipped: {e}")
             return None
@@ -7379,6 +7380,44 @@ class InferenceJob:
         print(f"[output-push] pushed {record['n_positions']} positions "
               f"{record['m']:.3f} m away from the main camera "
               f"({len(record['segments'])} calibration segment(s))")
+
+    async def _save_whole_match(self, rec, summary, timings, status):
+        """Prepare all consumers together, retaining the old replay on failure."""
+        trace = getattr(self, "_path_trace", None)
+        self._path_trace = None
+        if status != "complete":
+            summary["whole_match"] = {"status": "skipped", "reason": "partial replay"}
+            return
+        if not self.match_key:
+            summary["whole_match"] = {"status": "skipped", "reason": "no match selected"}
+            return
+        start = time.perf_counter()
+        try:
+            from web.field.hindsight.job import write
+            if getattr(self, "_path_trace_error", None):
+                raise ValueError(self._path_trace_error)
+            roster = {str(t): side for side, teams in (
+                ("red", self.match_red_teams), ("blue", self.match_blue_teams)
+            ) for t in teams}
+            print(f"[whole-match] reading {len(rec.frames)} frames")
+            # Close the draw stream before its live boxes are joined to solved paths.
+            await asyncio.to_thread(rec.close_video)
+            info, delivery = await asyncio.to_thread(
+                write, REPLAYS_DIR / self.job_id, job_id=self.job_id,
+                match=self.match_key, frames=rec.frames, summary=dict(summary, fps=rec.fps),
+                trace=trace, roster=roster, video=_camera_video(self),
+                fps=self.video_fps, views_at=self._frame_views, events=rec.events)
+            rec.frames, rec.events = delivery.frames, delivery.events
+            self.autonomous_paths = delivery.auto
+            summary.update(whole_match=info, path_source="whole_match", slot_labels=delivery.labels,
+                           autonomous_paths=delivery.auto, robots=delivery.robots)
+            print(f"[whole-match] {info['visible']} measured, {info['estimated']} estimated")
+            return delivery
+        except Exception as e:
+            summary["whole_match"] = {"status": "failed", "error": str(e)}
+            await self._warn_degraded("whole_match", f"Using tracker labels because whole-match paths failed: {e}")
+        finally:
+            timings["whole_match"] = round(time.perf_counter() - start, 2)
 
     def _save_robot_height_sidecar(self, out_dir: Path, status: str, frames) -> None:
         """robot_height_sidecar knob: write data/robot_height/{event}/{match}.json
@@ -7414,7 +7453,8 @@ class InferenceJob:
                 meta={"replay_id": self.job_id, "event_key": self.event_key,
                       "match_key": self.match_key},
             )
-            final_labels = self._final_fuel_labels(replay_frames)
+            final_labels = self._final_fuel_labels(
+                replay_frames, solved=summary.get("path_source") == "whole_match")
             ab = getattr(self, "_airborne_ball_tracker", None)
             ball_summary = None
             ball_events = ()
@@ -8128,6 +8168,7 @@ class InferenceJob:
             self._release_embedder()
         except Exception:
             pass
+        self._path_trace = None
         for attr in self._GPU_MODEL_ATTRS:
             try:
                 setattr(self, attr, None)
@@ -10130,13 +10171,16 @@ class InferenceJob:
             return
         ev = self.scoring_events[-1]
         try:
+            identity = self.identity_registry.identities.get(ev.robot_id)
+            sid = identity.active_slot if identity is not None else None
+            label = self._slot_label(sid) if sid is not None else None
             rec.add_event({
                 "frame_num": ev.frame_num,
                 "alliance": ev.alliance,
-                "slot": self._slot_label(ev.robot_id),
+                "slot": label,
                 "team_number": ev.team_number,
                 "confidence": ev.confidence,
-                "robot_label": ev.team_number or self._slot_label(ev.robot_id),
+                "robot_label": ev.team_number or label or "Unassigned",
             })
         except Exception:
             pass
@@ -10320,7 +10364,7 @@ class InferenceJob:
                 print("[event-lineup] needs window_labels, which is off: "
                       "no borrowing, no anchors written")
             return
-        if getattr(self, "status", None) != "completed":
+        if getattr(self, "status", None) not in ("finalizing", "completed"):
             return
         if getattr(self, "_stopped", False):     # user STOP: "completed" on a partial match
             return
@@ -10505,7 +10549,7 @@ class InferenceJob:
         mode = str(getattr(getattr(self, "config", None), "label_fill", "off") or "off")
         if mode == "off":
             return
-        if getattr(self, "status", None) != "completed":
+        if getattr(self, "status", None) not in ("finalizing", "completed"):
             return
         if getattr(self, "_stopped", False):     # user STOP: "completed" on a partial match
             return
@@ -11546,7 +11590,11 @@ class InferenceJob:
                         # shared with the export path (it needs YOLO and
                         # calibration only); the barrier after the export
                         # awaits this task before seeding uses the tracker.
-                        if self.tracking_backend == "sam3":
+                        if self.tracking_backend == "detector":
+                            from web.field.mask_tracker import DetectorFieldTracker
+                            tracker = DetectorFieldTracker()
+                            detail = "tracking by detection, no mask propagation"
+                        elif self.tracking_backend == "sam3":
                             from web.field.sam3_tracker import (
                                 SAM3_RESEED_MAX_AGE, Sam3FieldTracker)
                             from web.cpu_budget import effective_cpu_count
@@ -12734,6 +12782,10 @@ class InferenceJob:
             background_task = None
 
             capture = None
+            use_whole_match = getattr(self.config, "whole_match", False)
+            if use_whole_match:
+                from web.field.hindsight.job import snapshot
+                self._path_trace = []
             if getattr(self.config, "hindsight_capture", False):
                 from web.field.hindsight.capture import start
                 capture = self._hindsight = start(self)
@@ -13309,6 +13361,13 @@ class InferenceJob:
                         frame_num=frame_num)
                     if capture:
                         capture.after(track_outs)
+                    if use_whole_match:
+                        try:
+                            self._path_trace.append(snapshot(
+                                frame_num, fused, self.field_tracker.last_det_to_slot))
+                        except Exception as e:
+                            self._path_trace_error = f"Frame {frame_num}: {e}"
+                            use_whole_match = False
                     if TRACKER_TRACE:
                         ft = self.field_tracker
                         self._tracker_trace = getattr(self, "_tracker_trace", [])
@@ -13782,8 +13841,10 @@ class InferenceJob:
             self.timings["analysis_loop"] = round(time.perf_counter() - _loop_t0, 2)
             self.timings["total"] = round(time.perf_counter() - self._proc_t0, 2)
             self.detection_archive.close()
-            self.status = "completed"
+            self.status = "finalizing"
 
+            # Smooth the legacy auto paths for fallback. The whole-match solve
+            # rebuilds them from its own positions after final labels settle.
             # Offline RTS smoothing of autonomous_paths. Placed here — after the
             # tracking loop, before the WS "complete" send — so the post-match
             # summary the client receives and the persisted replay artifact are
@@ -13814,22 +13875,7 @@ class InferenceJob:
 
             # Deliver any in-flight frame before the complete message.
             await self._stop_ws_senders(drain=True)
-            await self._send_ws(jsonify({
-                "type": "complete",
-                "total_frames": self.total_frames,
-                "robots": self._canonical_robot_rows(),
-                "scoring_events": self._recent_events_data(),
-                "final_scores": self.alliance_scores,
-                "periods": self.match_periods,
-                "autonomous_paths": dict(self.autonomous_paths),
-                "processing_sec": self.timings.get("total"),
-                "timings": self.timings,
-                "degradation_warnings": getattr(self, "degradation_warnings", []),
-                # A/B provenance: every knob that differed from the code default.
-                "config": self.config.non_defaults(),
-                "corner_calibration": getattr(self, "_corner_calib_outcomes", {}),
-            }))
-        
+            await self._send_ws({"type": "status", "message": "Finalizing labels and scoring…"})
         except (JobStopped, TrackStopped):
             # User pressed STOP before the analysis loop began (every
             # _raise_if_stopped poll and the tracker's TrackStopped fire only
@@ -13964,10 +14010,11 @@ class InferenceJob:
                 self._record_fused_ids_summary()
             except Exception as e:
                 print(f"  [fused-ids] summary failed: {e}")
+            delivery = None
             try:
                 rec = getattr(self, "_replay", None)
                 if rec is not None and rec.is_open:
-                    status = "complete" if self.status == "completed" else "partial"
+                    status = "complete" if self.status == "finalizing" and not self._stopped else "partial"
                     from web.field.identity_resolve import label_share as _label_share
                     blue_teams = [self.robot_tracks[s].team_number for s in sorted(self.robot_tracks)
                                   if self.robot_tracks[s].alliance == "blue"]
@@ -14055,19 +14102,29 @@ class InferenceJob:
                                   "frames -> /tmp/frc-tracker-trace.json")
                         except Exception as e:
                             print(f"[tracker-trace] write failed: {e}")
-                    self._save_floor_fuel(REPLAYS_DIR / self.job_id, summary,
-                                          replay_frames=rec.frames)
-                    # output_center_push_m: LAST position edit before meta.json,
-                    # after identity, window labels and fuel attribution (those
-                    # join replay rows with raw live positions).
+                    # Keep live coordinates for the legacy fuel join on opt-out or failure.
+                    # Centering replaces field_pos in place. Solve on those centered frames.
+                    fuel_frames = rec.frames
+                    use_paths = getattr(self.config, "whole_match", False)
+                    if use_paths:
+                        fuel_frames = [dict(frame_num=f["frame_num"], robots=[dict(r) for r in f["robots"]])
+                                       for f in rec.frames]
+                    else:
+                        self._save_floor_fuel(REPLAYS_DIR / self.job_id, summary, replay_frames=fuel_frames)
                     try:
                         self._apply_output_center_push(rec, summary)
                     except Exception as e:
                         print(f"[output-push] skipped: {e}")
-                    # Every degradation warning rides with the replay, the
-                    # post-job ones included (window labels runs after the
-                    # "complete" message went out), so a batch or a later
-                    # review can see a run that only looks clean.
+                    if use_paths:
+                        delivery = await self._save_whole_match(rec, summary, timings, status)
+                        if delivery:
+                            blue_teams = list(self.match_blue_teams)
+                            red_teams = list(self.match_red_teams)
+                            fuel_frames = delivery.fuel_frames
+                        self._save_floor_fuel(REPLAYS_DIR / self.job_id, summary, replay_frames=fuel_frames)
+                    timings["total"] = round(time.perf_counter() - self._proc_t0, 2)
+                    summary["processing_sec"] = timings["total"]
+                    # Include warnings from the final label and scoring passes.
                     summary["degradation_warnings"] = [
                         dict(w) for w in (getattr(self, "degradation_warnings", None) or [])]
                     artifacts = rec.finalize(
@@ -14134,29 +14191,43 @@ class InferenceJob:
                 crop_rows = []
                 from web.field.identity_resolve import label_share as _label_share
                 _sls = getattr(self, "_slot_label_scores", None)
-                for slot_id, identity_id in self._canonical_identity_slots().items():
-                    robot = self.robot_tracks.get(identity_id)
-                    if robot is None:
-                        continue
-                    crops = self._slot_crops.get(identity_id, [])
-                    # Global-resolve override (empty when knob off -> falls back
-                    # to the live value, byte-identical to legacy behavior).
-                    _team = getattr(self, "_resolved_team_by_slot", {}).get(
-                        identity_id, robot.team_number)
-                    identity_rows.append({
-                        "job_id": self.job_id, "identity_id": identity_id, "slot": slot_id,
-                        "slot_label": self._slot_label(slot_id),
-                        "alliance": robot.alliance,
-                        "team_number": _team,
-                        "confirmed": int(bool(getattr(self, "_resolved_confirmed_by_slot", {}).get(
-                            identity_id, robot.team_number_confirmed))),
-                        "source": self._slot_source.get(identity_id, "ocr"),
-                        "confidence": (crops[0]["quality"] if crops else None),
-                        # Label share of the slot's whole-match team score +
-                        # runner-up (NULL without the global resolve).
-                        **(_label_share(_sls.get(slot_id), _team) if _sls is not None else {}),
-                    })
-                    for c in crops:
+                if delivery:
+                    final_crops = delivery.review_crops(self._slot_crops)
+                    for robot in delivery.robots:
+                        sid = robot["slot_id"]
+                        crops = final_crops.get(sid, [])
+                        identity_rows.append(dict(
+                            job_id=self.job_id, identity_id=sid, slot=sid, slot_label=robot["slot"],
+                            alliance=robot["alliance"], team_number=robot["team_number"],
+                            confirmed=int(robot["confirmed"]), source="whole_match",
+                            confidence=crops[0]["quality"] if crops else None))
+                else:
+                    final_crops = self._slot_crops
+                    for slot_id, identity_id in self._canonical_identity_slots().items():
+                        robot = self.robot_tracks.get(identity_id)
+                        if robot is None:
+                            continue
+                        crops = self._slot_crops.get(identity_id, [])
+                        # Global-resolve override (empty when knob off -> falls back
+                        # to the live value, byte-identical to legacy behavior).
+                        _team = getattr(self, "_resolved_team_by_slot", {}).get(
+                            identity_id, robot.team_number)
+                        identity_rows.append({
+                            "job_id": self.job_id, "identity_id": identity_id, "slot": slot_id,
+                            "slot_label": self._slot_label(slot_id),
+                            "alliance": robot.alliance,
+                            "team_number": _team,
+                            "confirmed": int(bool(getattr(self, "_resolved_confirmed_by_slot", {}).get(
+                                identity_id, robot.team_number_confirmed))),
+                            "source": self._slot_source.get(identity_id, "ocr"),
+                            "confidence": (crops[0]["quality"] if crops else None),
+                            # Label share of the slot's whole-match team score +
+                            # runner-up (NULL without the global resolve).
+                            **(_label_share(_sls.get(slot_id), _team) if _sls is not None else {}),
+                        })
+                for identity in identity_rows:
+                    identity_id = identity["identity_id"]
+                    for c in final_crops.get(identity_id, []):
                         has_embedding = c["embedding"] is not None
                         crop_rows.append({
                             "job_id": self.job_id, "identity_id": identity_id,
@@ -14179,7 +14250,8 @@ class InferenceJob:
             # its rows are contiguous, with source window_digits /
             # window_lineup / window_none. label_fill has already cut its
             # fills out of the unnamed rows (source label_fill_<mode>).
-            segs = getattr(self, "_window_segments", None) or getattr(self, "_slot_segments", None)
+            segs = (delivery.segments if delivery else
+                    getattr(self, "_window_segments", None) or getattr(self, "_slot_segments", None))
             if segs:
                 # identity_swap_resolve / identity_segment_resolve: per-slot
                 # team segments (the whole-match match_robot_identity rows
@@ -14194,6 +14266,19 @@ class InferenceJob:
                         for sid, rows in sorted(segs.items()) for sg in rows])
                 except Exception as e:
                     print(f"  [identity-segments] segment persist failed ({e})")
+            if self.status == "finalizing":
+                self.status = "completed"
+                await self._send_ws(jsonify({
+                    "type": "complete", "total_frames": self.total_frames,
+                    "robots": delivery.robots if delivery else self._canonical_robot_rows(),
+                    "scoring_events": delivery.events[-10:] if delivery else self._recent_events_data(),
+                    "final_scores": self.alliance_scores, "periods": self.match_periods,
+                    "autonomous_paths": dict(self.autonomous_paths),
+                    "processing_sec": timings.get("total"), "timings": timings,
+                    "degradation_warnings": getattr(self, "degradation_warnings", []),
+                    "config": self.config.non_defaults(),
+                    "corner_calibration": getattr(self, "_corner_calib_outcomes", {}),
+                }))
             self._schedule_roborecon_push()
             # Before the render is queued: _queue_hud_render clears
             # _replay_render_pending, which decides where the video comes from.
@@ -14318,7 +14403,7 @@ def _kill_render(proc, pgid: Optional[int]) -> None:
         pass
 
 
-async def _run_render(replay_id: str) -> None:
+async def _run_render(replay_id: str, *, sam3_overlay=False) -> None:
     try:
         timeout = _render_timeout_s(await database.get_replay(replay_id))
     except Exception as e:          # a DB error must not strand the row at queued
@@ -14327,6 +14412,7 @@ async def _run_render(replay_id: str) -> None:
     try:
         proc = await asyncio.create_subprocess_exec(
             *_render_command(replay_id), "--deadline-s", f"{timeout:g}",
+            *(["--sam3-overlay"] if sam3_overlay else []),
             cwd=str(PROJECT_ROOT),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
             start_new_session=True)
@@ -14344,7 +14430,8 @@ async def _run_render(replay_id: str) -> None:
                 failed_row = await database.get_replay(replay_id)
             except Exception:
                 failed_row = None
-            _gdrive_render_done(replay_id, "render_failed", None, failed_row)
+            if not sam3_overlay:
+                _gdrive_render_done(replay_id, "render_failed", None, failed_row)
             return
         rc = proc.returncode
         tail = " | ".join((out or b"").decode(errors="replace").strip().splitlines()[-3:])
@@ -14362,7 +14449,8 @@ async def _run_render(replay_id: str) -> None:
                                              f"renderer exited {rc}: {tail[-300:]}")
     print(f"[hud-render] {replay_id}: {status}")
     # The renderer wrote the final video_path into the row read above.
-    _gdrive_render_done(replay_id, status, row.get("video_path"), row)
+    if not sam3_overlay:
+        _gdrive_render_done(replay_id, status, row.get("video_path"), row)
 
 
 def _gdrive_render_done(replay_id: str, status, video_path, row=None) -> None:
@@ -14376,13 +14464,44 @@ def _gdrive_render_done(replay_id: str, status, video_path, row=None) -> None:
         print(f"[gdrive] {replay_id}: video not queued: {e}")
 
 
+async def _render_sam3_overlay(replay_id: str) -> None:
+    """The single render worker shares the scorer GPU only for requested masks."""
+    from contextlib import AsyncExitStack
+    from web import judge_lifecycle
+
+    async with AsyncExitStack() as stack:
+        # Wait for all local jobs, including final label readers. The ordinary
+        # CPU renderer may still run in parallel with analysis.
+        for _ in range(max(1, MAX_CONCURRENT_JOBS)):
+            await stack.enter_async_context(_job_slots)
+        if _sam_phase_lock.enabled:
+            await _sam_phase_lock.acquire()
+            stack.callback(_sam_phase_lock.release)
+        cfg = JobConfig()
+        if cfg.judge_phase_exclusive and judge_lifecycle.is_local_jev_url():
+            if not await judge_lifecycle.ensure_stopped():
+                raise RuntimeError("Could not free the local judge GPU for SAM 3")
+        if cfg.vllm_phase_exclusive and os.environ.get("TEAM_READER") == "vllm":
+            from web import vllm_lifecycle
+            if not await vllm_lifecycle.ensure_stopped():
+                raise RuntimeError("Could not free the local vLLM GPU for SAM 3")
+        await _run_render(replay_id, sam3_overlay=True)
+
+
 async def _render_worker(q: asyncio.Queue) -> None:
     while True:
-        replay_id = await q.get()
+        replay_id, sam3_overlay = await q.get()
         try:
-            await _run_render(replay_id)
+            if sam3_overlay:
+                await _render_sam3_overlay(replay_id)
+            else:
+                await _run_render(replay_id)
         except Exception as e:
             print(f"[hud-render] worker error on {replay_id}: {e}")
+            try:
+                await database.set_render_status(replay_id, "render_failed", str(e))
+            except Exception as err:
+                print(f"[hud-render] could not record failure: {err}")
         finally:
             _render_inflight.discard(replay_id)
             q.task_done()
@@ -14398,7 +14517,7 @@ def _render_queue_get() -> asyncio.Queue:
     return _render_queue
 
 
-async def enqueue_render(replay_id: str) -> bool:
+async def enqueue_render(replay_id: str, *, sam3_overlay=False) -> bool:
     """Queue a HUD render (render_status = queued). False when this replay
     is already queued or rendering in this process."""
     if replay_id in _render_inflight:
@@ -14406,7 +14525,7 @@ async def enqueue_render(replay_id: str) -> bool:
     _render_inflight.add(replay_id)
     try:
         await database.set_render_status(replay_id, "queued", None)
-        _render_queue_get().put_nowait(replay_id)
+        _render_queue_get().put_nowait((replay_id, sam3_overlay))
     except Exception:
         _render_inflight.discard(replay_id)
         raise
@@ -18930,17 +19049,24 @@ async def tracker_models():
     vllm_installed = (Path(__file__).parent.parent / ".venv-vllm" / "bin" / "vllm").exists()
     vllm_state = "online" if vllm_up else ("on-demand" if vllm_installed else "unavailable")
 
+    defaults = JobConfig()
     return {
         "default": SAM2_MODEL_SIZE,
-        "default_backend": TRACKING_BACKEND,
-        "robot_orientation": JobConfig().robot_orientation,
+        "default_backend": defaults.tracking_backend,
+        "robot_orientation": defaults.robot_orientation,
+        "whole_match": defaults.whole_match,
         "vllm_available": vllm_up or vllm_installed,
         "vllm_state": vllm_state,
         "backends": [
             {
+                "id": "detector",
+                "label": "Detector",
+                "detail": "no mask propagation",
+            },
+            {
                 "id": "sam3",
                 "label": "SAM 3",
-                "detail": "instance tracking — best identity, default",
+                "detail": "mask propagation during tracking",
             },
             {
                 "id": "sam2",
@@ -19368,11 +19494,20 @@ async def download_replay_orientation(replay_id: str):
 
 
 @app.get("/api/replays/{replay_id}/download/data")
-async def download_replay_data(replay_id: str):
+async def download_replay_data(replay_id: str, whole_match: bool = False):
     """Serve the match data (meta.json: summary + per-frame tracking + events) as a download."""
     row = await database.get_replay(replay_id)
     if not row or not Path(row["meta_path"]).exists():
         return JSONResponse(status_code=404, content={"error": "not found"})
+    if whole_match:
+        from web.field.hindsight import FILENAME
+        meta = Path(row["meta_path"])
+        path = meta.with_name(FILENAME)
+        if not path.is_file() or json.loads(meta.read_text())["summary"].get(
+                "whole_match", {}).get("status") != "complete":
+            return JSONResponse(status_code=404, content={"error": "paths unavailable"})
+        return FileResponse(path, media_type="application/json",
+                            filename=_safe_filename(row["label"], "whole_match.json"))
     return FileResponse(row["meta_path"], media_type="application/json",
                         filename=_safe_filename(row["label"], "json"))
 
@@ -19674,7 +19809,7 @@ async def clear_gallery(event_key: str):
 
 
 @app.post("/api/replays/{replay_id}/render")
-async def render_replay_endpoint(replay_id: str):
+async def render_replay_endpoint(replay_id: str, sam3_overlay: bool = False):
     """Queue a HUD video render (final labels + recorded corrections). 409
     while one is queued or running for this replay."""
     row = await database.get_replay(replay_id)
@@ -19683,7 +19818,7 @@ async def render_replay_endpoint(replay_id: str):
     busy = replay_id in _render_inflight
     if not busy and row.get("meta_path"):
         busy = hud_render.lock_holder(Path(row["meta_path"]).parent) is not None
-    if busy or not await enqueue_render(replay_id):
+    if busy or not await enqueue_render(replay_id, sam3_overlay=sam3_overlay):
         # A correction made now is recorded, but the running render read the
         # corrections when it started: the user re-renders once it finishes.
         return JSONResponse(status_code=409, content={"error": RENDER_BUSY_MESSAGE})

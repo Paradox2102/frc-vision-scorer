@@ -105,9 +105,9 @@ def test_run_sets_rendering_then_rendered_with_the_video_columns(db, tmp_path, m
     seen = []
     real = hud_render.render_replay
     monkeypatch.setattr(hud_render, "render_replay",
-                        lambda r, p=None: (seen.append((_row(r)["render_status"],
+                        lambda r, p=None, **kw: (seen.append((_row(r)["render_status"],
                                                         (d / "render.lock").exists())),
-                                           real(r, p))[1])
+                                           real(r, p, **kw))[1])
     code, stats = hud_render.run(rid)
     assert code == 0 and seen == [("rendering", True)]
     row = _row(rid)
@@ -222,7 +222,7 @@ def test_cli_takes_a_deadline_and_defaults_to_the_clamp(db, tmp_path, monkeypatc
     rid, d, dbp = make_replay(tmp_path)
     seen = []
     monkeypatch.setattr(hud_render, "run",
-                        lambda r, p=None, deadline_s=None: (seen.append(deadline_s), (0, {}))[1])
+                        lambda r, p=None, deadline_s=None, sam3_overlay=False: (seen.append(deadline_s), (0, {}))[1])
     assert hud_render.main([rid, "--db", str(dbp), "--deadline-s", "12.5"]) == 0
     assert hud_render.main([rid, "--db", str(dbp)]) == 0
     assert seen == [12.5, hud_render.render_timeout_s(_row(rid))] and seen[1] == 600
@@ -328,7 +328,7 @@ def test_startup_sweep(db, tmp_path, monkeypatch):
         assert asyncio.run(app_mod._sweep_stale_renders()) == {"requeued": 1, "failed": 1}
     finally:
         kill(holder)
-    assert q.items == ["q"] and _row("q")["render_status"] == "queued"   # re-enqueued
+    assert q.items == [("q", False)] and _row("q")["render_status"] == "queued"   # re-enqueued
     assert (_row("r")["render_status"], _row("r")["render_error"]) == ("render_failed",
                                                                        "server restarted")
     assert _row("held")["render_status"] == "rendering"
@@ -350,7 +350,7 @@ def test_knob_on_replay_rows_are_inserted_queued(db, tmp_path, monkeypatch):
     q = _FakeQueue()
     monkeypatch.setattr(app_mod, "_render_queue_get", lambda: q)
     assert asyncio.run(app_mod._sweep_stale_renders()) == {"requeued": 1, "failed": 0}
-    assert q.items == [rid]
+    assert q.items == [(rid, False)]
 
 
 def test_a_failure_to_queue_marks_the_row_failed(db, tmp_path, monkeypatch):
@@ -425,14 +425,15 @@ class _FakeQueue:
         self.items.append(x)
 
 
-def test_render_endpoint_queues_and_409s_while_in_flight(db, tmp_path, monkeypatch):
+@pytest.mark.parametrize("overlay", [False, True])
+def test_render_endpoint_queues_and_409s_while_in_flight(db, tmp_path, monkeypatch, overlay):
     rid, d, _ = make_replay(tmp_path)
     q = _FakeQueue()
     monkeypatch.setattr(app_mod, "_render_queue_get", lambda: q)
     c = TestClient(app_mod.app)
-    r = c.post(f"/api/replays/{rid}/render")
+    r = c.post(f"/api/replays/{rid}/render" + ("?sam3_overlay=true" if overlay else ""))
     assert r.status_code == 200 and r.json() == {"status": "queued", "id": rid}
-    assert q.items == [rid] and _row(rid)["render_status"] == "queued"
+    assert q.items == [(rid, overlay)] and _row(rid)["render_status"] == "queued"
     busy = c.post(f"/api/replays/{rid}/render")
     assert busy.status_code == 409
     assert busy.json()["error"] == "a render is running — re-render again when it finishes"
@@ -462,3 +463,65 @@ def test_list_and_meta_endpoints_report_the_render(db, tmp_path):
     info = c.get(f"/api/replays/{rid}").json()["replay_info"]
     assert info["render_status"] == "rendered" and info["render_stats"]["frames"] == 12
     assert c.get(f"/api/replays/{rid}/video").status_code == 200
+
+
+def test_mask_render_is_opt_in_and_leaves_evidence_intact(db, tmp_path, monkeypatch):
+    import numpy as np
+    from web.field.sam3_overlay import Overlay
+
+    rid, d, _ = make_replay(tmp_path, n_meta=3)
+    evidence = [d / "meta.json", d / "draw.jsonl.gz"]
+    before = [p.read_bytes() for p in evidence]
+    prompts = []
+
+    def predict(self, main, boxes):
+        prompts.extend(boxes)
+        out = np.zeros((len(boxes), *main.shape[:2]), dtype=bool)
+        for mask, (x, y, x2, y2) in zip(out, boxes):
+            mask[y:y2, x:x2] = True
+        return out
+
+    monkeypatch.setattr(Overlay, "_predict", predict)
+    code, stats = hud_render.run(rid)
+    assert code == 0 and not prompts and stats["sam3_overlay_masks"] == 0
+    code, stats = hud_render.run(rid, sam3_overlay=True)
+    assert code == 0 and stats["sam3_overlay_masks"] == len(prompts) == 6
+    assert [p.read_bytes() for p in evidence] == before
+    previous = (d / "hud.mp4").read_bytes()
+    monkeypatch.setattr(Overlay, "apply", lambda *a: None)
+    assert hud_render.run(rid, sam3_overlay=True)[0] == 1
+    assert (d / "hud.mp4").read_bytes() == previous
+
+
+def test_sam3_render_waits_for_jobs_and_releases_local_judge(db, tmp_path, monkeypatch):
+    from web import judge_lifecycle
+
+    rid, _, _ = make_replay(tmp_path)
+    slots = asyncio.Semaphore(1)
+    monkeypatch.setattr(app_mod, "_job_slots", slots)
+    monkeypatch.setattr(app_mod, "MAX_CONCURRENT_JOBS", 1)
+    monkeypatch.setattr(app_mod, "JobConfig", lambda: SimpleNamespace(
+        judge_phase_exclusive=True, vllm_phase_exclusive=False))
+    monkeypatch.setattr(judge_lifecycle, "is_local_jev_url", lambda: True)
+    calls = []
+
+    async def stop():
+        calls.append("stop")
+        return True
+
+    async def render(replay_id, *, sam3_overlay=False):
+        calls.append((replay_id, sam3_overlay, slots.locked()))
+
+    monkeypatch.setattr(judge_lifecycle, "ensure_stopped", stop)
+    monkeypatch.setattr(app_mod, "_run_render", render)
+
+    async def run():
+        async with slots:
+            assert await app_mod.enqueue_render(rid, sam3_overlay=True)
+            await asyncio.sleep(0)
+            assert not calls
+        await asyncio.wait_for(app_mod._render_queue.join(), 3)
+        assert not slots.locked()
+
+    asyncio.run(run())
+    assert calls == ["stop", (rid, True, True)]

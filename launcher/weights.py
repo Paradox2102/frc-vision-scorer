@@ -2,12 +2,13 @@
 
 from pathlib import Path
 
+MAIN = "runs/train/det_v5_yolo26l_1280/weights/best.pt"
 BUMPER = "runs/train/frc_bumpers_2026cur_v3/weights/best.pt"
 
 
 def missing_weights(root=Path("."), local=False):
     files = (
-        "runs/train/det_v5_yolo26l_1280/weights/best.pt",
+        MAIN,
         "runs/train/det_v5_rtdetrl_1024/weights/best.pt",
         BUMPER,
         "data/teacher/models/s1_digits.pt",

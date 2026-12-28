@@ -23,7 +23,7 @@ def emit(**fields):
     print("\n" + PREFIX + json.dumps(fields, allow_nan=False), flush=True)
 
 
-def check(name, fn, advice):
+def check(name, fn, advice, *, optional=False):
     try:
         detail = fn()
     except Exception as exc:  # noqa: BLE001 - isolate third-party model errors
@@ -35,7 +35,7 @@ def check(name, fn, advice):
             advice = "The runtime cannot find the CUDA driver library. Check GPU access and library paths."
         elif "out of memory" in str(exc).lower():
             advice = "Free GPU memory and retry with other GPU workloads stopped."
-        emit(name=name, status="fail", detail=f"{type(exc).__name__}. {advice}")
+        emit(name=name, status="warn" if optional else "fail", detail=f"{type(exc).__name__}. {advice}")
         return False
     emit(name=name, status="pass", detail=detail or "Passed")
     return True
@@ -190,6 +190,18 @@ def test_image():
     return image
 
 
+def detector():
+    from ultralytics import YOLO
+
+    from launcher.weights import MAIN
+    from web.device import place_detector
+
+    model = place_detector(YOLO(MAIN))
+    if len(model(test_image(), imgsz=320, verbose=False)) != 1:
+        raise RuntimeError("Unexpected detector output")
+    return "Main-view detector inference passed"
+
+
 def track():
     import cv2
 
@@ -267,7 +279,16 @@ def run(backend, local, models=False, docker=False):
             "Fetch missing weights with Install.",
         ):
             return False
-        passed = check("SAM 3", track, "Check SAM 3 access, checkpoint and GPU memory.")
+        from web.job_config import JobConfig
+
+        passed = check("Detector", detector, "Check the main-view detector and GPU.")
+        gc.collect()
+        release_gpu_cache()
+        optional = JobConfig().tracking_backend != "sam3"
+        masks = check(
+            "SAM 3", track, "Check SAM 3 access, checkpoint and GPU memory.", optional=optional
+        )
+        passed = passed and (optional or masks)
         gc.collect()
         release_gpu_cache()
         passed = (

@@ -20,14 +20,19 @@ MAX_DIST_M = 0.6    # live and final rows come from the same tracker: they coinc
 MAX_DT_S = 0.25     # final rows are 10 Hz; balls are stamped at 60 Hz
 
 
+def _unknown(alliance):
+    return {"blue": "B?", "red": "R?"}.get(alliance, "?")
+
+
 class FinalLabels:
     """Final team label per replay row, looked up by (time, field position)."""
 
     def __init__(self, frames: Iterable[Mapping], fps: float,
-                 roster: Optional[Mapping[str, str]] = None):
+                 roster: Optional[Mapping[str, str]] = None, *, solved: bool = False):
         """``frames``: replay frames (``rec.frames`` / meta.json) after finalize
         relabelling; ``roster``: team -> alliance. A label off the roster
         counts as no label."""
+        self.solved = solved
         fps = float(fps or 30.0)
         roster = {hud_labels.norm_team(k): v for k, v in (roster or {}).items()
                   if hud_labels.norm_team(k)}
@@ -71,9 +76,13 @@ class FinalLabels:
     def resolve(self, key: Optional[str], t: float, x: float, y: float,
                 alliance: Optional[str] = None) -> Optional[str]:
         """The final team for a record keyed ``key`` with its robot at (x, y)
-        at time ``t``; ``key`` itself when the final rows have no label there."""
+        at time ``t``. Only legacy replays retain unmatched live team guesses."""
         hit = self.team_at(t, x, y, alliance)
-        return hit[0] if hit and hit[0] else key
+        if hit and hit[0]:
+            return hit[0]
+        if self.solved:
+            return _unknown(alliance)
+        return key
 
 
 def remap_launch_timeline(timeline: Sequence[tuple[float, dict]], video_t: Sequence[float],
@@ -81,6 +90,9 @@ def remap_launch_timeline(timeline: Sequence[tuple[float, dict]], video_t: Seque
     """Re-key a launch-state timeline [(t, {robot_key: state})] (``t`` in any
     clock; ``video_t`` = the same entries' video seconds). Two live keys that
     resolve to one team: the nearer keeps the team, the other its live key.
+    For solved paths keep only the closest state per matched team and update
+    the embedded robot key in place. The radar snapshots and both timelines
+    reference the same state objects from FuelLaunchDetector.update().
     Returns (timeline, states re-keyed)."""
     out: list[tuple[float, dict]] = []
     moved = 0
@@ -96,7 +108,13 @@ def remap_launch_timeline(timeline: Sequence[tuple[float, dict]], video_t: Seque
                                  e[2][1] if e[2] else 0.0))
         new: dict = {}
         for rk, st, h in hits:
+            if labels.solved and (not h or not h[0] or h[0] in new):
+                if "robot" in st:
+                    st["robot"] = _unknown(st.get("alliance"))
+                continue
             key = h[0] if h and h[0] and h[0] not in new else rk
+            if labels.solved and "robot" in st:
+                st["robot"] = key
             if key in new:          # live key already taken by a re-keyed robot
                 continue
             new[key] = st

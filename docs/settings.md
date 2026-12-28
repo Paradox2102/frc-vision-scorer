@@ -10,7 +10,7 @@ Status describes the control, independent of whether it starts enabled. Supporte
 
 | JSON key | Environment | Type | Default | Choices or bounds | Status | Older aliases |
 |---|---|---|---|---|---|---|
-| `tracking_backend` | `TRACKING_BACKEND` | str | `sam3` | sam2, sam3 | Supported | — |
+| `tracking_backend` | `TRACKING_BACKEND` | str | `detector` | sam2, sam3, detector | Supported | — |
 | `sam2_model_size` | `SAM2_MODEL_SIZE` | str | `small` | tiny, small, base_plus, large | Legacy | — |
 | `sam3_track_fps` | `SAM3_TRACK_FPS` | float | `10.0` | ≥ 0.5, ≤ 60.0 | Supported | `sam2_track_fps`, `SAM2_TRACK_FPS` |
 | `frame_knobs_fps_relative` | `FRAME_KNOBS_FPS_RELATIVE` | bool | `true` | — | Supported | — |
@@ -134,6 +134,7 @@ Status describes the control, independent of whether it starts enabled. Supporte
 | `label_fill` | `LABEL_FILL` | str | `bracketed` | off, bracketed, persist | Supported | — |
 | `window_labels_eliminate` | `WINDOW_LABELS_ELIMINATE` | bool | `true` | — | Supported | — |
 | `window_labels_reader` | `WINDOW_LABELS_READER` | str | `student_only` | jev, student, student_only | Supported | — |
+| `whole_match` | `WHOLE_MATCH` | bool | `true` | — | Supported | — |
 | `hindsight_capture` | `HINDSIGHT_CAPTURE` | bool | `false` | — | Experimental | — |
 | `event_lineup` | `EVENT_LINEUP` | bool | `false` | — | Experimental | — |
 | `robot_embedder` | `ROBOT_EMBEDDER` | str | `s4` | dinov3, s4 | Supported | — |

@@ -20,7 +20,7 @@ FRAMES = [{"frame_num": 420 + 12 * i, "scores": {},
                        "confirmed": False, "field_pos": [12.0, 3.0]}]} for i in range(10)]
 
 
-def _job(on=True, status="completed"):
+def _job(on=True, status="finalizing"):
     job = InferenceJob.__new__(InferenceJob)
     job.status = status
     job.job_id = "wl_test"

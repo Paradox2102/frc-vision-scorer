@@ -124,8 +124,8 @@ class Knob:
 
 KNOBS = [
     # --- tracking backend ---
-    Knob("tracking_backend", "TRACKING_BACKEND", str, "sam3",
-         choices=("sam2", "sam3"), section="Tracking backend"),
+    Knob("tracking_backend", "TRACKING_BACKEND", str, "detector",
+         choices=("sam2", "sam3", "detector"), section="Tracking backend"),
     Knob("sam2_model_size", "SAM2_MODEL_SIZE", str, "small",
          choices=("tiny", "small", "base_plus", "large"), status="Legacy", section="Tracking backend"),
     # Nov 6 2026 interim live-event defaults ("B3"): sam3_track_fps 5,
@@ -1170,6 +1170,8 @@ KNOBS = [
     # Falls back to the re-solve chain when the fit / tags / pose do not hold.
     Knob("camera_segments_transfer", "CAMERA_SEGMENTS_TRANSFER", bool, True,
          status="Experimental", section="Fusion & field position"),
+    # Finalize replay, scoring and scouting paths from the complete recording.
+    Knob("whole_match", "WHOLE_MATCH", bool, True, section="Identity & votes"),
     # Record immutable evidence for offline evaluation only. No extra inference.
     Knob("hindsight_capture", "HINDSIGHT_CAPTURE", bool, False, status="Experimental", section="Identity & votes"),
     # Event lineup store (docs/code-map.md):

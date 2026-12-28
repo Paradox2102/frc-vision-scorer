@@ -2809,9 +2809,8 @@ class MaskFieldTracker:
         Orchestrates the pure Task 2/3 logic against the real predictor
         protocol: run cheap TBD over every exported frame, find the few
         ambiguous windows, and pay for SAM mask propagation *only* inside those
-        windows. Completely independent of :meth:`track` -- when the selective
-        feature is off this method is simply never called, so it is a pure
-        addition with zero behaviour change to the existing pipeline.
+        windows. DetectorFieldTracker uses just the first stage, even when
+        selective propagation is disabled for SAM.
 
         Args:
             frames_dir: Directory of zero-padded JPEG frames (``00000.jpg`` …);
@@ -2863,7 +2862,7 @@ class MaskFieldTracker:
             merge_selective_results,
         )
 
-        predictor = self._predictor
+        detector_only = getattr(self, "detector_only", False)
 
         # -- Phase A: per-frame TBD over every exported frame --------------
         frame_paths = sorted(_glob.glob(os.path.join(frames_dir, "*.jpg")))
@@ -2875,6 +2874,8 @@ class MaskFieldTracker:
             try:
                 dets = detect_frame_fn(i, path) or []
             except Exception:
+                if detector_only:
+                    raise
                 dets = []
             if (embed_frame_fn is not None and dets
                     and getattr(cfg, "app_weight", 0.0) > 0.0):
@@ -2913,8 +2914,8 @@ class MaskFieldTracker:
                     obj_colors[oid] = c
         self.selective_obj_colors = obj_colors
 
-        # Cooperative stop: emit the pure-TBD partial, no SAM.
-        if stopped:
+        # The detector backend finishes here, before constructing any SAM windows.
+        if stopped or detector_only:
             results, renames = merge_selective_results(history, [], cfg)
             self.selective_stats = {
                 "frames": len(history), "windows": 0, "sam_frames": 0,
@@ -2926,6 +2927,7 @@ class MaskFieldTracker:
                     "frames_embedded": app_frames, "dets_embedded": app_dets}
             return results
 
+        predictor = self._predictor
         # -- Phase B: offline window construction --------------------------
         frame_hw = self._selective_frame_hw(frame_paths)
         specs = find_windows(history, tbd.gap_reappearances, n_frames, cfg,
@@ -3228,3 +3230,14 @@ class MaskFieldTracker:
 
 #: Legacy name of :class:`MaskFieldTracker` (pre-rename imports / pickles).
 Sam2FieldTracker = MaskFieldTracker
+
+
+class DetectorFieldTracker(MaskFieldTracker):
+    """Phase A of the selective tracker, without a SAM model or mask fallback."""
+
+    detector_only = True
+
+    def __init__(self):
+        # Deliberately skip the SAM2 constructor. Only track_selective is supported.
+        self.selective_stats = {}
+        self.selective_obj_colors = {}

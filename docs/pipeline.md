@@ -39,15 +39,18 @@ On top of the models are sanity checks added one false positive at a time:
 boxes that overlap a person, or that are implausibly wide for their distance
 from the camera, are rejected.
 
-### Tracking: multi-camera field tracker + SAM 3
+### Multi-camera detection and whole-match paths
 
-The tracker turns per-frame detections into six robots moving around the
-field, merging all three cameras in field coordinates. When a robot goes
-somewhere no camera can see, it coasts instead of becoming a "new" robot when
-it reappears. **SAM 3** (Meta's Segment Anything 3) masks and follows whole
-robots, but only runs where it's needed: when robots get close, cross, or
-disappear behind something. The current Balanced preset samples at 10 fps. See the
-[tracking guide](SAM3.md) for selective windows and [past results](experiments.md) for the frame-rate trade-off.
+The Balanced preset samples at 10 fps. The tracker associates detections in
+each view, then merges the observations in field coordinates. A live slot
+can change occupants during a match. After the final bumper reads, the
+[whole-match solver](whole-match-jobs.md) links detections to roster teams
+across each processed range. It can recover positions that never received
+a live slot. It flags short interpolated gaps as estimates.
+
+For a video with masks, choose **Render SAM 3 overlay** on the saved replay.
+The renderer prompts SAM 3 with robot boxes without rerunning scoring.
+[Selective SAM tracking](SAM3.md) remains available for comparison.
 
 ### Identity: reading bumper numbers
 

@@ -256,7 +256,7 @@ def optimize(times, xy, offsets, scores):
 
 
 def solve(meta, trace, roster, fps, packed=None, panels=None, *, gap=2):
-    """Return detached tracks, never a finalized replay or scoring evidence."""
+    """Solve team paths without modifying the input frames."""
     summary = meta["summary"]
     frames = meta["frames"]
     fn = np.array([r["frame_num"] for r in frames])
@@ -313,7 +313,7 @@ def solve(meta, trace, roster, fps, packed=None, panels=None, *, gap=2):
         ):
             raise ValueError("Invalid or unordered appearance evidence")
         scores += gallery(nodes, times, np.array(indices), vectors, teams)
-    for start, end in ranges:
+    for period_index, (start, end) in enumerate(ranges):
         a, b = np.searchsorted(fn, [start, end + 1])
         sl = slice(offsets[a], offsets[b])
         if sl.start == sl.stop:
@@ -321,7 +321,7 @@ def solve(meta, trace, roster, fps, packed=None, panels=None, *, gap=2):
         chosen = optimize(times[sl], xy[sl], offsets[a : b + 1] - sl.start, scores[sl])
         for k, team in enumerate(teams):
             path = np.flatnonzero(chosen[:, k]) + sl.start
-            append_path(result, fn, team, roster[team], nodes, ix, xy, times, path, gap)
+            append_path(result, fn, team, roster[team], nodes, ix, xy, times, path, gap, period_index)
     if panels:
         for frame in result:
             remove_overlapping_estimates(frame, panels.get(frame["frame_num"], ()))
@@ -355,9 +355,10 @@ def remove_overlapping_estimates(frame, reads):
     ]
 
 
-def append_path(result, fn, team, side, nodes, ix, xy, times, path, gap):
+def append_path(result, fn, team, side, nodes, ix, xy, times, path, gap, period_index=0):
     """Split unreachable jumps. Never let an estimate seed another estimate."""
-    segment = 0
+    # A processing break always ends a segment, even between adjacent samples.
+    segment = period_index * len(fn)
 
     def emit(i, pos, source):
         result[i]["robots"].append(

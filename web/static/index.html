@@ -130,14 +130,17 @@
                                 <input type="text" id="youtubeUrl" placeholder="https://youtube.com/watch?v=...">
                             </div>
                             <div class="input-group debug-only">
-                                <label for="trackingBackend">Segmentation tracker:</label>
+                                <label for="trackingBackend">Tracking backend</label>
                                 <select id="trackingBackend">
                                     <!-- options populated from /api/tracker_models -->
                                 </select>
                                 <small style="color:#889;display:block;margin-top:4px;">
-                                    SAM 3 is the default: best identity in full-match A/B testing
-                                    (6/6 confirmed on qm24) at roughly half the wall-clock.
-                                    SAM 2.1 remains as the legacy fallback.
+                                    Detector tracking skips masks. Add a SAM 3 overlay from the saved replay.
+                                </small>
+                                <label><input type="checkbox" id="wholeMatch">
+                                    Use whole-match paths for scoring and exports</label>
+                                <small style="color:#889;display:block;margin-top:4px;">
+                                    Resolves team paths after tracking. Requires a match roster and calibrated views.
                                 </small>
                             </div>
                             <div class="input-group debug-only" id="teamReaderGroup">
@@ -482,6 +485,11 @@
                             <a class="btn-small debug-only" id="replayDownloadData" download>&#11015; Data (JSON)</a>
                         </span>
                     </div>
+                    <div class="debug-only" id="replayPathBar" hidden>
+                        <strong>Experimental whole-match paths</strong>
+                        <span id="replayPathStatus"></span>
+                        <a id="replayDownloadPaths" download>Download paths (JSON)</a>
+                    </div>
                     <div id="replayOrientationBar" hidden>
                         <label><input type="checkbox" id="replayOrientation"> Bumper wireframes</label>
                         <span id="replayOrientationNote"></span>
@@ -520,6 +528,12 @@
                                     <button class="btn-small" id="replayRenderRetryBtn" style="display:none;">Retry</button>
                                 </div>
                             </div>
+                            <div class="replay-render-bar" id="replayRenderBar">
+                                <button class="btn-small" id="replaySam3Btn" title="Generate masks on the GPU without changing scores or paths">Render SAM 3 overlay</button>
+                                <button class="btn-small" id="replayRerenderBtn">Re-render standard video</button>
+                                <span class="review-status" id="replayRerenderStatus" role="status"></span>
+                            </div>
+                            <div class="replay-render-stats" id="replayRenderStats" style="display:none;"></div>
                             <div class="replay-timing-card debug-only" id="replayTimingCard" style="display:none;">
                                 <div class="timeline-header">PROCESSING TIME</div>
                                 <div class="timing-breakdown" id="replayTimingBreakdown"></div>
@@ -569,11 +583,6 @@
                     <div id="replayReviewCard" class="card" style="display:none">
                         <h3>Review &amp; correct identities</h3>
                         <div id="replayReviewGrid" class="review-grid"></div>
-                        <div class="replay-render-bar" id="replayRenderBar" style="display:none;">
-                            <button class="btn-small" id="replayRerenderBtn">Re-render video</button>
-                            <span class="review-status" id="replayRerenderStatus"></span>
-                        </div>
-                        <div class="replay-render-stats" id="replayRenderStats" style="display:none;"></div>
                     </div>
                 </div>
             </section>

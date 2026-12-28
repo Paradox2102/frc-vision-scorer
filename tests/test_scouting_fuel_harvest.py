@@ -445,7 +445,10 @@ def test_loader_attaches_backfill_when_no_sidecar(tmp_path, monkeypatch):
     c = _md(None, {}, key="2026tst_qm1")
     c.replay_dir = str(rd)
     c.floor_fuel = loader._load_floor_fuel_sidecar(rd)          # what load_event does
-    loader.attach_floor_fuel("2026tst", [a, b, c])
+    solved = _md(None, {}, key="2026tst_qm1")
+    solved.path_source = "whole_match"
+    loader.attach_floor_fuel("2026tst", [a, b, c, solved])
+    assert solved.floor_fuel_path is None and solved.floor_fuel is None
     assert a.floor_fuel_path.endswith("2026tst_qm1.json.gz") and a.floor_fuel["frames"]
     assert b.floor_fuel is None and b.floor_fuel_path is None
     assert c.floor_fuel_path == str(rd / "floor_fuel.json.gz")

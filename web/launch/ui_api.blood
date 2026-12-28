@@ -1,0 +1,126 @@
+namespace launch
+
+// Only these fields reach the browser. Pending commands, model inputs and the
+// launcher's private link never participate in status serialization.
+@derive(std.Json)
+priv struct UiStatus {
+    task:str="",message:str="",report:Vec<Check>=[],report_title:str=""
+    running:bool=false,port:Option<u16>=.None,ready:bool=false
+    available:Option<str>=.None,updated:bool=false,update_notice:str=""
+}
+
+@derive(std.Json)
+priv struct UiLoad {
+    version:str,browser:bool,defaults:Config=Config{},max_jobs:i64=4
+    settings:Config,profiles:Map<str,str>,references:std.json.Value,replays:std.json.Value
+}
+
+priv struct UiCommand {
+    action:str,cfg:Config,hardware:Hardware,release:Option<str>=.None,automatic:bool=false
+}
+
+priv struct UiState {
+    hardware:Hardware,port:u16,browser:bool
+    closing:bool=false,status:UiStatus=UiStatus{},pending:Option<UiCommand>=.None
+    candidate:std.json.Value=.Null,references:std.json.Value
+}
+
+priv fn ui_share(move q:std.sync.Shared<std.sync.Mutex<UiState>>) -> std.sync.Shared<std.sync.Mutex<UiState>> {move q}
+
+priv fn ui_queue(mut s:UiState,action:str,cfg:Config,automatic:bool) {
+    let title=match action {
+        "doctor"=>"Diagnostics"
+        "models"=>"Model checks"
+        "benchmark"=>"Benchmark"
+        _=>"Results"
+    }
+    if action=="updates" || action=="update" {s.status.update_notice=""}
+    if action=="updates" {s.status.available=.None}
+    if action=="benchmark" {s.candidate=.Null}
+    s.status.task=action.clone()
+    s.status.message=""
+    if action!="start" {
+        s.status.report=[]
+        if !automatic {title.push(if cfg.runtime=="native" {" · Native"}else{" · Docker"})}
+        s.status.report_title=move title
+    }
+    if action=="stop" {
+        s.status.running=false
+        s.status.ready=false
+        s.status.port=.None
+    }
+    s.pending=.Some(UiCommand{action:action.clone(),cfg:cfg.clone(),release:s.status.available.clone(),
+        hardware:s.hardware.clone(),automatic:automatic})
+}
+
+priv fn ui_preview(s:UiState,cfg:Config) -> Plan needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock} fails {Error} {
+    let p=plan_for(s.hardware,cfg,inputs()?,s.candidate)
+    p.preset_reference=bench.preset_reference(s.references,json(p))
+    p
+}
+
+priv fn ui_settings(data:std.json.Value,action:str) -> Config fails {Error} {
+    if action=="stop" || action=="quit" || action=="updates" || action=="update" {return Config{}}
+    let fields=data.get("settings") ?? .Null
+    if !fields.is_object() {fail problem("Unknown launcher setting.")}
+    settings(as_map(fields))?
+}
+
+priv fn ui_api(mut s:UiState,action:str,data:std.json.Value) -> std.json.Value
+        needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock} fails {Error} {
+    if action=="status" {return json(s.status)}
+    if action=="load" {
+        let names:Map<str,str>=Map.new()
+        for key in profile_names() {names.insert(key.clone(),profile(key).label.clone())}
+        return json(UiLoad{version:version(),browser:s.browser,settings:load_config()?,
+            profiles:move names,references:s.references.clone(),replays:bench.replay_references(".")})
+    }
+    if s.closing {fail problem("The launcher is closing.")}
+    if s.status.updated && action!="quit" {fail problem("Reopen the launcher to use the new release.")}
+    let cfg=ui_settings(data,action)?
+    if (action=="preview" || action=="save" || action=="start") && cfg.port==s.port.to_i64() {
+        fail problem("The launcher is using that port. Choose another scorer port.")
+    }
+    if action=="preview" {return json(ui_preview(s,cfg)?)}
+    if !s.status.task.is_empty() {fail problem("Wait for the current operation to finish.")}
+    let ok=json(Map.new<str,str>())
+    if action=="save" {
+        let values=data.get("keys") ?? json(Map.new<str,str>())
+        let credentials=std.json.decode<Map<str,str>>(values.encode()) ?? fail problem("Invalid credential.")
+        save_config(cfg,credentials)?
+        return json(ui_preview(s,cfg)?)
+    }
+    if action=="quit" {
+        if s.status.running {fail problem("Stop Parallax first.")}
+        s.closing=true
+        return ok
+    }
+    if action=="start" && s.status.running {fail problem("Parallax is already running.")}
+    if s.status.running && action!="stop" {fail problem("Stop the server first.")}
+    if action=="update" {
+        let release=s.status.available.clone() ?? fail problem("Check for updates first.")
+        if ((data.get("version") ?? .Null).as_str() ?? "")!=release {fail problem("Check for updates again before installing.")}
+    }
+    if action=="apply" || action=="clear" {
+        if action=="apply" {
+            apply_tuning(ui_preview(s,cfg)?,s.candidate)?
+            s.status.message="Benchmark applied to matching launches. Manual choices still win."
+        }else{
+            clear_tuning()?
+            s.status.report=[]
+            s.status.message="Restored profile recommendations."
+        }
+        s.candidate=.Null
+        return json(ui_preview(s,cfg)?)
+    }
+    match action {
+        "start"|"stop"|"updates"|"update"|"rescan"|"install"|"repair"|"doctor"|"models"|"benchmark" => ui_queue(mut s,action,cfg,false)
+        _=>fail problem("Unknown operation.")
+    }
+    ok
+}
+
+test "launcher validates settings objects and allows an empty stop body" {
+    assert (try ui_settings(.Null,"save")).is_err()
+    assert ui_settings(.Null,"stop")?.port==8004
+}

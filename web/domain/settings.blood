@@ -109,3 +109,51 @@ test "a bounded value at its limit is legal" {
     let v = Candidate { choices: [], text: "", number: 0.0, lower: .Some(0.0), upper: .None }
     assert violation(v) == ""
 }
+
+pub fn parse_setting(kind:str, text:str) -> Option<std.json.Value> {
+    if kind == "str" { return .Some(.Str(text.clone())) }
+    if kind == "bool" { return .Some(.Bool(parse_flag(text))) }
+    if kind == "int" {
+        let n = std.num.parse_i64(text.trim()) ?? return .None
+        return .Some(std.json.Value.from_i64(n))
+    }
+    let x = std.num.parse_f64(text.trim()) ?? return .None
+    if !x.is_finite() { return .None }
+    .Some(std.json.Value.from_f64(x))
+}
+
+pub fn coerce_setting(kind:str, raw:std.json.Value) -> Option<std.json.Value> {
+    if raw.as_str() is .Some(s) { return parse_setting(kind,s) }
+    if kind == "str" {
+        if raw.is_null() { return .Some(.Str("None")) }
+        if raw.as_bool() is .Some(b) { return .Some(.Str(if b { "True" } else { "False" })) }
+        return .Some(.Str(raw.encode()))
+    }
+    if raw.as_bool() is .Some(b) { return parse_setting(kind,if b { "1" } else { "0" }) }
+    let x = raw.as_f64() ?? return .None
+    if !x.is_finite() { return .None }
+    if kind == "bool" { return .Some(.Bool(x != 0.0)) }
+    if kind == "int" {
+        if x < -9223372036854775808.0 || x >= 9223372036854775808.0 { return .None }
+        return .Some(std.json.Value.from_i64(x.to_i64()))
+    }
+    .Some(std.json.Value.from_f64(x))
+}
+
+priv fn limit_number(s:str) -> Option<f64> {
+    if s.is_empty() { return .None }
+    .Some(std.num.parse_f64(s) ?? return .None)
+}
+
+pub fn validation_error(knob:Setting, value:std.json.Value) -> str {
+    let candidate = Candidate {
+        choices:knob.choices.clone(), text:value.as_str() ?? value.encode(),
+        number:value.as_f64() ?? 0.0, lower:limit_number(knob.lower), upper:limit_number(knob.upper)
+    }
+    let issue = violation(candidate)
+    if issue.is_empty() { return "" }
+    let prefix = "${knob.name}: ${value.encode()} is"
+    if issue == "low" { return "$prefix below minimum ${knob.lower}" }
+    if issue == "high" { return "$prefix above maximum ${knob.upper}" }
+    "$prefix not one of ${std.json.encode(knob.choices)}"
+}

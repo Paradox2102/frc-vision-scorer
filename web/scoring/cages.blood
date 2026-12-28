@@ -1,0 +1,233 @@
+namespace scoring
+
+@derive(std.Json)
+pub struct Cage {
+    key:str,alliance:str,index:u64,xy:Vec<f64>,engaged:bool = false,engaged_score:f64 = 0.0
+    t_engage:Option<f64> = .None,max_tilt_deg:f64 = 0.0,p90_tilt_deg:f64 = 0.0,max_shift_px:f64 = 0.0
+    rest_occ_start:f64 = 0.0,rest_occ_min:f64 = 0.0,rest_occ_end:f64 = 0.0,max_wing_occ:f64 = 0.0
+    mean_motion:f64 = 0.0,peak_motion:f64 = 0.0,assigned_team:Option<str> = .None,note:str = ""
+}
+
+@derive(Copy)
+pub struct CagePixel {k:u64,local:u64,rest:bool,top:bool,wing:bool}
+
+pub struct CageRead {
+    cage:Cage,plumb:f64,width:u64,height:u64,pixels:Vec<CagePixel> = [],previous:Vec<u8> = []
+    times:Vec<f64> = [],rest:Vec<f64> = [],wing:Vec<f64> = [],intact:Vec<f64> = []
+    tilt:Vec<f64> = [],shift:Vec<f64> = [],motion:Vec<f64> = []
+}
+
+priv fn cages(c:Config,side:str) -> Vec<Cage> {
+    let name = if side == "blue" {"B"} else {"R"}
+    let sign:f64 = if side == "blue" {1.0} else {-1.0}
+    let offsets = [1.054f64,2.143,3.235]
+    let list:Vec<Cage> = []
+    for i in 0..3u64 {
+        list.push(Cage {key:"${name}${i}",alliance:side.clone(),index:i,
+            xy:[field_length(c)*0.5,field_width(c)*0.5+sign*offsets[i]]})
+    }
+    list
+}
+
+priv fn contains_robot(c:Config,side:str,p:vision.XY) -> bool {
+    if (p.x-field_length(c)*0.5).abs() > 1.064 {return false}
+    let y = if side == "blue" {field_width(c)-p.y} else {p.y}
+    y >= -0.48 && y <= field_width(c)*0.5+0.175
+}
+
+priv fn barge_edges(c:Config,side:str,cam:vision.Camera) -> Vec<vision.XY> {
+    let cx = 0.5*field_length(c)
+    let lo = if side == "blue" {field_width(c)*0.5+0.305} else {0.0}
+    let hi = if side == "blue" {field_width(c)} else {field_width(c)*0.5-0.305}
+    let edges:Vec<vision.XY> = []
+    for p in [vision.xyz(cx-0.584,lo,0.0),vision.xyz(cx+0.584,lo,0.0),vision.xyz(cx+0.584,hi,0.0),vision.xyz(cx-0.584,hi,0.0)] {
+        let q = cam.visible_point(p,.None) ?? return []
+        edges.push(vision.xy(q.x.round_ties_even(),q.y.round_ties_even()))
+    }
+    edges
+}
+
+priv fn tape(p:vision.XY,edges:Vec<vision.XY>) -> bool {
+    for i in 0..edges.len() {
+        let a = edges[i]
+        let b = edges[(i+1)%edges.len()]
+        let x = b.x-a.x; let y = b.y-a.y
+        let t = std.num.max(0.0,std.num.min(1.0,((p.x-a.x)*x+(p.y-a.y)*y)/std.num.max(1e-9,x*x+y*y)))
+        if p.distance(vision.xy(a.x+t*x,a.y+t*y)) <= 6.25 {return true}
+    }
+    false
+}
+
+priv fn cage_regions(c:Config,cam:vision.Camera) -> Vec<CageRead> needs {ImageOps} {
+    let out:Vec<CageRead> = []
+    let w = cam.width.to_u64()
+    let h = cam.height.to_u64()
+    let blue = barge_edges(c,"blue",cam)
+    let red = barge_edges(c,"red",cam)
+    for side in ["blue","red"] {
+        let list = cages(c,side)
+        let all = Vec.filled<u8>(w*h,0)
+        let masks:Vec<Vec<u64>> = []
+        for j in 0..list.len() {
+            let x = list[j].xy[0];let y = list[j].xy[1]
+            let box = cuboid(x-0.13365,x+0.13365,y-0.13365,y+0.13365,0.26,0.729)
+            let base = signal_mask(cam,box,2)
+            let dense = Vec.filled<u8>(w*h,0)
+            for k in base {dense[k] = 1}
+            let dilated = morph(dense,w,2,true)
+            for k in 0..dilated.len() {if dilated[k] != 0 {all[k] = all[k] | (1u8 << j.to_u8())}}
+            masks.push(base)
+        }
+        for j in 0..list.len() {
+            let x = list[j].xy[0];let y = list[j].xy[1]
+            let uv = cam.visible_point(vision.xyz(x,y,0.4945),.None) ?? continue
+            let ys:Vec<f64> = []
+            for k in masks[j] {ys.push((k/w).to_f64())}
+            let split = if ys.is_empty() {uv.y} else {median(ys)}
+            let box = cuboid(x-0.62,x+0.62,y-0.24,y+0.24,0.31,1.18)
+            let wing = signal_mask(cam,box,0)
+            let rest = Vec.filled<bool>(w*h,false)
+            let whole:Vec<u64> = []
+            for k in masks[j] {rest[k] = true;whole.push(k)}
+            for k in wing {
+                if rest[k] {continue}
+                let pt = vision.xy((k%w).to_f64(),(k/w).to_f64())
+                if !tape(pt,blue) && !tape(pt,red) {whole.push(k)}
+            }
+            let x0 = w;let x1:u64 = 0
+            let y0 = h;let y1:u64 = 0
+            if whole.is_empty() {continue}
+            for k in whole {
+                x0 = std.num.min(x0,k%w); x1 = std.num.max(x1,k%w)
+                y0 = std.num.min(y0,k/w); y1 = std.num.max(y1,k/w)
+            }
+            let zone = CageRead {cage:list[j].clone(),plumb:uv.x,width:x1-x0+7,height:y1-y0+7}
+            for k in whole {
+                if (all[k] & ~(1u8 << j.to_u8())) != 0 {continue}
+                let local = (k/w-y0+3)*zone.width+(k%w-x0+3)
+                zone.pixels.push(CagePixel {k:k,local:local,rest:rest[k],top:(k/w).to_f64() <= split,wing:all[k] == 0})
+            }
+            out.push(zone)
+        }
+    }
+    out
+}
+
+priv fn steel(frame:vision.Frame,hsv:Vec<u8>,k:u64,red:bool) -> bool {
+    let b = frame.bgr[k].to_i64(); let g = frame.bgr[k+1].to_i64();let r = frame.bgr[k+2].to_i64()
+    let h = hsv[k];let s = hsv[k+1];let v = hsv[k+2]
+    if red {return (h <= 9 || h >= 170) && s >= 95 && v >= 85 && r-g >= 45 && r-b >= 40}
+    h >= 102 && h <= 128 && s >= 85 && v >= 70 && b-r >= 35 && b-g >= 12
+}
+
+priv fn cage_angle(xs:Vec<f64>,ys:Vec<f64>) -> f64 {
+    if xs.len() < 25 {return 0.0}
+    let x = mean(xs);let y = mean(ys)
+    let xx:f64 = 0.0;let xy:f64 = 0.0;let yy:f64 = 0.0
+    for i in 0..xs.len() {
+        let a = xs[i]-x;let b = ys[i]-y
+        xx += a*a;xy += a*b;yy += b*b
+    }
+    let gap = (xx-yy).hypot(2.0*xy)
+    if xx+yy+gap <= 1.8*std.num.max(xx+yy-gap,2.0*(xs.len()-1).to_f64()) {return 0.0}
+    (2.0*xy).atan2(yy-xx).abs()*90.0/3.141592653589793
+}
+
+priv fn cage_read(mut zone:CageRead,t:f64,img:vision.Frame,hsv:Vec<u8>) needs {ImageOps} {
+    let red = zone.cage.alliance == "red"
+    let w = img.width.to_u64()
+    let mask = Vec.filled<u8>(zone.width*zone.height,0)
+    let gray:Vec<u8> = []
+    let tally = zeros(4);let area = zeros(4)
+    let motion:f64 = 0.0
+    for i in 0..zone.pixels.len() {
+        let p = zone.pixels[i]
+        let k = 3*p.k
+        let value = (img.bgr[k].to_f64()*0.114+img.bgr[k+1].to_f64()*0.587+img.bgr[k+2].to_f64()*0.299).round_ties_even().to_u8()
+        gray.push(value)
+        if !zone.previous.is_empty() && (zone.previous[i].to_i64()-value.to_i64()).abs() >= 20 {motion += 1.0}
+        let on = steel(img,hsv,k,red)
+        if on && (p.rest || p.wing) {mask[p.local] = 1}
+        if p.rest {
+            let bin = if p.top {1u64} else {2u64}
+            area[0] += 1.0;area[bin] += 1.0
+            if on {tally[0] += 1.0;tally[bin] += 1.0}
+        }
+        if p.wing {area[3] += 1.0;if on {tally[3] += 1.0}}
+    }
+    zone.previous = gray
+    for i in 0..4u64 {tally[i] /= std.num.max(area[i],1.0)}
+    let bridge = morph(morph(mask,zone.width,2,true),zone.width,-2,true)
+    let labels = Vec.filled<i32>(mask.len(),0)
+    let n = ImageOps.labels(bridge,zone.width.to_u32(),zone.height.to_u32(),mut labels)
+    let ids = Vec.filled<bool>(std.num.max(n,1).to_u64(),false)
+    for px in zone.pixels {
+        let k = labels[px.local]
+        if px.rest && k > 0 && k < n {ids[k.to_u64()] = true}
+    }
+    let xs:Vec<f64> = [];let ys:Vec<f64> = []
+    for prefer in [true,false] {
+        for px in zone.pixels {
+            if mask[px.local] == 0 {continue}
+            if prefer && !ids[labels[px.local].to_u64()] {continue}
+            if !prefer && !px.wing {continue}
+            xs.push((px.k%w).to_f64());ys.push((px.k/w).to_f64())
+        }
+        if !xs.is_empty() || tally[3]*area[3] < 35.0 {break}
+    }
+    zone.times.push(t)
+    zone.tilt.push(cage_angle(xs,ys))
+    zone.shift.push(if xs.len() >= 25 {(median(xs)-zone.plumb).abs()} else {0.0})
+    zone.rest.push(tally[0]);zone.wing.push(tally[3])
+    zone.intact.push(flag(tally[0] >= 0.24 && tally[1] >= 0.18 && tally[2] >= 0.18))
+    zone.motion.push(motion/std.num.max(zone.pixels.len().to_f64(),1.0))
+}
+
+priv fn unit(value:f64) -> f64 {std.num.min(1.0,std.num.max(0.0,value))}
+
+priv fn cage_report(zone:CageRead) -> Cage {
+    let c = zone.cage.clone()
+    let n = zone.times.len()
+    if n == 0 {c.note = "unseen";return c}
+    let r = rolling(zone.rest,3);let w = rolling(zone.wing,3)
+    let t = rolling(zone.tilt,3);let s = rolling(zone.shift,3)
+    let edge = std.num.max(1u64,std.num.min(5u64,n/6))
+    let start = median(r.slice(0,edge))
+    let last = median(r.slice(n-edge,n))
+    let least = quantile(r,0.0)
+    let max_w = quantile(w,1.0)
+    let max_s = quantile(s,1.0)
+    let p90 = quantile(t,0.9)
+    let scores:Vec<f64> = []
+    for i in 0..n {
+        let tilt = unit((t[i]-12.0)/22.0)
+        let shift = unit((s[i]-8.0)/14.0)
+        let wing = unit((w[i]-0.03)/0.075)
+        let drop = unit((start-r[i]-0.09)/0.18)
+        let motion = unit((zone.motion[i]-0.03)/0.08)
+        scores.push(std.num.max(0.5*tilt+0.3*std.num.max(shift,wing)+0.2*std.num.max(drop,motion),
+                                0.7*wing*flag(tilt > 0.25)+0.3*shift))
+    }
+    let score = quantile(scores,0.92)
+    if start-least >= 0.14 && max_w >= 0.055 {score = std.num.max(score,0.72)}
+    if p90 >= 22.0 && (max_s >= 10.0 || max_w >= 0.045) {score = std.num.max(score,0.8)}
+    let count = std.num.min(n,std.num.max(3u64,edge))
+    if mean(zone.intact) >= 0.85 && mean(zone.intact.slice(n-count,n)) >= 0.8 && least >= 0.22 {
+        score *= 0.25;c.note = "stayed_vertical_intact"
+    }
+    c.engaged = score >= 0.42
+    c.engaged_score = rounded(unit(score),3)
+    if c.engaged {
+        for i in 0..n {if scores[i] >= 0.35 {c.t_engage = .Some(rounded(zone.times[i],2));break}}
+    }
+    c.max_tilt_deg = rounded(quantile(t,1.0),1)
+    c.p90_tilt_deg = rounded(p90,1)
+    c.max_shift_px = rounded(max_s,1)
+    c.rest_occ_start = rounded(start,3)
+    c.rest_occ_min = rounded(least,3)
+    c.rest_occ_end = rounded(last,3)
+    c.max_wing_occ = rounded(max_w,3)
+    c.mean_motion = rounded(mean(zone.motion),4)
+    c.peak_motion = rounded(quantile(zone.motion,0.95),4)
+    c
+}

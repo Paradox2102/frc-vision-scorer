@@ -1,0 +1,107 @@
+namespace inference
+
+pub struct HsvRules {
+    red_h:u8=8,red_s:u8=110,red_v:u8=70,blue_h:u8=85,blue_s:u8=60,blue_v:u8=25
+}
+
+pub fn bumper_rules(s:Map<str,std.json.Value>) -> HsvRules {
+    HsvRules{red_h:number(s,"bumper_color_red_hue_max",8.0).to_u8(),
+        red_s:number(s,"bumper_color_red_sat_min",110.0).to_u8(),
+        red_v:number(s,"bumper_color_red_val_min",70.0).to_u8(),
+        blue_h:number(s,"bumper_color_blue_hue_min",85.0).to_u8(),
+        blue_s:number(s,"bumper_color_blue_sat_min",60.0).to_u8(),
+        blue_v:number(s,"bumper_color_blue_val_min",25.0).to_u8()}
+}
+
+priv fn pixel_rule(h:u8,s:u8,v:u8,rules:HsvRules) -> u8 {
+    if (h<rules.red_h || h>170) && s>rules.red_s && v>rules.red_v {return 1}
+    if h>rules.blue_h && h<128 && s>rules.blue_s && v>rules.blue_v {return 2}
+    0
+}
+
+pub fn arena_mask(images:Vec<vision.Frame>,rules:HsvRules) -> Vec<u8> needs {vision.Media} {
+    let median=vision.median_of_frames(images,true) ?? return []
+    let hsv=Vec.filled<u8>(median.bgr.len(),0)
+    if vision.Media.hsv(median.bgr,median.width,median.height,mut hsv)!=1 {return []}
+    let pixels=Vec.filled<u8>(hsv.len()/3,0)
+    for i in 0..pixels.len() {
+        pixels[i]=pixel_rule(hsv[3*i],hsv[3*i+1],hsv[3*i+2],rules)
+    }
+    if vision.Media.dilate_rect(mut pixels,median.width,median.height,5)!=1 {return []}
+    pixels
+}
+
+priv fn bumper_band(cam:vision.Camera,p:vision.XY,offset:f64) -> Vec<vision.XY> {
+    if cam.center.is_none() {return []}
+    let c=cam.push_from_camera(p,offset)
+    let points:Vec<vision.XY>=[]
+    for z in [0.03f64,0.16f64] {
+        for dx in [-0.475f64,0.475f64] {
+            for dy in [-0.475f64,0.475f64] {
+                let q=cam.project(vision.xyz(c.x+dx,c.y+dy,z),.None,1e-6)
+                if !q.visible || !q.pixel.x.is_finite() || !q.pixel.y.is_finite() ||
+                   q.pixel.x.abs()>1e5 || q.pixel.y.abs()>1e5 {return []}
+                points.push(vision.xy(q.pixel.x.to_f32().to_f64(),q.pixel.y.to_f32().to_f64()))
+            }
+        }
+    }
+    vision.convex_hull(points)
+}
+
+priv fn vote_pixels(red:u64,blue:u64,n:u64) -> str {
+    if n<15 {return "unknown"}
+    let r=red.to_f64()/n.to_f64()
+    let b=blue.to_f64()/n.to_f64()
+    if std.num.max(r,b)<0.06 || (r-b).abs()<0.04 {return "unknown"}
+    if r>b {"red"}else{"blue"}
+}
+
+priv fn band_read(image:vision.Frame,poly:Vec<vision.XY>,mask:[u8],rules:HsvRules) -> str needs {vision.Media} {
+    if poly.len()<3 {return "unknown"}
+    let left=image.width.to_i32()
+    let top=image.height.to_i32()
+    let right:i32=0
+    let bottom:i32=0
+    for p in poly {
+        left=std.num.min(left,p.x.to_i32()); top=std.num.min(top,p.y.to_i32())
+        right=std.num.max(right,p.x.to_i32()+1); bottom=std.num.max(bottom,p.y.to_i32()+1)
+    }
+    left=std.num.max(left,0);top=std.num.max(top,0)
+    right=std.num.min(right,image.width.to_i32());bottom=std.num.min(bottom,image.height.to_i32())
+    if left>=right || top>=bottom {return "unknown"}
+    let rect=vision.Rect{x:left.to_u32(),y:top.to_u32(),width:(right-left).to_u32(),height:(bottom-top).to_u32()}
+    let tile=image.crop(rect) ?? return "unknown"
+    let pts:Vec<i32>=[]
+    for p in poly {pts.push(p.x.to_i32()-left);pts.push(p.y.to_i32()-top)}
+    let keep=Vec.filled<u8>(tile.bgr.len()/3,0)
+    let hsv=Vec.filled<u8>(tile.bgr.len(),0)
+    if vision.Media.convex(mut keep,tile.width,tile.height,pts,255)!=1 ||
+       vision.Media.hsv(tile.bgr,tile.width,tile.height,mut hsv)!=1 {return "unknown"}
+    let red:u64=0
+    let blue:u64=0
+    let n:u64=0
+    let w=tile.width.to_u64()
+    for i in 0..keep.len() {
+        if keep[i]==0 {continue}
+        let ix=(i/w+rect.y.to_u64())*image.width.to_u64()+rect.x.to_u64()+i%w
+        if ix<mask.len() && mask[ix]>0 {continue}
+        n+=1
+        let vote=pixel_rule(hsv[i*3],hsv[i*3+1],hsv[i*3+2],rules)
+        if vote==1 {red+=1}else if vote==2 {blue+=1}
+    }
+    vote_pixels(red,blue,n)
+}
+
+pub fn bumper_read(cam:vision.Camera,image:vision.Frame,point:vision.XY,mask:[u8],rules:HsvRules,offset:f64)
+        -> str needs {vision.Media} {
+    band_read(image,bumper_band(cam,point,offset),mask,rules)
+}
+
+test "bumper colour rejects inconclusive and threshold-edge pixels" {
+    let rules=HsvRules{}
+    assert pixel_rule(7,111,71,rules)==1 && pixel_rule(8,111,71,rules)==0
+    assert pixel_rule(86,61,26,rules)==2 && pixel_rule(128,255,255,rules)==0
+    assert vote_pixels(10,0,14)=="unknown"
+    assert vote_pixels(30,29,100)=="unknown"
+    assert vote_pixels(6,0,100)=="red" && vote_pixels(0,7,100)=="blue"
+}

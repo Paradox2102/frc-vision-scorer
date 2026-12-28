@@ -1,0 +1,199 @@
+namespace bench
+
+@derive(std.Json)
+priv struct Sample {
+    frame:i64,rf:f64,state:str,x:f64,processed:bool
+    slot:Option<str> = .None,team:Option<str> = .None,dist:Option<f64> = .None
+    label_present:bool = false,label_dist:Option<f64> = .None
+}
+
+priv struct Group {
+    n:u64 = 0,processed:u64 = 0,correct:u64 = 0,wrong:u64 = 0,unlabeled:u64 = 0,far:u64 = 0
+    dist:Vec<f64> = [],label:Vec<f64> = [],switches:u64 = 0,main:Option<str> = .None,main_n:u64 = 0
+}
+priv struct Totals {group:Group = Group {},coverage:Vec<f64> = []}
+
+priv fn average(x:Vec<f64>) -> f64 {
+    if x.is_empty() {return std.f64.NAN}
+    let total:f64 = 0.0
+    for v in x {total += v}
+    total/x.len().to_f64()
+}
+
+priv fn stats(x:Vec<f64>) -> Map<str,std.json.Value> {
+    let out:Map<str,std.json.Value> = Map.new()
+    num(mut out,"mean",average(x),3)
+    num(mut out,"median",median(x),3)
+    num(mut out,"p90",quantile(x,0.9),3)
+    out
+}
+
+priv fn ratio(n:u64,d:u64) -> f64 {if d == 0 {std.f64.NAN} else {rounded(n.to_f64()/d.to_f64(),4)}}
+
+priv fn counters(g:Group) -> Map<str,std.json.Value> {
+    let out:Map<str,std.json.Value> = Map.new()
+    put(mut out,"n",g.n)
+    put(mut out,"n_processed",g.processed)
+    put(mut out,"err",stats(g.dist))
+    put(mut out,"label_err",stats(g.label))
+    num(mut out,"label_correct",ratio(g.correct,g.processed),4)
+    num(mut out,"label_wrong",ratio(g.wrong,g.processed),4)
+    num(mut out,"unlabeled",ratio(g.unlabeled,g.processed),4)
+    num(mut out,"label_present",ratio(g.label.len(),g.processed),4)
+    num(mut out,"label_on_wrong_robot",ratio(g.far,g.label.len()),4)
+    put(mut out,"slot_switches",g.switches)
+    out
+}
+
+priv fn group(tr:Truth,name:str,radius:f64,mut totals:Totals) -> Map<str,std.json.Value> {
+    let g = Group {}
+    let slots:Map<str,u64> = Map.new()
+    let order:Vec<str> = []
+    let last = ""
+    for r in tr.samples {
+        if name != "all" && r.state != name {continue}
+        g.n += 1
+        if !r.processed {continue}
+        g.processed += 1
+        if r.label_dist is .Some(d) {
+            g.label.push(d)
+            if d > radius {g.far += 1}
+        }
+        let .Some(slot) = r.slot else {continue}
+        if !last.is_empty() && last != slot {g.switches += 1}
+        last = slot.clone()
+        let count = slots.get(slot) ?? 0
+        if count == 0 {order.push(slot.clone())}
+        slots.insert(slot.clone(),count+1)
+        if r.dist is .Some(d) {g.dist.push(d)}
+        if r.team is .None {g.unlabeled += 1}
+        else if r.team == .Some(tr.team.clone()) {g.correct += 1}
+        else {g.wrong += 1}
+    }
+    for key in order {
+        let count = slots.get(key) ?? 0
+        if count > g.main_n {g.main = .Some(key.clone());g.main_n = count}
+    }
+    let out = counters(g)
+    let coverage = ratio(g.dist.len(),g.processed)
+    num(mut out,"coverage",coverage,4)
+    put(mut out,"n_unprocessed",g.n-g.processed)
+    put(mut out,"n_matched",g.dist.len())
+    put(mut out,"n_correct",g.correct)
+    put(mut out,"n_wrong",g.wrong)
+    put(mut out,"n_unlabeled",g.unlabeled)
+    put(mut out,"main_slot",g.main)
+    num(mut out,"main_slot_share",ratio(g.main_n,g.dist.len()),4)
+    if g.processed > 0 {totals.coverage.push(coverage)}
+    totals.group.n += g.n;totals.group.processed += g.processed
+    totals.group.correct += g.correct;totals.group.wrong += g.wrong;totals.group.unlabeled += g.unlabeled
+    totals.group.switches += g.switches;totals.group.far += g.far
+    for d in g.dist {totals.group.dist.push(d)}
+    for d in g.label {totals.group.label.push(d)}
+    out
+}
+
+priv struct Mistakes {
+    lost:f64 = 0.0,episodes:u64 = 0,longest:f64 = 0.0,misid:f64 = 0.0,cross:f64 = 0.0,same:f64 = 0.0
+    matched:u64 = 0,wrong:u64 = 0,own:u64 = 0,own_wc:u64 = 0,opp:u64 = 0,opp_wc:u64 = 0
+}
+
+priv fn identity_row(v:Mistakes,details:bool) -> Map<str,std.json.Value> {
+    let out:Map<str,std.json.Value> = Map.new()
+    num(mut out,"lost_s",v.lost,2)
+    put(mut out,"lost_episodes",v.episodes)
+    num(mut out,"longest_lost_s",v.longest,2)
+    num(mut out,"misid_s",v.misid,2)
+    num(mut out,"misid_cross_s",v.cross,2)
+    num(mut out,"misid_same_s",v.same,2)
+    num(mut out,"wrong_colour_rate",ratio(v.wrong,v.matched),4)
+    num(mut out,"wrong_colour_own_half",ratio(v.own_wc,v.own),4)
+    num(mut out,"wrong_colour_opp_half",ratio(v.opp_wc,v.opp),4)
+    if details {
+        put(mut out,"n_matched",v.matched)
+        put(mut out,"n_wrong_colour",v.wrong)
+        put(mut out,"n_own",v.own);put(mut out,"n_own_wc",v.own_wc)
+        put(mut out,"n_opp",v.opp);put(mut out,"n_opp_wc",v.opp_wc)
+    }
+    out
+}
+
+priv fn identity(tr:Truth,roster:Map<str,str>,length:f64,step:f64,mut total:Mistakes) -> Map<str,std.json.Value> {
+    let v = Mistakes {}
+    let run:u64 = 0
+    let lost:u64 = 0
+    let mis:u64 = 0
+    let cross:u64 = 0
+    for r in tr.samples {
+        if r.state != "visible" || !r.processed {continue}
+        let .Some(slot) = r.slot else {
+            if run == 0 {v.episodes += 1}
+            lost += 1;run += 1;v.longest = std.num.max(v.longest,run.to_f64()*step)
+            continue
+        }
+        run = 0
+        v.matched += 1
+        if r.team is .Some(id) && id != tr.team {
+            mis += 1
+            let side = roster.get(id) ?? ""
+            if !tr.side.is_empty() && !side.is_empty() && side != tr.side {cross += 1}
+        }
+        if tr.side.is_empty() {continue}
+        let wrong = (slot.starts_with("B") && tr.side != "blue") || (slot.starts_with("R") && tr.side != "red")
+        if wrong {v.wrong += 1}
+        let half = if r.x < length*0.5 {"blue"} else {"red"}
+        if half == tr.side {v.own += 1;if wrong {v.own_wc += 1}}
+        else {v.opp += 1;if wrong {v.opp_wc += 1}}
+    }
+    v.lost = rounded(lost.to_f64()*step,2)
+    v.misid = rounded(mis.to_f64()*step,2)
+    v.cross = rounded(cross.to_f64()*step,2)
+    v.same = rounded((mis-cross).to_f64()*step,2)
+    total.lost += v.lost;total.episodes += v.episodes;total.longest = std.num.max(total.longest,v.longest)
+    total.misid += v.misid;total.cross += v.cross;total.same += v.same
+    total.matched += v.matched;total.wrong += v.wrong
+    total.own += v.own;total.own_wc += v.own_wc;total.opp += v.opp;total.opp_wc += v.opp_wc
+    identity_row(v,true)
+}
+
+priv fn quality(mut output:Map<str,std.json.Value>,tracks:Vec<Truth>,c:Evaluation,season:domain.Season) {
+    let roster = c.roster.clone()
+    for tr in tracks {if !tr.side.is_empty() {roster.insert(tr.team.clone(),tr.side.clone())}}
+    let field = season.field_m.clone() ?? [16.541,8.069]
+    let length = c.field_length_m ?? field[0]
+    let step = if c.eval_step_s > 0.0 || tracks.is_empty() {c.eval_step_s} else {1.0/tracks[0].fps}
+    let misses = Mistakes {}
+    let totals = Vec.filled<Totals>(3,Totals {})
+    let groups = ["visible","estimated","all"]
+    let robots:Vec<Map<str,std.json.Value>> = []
+    let unknown:u64 = 0
+    for tr in tracks {
+        let row:Map<str,std.json.Value> = Map.new()
+        put(mut row,"team",tr.team)
+        if tr.side.is_empty() {row.insert("alliance",.Null)} else {put(mut row,"alliance",tr.side)}
+        row.insert("station",tr.station.clone())
+        put(mut row,"alignment",tr.mode)
+        put(mut row,"n_keyframes",tr.rows.len())
+        put(mut row,"n_unknown",tr.unknown)
+        put(mut row,"n_no_xy",tr.no_xy)
+        unknown += tr.unknown
+        for i in 0..groups.len() {put(mut row,groups[i],group(tr,groups[i],c.match_radius_m,mut totals[i]))}
+        if c.details {put(mut row,"samples",tr.samples)}
+        put(mut row,"identity",identity(tr,roster,length,step,mut misses))
+        robots.push(row)
+    }
+    let aggregate:Map<str,std.json.Value> = Map.new()
+    for i in 0..groups.len() {
+        let metrics = counters(totals[i].group)
+        put(mut metrics,"n_robots",totals[i].coverage.len())
+        num(mut metrics,"coverage",average(totals[i].coverage),4)
+        if groups[i] == "visible" {
+            put(mut metrics,"n_unknown",unknown)
+            put(mut output,"headline",metrics)
+        }
+        put(mut aggregate,groups[i],metrics)
+    }
+    put(mut output,"robots",robots)
+    put(mut output,"identity",identity_row(misses,false))
+    put(mut output,"aggregate",aggregate)
+}

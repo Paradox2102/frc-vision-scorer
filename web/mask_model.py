@@ -51,6 +51,7 @@ def _packed(ids, masks, probs, frame):
 class MaskModel:
     def __init__(self, path, options):
         self.device = best_device()
+        self.cuda_stream = None
         self.session = None
         self.iterator = None
         self.sam2 = options["backend"] == "sam2"
@@ -58,7 +59,10 @@ class MaskModel:
             from sam2.build_sam import build_sam2_video_predictor
 
             self.model = build_sam2_video_predictor(
-                options["config"], path, device=self.device
+                options["config"],
+                path,
+                device=self.device,
+                vos_optimized=bool(options.get("vos_optimized")) and self.device == "cuda",
             )
             return
         if self.device not in ("cuda", "mps"):
@@ -107,6 +111,9 @@ class MaskModel:
                 sam.install_skip_detector_heads(model)
         if options["workers"] > 1:
             sam.install_threaded_frame_loader(options["workers"])
+        if self.device == "cuda" and options.get("parallel_stream"):
+            self.cuda_stream = torch.cuda.Stream()
+            self.cuda_stream.wait_stream(torch.cuda.current_stream())
 
     def _end_iterator(self):
         if self.iterator is not None:
@@ -152,6 +159,12 @@ class MaskModel:
         )
 
     def dispatch(self, op, opts):
+        if self.cuda_stream is None:
+            return self._request(op, opts)
+        with torch.cuda.stream(self.cuda_stream):
+            return self._request(op, opts)
+
+    def _request(self, op, opts):
         if op == "sam_next":
             item = next(self.iterator, None)
             if item is None:

@@ -1,0 +1,183 @@
+namespace inference
+
+pub struct PastPosition {time:f64,p:vision.XY}
+
+// Scale update-count and process-noise parameters from the five-Hz
+// reference. Keep the effective job settings untouched for provenance.
+pub fn field_tracker(length:f64,settings:Map<str,std.json.Value>,rate:f64,
+                     prisms:Vec<vision.Prism>,zones:Vec<vision.RectZone>,blind:Option<vision.BlindZone>) -> Tracker {
+    let tr=tracker(length,settings)
+    tr.zones=zones.clone()
+    tr.suspect=vision.prism_bounding_zones(prisms,0.0)
+    tr.prisms=prisms.clone()
+    tr.blind=blind.clone()
+    if rate<=0.0 || !enabled(settings,"frame_knobs_fps_relative",true) {return tr}
+    let ratio=rate/5.0
+    let controls:Vec<(str,f64)>=[("max_coast_open",8.0),("max_coast_occluded",90.0),("guard_motion_window",5.0),
+                       ("dup_reap_updates",8.0),("blind_zone_max_coast",0.0)]
+    for (key,base) in controls {
+        let count=number(settings,key,base)
+        if count>0.0 {
+            tr.settings.insert(key.clone(),std.json.Value.from_f64(std.num.max(1.0,(count*ratio).round_ties_even())))
+        }
+    }
+    let decay=std.f64.pow(number(settings,"coast_vel_decay",0.85),1.0/ratio)
+    tr.settings.insert("coast_vel_decay",std.json.Value.from_f64(decay))
+    tr.settings.insert("kf_q",std.json.Value.from_f64(2.0*ratio))
+    tr.settings.insert("gate_widen_per_miss",std.json.Value.from_f64(0.5/ratio))
+    tr
+}
+
+priv fn duplicates(obs:Vec<Fused>,i:u64,radius:f64) -> bool {
+    let d=obs[i]
+    if d.box.is_some() {return false}
+    for other in obs {
+        if other.box.is_none() || d.point.distance(other.point)>radius {continue}
+        if d.color!="unknown" && other.color!="unknown" && d.color!=other.color {continue}
+        let shared=false
+        for left in d.members {
+            for right in other.members {if left.camera==right.camera {shared=true}}
+        }
+        if !shared {return true}
+    }
+    false
+}
+
+priv fn gated(mut tr:Tracker,obs:Vec<Fused>,dt:f64) -> Set<u64> {
+    let gate=enabled(tr.settings,"colourless_stationary_gate",false)
+    let guard=enabled(tr.settings,"occlusion_rebind_guard",false)
+    let window=number(tr.settings,"colourless_stationary_s",10.0)
+    let span=number(tr.settings,"colourless_stationary_span_m",1.0)
+    let radius=number(tr.settings,"corner_dup_radius_m",2.0)
+    let veto=enabled(tr.settings,"corner_dup_suppress",false)
+    let omit=Set.new<u64>()
+    tr.time+=dt
+    for i in 0..obs.len() {
+        if veto && duplicates(obs,i,radius) {let _=omit.insert(i)}
+        if !gate && !guard {continue}
+        let key=obs[i].track_id ?? continue
+        let points=tr.history.remove(key) ?? Vec.new<PastPosition>()
+        if !points.is_empty() && tr.time-points[points.len()-1].time>window+1e-9 {points=[]}
+        points.push(PastPosition{time:tr.time,p:obs[i].point})
+        while points.len()>1 && tr.time-points[1].time>=window-1e-9 {let _=points.remove(0) ?? break}
+        if gate && obs[i].color=="unknown" && tr.time-points[0].time>=window-1e-9 {
+            let lo=points[0].p
+            let hi=lo
+            for sample in points {
+                lo.x=std.num.min(lo.x,sample.p.x)
+                hi.x=std.num.max(hi.x,sample.p.x)
+                lo.y=std.num.min(lo.y,sample.p.y)
+                hi.y=std.num.max(hi.y,sample.p.y)
+            }
+            if lo.distance(hi)<span {let _=omit.insert(i)}
+        }
+        tr.history.insert(key,move points)
+    }
+    if tr.history.len()>256 {
+        let stale:Vec<u64>=[]
+        for k in tr.history.keys_view() {
+            let row=tr.history.get_view(k) ?? continue
+            if !row.is_empty() && row[row.len()-1].time<tr.time-2.0*window {stale.push(k)}
+        }
+        for k in stale {tr.history.remove(k)}
+    }
+    omit
+}
+
+priv fn held(tr:Tracker,t:Track,d:Fused,dt:f64) -> bool {
+    if !t.occluded || !enabled(tr.settings,"occlusion_rebind_guard",false) || !vision.point_in_zones(d.point,tr.suspect) {return false}
+    let id=d.track_id ?? return true
+    let points=tr.history.get_view(id) ?? return true
+    let cutoff=tr.time-number(tr.settings,"guard_motion_window",5.0)*dt
+    for row in points {
+        if row.time>=cutoff-1e-9 && row.p.distance(d.point)>=0.3 {return false}
+    }
+    true
+}
+
+priv fn expire(mut t:Track) {
+    t.vector=[]
+    t.box=.None
+    t.detection=.None
+    t.binding=.None
+    t.portal=.None
+    t.occluded=false
+    t.blind=false
+    t.since_expiry=0.0
+}
+
+priv fn reap(mut tr:Tracker) {
+    let radius=number(tr.settings,"dup_reap_m",0.0)
+    if radius<=0.0 {return}
+    let steps=number(tr.settings,"dup_reap_updates",8.0).to_u64()
+    for i in 0..tr.slots.len() {
+        for j in (i+1)..tr.slots.len() {
+            let idx=i*6+j
+            let a=tr.slots[i]
+            let b=tr.slots[j]
+            if a.vector.is_empty() || b.vector.is_empty() ||
+               distance(a.vector[0],a.vector[1],vision.xy(b.vector[0],b.vector[1]))>=radius {
+                tr.close[idx]=0
+                continue
+            }
+            tr.close[idx]+=1
+            if tr.close[idx]<steps {continue}
+            let young=if a.hits<b.hits {i}else{j}
+            expire(mut tr.slots[young])
+            for k in 0..6u64 {tr.close[k*6+young]=0;tr.close[young*6+k]=0}
+        }
+    }
+}
+
+priv fn emergence(mut t:Track,prisms:Vec<vision.Prism>,dt:f64) {
+    if t.portal.is_some() {t.radius=std.num.min(2.5,t.radius+dt*0.5);return}
+    let p=vision.xy(t.vector[0],t.vector[1])
+    let v=vision.xy(t.vector[2],t.vector[3])
+    for prism in prisms {
+        if vision.predict_exit(p,v,prism.footprint,0.35,6.0,0.3) is .Some((point,_)) {
+            t.portal=.Some(point)
+            t.radius=0.8
+            return
+        }
+    }
+}
+
+priv fn can_seed(tr:Tracker,d:Fused) -> bool {
+    if vision.point_in_zones(d.point,tr.zones) {return false}
+    let guard=number(tr.settings,"dup_seed_guard_m",0.0)
+    if guard<=0.0 {return true}
+    for t in tr.slots {
+        if !t.vector.is_empty() && distance(t.vector[0],t.vector[1],d.point)<guard {return false}
+    }
+    true
+}
+
+priv fn excess(t:Track,d:Fused,s:Map<str,std.json.Value>) -> f64 {
+    let reach=number(s,"phys_reach_mps",5.0)*t.elapsed+number(s,"phys_reach_slack_m",1.0)
+    if t.corner || d.box.is_none() {reach+=number(s,"phys_corner_slack_m",2.0)}
+    std.num.max(0.0,t.last.distance(d.point)-reach)
+}
+
+priv fn seed_order(tr:Tracker,obs:Vec<Fused>,slots:Vec<u64>,columns:Vec<u64>) -> Vec<(u64,u64)> {
+    let result:Vec<(u64,u64)>=[]
+    if columns.is_empty() || slots.is_empty() {return result}
+    if !enabled(tr.settings,"reseed_identity",false) {
+        for k in 0..std.num.min(slots.len(),columns.len()) {result.push((slots[k],columns[k]))}
+        return result
+    }
+    let costs:Vec<f64>=[]
+    for slot in slots {
+        let t=tr.slots[slot]
+        for i in columns {
+            if t.generation==0 {costs.push(3.0);continue}
+            let d=excess(t,obs[i],tr.settings)
+            if d>0.0 && t.since_expiry<number(tr.settings,"reseed_hold_s",1.5) {costs.push(1e6);continue}
+            costs.push(d+0.1*t.last.distance(obs[i].point))
+        }
+    }
+    let pairs=selective_assignment(costs,slots.len(),columns.len()) ?? return result
+    for (i,j) in pairs {
+        if costs[i*columns.len()+j]<1e6 {result.push((slots[i],columns[j]))}
+    }
+    result
+}

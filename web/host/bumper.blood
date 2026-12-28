@@ -1,0 +1,80 @@
+namespace host
+
+priv struct BumperPass {
+    mode:str="off",offset:f64=0.475,rules:inference.HsvRules=inference.HsvRules{},
+    masks:Map<str,Vec<u8>>=Map.new(),counts:Map<str,u64>=Map.new()
+}
+
+priv fn background(path:str,v:inference.View,plan:inference.Windows,mirrors:Vec<vision.CameraLayout>,
+                   rules:inference.HsvRules) -> Vec<u8> needs {vision.Media} {
+    if plan.ranges.is_empty() {return []}
+    let lo=std.num.max(plan.ranges[0].first,v.view.active_from_frame ?? 0)
+    let hi=plan.ranges[plan.ranges.len()-1].last
+    if v.view.active_until_frame is .Some(end) {
+        if end==0 {return []}
+        hi=std.num.min(hi,end-1)
+    }
+    if lo>hi {return []}
+    let movie=vision.Reader.open(path) ?? return []
+    defer vision.Reader.close(move movie)
+    let images:Vec<vision.Frame>=[]
+    let last:Option<u64>=.None
+    for j in 0..40u64 {
+        let index=lo+((hi-lo).to_f64()*j.to_f64()/39.0).round_ties_even().to_u64()
+        if last==.Some(index) {continue}
+        last=.Some(index)
+        let frame=movie.at(index) ?? continue
+        orient_job(mut frame,mirrors) ?? continue
+        let panel=frame.crop(v.view.crop) ?? continue
+        images.push(move panel)
+    }
+    inference.arena_mask(images,rules)
+}
+
+priv fn bumper_pass(a:Analysis,job:Job) -> BumperPass needs {vision.Media} {
+    bumper_for(a.views,a.plan,a.mirrors,job)
+}
+
+priv fn bumper_for(views:Vec<inference.View>,plan:inference.Windows,mirrors:Vec<vision.CameraLayout>,job:Job) -> BumperPass needs {vision.Media} {
+    let cfg=job.input.config.clone()
+    let mode=(cfg.get("bumper_color_read") ?? .Null).as_str() ?? "strict"
+    let task=BumperPass{mode:mode.clone(),offset:std.num.max(0.0,0.475-inference.number(cfg,"ground_center_offset_m",0.0)),
+        rules:inference.bumper_rules(cfg)}
+    if mode=="off" {return task}
+    for v in views {
+        if v.view.physical_camera()!="main" {continue}
+        let cam=v.calibration ?? continue
+        if cam.center.is_none() {continue}
+        let mask=background(job.input.video,v,plan,mirrors,task.rules)
+        if !mask.is_empty() {task.masks.insert(v.view.name.clone(),move mask)}
+    }
+    task
+}
+
+priv fn read_bands(mut task:BumperPass,mut fused:Vec<inference.Fused>,frame:vision.Frame,views:Vec<inference.View>,index:u64)
+        needs {vision.Media} {
+    if task.masks.is_empty() {return}
+    for v in views {
+        if !v.view.active_at(index) {continue}
+        let mask=task.masks.get_view(v.view.name) ?? continue
+        let cam=v.calibration ?? continue
+        let main=frame.crop(v.view.crop) ?? continue
+        let counts=Map.new<str,u64>()
+        for i in 0..fused.len() {
+            if fused[i].box.is_none() {continue}
+            let label=inference.bumper_read(cam,main,fused[i].point,mask[0..mask.len()],task.rules,task.offset)
+            let old=fused[i].color.clone()
+            let reason=if label=="unknown" {if task.mode=="strict" && old!="unknown" {"cleared"}else{""}}
+                       else if old==label {"agree"}else if old=="unknown" {"unknown_to_known"}else{"flipped"}
+            for key in ["reads",if label=="unknown" {"undecided"}else{label.clone()},reason.clone()] {
+                if !key.is_empty() {counts.insert(key.clone(),(counts.get(key) ?? 0)+1)}
+            }
+            if label!="unknown" || task.mode=="strict" {fused[i].color=move label}
+        }
+        for key in counts.keys_view() {
+            let count=counts.get(key) ?? continue
+            task.counts.insert(key.clone(),(task.counts.get(key) ?? 0)+count)
+        }
+        return
+    }
+}

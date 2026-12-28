@@ -101,7 +101,7 @@ priv fn upper_middle(mut values:Vec<u8>) -> u8 {
     values[target]
 }
 
-pub fn median_of_frames(frames:[Frame]) -> Frame fails { Error } {
+pub fn median_of_frames(frames:[Frame],average_even:bool=false) -> Frame fails { Error } {
     if frames.len() == 0 { fail .Decode }
     let w = frames[0].width
     let h = frames[0].height
@@ -112,7 +112,12 @@ pub fn median_of_frames(frames:[Frame]) -> Frame fails { Error } {
     let samples = Vec.filled<u8>(frames.len(),0)
     for i in 0..out.bgr.len() {
         for j in 0..frames.len() { samples[j] = frames[j].bgr[i] }
-        out.bgr[i] = upper_middle(mut samples)
+        let mid=upper_middle(mut samples)
+        if average_even && samples.len()%2==0 {
+            let lower:u8=0
+            for j in 0..(samples.len()/2) {lower=std.num.max(lower,samples[j])}
+            out.bgr[i]=((mid.to_u16()+lower.to_u16())/2).to_u8()
+        }else{out.bgr[i]=mid}
     }
     out
 }

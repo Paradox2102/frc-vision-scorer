@@ -6,6 +6,9 @@ Package {
         macos: Link {c_sources:["ui_window.c"]}
     }
     deps: [
+        Dep { name: "hud", allow_ffi: true }
+        Dep { name: "storage", allow_ffi: true }
+        Dep { name: "bench", allow_ffi: true }
         Dep { name: "vision", allow_ffi: true }
         Dep { name: "inference", allow_ffi: true }
         Dep { name: "judge", allow_ffi: true, caps: [.Clock,.Fs,.Net,.Process,.Random,.Scheduler] }

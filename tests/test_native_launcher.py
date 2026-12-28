@@ -193,3 +193,34 @@ def test_native_service_lifecycle(tmp_path, machine):
     assert "dummy-must-not-leak" not in (tmp_path / "config/launcher.log").read_text()
     with socket.socket() as sock:
         assert sock.connect_ex(("127.0.0.1", port)) != 0
+
+
+def test_benchmark_clear_and_private_export(tmp_path, machine):
+    config = Path(machine["PARALLAX_CONFIG_DIR"])
+    config.mkdir()
+    saved = config / "benchmark.json"
+    saved.write_text("{}")
+    report = tmp_path / "report.json"
+    report.write_text("do not overwrite")
+    for args in (["--export", str(report)], ["--clear", f"--export={report}"]):
+        data = json.loads(run(tmp_path, machine, "benchmark", "--json", *args, code=1))
+        assert not data["ok"] and data["message"]
+        assert data["benchmark"] is None and data["tracking"] is None
+        assert saved.is_file()
+        assert report.read_text() == "do not overwrite"
+    for args in (
+        ["--clear", "--apply"],
+        ["--presets", "--apply"],
+        ["--export"],
+        ["--provider=unknown"],
+    ):
+        run(tmp_path, machine, "benchmark", *args, code=2)
+        assert saved.exists()
+    data = json.loads(run(tmp_path, machine, "benchmark", "--clear", "--json"))
+    assert data["ok"] and not saved.exists() and data["checks"] == []
+    assert data["benchmark"] is None and data["tracking"] is None
+
+
+def test_reference_listing_needs_no_model_environment(tmp_path, machine):
+    result = run(tmp_path, machine, "dev", "list")
+    assert "2026cur_qm8" in result and "2025hop_qm2" in result

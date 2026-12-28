@@ -1,0 +1,76 @@
+namespace inference
+
+// Capture time and read time need not coincide. Missing geometry or SAM 2
+// confidence leaves that particular check neutral.
+pub struct VoteInput {
+    center:Option<vision.XYZ>=.None,detection:Option<vision.XY>=.None
+    crop:Option<vision.XY>=.None,live:Option<vision.XY>=.None
+    probability:Option<f64>=.None,surface:str=""
+}
+
+pub struct VoteDecision {permitted:bool=true,reason:str="",multiplier:f64=1.0}
+
+priv fn drop_vote(reason:str) -> VoteDecision {
+    VoteDecision{permitted:false,reason:reason.clone(),multiplier:0.0}
+}
+
+pub fn vote_decision(input:VoteInput,zones:[vision.RectZone],s:Map<str,std.json.Value>) -> VoteDecision {
+    if enabled(s,"surface_gate",false) && std.text.lower(input.surface.trim())=="printed" {
+        return drop_vote("printed-surface")
+    }
+    let ray=enabled(s,"vote_ray_gate",false)
+    if input.live is .Some(live) {
+        if enabled(s,"zone_blind_votes",true) && vision.point_in_zones(live,vision.inflate_zones(zones,0.3)) {
+            return drop_vote("static-zone")
+        }
+        if ray && input.crop is .Some(crop) {
+            if live.distance(crop)>number(s,"vote_stale_max_m",2.0) {return drop_vote("stale-pos")}
+        }
+    }
+    if ray && input.center is .Some(c) {
+        if input.detection is .Some(d) {
+            if input.crop is .Some(p) {
+                let dx=d.x-c.x
+                let dy=d.y-c.y
+                let length=(dx*dx+dy*dy).sqrt()
+                if length>=1e-6 {
+                    let miss=((p.x-c.x)*(dy/length)-(p.y-c.y)*(dx/length)).abs()
+                    if miss>number(s,"vote_ray_cross_m",1.5) {return drop_vote("cross-ray")}
+                }
+            }
+        }
+    }
+    if enabled(s,"vote_prob_weight",false) && input.probability is .Some(prob) {
+        if prob.is_finite() {
+            let damp=std.num.max(0.25,prob.clamp(0.0,1.0).sqrt())
+            return VoteDecision{multiplier:std.num.parse_f64(std.text.fmt_f64_fixed_ties_even(damp,3)) ?? 1.0}
+        }
+    }
+    VoteDecision{}
+}
+
+test "vote checks distinguish acquisition bearing, delayed reassignment and equipment" {
+    let cfg:Map<str,std.json.Value>=Map.new()
+    let data=VoteInput{center:.Some(vision.xyz(0.0,0.0,4.0)),detection:.Some(vision.xy(3.0,0.0)),crop:.Some(vision.xy(4.0,1.6))}
+    assert vote_decision(data,[],cfg).permitted
+    cfg.insert("vote_ray_gate",.Bool(true))
+    assert vote_decision(data,[],cfg).reason=="cross-ray"
+    data.detection=.Some(vision.xy(0.0,0.0))
+    assert vote_decision(data,[],cfg).permitted
+    data.live=.Some(vision.xy(1.0,1.6))
+    assert vote_decision(data,[],cfg).reason=="stale-pos"
+    let zones=[vision.RectZone{x1:1.2,y1:1.4,x2:3.0,y2:2.0}]
+    assert vote_decision(data,zones,cfg).reason=="static-zone"
+    cfg.insert("zone_blind_votes",.Bool(false))
+    cfg.insert("surface_gate",.Bool(true))
+    cfg.insert("vote_prob_weight",.Bool(true))
+    data.live=.None
+    data.surface=" Printed "
+    assert vote_decision(data,zones,cfg).reason=="printed-surface"
+    data.surface="unknown"
+    assert vote_decision(data,zones,cfg).multiplier==1.0
+    data.probability=.Some(0.001)
+    assert vote_decision(data,zones,cfg).multiplier==0.25
+    data.probability=.Some(0.5)
+    assert vote_decision(data,zones,cfg).multiplier==0.707
+}

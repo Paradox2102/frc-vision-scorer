@@ -1,0 +1,128 @@
+namespace host
+
+priv fn sample_speakers() -> AnnounceRoster {
+    let roster=Roster{red:["frc8613","6800","254"],blue:["166","1477","3128"]}
+    let teams=std.json.Value.parse(r#"{"8613":{"name":"Barker Greybacks"},"6800":{"name":"Valor"},"254":{"name":"The Cheesy Poofs"},"166":{"name":"Chop Shop"},"1477":{"name":"Texas Torque"},"3128":{"name":"Mercenary Robotics"}}"#) ?? .Null
+    announce_roster(roster,teams)
+}
+
+priv fn speech_line(mut words:Vec<Spoken>,s:str,t:f64) {
+    let start=t
+    for word in std.text.split_whitespace(s) {
+        words.push(Spoken{t0:announce_seconds(start),t1:announce_seconds(start+0.35),text:word.clone()})
+        start+=0.4
+    }
+}
+
+test "announcer prompts preserve alliance order, names, season and timestamps" {
+    let roster=sample_speakers()
+    assert (roster.teams.get("254")?).aliases==["The Cheesy Poofs","Cheesy Poofs","Poofs"]
+    assert (roster.teams.get("3128")?).aliases==["Mercenary Robotics","Mercenary"]
+    assert team_aliases("Robotics Team")==["Robotics Team"]
+    assert team_aliases(" FRC  Rocket Dogs  Engineering ")==["FRC Rocket Dogs Engineering","Rocket Dogs","Dogs"]
+    assert announce_nickname(.Str("Team 93")).is_none()
+    let prompt=whisper_prompt(roster,2026)
+    assert prompt.contains("Teams: 8613 Barker Greybacks, 6800 Valor, 254 The Cheesy Poofs, 166 Chop Shop")
+    assert prompt.contains("Terms: alliance, hub, fuel, bump, trench")
+    assert !whisper_prompt(roster,2031).contains("fuel")
+    let words:Vec<Spoken>=[]
+    speech_line(mut words,"Hello! Oh?",4.0)
+    speech_line(mut words,"Hello",7.0)
+    speech_line(mut words,"again",40.0)
+    let s=sentences_from_words(words)
+    assert s.len()==4
+    let p=announce_prompt(roster,s,2026)
+    assert p.contains("[  4.0s] Hello!") && p.contains("[ 40.0s] again")
+    assert p.contains("defense_played|defended|penalty|other")
+}
+
+test "Whisper loops collapse while legitimate repeated phrases and punctuation keep their timestamps" {
+    let words:Vec<Spoken>=[]
+    speech_line(mut words,"up and in up and in up and in up and in then 254 scores",5.0)
+    let kept=announce_collapse(words)
+    assert kept.len()==6 && kept[3].text=="then" && kept[3].t0==words[12].t0
+    let next:Vec<Spoken>=[]
+    speech_line(mut next,"up and in, up and in ... ... ...",0.0)
+    assert announce_collapse(next).len()==next.len()
+    let rows=announce_words(std.json.Value.parse(r#"[[0.2,0.15," Hi "],[],["x",8,"bad"],[9,10," "]]"#)?)
+    assert rows.len()==1 && rows[0].text=="Hi" && rows[0].t1==0.2
+}
+
+test "reported items tolerate trailing commas and preserve complete notes after truncation" {
+    let data=parse_announcements(r#"fenced [{"t":1,"quote":"literal ,} and a } b {",},] end"#)
+    assert data.is_some()
+    if data is .Some(d) {
+        assert !d.truncated && d.items.len()==1 && d.items[0].get("quote")?.as_str()==.Some("literal ,} and a } b {")
+    }
+    let truncated=parse_announcements(r#"[{"t": 1, "quote": "say \"hi\" }"}, {"t": 2,"#)
+    assert truncated.is_some()
+    if truncated is .Some(d) {assert d.items.len()==1 && d.truncated}
+    for bad in ["[","no useful answer","[{","[not valid]"] {assert parse_announcements(bad).is_none()}
+    assert announce_time(.Str("t = -11.2s"))==.Some(-11.2)
+}
+
+test "announcer attribution uses roster aliases, word times, repeated quotes and weak match fallback" {
+    let words:Vec<Spoken>=[]
+    speech_line(mut words,"Welcome to the final match of the day.",0.0)
+    speech_line(mut words,"The Poofs are off to a quick start in auto.",5.0)
+    speech_line(mut words,"Oh no, 166 looks dead on the field.",80.0)
+    speech_line(mut words,"Chop Shop is not moving at all.",84.0)
+    speech_line(mut words,"Valor is playing defense on the Torque.",120.0)
+    speech_line(mut words,"And the Greybacks are stuck on the bump!",150.0)
+    speech_line(mut words,"Valor is playing defense on the Torque.",170.0)
+    speech_line(mut words,"What a finish for the blue alliance.",205.0)
+    let raw=std.json.decode<Vec<std.json.Value>>(r#"[
+        {"t":150,"team":"9999","type":"stuck","quote":"the Greybacks are stuck on the bump"},
+        {"t":150,"team":"8613","type":"stuck","quote":"the Grey backs are stuck on a bump"},
+        {"t":5,"team":"Cheesy Poofs","type":"other","quote":"The Poofs are off to a quick start"},
+        {"t":84,"team":166,"type":"dead","quote":"Chop Shop is not moving at all"},
+        {"t":171,"team":"6800","type":"defense_played","quote":"Valor is playing defense on the Torque"},
+        {"t":120,"team":"","type":"defense_played","quote":"Valor is playing defense on the Torque"},
+        {"t":50,"team":"254","type":"broken","quote":"254 lost a wheel"},
+        {"team":"254","quote":"Cheesy Poofs flipped over during endgame and lost their intake completely"},
+        1,{"team":"166","quote":""}]"#)?
+    let result=link_announcements(raw,sample_speakers(),words)
+    assert result.events.len()==5
+    assert result.events[0].get("team")?.as_str()==.Some("254")
+    assert result.events[1].get("t0")?.as_f64()==.Some(50.0)
+    assert result.events[1].get("matched")?.as_bool()==.Some(false)
+    assert result.events[2].get("team")?.as_str()==.Some("166")
+    assert result.events[3].get("t0")?.as_f64()==.Some(150.4)
+    assert result.events[4].get("t0")?.as_f64()==.Some(170.0)
+    assert result.dropped.len()==4 && result.dropped[0].reason=="team not in roster"
+    assert result.dropped[1].reason=="quote not in transcript"
+    assert result.dropped[2].reason=="not an object" && result.dropped[3].reason=="empty quote"
+}
+
+test "near misses are demoted only when every issue is hedged" {
+    for line in ["Almost getting stuck on the trench","7421 nearly taking a spill, but going back down",
+                 "Pantheon nearly going, head over heels over the bump","able to avoid getting stuck on the bump",
+                 "almost tipping over but back on the ground","close to high-centered","avoids being beached"] {
+        assert near_miss(line)
+    }
+    for line in ["stuck for almost the entire shift","almost tipping over, now stuck on the bump",
+                 "nearly free but still stuck on the bump","Almost made it over the bump but get beached",
+                 "They are stuck on the tip top","with nearly a 100 point lead"] {
+        assert !near_miss(line)
+    }
+}
+
+test "announcer saves a versioned sidecar, enforces safe keys and handles a silent transcript" {
+    provide {std.sys.Clock.Fixed,std.sys.Env.Test,std.sys.MemFs} {
+        let speech=std.json.Value.parse(r#"{"model":"asr","words":[[0,1,"Poofs"],[1,2,"nearly"],[2,3,"tipped."]],"duration_s":4,"timing":{"model_s":1}}"#)?
+        let reply=std.json.Value.parse(r#"{"model":"judge","usage":{"output_tokens":4096},"text":"[{\"team\":254,\"type\":\"tipped\",\"quote\":\"Poofs nearly tipped\"}]"}"#)?
+        let doc=announce_doc("2026test","2026test_qm1","media",sample_speakers(),transcript(speech,3.0),reply,2.0)?
+        assert doc.get("version")?.as_i64()==.Some(1) && doc.get("llm_truncated")?.as_bool()==.Some(true)
+        assert doc.get("events")?.at(0)?.get("demoted_from")?.as_str()==.Some("tipped")
+        assert doc.get("events")?.at(0)?.get("type")?.as_str()==.Some("other")
+        std.sys.Env.Test.set("ANNOUNCER_DATA_DIR"," isolated ")
+        let summary=save_announcement(doc)?
+        assert summary.get("n_words")?.as_i64()==.Some(3) && summary.get("n_events")?.as_i64()==.Some(1)
+        assert summary.get("asr_s")?.as_f64()==.Some(1.0) && summary.get("llm_s")?.as_f64()==.Some(2.0)
+        assert std.sys.Fs.exists("isolated/2026test/2026test_qm1.json")?
+        doc.insert("event_key",.Str("../oops"))
+        assert (try save_announcement(doc)).is_err()
+        let quiet=announce_doc("e","k","v",sample_speakers(),transcript(.Null,2.0),.Null,0.0)?
+        assert quiet.get("llm_model")?.is_null() && quiet.get("events")?.len()==0
+    }
+}

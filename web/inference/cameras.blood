@@ -1,6 +1,8 @@
 namespace inference
 
 pub struct CapturePlan {
+    rejected:Vec<RejectedDetection>=[]
+    detections:Map<str,Map<u64,Vec<Box>>>=Map.new()
     samples:Map<u64,Vec<Observation>>=Map.new()
     stats:Map<str,std.json.Value>=Map.new()
     tracked:Set<str>=Set.new()
@@ -15,7 +17,8 @@ pub fn camera_plan(views:Vec<View>,field:vision.FieldModel,settings:Map<str,std.
     let cameras:Vec<vision.CameraView>=[]
     for v in views {if v.calibration.is_some() {cameras.push(v.view.clone())}}
     if !cameras.is_empty() && enabled(settings,"blind_zone_coast",true) {
-        let cfg=vision.BlindOptions{margin_px:number(settings,"blind_zone_margin_px",0.0),
+        let cfg=vision.BlindOptions{corner_min_range_m:number(settings,"blind_corner_min_range_m",3.0),
+            margin_px:number(settings,"blind_zone_margin_px",0.0),
             margin_m:number(settings,"blind_zone_margin_m",0.3),top_probe_m:number(settings,"blind_zone_top_probe_m",0.0)}
         let grid=vision.compute_blind_zone(cameras,field,cfg) ?? return info
         info.blind=.Some(move grid)
@@ -45,22 +48,51 @@ pub fn track_inputs(v:View,field:vision.FieldModel,event:str,s:Map<str,std.json.
     let local:Vec<u64>=[]
     for i in 0..result[0].to_u64() {local.push(result[i+2].to_u64())}
     let zones=vision.load_zones("web/uploads",event)
-    let fixed=vision.prism_bounding_zones(prisms,0.0)
+    // User zones include projection uncertainty for seeding, but only their
+    // tight footprint can suppress corroboration. Robots can park flush to
+    // a hub, so apply the low-camera ray test to user zones alone.
+    let margin=std.num.parse_f64(std.sys.Env.var("ZONE_SEED_MARGIN_M") ?? "") ?? 0.4
+    let low=std.num.parse_f64(std.sys.Env.var("ZONE_RAY_GATE_CAM_Z_M") ?? "") ?? 1.5
+    let fixed=vision.prism_bounding_zones(prisms,0.2)
+    let ray=vision.inflate_zones(zones,margin)
+    fixed.append_copy(ray)
+    let can_ray=if v.calibration is .Some(camera) {
+        if camera.center is .Some(c) {low>0.0 && c.z<=low}else{false}
+    }else{false}
+    if !can_ray {ray=[]}
     .Some(TrackingInputs{folder:folder.clone(),width:(r.width.to_f64()*scale).to_u32(),
         height:((r.height.to_f64()-top)*scale).to_u32(),view:v.clone(),frames:move local,
-        prompt:result[1].to_u64(),fps:rate/stride,scale:scale,top:top,length:field.length_m,field_width:field.width_m,
-        static_zones:fixed.clone(),ray_zones:move fixed,user_zones:move zones,stride:stride,
+        prompt:result[1].to_u64(),prompt_source:.Some(frames[initial.to_u64()].to_u64()),fps:rate/stride,scale:scale,top:top,length:field.length_m,field_width:field.width_m,
+        static_zones:move fixed,ray_zones:move ray,user_zones:move zones,stride:stride,
         reprompt_every:std.num.max(1u64,(number(s,"reprompt_seconds",2.0)*rate/stride).round_ties_even().to_u64())})
 }
 
-pub fn export_view(inputs:TrackingInputs,frame:vision.Frame,i:u64) needs {std.sys.Fs,vision.Media} fails {Error} {
+pub fn camera_crop(inputs:TrackingInputs,frame:vision.Frame) -> vision.Frame fails {Error} {
     let image=inputs.view.view.extract(frame) ?? fail problem("Invalid mask camera")
     if inputs.top>0.0 {
         let cut=inputs.top.to_u32()
         let rest=image.crop(vision.Rect{x:0,y:cut,width:image.width,height:image.height-cut}) ?? fail problem("Bad tracking crop")
         image=move rest
     }
+    image
+}
+
+pub fn export_view(inputs:TrackingInputs,frame:vision.Frame,i:u64) needs {std.sys.Fs,vision.Media} fails {Error} {
+    let image=camera_crop(inputs,frame)?
     export_image(image,inputs.scale,image_path(inputs.folder,i))?
+}
+
+priv fn robot_objects(mut worker:Worker,v:View,image:vision.Frame,policy:SeedPolicy) -> Objects
+        needs {std.sys.Env,std.sys.Fs} fails {Error} {
+    let conf=seed_threshold(policy)
+    let prediction=worker.detect(image,v.weights,conf,v.size)?
+    let obj=split_results(prediction)
+    if v.separate is .Some(weights) {
+        let separate=worker.detect(image,weights,conf,.None)?
+        obj.bumpers=split_results(separate).bumpers
+    }
+    obj.people=people(mut worker,image)?
+    obj
 }
 
 pub fn seed_frame(mut worker:Worker,mut inputs:TrackingInputs,s:Map<str,std.json.Value>,i:u64,
@@ -70,26 +102,89 @@ pub fn seed_frame(mut worker:Worker,mut inputs:TrackingInputs,s:Map<str,std.json
     let raw=std.sys.Fs.read(path) ?? fail problem("Missing mask frame $i")
     let image=vision.Frame.decode(raw) ?? fail problem("Cannot decode mask frame $i")
     let v=inputs.view.clone()
-    let conf=if enabled(s,"motion_gated_conf",true) && !prev.is_empty() {number(s,"det_conf_floor",0.12)}else{0.35}
-    let prediction=worker.detect(image,v.weights,conf,v.size)?
-    let obj=split_results(prediction)
-    if v.separate is .Some(weights) {
-        let separate=worker.detect(image,weights,conf,.None)?
-        obj.bumpers=split_results(separate).bumpers
-    }
-    obj.people=people(mut worker,image)?
+    let elapsed=seed_elapsed(inputs,i)
+    let obj=robot_objects(mut worker,v,image,seed_policy(s,elapsed,!prev.is_empty()))?
     let gray=image.gray() ?? fail problem("Cannot convert camera frame")
-    let dets=seed_detections(v,image,obj,prev,gray,inputs.scale,inputs.top,inputs.length,inputs.field_width,s)
+    let dets=seed_detections(v,image,obj,prev,gray,inputs.scale,inputs.top,inputs.length,inputs.field_width,s,elapsed)
     if model is .Some(net) {embed_boxes(mut worker,net,image,mut dets)?}
     inputs.people.push(obj.people.clone())
     inputs.seeds.push(move dets)
+    let _=inputs.sampled.insert(i)
     prev=move gray
+}
+
+priv fn uniform_source(mut r:vision.Reader,inputs:TrackingInputs,index:u64) -> vision.Frame needs {vision.Media} fails {Error} {
+    let n=inputs.frames[index]
+    let frame=r.at(n) ?? fail problem("Cannot decode seed frame $n")
+    for layout in inputs.mirrors {frame.orient(layout) ?? fail problem("Cannot orient seed frame $n")}
+    camera_crop(inputs,frame)?
+}
+
+priv fn scale_seed(b:Box,scale:f64) -> Box {
+    Box{x1:b.x1*scale,y1:b.y1*scale,x2:b.x2*scale,y2:b.y2*scale}
+}
+
+// Run the uniform detector on the original, top-cropped frame before SAM's
+// downsampling and JPEG compression. The previous kept frame (not the previous
+// boundary) supplies the motion map. Only SAM coordinates leave this pass.
+pub fn uniform_seed_frame(mut worker:Worker,mut inputs:TrackingInputs,mut r:vision.Reader,
+                          s:Map<str,std.json.Value>,i:u64,first:Option<u64>) -> (Option<u64>,u64)
+        needs {std.sys.Env,std.sys.Fs,vision.Media} fails {Error} {
+    let total=inputs.frames.len()
+    if i>=total {fail problem("Invalid uniform prompt")}
+    if inputs.seeds.len()!=total {
+        inputs.seeds=[]
+        inputs.people=[]
+        for _ in 0..total {inputs.seeds.push([]);inputs.people.push([])}
+    }
+    let elapsed=seed_elapsed(inputs,i)
+    let policy=seed_policy(s,elapsed,i>0)
+    let initial=i==inputs.prompt
+    if initial {policy.corrob=0.0}
+    let prev:Vec<u8>=[]
+    if i>0 && (policy.motion || policy.blobs) {
+        let previous=uniform_source(mut r,inputs,i-1)?
+        prev=previous.gray() ?? fail problem("Cannot convert motion reference")
+    }
+    let image=uniform_source(mut r,inputs,i)?
+    let gray=image.gray() ?? fail problem("Cannot convert original camera frame")
+    let obj=robot_objects(mut worker,inputs.view,image,policy)?
+    let dets=seed_detections(inputs.view,image,obj,prev,gray,1.0,inputs.top,inputs.length,inputs.field_width,s,elapsed,initial)
+    let cfg=uniform_config(inputs,s)
+    let seed=first
+    let scaled:Vec<TbdDetection>=[]
+    for d in dets {
+        let item=d.clone()
+        item.box=scale_seed(d.box,inputs.scale)
+        if seed.is_none() && !d.corrob_only && plausible_seed_box(item.box,cfg.max_aspect) &&
+            uniform_gate(inputs,item.box,cfg,false) {seed=.Some(i)}
+        scaled.push(move item)
+    }
+    inputs.seeds[i]=move scaled
+    let _=inputs.sampled.insert(i)
+    for b in obj.people {inputs.people[i].push(scale_seed(b,inputs.scale))}
+    if i+1==total {return (seed,total)}
+    let start=seed ?? return (.None,i+1)
+    let cursor=if start==i {i}else{i+1}
+    let next=std.num.min(total-1,cursor+uniform_interval(cfg,cursor-start))
+    (seed,next)
 }
 
 pub fn CapturePlan.record(mut plan:CapturePlan,inputs:TrackingInputs,output:TrackingOutput,s:Map<str,std.json.Value>) needs {vision.Media} {
     let v=inputs.view.clone()
     let name=v.view.name.clone()
     let cam=v.calibration ?? return
+    plan.rejected.append_cloned(output.rejected)
+    // A sampled frame with zero boxes differs from an unsampled frame.
+    let archive:Map<u64,Vec<Box>>=Map.new()
+    for i in 0..std.num.min(inputs.frames.len(),inputs.seeds.len()) {
+        if !inputs.sampled.contains(i) && inputs.seeds[i].is_empty() {continue}
+        let boxes:Vec<Box>=[]
+        for d in inputs.seeds[i] {boxes.push(d.box.source(inputs.scale,inputs.top))}
+        archive.insert(inputs.frames[i],move boxes)
+    }
+    plan.detections.insert(name.clone(),move archive)
+    let footprint=enabled(s,"mask_footprint_pos",false)
     let offset=number(s,"ground_center_offset_m",0.0)
     let close=(s.get("det_frac_backstop") ?? .Null).as_str()==.Some("uncalibrated")
     let _=plan.tracked.insert(name.clone())
@@ -102,6 +197,12 @@ pub fn CapturePlan.record(mut plan:CapturePlan,inputs:TrackingInputs,output:Trac
             let hit=row.get_view(id) ?? continue
             let b=hit.box.source(inputs.scale,inputs.top)
             let p=point(v,b,inputs.length,inputs.field_width,offset,close) ?? continue
+            if footprint && hit.mask is .Some(mask) {
+                if mask.bottom_center() is .Some(foot) {
+                    let uv=vision.xy(foot.x/inputs.scale,foot.y/inputs.scale+inputs.top)
+                    if cam.image_to_field(uv,0.0) is .Some(contact) {p=cam.push_from_camera(contact,offset)}
+                }
+            }
             let weight=corner_weight(v.view.physical_camera(),p,inputs.length,cam.center)
             if weight<=0.0 {continue}
             let col=output.colors.get(id) ?? ""
@@ -169,7 +270,8 @@ pub fn CapturePlan.occlusion(plan:CapturePlan,views:Vec<View>,tr:Tracker,index:u
     let out:Map<u64,Occlusion>=Map.new()
     for t in tr.slots {
         let item=combined.get("${t.id}") ?? continue
-        out.insert(t.id,Occlusion{blocked:item.view_occluded,blind:item.blind ?? false})
+        out.insert(t.id,Occlusion{blocked:item.view_occluded,blind:item.blind ?? false,
+            cause:if item.bumper_occluded {item.cause.clone()}else{.None}})
     }
     out
 }

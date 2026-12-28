@@ -1,0 +1,96 @@
+namespace inference
+
+test "motion components use threshold, dilation, size and full-frame change limits" {
+    let diff=Vec.filled<u8>(200*160,0)
+    for y in 10..46u64 {for x in 10..46u64 {diff[y*200+x]=26}}
+    for y in 10..48u64 {for x in 110..148u64 {diff[y*200+x]=25}}
+    let boxes=motion_components(diff,200,160,1.0)
+    assert boxes.len()==1 && boxes[0].x1==4.0 && boxes[0].x2==52.0
+    assert boxes[0].width()==48.0 && boxes[0].height()==48.0
+    assert motion_components(Vec.filled<u8>(200*160,255),200,160,1.0).is_empty()
+    let cfg:Map<str,std.json.Value>=Map.new()
+    cfg.insert("selective_mask_prop",.Bool(false))
+    cfg.insert("motion_seed_blobs",.Bool(true))
+    assert seed_policy(cfg,6.0,true).blobs && !seed_policy(cfg,6.001,true).blobs
+    cfg.insert("motion_blob_window_s",std.json.Value.from_i64(0))
+    assert seed_policy(cfg,90.0,true).blobs
+    let inputs=uniform_inputs()
+    inputs.frames=[300,306,312,380]
+    inputs.source_fps=60.0
+    inputs.prompt_source=.Some(200)
+    assert seed_elapsed(inputs,3)==3.0
+}
+
+test "opening start zone admits stationary bumpers before the corroboration-only band" {
+    let s:Map<str,std.json.Value>=Map.new()
+    s.insert("selective_mask_prop",.Bool(false))
+    s.insert("start_zone_seed",.Bool(true))
+    s.insert("corrob_conf_floor",std.json.Value.from_f64(0.15))
+    let inputs=uniform_inputs()
+    let image=vision.Frame.black(160,120)?
+    let objects=Objects{}
+    objects.bumpers.push(Detection{box:Box{x1:5.0,x2:17.0,y1:22.0,y2:26.0},confidence:0.23,color:"red"})
+    objects.bumpers.push(Detection{box:Box{x1:64.0,x2:76.0,y1:22.0,y2:26.0},confidence:0.23,color:"blue"})
+    let early=seed_detections(inputs.view,image,objects,[],[],1.0,0.0,16.0,8.0,s,0.0)
+    assert early.len()==2 && !early[0].corrob_only && early[0].color=="red"
+    assert early[1].corrob_only && early[1].color=="blue"
+    let late=seed_detections(inputs.view,image,objects,[],[],1.0,0.0,16.0,8.0,s,7.0)
+    assert late.len()==2 && late[0].corrob_only && late[1].corrob_only
+    s.insert("corrob_conf_floor",std.json.Value.from_f64(0.0))
+    assert seed_detections(inputs.view,image,objects,[],[],1.0,0.0,16.0,8.0,s,7.0).is_empty()
+}
+
+test "motion excludes balls and people and rejects colorless piles" {
+    let image=vision.Frame.black(160,120)?
+    let before=Vec.filled<u8>(160*120,0)
+    let after=before.clone()
+    for y in 10..50u64 {for x in 40..80u64 {after[y*160+x]=70}}
+    let area=Box{x1:40.0,y1:10.0,x2:80.0,y2:50.0}
+    let moving=motion_delta(before,after,image,Objects{})
+    let hidden=motion_delta(before,after,image,Objects{people:[area]})
+    assert motion_components(moving,160,120,1.0).len()==1
+    assert motion_components(hidden,160,120,1.0).is_empty()
+    assert ball_pile(Detection{box:area,confidence:0.9},[area])
+    assert !ball_pile(Detection{box:area,confidence:0.9,color:"red"},[area])
+}
+
+test "mask footprint restores top crop, export scale and bottom contact" {
+    provide {vision.Media} {
+        let inputs=uniform_inputs()
+        inputs.scale=0.5
+        inputs.top=10.0
+        let mask=SelectiveMask{x:10,y:10,width:8,height:4,pixels:[
+            1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0,1,1,0,0,0,0,0,0,1,1,0,0,0,0,0,0
+        ]}
+        let row:Map<u64,SelectiveResult>=Map.new()
+        row.insert(1,SelectiveResult{box:mask.box(),mask:.Some(move mask),evidence:SelectiveEvidence{kind:"initial"}})
+        let output=TrackingOutput{}
+        output.history.insert(0,move row)
+        let plan=CapturePlan{}
+        let s:Map<str,std.json.Value>=Map.new()
+        s.insert("mask_footprint_pos",.Bool(true))
+        plan.record(inputs,output,s)
+        let items=plan.samples.get(0)?
+        assert items.len()==1 && items[0].point.distance(vision.xy(2.1,3.6))<1e-8
+    }
+}
+
+test "uniform rejections for mining preserve original image coordinates and source time" {
+    provide {std.sys.Host,vision.Media} {
+        let inputs=uniform_inputs()
+        let state=uniform_blank()
+        let opts:Map<str,std.json.Value>=Map.new()
+        opts.insert("hardneg_mine",.Bool(true))
+        opts.insert("sam3_retire_culled",.Bool(false))
+        let cfg=uniform_config(inputs,opts)
+        assert cfg.mine && !cfg.retire_culled
+        inputs.frames[2]=720
+        inputs.scale=0.5
+        inputs.top=15.0
+        inputs.seeds[2]=[TbdDetection{box:Box{x1:5.0,y1:20.0,x2:8.0,y2:60.0}}]
+        uniform_boundary(mut state,inputs,2,cfg)
+        let events=state.output.rejected
+        assert events.len()==1 && events[0].frame==720 && events[0].box.x1==10.0 && events[0].box.y1==55.0
+        assert events[0].reason=="implausible_seed_box"
+    }
+}

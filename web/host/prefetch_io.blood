@@ -1,0 +1,16 @@
+namespace host
+
+// One bounded group of independent JPEG encodes. Each worker owns a crop and
+// a distinct numbered output file. The decoders never cross task boundaries.
+priv struct ExportImage {path:str,frame:vision.Frame,scale:f64}
+
+priv fn export_group(mut items:Vec<ExportImage>) needs {vision.Media,std.sys.Fs,std.tasks.Tasks} fails {inference.Error} {
+    if items.is_empty() {return}
+    let results=std.tasks.par_map<ExportImage,std.Result<(),inference.Error>>(items) {
+        item=>try inference.export_image(item.frame,item.scale,item.path)
+    }
+    items.clear()
+    for result in results {
+        if result is .Err(err) {fail inference.Error{message:err.message.clone()}}
+    }
+}

@@ -1,0 +1,118 @@
+namespace bench
+priv fn json<T: std.Json>(x: T) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(x)) ?? .Null
+}
+
+priv fn put<T: std.Json>(mut row: Map<str,std.json.Value>, key: str, x: T) {
+    row.insert(key.clone(),json(x))
+}
+
+priv fn num(mut row: Map<str,std.json.Value>, key: str, x: f64, decimals: u64) {
+    if x.is_finite() {
+        row.insert(key.clone(),std.json.Value.from_f64(rounded(x,decimals)))
+    } else { row.insert(key.clone(),.Null) }
+}
+
+priv fn rounded(x: f64, decimals: u64) -> f64 {
+    if !x.is_finite() {return x}
+    std.num.parse_f64(std.text.fmt_f64_fixed_ties_even(x,decimals)) ?? x
+}
+
+priv fn decimal(x: f64) -> str {
+    if x.is_finite() && x.abs() < 1e15 && x.round() == x { return std.text.show(x.to_i64()) }
+    std.text.show(x)
+}
+
+priv fn compare_float(a: f64,b: f64) -> std.Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+priv fn quantile(xs: Vec<f64>, q:f64) -> f64 {
+    if xs.len() == 0 { return std.f64.NAN }
+    let sorted = xs.clone()
+    sorted.sort_by(compare_float)
+    let pos = (sorted.len()-1).to_f64()*q
+    let i = pos.to_u64()
+    let d = pos-i.to_f64()
+    if d == 0.0 { return sorted[i] }
+    let diff = sorted[i+1]-sorted[i]
+    if d < 0.5 { sorted[i]+diff*d } else { sorted[i+1]-diff*(1.0-d) }
+}
+
+priv fn jstr(row:std.json.Value,key:str) -> str {
+    let v = row.get(key) ?? return ""
+    v.as_str().unwrap_or("")
+}
+
+priv fn jnum(row:std.json.Value,key:str) -> f64 {
+    let v = row.get(key) ?? return std.f64.NAN
+    if v.as_f64() is .Some(x) {return x}
+    if v.as_str() is .Some(s) {return std.num.parse_f64(s.trim()) ?? std.f64.NAN}
+    std.f64.NAN
+}
+
+priv fn jint(row:std.json.Value,key:str) -> i64 {
+    let v = row.get(key) ?? return 0
+    if v.as_i64() is .Some(x) {return x}
+    if v.as_str() is .Some(s) {return std.num.parse_i64(s.trim()) ?? 0}
+    0
+}
+
+priv fn flag(v:bool) -> f64 { if v {1.0} else {0.0} }
+
+priv fn value_number(x:std.json.Value) -> f64 {
+    if x.as_f64() is .Some(v) {return v}
+    if x.as_str() is .Some(s) {return std.num.parse_f64(s.trim()) ?? std.f64.NAN}
+    std.f64.NAN
+}
+
+priv fn index_number(x:std.json.Value,i:u64) -> f64 {
+    let .Some(v) = x.at_view(i) else {return std.f64.NAN}
+    value_number(v)
+}
+
+priv fn jbool(row:std.json.Value,key:str) -> bool {
+    let .Some(value) = row.get_view(key) else {return false}
+    if value.as_bool() is .Some(v) {return v}
+    if value.as_f64() is .Some(v) {return v != 0.0}
+    if value.as_str() is .Some(v) {return !v.is_empty()}
+    value.len() > 0
+}
+
+priv fn otherwise(x:f64,fallback:f64) -> f64 {if x.is_finite() {x} else {fallback}}
+priv fn fixed(x:f64,n:u64) -> str {std.text.fmt_f64_fixed_ties_even(x,n)}
+
+priv fn numbers(xs:std.json.Value) -> Vec<f64> {
+    let values:Vec<f64> = []
+    for i in 0..xs.len() {
+        let v = index_number(xs,i)
+        if v.is_finite() {values.push(v)}
+    }
+    values
+}
+
+priv fn median(xs:Vec<f64>) -> f64 {quantile(xs,0.5)}
+
+// Compensate for accumulated rounding, including sums just either side
+// of a decimal tie when summarizing confidence values.
+priv fn text(v:std.json.Value) -> str {
+    if v.as_str() is .Some(s) {return s}
+    if v.as_f64() is .Some(x) {return decimal(x)}
+    ""
+}
+
+
+pub struct Error {message:str}
+priv fn err(s:str) -> Error {Error {message:s.clone()}}
+priv fn child(v:std.json.Value,k:str) -> std.json.Value {v.get(k) ?? .Null}
+priv fn read_json(path:str) -> std.json.Value needs {std.sys.Fs} {
+    std.json.Value.parse(std.sys.Fs.read_text(path) ?? return .Null) ?? .Null
+}
+priv fn version() -> str needs {std.sys.Fs} {
+    let raw = std.sys.Fs.read_text("pyproject.toml") ?? return "unknown"
+    let doc = toml.parse(raw) ?? return "unknown"
+    let project = doc.get_table("project") ?? return "unknown"
+    project.get_str("version") ?? "unknown"
+}

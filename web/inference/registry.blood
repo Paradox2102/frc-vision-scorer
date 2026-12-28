@@ -46,7 +46,7 @@ pub fn similarity(a:[f64],b:[f64]) -> f64 {
     if aa*bb>0.0 {score/(aa*bb).sqrt()}else{0.0}
 }
 
-priv fn Template.update(mut model:Template,x:Vec<f64>,allow:bool) {
+pub fn Template.update(mut model:Template,x:Vec<f64>,allow:bool) {
     if x.is_empty() {return}
     if model.average.is_empty() {
         model.average=x.clone()
@@ -60,7 +60,7 @@ priv fn Template.update(mut model:Template,x:Vec<f64>,allow:bool) {
     if model.recent.len()>5 {let _=model.recent.remove(0) ?? []}
 }
 
-priv fn Template.best(m:Template,x:Vec<f64>) -> f64 {
+pub fn Template.best(m:Template,x:Vec<f64>) -> f64 {
     let best=std.num.max(similarity(m.average,x),similarity(m.anchor,x))
     for e in m.recent {best=std.num.max(best,similarity(e,x))}
     best
@@ -254,6 +254,7 @@ pub fn Registry.advance(mut reg:Registry,tr:Tracker,fused:Vec<Fused>,rate:f64,n:
             visible:t.missed==0,disrupted:t.hits<=1}
         if t.detection is .Some(idx) {
             s.point=fused[idx].point
+            s.margin=fused[idx].margin
             let feed=reg.feeds.remove(t.id) ?? Map.new<str,i64>()
             for d in fused[idx].members {
                 if d.object is .Some(id) {

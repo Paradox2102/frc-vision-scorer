@@ -57,7 +57,7 @@ priv fn set_coordinates(req:http.Request,mut s:Session,path:str,ocr:bool)
         let coords:Vec<i64> = []
         for i in 0..count {
             let raw = values.at(i) ?? return bad("Missing coordinate")
-            let number = convert("int",raw) ?? return bad("Invalid coordinate")
+            let number = domain.coerce_setting("int",raw) ?? return bad("Invalid coordinate")
             coords.push(number.as_i64() ?? return bad("Invalid coordinate"))
         }
         fields.insert(key.clone(),move coords)
@@ -116,7 +116,7 @@ priv fn zones(req:http.Request,current:str) -> http.Response needs {std.sys.Fs} 
             let rect:Vec<f64> = []
             for j in 0..4u64 {
                 let item = row.at(j) ?? return bad("Invalid coordinate")
-                let numeric = convert("float",item) ?? return bad("Invalid coordinate")
+                let numeric = domain.coerce_setting("float",item) ?? return bad("Invalid coordinate")
                 rect.push(numeric.as_f64() ?? return bad("Invalid coordinate"))
             }
             rects.push(move rect)

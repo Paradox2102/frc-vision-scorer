@@ -52,6 +52,7 @@ priv fn decide(q: Query) -> Decision {
 }
 
 @export("read_decision")
+pub fn abi_read_decision(q: Query) -> Decision { decide(q) }
 pub fn read_decision(q: Query) -> Decision { decide(q) }
 
 test "audit at exactly the deadline" {

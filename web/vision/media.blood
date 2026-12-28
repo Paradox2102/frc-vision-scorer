@@ -20,6 +20,8 @@ pub shareable extern service Media {
     fn flip(mut pixels:[u8],w:u32,h:u32) -> i32 = "pxcv_flip"
     fn unsharp(mut pixels:[u8],w:u32,h:u32,size:u32,sigma:f64,weight:f64) -> i32 = "pxcv_unsharp"
     fn gray(src:[u8], w:u32, h:u32, mut dst:[u8]) -> i32 = "pxcv_gray"
+    fn hsv(src:[u8], w:u32, h:u32, mut dst:[u8]) -> i32 = "pxcv_hsv"
+    fn dilate_rect(mut src:[u8],w:u32,h:u32,k:u32) -> i32 = "pxcv_dilate_rect"
     fn convex(mut src:[u8], w:u32, h:u32, points:[i32], value:i32) -> i32 = "pxcv_convex"
     fn blur(mut src:[u8], w:u32, h:u32, sigma:f64) -> i32 = "pxcv_blur"
     fn correlate(src:[u8],w:u32,h:u32,pattern:[u8],tw:u32,th:u32,mask:[u8],scale:u32,mut out:[f32],side:u32) -> i32 = "pxcv_match"

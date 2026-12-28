@@ -1,35 +1,33 @@
 #!/bin/sh
-# The launcher also works before the inference environment exists.
+# Both the launcher and the scorer are Blood executables.
 set -eu
 cd "$(dirname "$0")"
-export PATH="$HOME/.local/bin:$HOME/.deno/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-case "${1:-desktop}" in
-    native)
-        shift
-        # Weights and the ML environment normally live in the primary checkout.
-        # Keep replays, uploads and the database relative to this worktree.
-        if [ -z "${PARALLAX_MODEL_ROOT:-}" ]; then
-            common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || :)
-            if [ -n "$common" ]; then PARALLAX_MODEL_ROOT=$(dirname "$common")
-            else PARALLAX_MODEL_ROOT=$PWD
-            fi
-            export PARALLAX_MODEL_ROOT
-        fi
-        if [ -z "${PARALLAX_MODEL_PYTHON:-}" ] && [ -x "$PARALLAX_MODEL_ROOT/.venv/bin/python" ]; then
-            export PARALLAX_MODEL_PYTHON="$PARALLAX_MODEL_ROOT/.venv/bin/python"
-        fi
-        bash web/host/build.sh --if-needed >&2
-        exec .parallax-dev/blood/parallax "$@"
-        ;;
-    start|desktop|web|dev|benchmark|doctor) bash web/blood/build.sh --if-needed >&2 ;;
-esac
-for python in .venv/bin/python python3; do
-    if "$python" -c 'import dotenv, sys; assert sys.version_info >= (3, 11)' 2>/dev/null; then
-        exec "$python" -m launcher "$@"
-    fi
-done
-if command -v uv >/dev/null; then
-    exec uv run --no-project --python 3.12 --with python-dotenv==1.2.2 python -m launcher "$@"
+export PATH="$HOME/.local/bin:$HOME/.blood/bin:$HOME/.deno/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+if [ -f web/workspace.blood ]; then
+    bash web/host/build.sh --if-needed >&2
 fi
-echo "Install uv or Python 3.11+ with python-dotenv to run the launcher." >&2
-exit 1
+dest="$PWD/.parallax-dev/blood"
+if [ -z "${PARALLAX_MODEL_ROOT:-}" ]; then
+    # A linked worktree can borrow model files for inference. Installation
+    # always targets this checkout unless a root was explicitly provided.
+    PARALLAX_MODEL_ROOT=$PWD
+    if [ ! -x .venv/bin/python ] && [ -f .git ] && [ "${1:-}" != install ]; then
+        common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || :)
+        if [ -n "$common" ] && [ -x "$(dirname "$common")/.venv/bin/python" ]; then
+            PARALLAX_MODEL_ROOT=$(dirname "$common")
+            export PARALLAX_SHARED_MODELS=1
+        fi
+    fi
+    export PARALLAX_MODEL_ROOT
+fi
+if [ "${1:-}" = native ]; then
+    shift
+    if [ -z "${PARALLAX_MODEL_PYTHON:-}" ] && [ -x "$PARALLAX_MODEL_ROOT/.venv/bin/python" ]; then
+        export PARALLAX_MODEL_PYTHON="$PARALLAX_MODEL_ROOT/.venv/bin/python"
+    fi
+    for lib in "$PARALLAX_MODEL_ROOT"/.venv/lib/python*/site-packages/pupil_apriltags/lib64; do
+        if [ -d "$lib" ]; then export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"; fi
+    done
+    exec "$dest/parallax" "$@"
+fi
+exec "$dest/launcher" "$@"

@@ -1,6 +1,7 @@
 namespace scoring
 
 pub struct ReefPose {
+    bumper_v:Option<f64> = .None
     t:f64,xy:vision.XY,team:str,state:str,slot:str,confirmed:bool,trust:f64
 }
 
@@ -32,8 +33,10 @@ priv fn reef_tracks(frames:std.json.Value,fps:f64) -> Vec<ReefTrack> {
             let idx = add_id(mut names,slot)
             if idx == tracks.len() {tracks.push(ReefTrack {slot:slot.clone(),side:jstr(r,"alliance")})}
             let state = jstr(r,"state")
+            let bumper = numbers(r.get("bumper_box") ?? .Null)
+            let bottom:Option<f64> = if bumper.len() == 4 {.Some(bumper[3])} else {.None}
             let team = norm_team(r.get("team_number") ?? .Null)
-            tracks[idx].rows.push(ReefPose {slot:slot.clone(),t:t,xy:vision.xy(x,y),team:team,state:state.clone(),
+            tracks[idx].rows.push(ReefPose {slot:slot.clone(),bumper_v:bottom,t:t,xy:vision.xy(x,y),team:team,state:state.clone(),
                           confirmed:jbool(r,"confirmed"),trust:pose_trust(state)})
         }
     }

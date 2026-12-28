@@ -34,7 +34,7 @@ priv fn hud_layout(event:str,views:Vec<inference.View>,roi:inference.Regions,hei
 @derive(std.Json)
 priv struct RobotRow {
     slot:str, alliance:str, identity_id:Option<u64>=.None, team_number:Option<str>=.None, confirmed:bool=false,
-    field_pos:Vec<f64>, state:str, tracker_prob:Option<f64>,det_conf:f64,box:Option<Vec<f64>>=.None
+    occluded:Option<str>=.None,field_pos:Vec<f64>, state:str, tracker_prob:Option<f64>,det_conf:f64,box:Option<Vec<f64>>=.None
 }
 @derive(std.Json)
 priv struct LiveRow {
@@ -69,7 +69,7 @@ priv fn robot_rows(tr:inference.Tracker,ids:inference.Registry) -> Vec<RobotRow>
     for t in tr.slots {
         if t.vector.is_empty() {continue}
         let row=RobotRow{slot:hud.slot_label(t.id.to_i64()),alliance:t.alliance.clone(),
-            field_pos:[t.vector[0],t.vector[1]],state:if t.missed>0 {"coasting"}else{"visible"},
+            occluded:t.cause.clone(),field_pos:[t.vector[0],t.vector[1]],state:if t.missed>0 {"coasting"}else{"visible"},
             tracker_prob:t.probability,det_conf:(t.confidence*10000.0).round_ties_even()/10000.0}
         if ids.canonical.get_view(t.id) is .Some(i) {
             if ids.live[i].slot==.Some(t.id) {
@@ -149,7 +149,7 @@ priv fn job_config(raw:Map<str,std.json.Value>) -> Map<str,std.json.Value> {
     let result:Map<str,std.json.Value>=Map.new()
     for k in domain.registry(domain.model_defaults()) {
         let v=raw.get(k.name) ?? continue
-        let base=convert(k.kind,.Str(k.initial.clone())) ?? .Null
+        let base=domain.coerce_setting(k.kind,.Str(k.initial.clone())) ?? .Null
         if v.encode()!=base.encode() {result.insert(k.name.clone(),v.clone())}
     }
     result

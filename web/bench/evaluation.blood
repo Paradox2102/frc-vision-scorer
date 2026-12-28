@@ -1,0 +1,111 @@
+namespace bench
+
+@derive(Copy)
+priv struct Selected {rf:f64,robot:u64,index:u64}
+priv fn event_order(a:Selected,b:Selected) -> std.Ordering {compare_float(a.rf,b.rf)}
+
+priv fn score_instant(mut tracks:Vec<Truth>,selected:[Selected],rt:Replay,c:Evaluation) {
+    if selected.len() == 0 {return}
+    let rf = selected[0].rf
+    let processed = for r in rt.ranges {if rf >= r.a-EPS && rf <= r.b+EPS {break true}} else {false}
+    let robots = if processed {predicted(rt,rf)} else {[]}
+    let actual:Vec<Option<vision.XY>> = []
+    for tr in tracks {actual.push(at(tr,rf,c.interp_max_gap_s))}
+    for pt in selected {actual[pt.robot] = tracks[pt.robot].rows[pt.index].xy}
+    // Unselected tracks at this timestamp also take part in the assignment.
+    // Otherwise two nearby hand labels could both claim a single prediction.
+    let ids:Vec<u64> = []
+    let cost:Vec<f64> = []
+    for i in 0..actual.len() {
+        let p = actual[i] ?? continue
+        ids.push(i)
+        for robot in robots {
+            let d = p.distance(robot.xy)
+            cost.push(if d <= c.match_radius_m {d} else {1e9})
+        }
+    }
+    let matches = scoring.assign(cost,ids.len(),robots.len())
+    for point in selected {
+        let i = point.robot
+        let key = tracks[i].rows[point.index]
+        let p = key.xy ?? continue
+        let row = Sample {frame:key.g.round_ties_even().to_i64(),rf:rounded(rf,2),state:key.state.clone(),x:p.x,processed:processed}
+        for j in 0..ids.len() {
+            if ids[j] != i || matches[j] >= robots.len() {continue}
+            let k = matches[j]
+            let dist = cost[j*robots.len()+k]
+            if dist > c.match_radius_m {continue}
+            row.slot = .Some(robots[k].slot.clone())
+            if !robots[k].team.is_empty() {row.team = .Some(robots[k].team.clone())}
+            row.dist = .Some(rounded(dist,4))
+        }
+        let nearest:f64 = 1e30
+        for robot in robots {if robot.team == tracks[i].team {nearest = std.num.min(nearest,p.distance(robot.xy))}}
+        if nearest < 1e30 {row.label_present = true;row.label_dist = .Some(rounded(nearest,4))}
+        tracks[i].samples.push(row)
+    }
+}
+
+pub fn score_match(meta:std.json.Value,docs:Vec<std.json.Value>,c:Evaluation) -> std.json.Value fails {Error} {
+    let rt = replay_frames(meta,c)
+    let season = domain.season(domain.year_of(c.match_key) ?? 2026,false)
+    let warnings:Vec<str> = []
+    let tracks:Vec<Truth> = []
+    for doc in docs {if !child(doc,"team").is_null() {tracks.push(align(doc,rt,c,mut warnings)?)}}
+    let span = window(rt,tracks,c,season)?
+    let points:Vec<Selected> = []
+    for i in 0..tracks.len() {
+        for index in selected(tracks[i],rt,c)? {
+            let p = tracks[i].rows[index]
+            if span is .Some(s) && (p.rf < s.a-EPS || p.rf > s.b+EPS) {continue}
+            if p.xy is .Some(_) {points.push(Selected {rf:p.rf,robot:i,index:index})}
+            else if p.state == "unknown" {tracks[i].unknown += 1}
+        }
+    }
+    points.sort_by(event_order)
+    let start:u64 = 0
+    while start < points.len() {
+        let end = start+1
+        while end < points.len() && points[end].rf == points[start].rf {end += 1}
+        score_instant(mut tracks,points[start..end],rt,c)
+        start = end
+    }
+    let result:Map<str,std.json.Value> = Map.new()
+    let params:Map<str,std.json.Value> = Map.new()
+    put(mut params,"match_radius_m",c.match_radius_m)
+    put(mut params,"period",c.period)
+    put(mut params,"eval_step_s",c.eval_step_s)
+    put(mut params,"lag_ms",c.lag_ms)
+    put(mut params,"interp_max_gap_s",c.interp_max_gap_s)
+    put(mut params,"replay_src_fps",rt.fps)
+    put(mut params,"replay_spacing",rt.spacing)
+    put(mut result,"params",params)
+    if span is .Some(s) {
+        let v:Vec<f64> = [rounded(s.a,2),rounded(s.b,2)]
+        put(mut result,"window",v)
+    } else {result.insert("window",.Null)}
+    put(mut result,"warnings",warnings)
+    quality(mut result,tracks,c,season)
+    json(result)
+}
+
+test "independent labels cannot share a prediction and identity errors count on the right half" {
+    let meta = std.json.Value.parse(r#"{"frames":[{"frame_num":0,"robots":[{"slot":"B1","team_number":"frc42","field_pos":[10,3]}]}]}"#)?
+    let red = std.json.Value.parse(r#"{"team":100,"alliance":"red","video":{"fingerprint":"f"},"keyframes":[{"frame":0,"state":"visible","field_xy":[10,3]}]}"#)?
+    let blue = std.json.Value.parse(r#"{"team":42,"alliance":"blue","video":{"fingerprint":"f"},"keyframes":[{"frame":0,"state":"visible","field_xy":[10.5,3]}]}"#)?
+    let result = score_match(meta,[red,blue],Evaluation {fingerprint:"f"})?
+    assert jnum(child(result,"headline"),"coverage") == 0.5
+    assert jnum(child(result,"identity"),"misid_cross_s") == 0.25
+    assert jnum(child(result,"identity"),"wrong_colour_own_half") == 1.0
+    assert jnum(child(result,"identity"),"lost_s") == 0.25
+}
+
+test "cross-source alignment keeps estimated positions separate and respects auto processing gaps" {
+    let meta = std.json.Value.parse(r#"{"summary":{"periods":[{"label":"auto","start_frame":10,"end_frame":20}],"processing_ranges":[[10,14]]},"frames":[{"frame_num":10,"robots":[{"slot":"B1","field_pos":[1,1]}]},{"frame_num":14,"robots":[{"slot":"B1","field_pos":[3,1]}]}]}"#)?
+    let doc = std.json.Value.parse(r#"{"team":"frc4","match_t0_frame":20,"video":{"fps":60},"keyframes":[{"frame":24,"state":"visible","field_xy":[2,1]},{"frame":28,"state":"estimated","field_xy":[3,1]},{"frame":32,"state":"visible","field_xy":[4,1]},{"frame":41,"state":"visible","field_xy":[6,1]}]}"#)?
+    let result = score_match(meta,[doc],Evaluation {period:"auto",eval_step_s:0.0,source_fps:30.0})?
+    let h = child(result,"headline")
+    assert jint(h,"n_processed") == 1 && jint(h,"n") == 2
+    assert jnum(child(h,"err"),"mean") == 0.0
+    assert jint(child(child(result,"aggregate"),"estimated"),"n") == 1
+}

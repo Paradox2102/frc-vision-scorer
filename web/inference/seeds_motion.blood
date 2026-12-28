@@ -1,0 +1,136 @@
+namespace inference
+
+// Time is measured against the prompt in the original video, even when the
+// corner camera switches from dense sampling to a stride midway through play.
+priv fn seed_elapsed(inputs:TrackingInputs,index:u64) -> f64 {
+    if index>=inputs.frames.len() || inputs.prompt>=inputs.frames.len() {return std.f64.INFINITY}
+    let f=inputs.frames[index]
+    let start=inputs.prompt_source ?? inputs.frames[inputs.prompt]
+    if f<=start {return 0.0}
+    if inputs.source_fps>0.0 {return (f-start).to_f64()/inputs.source_fps}
+    if inputs.fps<=0.0 || index<inputs.prompt {return std.f64.INFINITY}
+    (index-inputs.prompt).to_f64()/inputs.fps
+}
+
+priv struct SeedPolicy {
+    blobs:bool=false,motion:bool=false,zones:bool=false,depth:f64=2.0
+    energy:f64=0.04,offset:f64=0.0,floor:f64=0.12,corrob:f64=0.0
+}
+
+priv fn seed_policy(s:Map<str,std.json.Value>,elapsed:f64,previous:bool) -> SeedPolicy {
+    let blob_window=number(s,"motion_blob_window_s",6.0)
+    let zone_window=number(s,"start_zone_window_s",6.0)
+    let uniform=!enabled(s,"selective_mask_prop",true)
+    SeedPolicy{
+        motion:previous && enabled(s,"motion_gated_conf",true),
+        blobs:uniform && previous && enabled(s,"motion_seed_blobs",false) && (blob_window<=0.0 || elapsed<=blob_window),
+        zones:uniform && enabled(s,"start_zone_seed",false) && elapsed<=zone_window,
+        depth:number(s,"start_zone_depth_m",2.0),offset:number(s,"ground_center_offset_m",0.0),
+        energy:number(s,"motion_energy_thresh",0.04),floor:number(s,"det_conf_floor",0.12),
+        corrob:if uniform {number(s,"corrob_conf_floor",0.0)}else{0.0}
+    }
+}
+
+priv fn seed_threshold(policy:SeedPolicy) -> f64 {
+    let floor=if policy.motion || policy.zones {std.num.min(0.35,policy.floor)}else{0.35}
+    if policy.corrob>0.0 {std.num.min(floor,policy.corrob)}else{floor}
+}
+
+priv fn boost_seed(policy:SeedPolicy,frame:vision.Frame,diff:[u8],zones:[vision.RectZone],
+                   v:View,b:Box,scale:f64,top:f64) -> bool {
+    if policy.motion && moving(diff,frame,b,policy.energy) {return true}
+    if !policy.zones || zones.is_empty() || scale<=0.0 {return false}
+    let camera=v.calibration ?? return false
+    let source=b.source(scale,top)
+    let contact=camera.image_to_field(vision.xy((source.x1+source.x2)*0.5,source.y2),0.0) ?? return false
+    vision.point_in_zones(camera.push_from_camera(contact,policy.offset),zones)
+}
+
+// Expand runs instead of individual pixels. The horizontal span of each row
+// follows OpenCV's MORPH_ELLIPSE kernel, including its nearest-even rounding.
+priv fn motion_mask(diff:[u8],w:u64,h:u64,radius:u64) -> Vec<u8> {
+    let mask=Vec.filled<u8>(w*h,0)
+    let half:Vec<u64>=[]
+    for j in 0..(2*radius+1) {
+        let delta=j.to_f64()-radius.to_f64()
+        half.push((radius.to_f64()*radius.to_f64()-delta*delta).sqrt().round_ties_even().to_u64())
+    }
+    for y in 0..h {
+        let x:u64=0
+        while x<w {
+            if diff[y*w+x]<=25 {x+=1;continue}
+            let left=x
+            while x<w && diff[y*w+x]>25 {x+=1}
+            for j in 0..half.len() {
+                if y+j<radius || y+j>=h+radius {continue}
+                let line=(y+j-radius)*w
+                let begin=std.num.max(left,half[j])-half[j]
+                let end=std.num.min(x+half[j],w)
+                for i in begin..end {mask[line+i]=1}
+            }
+        }
+    }
+    mask
+}
+
+priv fn motion_components(diff:[u8],width:u32,height:u32,scale:f64) -> Vec<Box> {
+    let w=width.to_u64()
+    let h=height.to_u64()
+    if w*h!=diff.len() || w*h==0 || !scale.is_finite() || scale<=0.0 {return []}
+    let radius=(6.0*scale).round_ties_even().clamp(1.0,32.0).to_u64()
+    let mask=motion_mask(diff,w,h,radius)
+    let minimum=48.0*scale
+    let result:Vec<Box>=[]
+    let queue:Vec<u64>=[]
+    for start in 0..mask.len() {
+        if mask[start]==0 {continue}
+        mask[start]=0
+        queue.clear()
+        queue.push(start)
+        let left=start%w
+        let right=left
+        let top=start/w
+        let bottom=top
+        let next:u64=0
+        while next<queue.len() {
+            let idx=queue[next]
+            next+=1
+            let x=idx%w
+            let y=idx/w
+            left=std.num.min(left,x)
+            right=std.num.max(right,x)
+            bottom=std.num.max(bottom,y)
+            for j in (std.num.max(1u64,y)-1)..std.num.min(h,y+2) {
+                for i in (std.num.max(1u64,x)-1)..std.num.min(w,x+2) {
+                    let k=j*w+i
+                    if mask[k]!=0 {mask[k]=0;queue.push(k)}
+                }
+            }
+        }
+        let dx=right-left+1
+        let dy=bottom-top+1
+        let narrow=std.num.min(dx,dy)
+        if narrow.to_f64()<minimum || 4*dx*dy>w*h || std.num.max(dx,dy)>4*narrow {continue}
+        result.push(Box{x1:left.to_f64(),y1:top.to_f64(),x2:(right+1).to_f64(),y2:(bottom+1).to_f64()})
+    }
+    result
+}
+
+priv fn shadowed(candidate:Box,kept:[Detection],inflate:f64,threshold:f64) -> bool {
+    for prev in kept {
+        let b=prev.box
+        let x=b.width()*inflate
+        let y=b.height()*inflate
+        if candidate.ios(Box{x1:b.x1-x,x2:b.x2+x,y1:b.y1-y,y2:b.y2+y})>threshold {return true}
+    }
+    false
+}
+
+priv fn ball_pile(candidate:Detection,balls:[Box]) -> bool {
+    if !candidate.color.is_empty() && candidate.color!="unknown" {return false}
+    let area=candidate.box.area()
+    if area<=0.0 {return true}
+    let covered=0.0
+    for b in balls {covered+=candidate.box.intersection(b)}
+    covered>=0.5*area
+}

@@ -1,0 +1,170 @@
+namespace bench
+
+// Curie trials are paired by GPU, CPU quota and batch number. Keep the
+// complete pair as the unit of comparison for the queue measurement.
+priv struct Trial {
+    device:str,cpus:i64,batch:str,clip:str,views:i64,requested:i64,jobs:i64,parallel:i64,
+    tracking:f64,analysis:f64,job:f64,seconds:f64,peak:i64,named:str
+}
+
+priv fn trial(header:Vec<str>,line:str) -> Option<Trial> {
+    let values = line.trim().split(",")
+    if values.len() != header.len() {return .None}
+    let row:Map<str,str> = Map.new()
+    for i in 0..header.len() {
+        let v = values[i]
+        let part = if v.len() >= 2 && v.starts_with("\"") && v.ends_with("\"") {v[1..(v.len()-1)].clone()} else {v.clone()}
+        row.insert(header[i].clone(),part)
+    }
+    let device = row.get("gpu") ?? return .None
+    let clip = row.get("clip") ?? return .None
+    if device == "" || !allowed(device," ",device.len()) || (clip != "A" && clip != "B" && clip != "C") {return .None}
+    for k in ["views","requested","frames","cpus","reads","observations","named","peak_mib"] {
+        if !digits(row.get(k) ?? return .None) {return .None}
+    }
+    let j = json(row)
+    if jint(j,"views") < 1 || jint(j,"views") > jint(j,"requested") || jint(j,"requested") > 3 {return .None}
+    if jint(j,"frames") != (if clip == "C" {570i64} else {120}) || jint(j,"reads") <= 0 {return .None}
+    if jstr(j,"retries") != "0" || jstr(j,"errors") != "0" || jint(j,"named") > jint(j,"observations") {return .None}
+    if jstr(j,"jobs") != "1" && jstr(j,"jobs") != "2" {return .None}
+    if jstr(j,"parallel") != "0" && jstr(j,"parallel") != "1" {return .None}
+    for key in ["positions","ids","events","scores"] {
+        let hash = jstr(j,key)
+        if hash.len() != 16 {return .None}
+        for i in 0..16u64 {
+            let b = hash.byte(i)
+            if !std.text.is_ascii_hexdigit(b) || b >= 'A' && b <= 'F' {return .None}
+        }
+    }
+    for key in ["batch_s","tracking_s","analysis_s","job_s","peak_mib"] {
+        let v = jnum(j,key)
+        if !v.is_finite() || v <= 0.0 {return .None}
+    }
+    .Some(Trial {device:device,clip:clip,cpus:jint(j,"cpus"),batch:jstr(j,"batch"),views:jint(j,"views"),
+        requested:jint(j,"requested"),jobs:jint(j,"jobs"),parallel:jint(j,"parallel"),tracking:jnum(j,"tracking_s"),
+        analysis:jnum(j,"analysis_s"),job:jnum(j,"job_s"),seconds:jnum(j,"batch_s"),peak:jint(j,"peak_mib"),
+        named:"${jstr(j,"named")} / ${jstr(j,"observations")}"})
+}
+
+priv fn analysis_pair(rows:Vec<Trial>,parallel:i64) -> Option<f64> {
+    let total:f64 = 0.0
+    for clip in ["A","B"] {
+        let times:Vec<f64> = []
+        for r in rows {
+            if r.jobs == 1 && r.requested == 1 && r.clip == clip && r.parallel == parallel {times.push(r.analysis)}
+        }
+        if times.is_empty() {return .None}
+        total += median(times)
+    }
+    .Some(total)
+}
+
+priv fn queue(rows:Vec<Trial>) -> Option<std.json.Value> {
+    let batches:Map<str,Vec<Trial>> = Map.new()
+    for r in rows {
+        let values = batches.get(r.batch) ?? []
+        values.push(r.clone())
+        batches.insert(r.batch.clone(),values)
+    }
+    let pairs:Map<i64,Vec<Trial>> = Map.new()
+    for key in batches.keys() {
+        let batch = batches.get(key) ?? return .None
+        if batch.len() == 1 && batch[0].jobs == 1 {continue}
+        if batch.len() != 2 {return .None}
+        let b = batch[0]
+        let a = batch[1]
+        if a.clip == b.clip || a.clip == "C" || b.clip == "C" || a.jobs != b.jobs || a.requested != b.requested
+            || a.parallel != b.parallel || a.seconds != b.seconds {return .None}
+        if b.clip == "B" && b.parallel == 1 {pairs.insert(b.jobs,batch.clone())}
+    }
+    let overlap = pairs.get(2) ?? return .Some(.Null)
+    let serial = pairs.get(1) ?? return .None
+    if overlap[0].requested != serial[0].requested {return .None}
+    let out:Map<str,std.json.Value> = Map.new()
+    let cams:Vec<str> = ["${serial[0].views} / ${serial[1].views}","${overlap[0].views} / ${overlap[1].views}"]
+    put(mut out,"limit",serial[0].requested)
+    put(mut out,"cameras",cams)
+    put(mut out,"one",serial[0].seconds)
+    put(mut out,"two",overlap[0].seconds)
+    put(mut out,"saved",1.0-overlap[0].seconds/serial[0].seconds)
+    put(mut out,"peak",std.num.max(overlap[0].peak,overlap[1].peak).to_f64()/1024.0)
+    .Some(json(out))
+}
+
+priv fn replay_summary(rows:Vec<Trial>) -> Option<std.json.Value> {
+    if rows.is_empty() {return .None}
+    let name = rows[0].device
+    let gpu = if name == "3090" || name == "5090" || name == "PRO 6000" {"RTX $name"} else {name.clone()}
+    let provider = if name == "3090" {"local"} else if name == "5090" || name == "PRO 6000" {"vast"}
+                   else if name == "A40" || name == "A100" || name == "L40S" {"runpod"} else {"other"}
+    let analysis:Vec<f64> = [analysis_pair(rows,0) ?? return .None,analysis_pair(rows,1) ?? return .None]
+    let tracking:Vec<Option<f64>> = []
+    let minute:Vec<Map<str,std.json.Value>> = []
+    for views in 1..4i64 {
+        let times:Vec<f64> = []
+        for r in rows {
+            if r.views != views {continue}
+            if r.jobs == 1 && r.parallel == 1 && r.clip == "A" && r.requested == views {times.push(r.tracking)}
+            if r.clip == "C" {
+                let item:Map<str,std.json.Value> = Map.new()
+                put(mut item,"workers",r.views)
+                put(mut item,"tracking",r.tracking)
+                put(mut item,"labels",r.job)
+                put(mut item,"peak",r.peak.to_f64()/1024.0)
+                put(mut item,"named",r.named)
+                minute.push(item)
+            }
+        }
+        tracking.push(if times.is_empty() {.None} else {.Some(median(times))})
+    }
+    let out:Map<str,std.json.Value> = Map.new()
+    put(mut out,"gpu",gpu)
+    put(mut out,"provider",provider)
+    put(mut out,"cpus",rows[0].cpus)
+    put(mut out,"analysis",analysis)
+    put(mut out,"tracking",tracking)
+    out.insert("queue",queue(rows) ?? return .None)
+    put(mut out,"minute",minute)
+    .Some(json(out))
+}
+
+priv fn replay_trials(csv:str) -> Option<Vec<std.json.Value>> {
+    let lines = csv.trim().split("\n")
+    if lines.is_empty() {return .None}
+    let header = lines[0].trim().split(",")
+    let groups:Map<str,Vec<Trial>> = Map.new()
+    let order:Vec<str> = []
+    for i in 1..lines.len() {
+        if lines[i].trim().is_empty() {continue}
+        let row = trial(header,lines[i]) ?? return .None
+        let key = "${row.device}/${row.cpus}"
+        let group = groups.get(key) ?? []
+        if group.is_empty() {order.push(key.clone())}
+        group.push(row)
+        groups.insert(key,group)
+    }
+    let summaries:Vec<std.json.Value> = []
+    for k in order {summaries.push(replay_summary(groups.get(k) ?? return .None) ?? return .None)}
+    .Some(summaries)
+}
+
+pub fn replay_references(root:str) -> std.json.Value needs {std.sys.Fs} {
+    let csv = std.sys.Fs.read_text(std.path.join(root,"benchmarks/concurrency.csv")) ?? ""
+    let rows = replay_trials(csv) ?? []
+    json(rows)
+}
+
+test "replay controls require both clips for each parallel setting" {
+    let rows:Vec<Trial> = []
+    for clip in ["A","B"] {
+        let one = Trial {device:"5090",cpus:16,batch:"$clip-0",clip:clip.clone(),views:1,requested:1,jobs:1,
+                         parallel:0,tracking:6.1,analysis:2.0,job:9.0,seconds:9.0,peak:12345,named:"6 / 6"}
+        rows.push(one.clone())
+        one.parallel = 1;one.analysis = 1.0;one.batch = "$clip-1"
+        rows.push(one)
+    }
+    let .Some(record) = replay_summary(rows) else {assert false;return}
+    assert jstr(record,"provider") == "vast" && index_number(child(record,"analysis"),1) == 2.0
+    let _ = rows.pop()?
+    assert replay_summary(rows) is .None
+}

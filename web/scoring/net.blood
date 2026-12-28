@@ -1,0 +1,191 @@
+namespace scoring
+
+pub struct Pocket {
+    side:str,y0:f64,y1:f64,bottom:f64,center:vision.XY,human:vision.XY
+    inner:Vec<u8>,entry:Vec<u8>,pixels:Vec<u64> = [],area:Vec<f64> = []
+}
+
+@derive(Copy)
+pub struct NetPoint {t:f64,p:vision.XY,r:f64,inside:i64 = -1}
+
+pub struct NetArc {
+    points:Vec<NetPoint>,r:f64,du:f64 = 0.0,dv:f64 = 0.0,missed:u64 = 0
+    pocket:i64 = -1,index:u64 = 0,bounced:bool = false
+}
+
+pub struct NetImage {bgr:Vec<u8>,aqua:Vec<u8>}
+pub struct Barge {
+    w:u64,h:u64,mid:f64,field_mid:f64,nets:Vec<Pocket> = [],excluded:Vec<u8> = []
+    previous:Vec<NetImage> = [],times:Vec<f64> = [],active:Vec<NetArc> = [],finished:Vec<NetArc> = []
+}
+
+priv fn barge_mask(s:Barge,cam:vision.Camera,points:Vec<vision.XYZ>,radius:i32) -> Vec<u8> needs {ImageOps} {
+    let mask = Vec.filled<u8>(s.w*s.h,0)
+    let coords:Vec<i32> = []
+    for q in project_hull(cam,points) {
+        coords.push((q.x*0.5).round_ties_even().to_i32());coords.push((q.y*0.5).round_ties_even().to_i32())
+    }
+    if coords.len() >= 6 {let _ = ImageOps.polygon(coords,s.w.to_u32(),s.h.to_u32(),0,mut mask)}
+    morph(mask,s.w,radius,true)
+}
+
+priv fn barge(c:Config,cam:vision.Camera) -> Barge needs {ImageOps} {
+    let cx = field_length(c)*0.5
+    let cy = field_width(c)*0.5
+    let mid = cam.field_to_image(vision.xyz(cx,cy,2.2))
+    let s = Barge {w:std.num.max(1.0,(cam.width.to_f64()*0.5).round_ties_even()).to_u64(),
+                   h:std.num.max(1.0,(cam.height.to_f64()*0.5).round_ties_even()).to_u64(),mid:mid.x,field_mid:cx}
+    for side in ["blue","red"] {
+        let blue = side == "blue"
+        let lo = if blue {cy+0.16} else {std.num.max(0.14,cy-3.84)}
+        let hi = if blue {std.num.min(2.0*cy-0.14,cy+3.84)} else {cy-0.16}
+        let pts = cuboid(cx-0.56,cx+0.56,lo,hi,1.93,2.38)
+        let hull = project_hull(cam,pts)
+        let mx:f64 = 0.0
+        let my:f64 = 0.0
+        let bottom:f64 = 0.0
+        for q in hull {
+            mx += q.x.round_ties_even(); my += q.y.round_ties_even()
+            bottom = std.num.max(bottom,q.y.round_ties_even())
+        }
+        if hull.is_empty() {mx = cam.width.to_f64()*0.5; my = cam.height.to_f64()*0.3; bottom = cam.height.to_f64()}
+        else {mx /= hull.len().to_f64();my /= hull.len().to_f64()}
+        let hp = c.reef_faces.processors.get(if blue {"red"} else {"blue"}) ?? cx
+        let pos = if blue {vision.xyz(hp-0.95,cy*2.0+0.75,1.35)} else {vision.xyz(hp+0.95,-0.75,1.35)}
+        let pocket = Pocket {side:side.clone(),y0:lo,y1:hi,center:vision.xy(mx,my),bottom:bottom,
+            human:cam.field_to_image(pos),inner:barge_mask(s,cam,pts,4),entry:barge_mask(s,cam,pts,22)}
+        s.nets.push(pocket)
+    }
+    // The front rim hides a strip of the far pocket.
+    for i in 0..(s.w*s.h) {
+        if s.nets[1].inner[i] == 0 {continue}
+        s.nets[0].entry[i] = 0
+        let u = i%s.w
+        let v = i/s.w
+        for y in (std.num.max(2u64,v)-2)..std.num.min(s.h,v+13) {
+            for x in (std.num.max(3u64,u)-3)..std.num.min(s.w,u+4) {s.nets[0].inner[y*s.w+x] = 0}
+        }
+    }
+    for j in 0..2u64 {for i in 0..(s.w*s.h) {if s.nets[j].inner[i] != 0 {s.nets[j].pixels.push(i)}}}
+    s.excluded = barge_mask(s,cam,cuboid(cx-0.65,cx+0.65,0.12,0.45,1.92,2.42),3)
+    for center in reef_centers(c.reef_faces.faces) {
+        let pts:Vec<vision.XYZ> = []
+        for i in 0..6u64 {
+            let a = (i.to_f64()+0.5)*3.141592653589793/3.0
+            for z in [0.35f64,1.65] {pts.push(vision.xyz(center.x+1.101*a.cos(),center.y+1.101*a.sin(),z))}
+        }
+        let mask = barge_mask(s,cam,pts,2)
+        for j in 0..mask.len() {if mask[j] != 0 {s.excluded[j] = 1}}
+    }
+    s
+}
+
+priv fn point_net(s:Barge,p:vision.XY,entry:bool) -> i64 {
+    let x = (p.x*0.5).round_ties_even().to_u64()
+    let y = (p.y*0.5).round_ties_even().to_u64()
+    if x >= s.w || y >= s.h {return -1}
+    let k = y*s.w+x
+    for j in 0..s.nets.len() {if s.nets[j].inner[k] != 0 {return j.to_i64()}}
+    if entry {for j in 0..s.nets.len() {if s.nets[j].entry[k] != 0 {return j.to_i64()}}}
+    -1
+}
+
+priv fn extend_arc(mut tr:NetArc,d:NetPoint,entry:i64,nets:Vec<Pocket>) {
+    let last = tr.points[tr.points.len()-1]
+    let dt = std.num.max(0.001,d.t-last.t)
+    let du = (d.p.x-last.p.x)/dt
+    let dv = (d.p.y-last.p.y)/dt
+    let speed = du.hypot(dv)
+    if speed > 3400.0 {du *= 3400.0/speed;dv *= 3400.0/speed}
+    let gain:f64 = if tr.points.len() >= 2 {0.55} else {0.85}
+    tr.du = (1.0-gain)*tr.du+gain*du
+    tr.dv = (1.0-gain)*tr.dv+gain*dv
+    tr.r = 0.6*tr.r+0.4*d.r
+    tr.missed = 0
+    if tr.pocket < 0 && entry >= 0 {
+        let n:u64 = 0
+        for prev in tr.points {if prev.inside < 0 {n += 1}}
+        if n >= 2 {tr.pocket = entry;tr.index = tr.points.len()}
+    } else if tr.pocket >= 0 && d.p.y > nets[tr.pocket.to_u64()].bottom+45.0 && tr.dv > 100.0 {tr.bounced = true}
+    tr.points.push(d)
+}
+
+priv fn associate_arcs(mut s:Barge,t:f64,dets:Vec<NetPoint>) {
+    let cost:Vec<f64> = []
+    for tr in s.active {
+        let last = tr.points[tr.points.len()-1]
+        let dt = std.num.max(0.001,std.num.min(0.45,t-last.t))
+        let gravity:f64 = if tr.du.abs() > 120.0 {550.0} else {137.5}
+        let pred = vision.xy(last.p.x+tr.du*dt,last.p.y+tr.dv*dt+0.5*gravity*dt*dt)
+        let gate = std.num.max(60.0,0.7*tr.du.hypot(tr.dv)*dt+1.6*tr.r)
+        for d in dets {
+            let dist = d.p.distance(pred)
+            cost.push(if dist <= gate {dist} else {1e6})
+        }
+    }
+    let n = dets.len()
+    let matches = assign(cost,s.active.len(),n)
+    let used = Vec.filled<bool>(n,false)
+    let expired:Vec<u64> = []
+    for i in 0..s.active.len() {
+        let j = matches[i]
+        if j < n && cost[i*n+j] < 1e6 {
+            let entry = point_net(s,dets[j].p,true)
+            extend_arc(mut s.active[i],dets[j],entry,s.nets)
+            used[j] = true
+        } else {
+            s.active[i].missed += 1
+            if s.active[i].missed > 12 {expired.push(i)}
+        }
+    }
+    for k in 0..expired.len() {
+        let tr = s.active.remove(expired[k]-k) ?? continue
+        if tr.points.len() >= 3 {s.finished.push(tr)}
+    }
+    for i in 0..n {
+        if used[i] || dets[i].inside >= 0 {continue}
+        s.active.push(NetArc {points:[dets[i]],r:dets[i].r})
+    }
+}
+
+priv fn net_read(mut s:Barge,t:f64,frame:vision.Frame) needs {ImageOps,vision.Media} {
+    let img = frame.resize_area(s.w.to_u32(),s.h.to_u32()) ?? return
+    let hsv = Vec.filled<u8>(img.bgr.len(),0)
+    let _ = ImageOps.hsv(img.bgr,mut hsv)
+    let aqua = turquoise(img.bgr,hsv)
+    let n:u64 = 0
+    for a in aqua {n += a.to_u64()}
+    if n.to_f64() > 0.28*aqua.len().to_f64() {return}
+    s.times.push(t)
+    for j in 0..s.nets.len() {
+        let v = fraction(aqua,s.nets[j].pixels)
+        s.nets[j].area.push(v)
+    }
+    if s.previous.len() >= 2 {
+        let earlier = s.previous.remove(0) ?? return
+        let moving = Vec.filled<u8>(aqua.len(),0)
+        for i in 0..aqua.len() {
+            if aqua[i] == 0 || s.excluded[i] != 0 {continue}
+            let change = earlier.aqua[i] == 0
+            for ch in 0..3u64 {
+                let j = i*3+ch
+                if (img.bgr[j].to_i32()-earlier.bgr[j].to_i32()).abs() >= 18 {change = true}
+            }
+            if change {moving[i] = 1}
+        }
+        let clean = morph(morph(moving,s.w,-1,true),s.w,1,true)
+        let m = component_stats(clean,s.w,[])
+        let dets:Vec<NetPoint> = []
+        for r in m.regions {
+            if r.n < 19 || r.n > 4500 {continue}
+            let w = r.x1-r.x0+1
+            let h = r.y1-r.y0+1
+            if std.num.max(w,h).to_f64() > 2.8*std.num.min(w,h).to_f64() {continue}
+            let p = vision.xy(2.0*r.x.to_f64()/r.n.to_f64(),2.0*r.y.to_f64()/r.n.to_f64())
+            if p.x < 150.0 || p.x > frame.width.to_f64()-150.0 {continue}
+            dets.push(NetPoint {t:t,p:p,r:(r.n.to_f64()*4.0/3.141592653589793).sqrt(),inside:point_net(s,p,false)})
+        }
+        associate_arcs(mut s,t,dets)
+    }
+    s.previous.push(NetImage {aqua:aqua,bgr:img.bgr.clone()})
+}

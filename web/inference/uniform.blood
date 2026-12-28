@@ -88,7 +88,7 @@ priv fn uniform_prompt(mut w:Worker,mut state:UniformState,mut chunk:UniformChun
 
 priv fn uniform_prompts(mut w:Worker,mut state:UniformState,mut chunk:UniformChunk,
                         inputs:TrackingInputs,cfg:UniformConfig,start:u64,targets:Set<u64>) -> bool fails {Error} {
-    if !chunk.fresh && !cfg.sam2 {
+    if !chunk.fresh && !cfg.sam2 && cfg.retire_culled {
         for oid in state.retired {
             if chunk.live.contains(oid) {
                 sam_retire(mut w,oid)?
@@ -198,7 +198,7 @@ priv fn uniform_forward(mut w:Worker,mut state:UniformState,inputs:TrackingInput
                     let .Some(frame) = sam_next(mut w)? else { break }
                     if frame.index >= hi-lo { continue }
                     let index = lo+frame.index
-            if !MaskProgress.sample(inputs.frames[index]) {fail problem("Stopped by user")}
+                    if !MaskProgress.sample(inputs.frames[index]) {fail problem("Stopped by user")}
                     if index >= cursor && index <= last { uniform_record(mut state,index,frame,cfg,inputs.prompt,false) }
                 }
             }

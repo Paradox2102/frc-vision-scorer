@@ -88,6 +88,10 @@ pub struct CoralMask {
 pub struct TroughMask {face:u64,pixels:Vec<u64> = [],history:Vec<Vec<u8>> = []}
 
 pub struct ReefPanel {
+    ground:Ground = Ground {}
+    cages:Vec<CageRead> = [],end:f64 = 0.0
+    processors:Vec<Processor> = []
+    algae:Vec<AlgaeMask> = []
     cam:vision.Camera,id:str,owner:str,slots:Vec<CoralMask> = [],troughs:Vec<TroughMask> = []
     times:Vec<f64> = [],frames:Vec<i64> = []
 }
@@ -199,5 +203,6 @@ priv fn build_panel(id:str,cal:vision.CameraCalibration,faces:Vec<ReefFace>,rows
         }
         if m.pixels.len() >= 30 {panel.troughs.push(m)}
     }
+    panel.algae = algae_masks(panel,faces,st)
     .Some(panel)
 }

@@ -4,3 +4,172 @@ priv fn announce_dir() -> str needs {std.sys.Env} {
     let root=(std.sys.Env.var("ANNOUNCER_DATA_DIR") ?? "").trim()
     if root.is_empty() {"data/announcer"}else{root.clone()}
 }
+
+priv fn announce_key(value:str) -> bool {
+    if value.is_empty() {return false}
+    for i in 0..value.len() {
+        if value.byte(i)!=95 && !std.text.is_ascii_alnum(value.byte(i)) {return false}
+    }
+    true
+}
+
+priv fn announce_audio(media:str) -> bool needs {std.sys.Process} {
+    let cmd=std.sys.argv_command(["ffprobe","-v","error","-protocol_whitelist","file","-select_streams","a",
+        "-show_entries","stream=index","-of","csv=p=0","-i",media.clone()])
+    std.sys.timeout(mut cmd,30000000000)
+    cmd.stdout=.Capture
+    let result=std.sys.Process.run_status(cmd) ?? return false
+    result.status==.Code(0) && !result.stdout.trim().is_empty()
+}
+
+priv fn announce_model_time(response:std.json.Value,wall:f64) -> f64 {
+    let model=(response.get("timing") ?? .Null).get("model_s") ?? .Null
+    announce_seconds(model.as_f64() ?? wall)
+}
+
+priv struct Transcript {
+    words:Vec<Spoken>,sentences:Vec<Spoken>,dropped:u64,
+    duration:f64,model:std.json.Value,seconds:f64
+}
+
+priv fn transcript(speech:std.json.Value,wall:f64) -> Transcript {
+    let raw=announce_words(speech.get("words") ?? .Null)
+    let words=announce_collapse(raw)
+    let sentences=sentences_from_words(words)
+    let dropped=raw.len()-words.len()
+    Transcript{words:move words,sentences:move sentences,dropped:dropped,
+        duration:(speech.get("duration_s") ?? .Null).as_f64() ?? 0.0,
+        model:speech.get("model") ?? .Null,seconds:announce_model_time(speech,wall)}
+}
+
+priv fn announce_doc(event:str,key:str,media:str,roster:AnnounceRoster,tr:Transcript,
+                     reply:std.json.Value,elapsed:f64) -> Map<str,std.json.Value>
+        needs {std.sys.Clock} fails {inference.Error} {
+    let parsed=AnnounceItems{}
+    if !tr.words.is_empty() {
+        parsed=parse_announcements((reply.get("text") ?? .Null).as_str() ?? "") ??
+            fail inference.Error{message:"Local judge did not return a valid list of announcer events"}
+    }
+    let usage=reply.get("usage") ?? .Null
+    let tokens=(usage.get("output_tokens") ?? .Null).as_f64() ?? 0.0
+    let notes=link_announcements(parsed.items,roster,tr.words)
+    let doc=Map.new<str,std.json.Value>()
+    cp_field(mut doc,"version",1i64)
+    cp_field(mut doc,"extract_version",2i64)
+    cp_field(mut doc,"event_key",event)
+    cp_field(mut doc,"match_key",key)
+    cp_field(mut doc,"created_at",now())
+    cp_field(mut doc,"media_path",media)
+    cp_field(mut doc,"duration_s",tr.duration)
+    cp_field(mut doc,"time_base","video_s")
+    doc.insert("asr_model",tr.model.clone())
+    doc.insert("llm_model",reply.get("model") ?? .Null)
+    cp_field(mut doc,"roster",roster.teams)
+    let words=std.buf.new<std.json.Value>()
+    for word in tr.words {
+        let tuple=std.buf.new<std.json.Value>()
+        tuple.push(std.json.Value.from_f64(word.t0))
+        tuple.push(std.json.Value.from_f64(word.t1))
+        tuple.push(.Str(word.text.clone()))
+        words.push(.List(move tuple))
+    }
+    doc.insert("words",.List(move words))
+    cp_field(mut doc,"asr_repeats_dropped",tr.dropped)
+    cp_field(mut doc,"sentences",tr.sentences)
+    cp_field(mut doc,"events",notes.events)
+    cp_field(mut doc,"dropped",notes.dropped)
+    cp_field(mut doc,"llm_truncated",parsed.truncated || tokens>=4096.0)
+    let timing=Map.new<str,f64>()
+    timing.insert("asr_s",tr.seconds)
+    timing.insert("llm_s",announce_model_time(reply,elapsed))
+    cp_field(mut doc,"timing",timing)
+    doc
+}
+
+priv fn save_announcement(doc:Map<str,std.json.Value>) -> std.json.Value
+        needs {std.sys.Env,std.sys.Fs} fails {inference.Error} {
+    let event=text_field(doc,"event_key")
+    let key=text_field(doc,"match_key")
+    if !announce_key(event) || !announce_key(key) {fail inference.Error{message:"Unsafe announcer event or match key"}}
+    let root=std.path.join(announce_dir(),event)
+    std.sys.Fs.make_dir_all(root) ?? fail inference.Error{message:"Cannot create announcer directory"}
+    let path=std.path.join(root,"$key.json")
+    let body=std.json.encode(doc)
+    std.sys.Fs.write_atomic(path,std.bytes.of_str(body)) ?? fail inference.Error{message:"Cannot write announcer sidecar"}
+    let summary=std.json.object()
+    summary.push("path",.Str(std.sys.Fs.resolve(path) ?? path.clone()))
+    summary.push("n_words",std.json.Value.from_u64(c_item(doc,"words").len()))
+    summary.push("n_events",std.json.Value.from_u64(c_item(doc,"events").len()))
+    for keyname in ["asr_s","llm_s"] {summary.push(keyname,c_item(doc,"timing").get(keyname) ?? .Null)}
+    std.json.ObjectBuilder.finish(move summary)
+}
+
+priv fn run_announcement(mut session:identity.ReaderSession,event:str,key:str,media:str,roster:AnnounceRoster)
+        -> std.json.Value needs {std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Fs} fails {inference.Error} {
+    let year=domain.year_of(event) ?? 2026
+    let args=std.json.object()
+    args.push("media_path",.Str(media.clone()))
+    args.push("prompt",.Str(whisper_prompt(roster,year)))
+    args.push("language",.Str("en"))
+    let start=std.sys.Clock.now()
+    let speech=session.speech("transcribe",std.json.ObjectBuilder.finish(move args).encode())?
+    let tr=transcript(speech,elapsed_s(start))
+    let reply=std.json.Value.Null
+    let seconds=0.0
+    if !tr.words.is_empty() {
+        let generate=std.json.object()
+        generate.push("prompt",.Str(announce_prompt(roster,tr.sentences,year)))
+        generate.push("max_new_tokens",std.json.Value.from_u64(4096))
+        let tick=std.sys.Clock.now()
+        reply=session.speech("generate",std.json.ObjectBuilder.finish(move generate).encode())?
+        seconds=elapsed_s(tick)
+    }
+    let doc=announce_doc(event,key,media,roster,tr,reply,seconds)?
+    save_announcement(doc)?
+}
+
+priv fn apply_announcement(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Analysis,
+                           mut session:identity.ReaderSession)
+        needs {std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Fs} {
+    if a.stopped || job.stopped || !inference.enabled(job.input.config,"announcer",true) ||
+       !session.local() || !announce_key(a.event) || !announce_key(job.input.key) {return}
+    let roster=announce_roster(job.roster,c_item(job.event.data,"teams"))
+    if roster.order.is_empty() {return}
+    let media=std.sys.Fs.resolve(job.input.video) ?? return
+    if !announce_audio(media) {return}
+    let stopped=queue.with_mutex {mut jobs =>
+        let stop=jobs.closing
+        if locate(jobs,job.id) is .Some(i) {stop=stop || jobs.items[i].stopped}
+        stop
+    }
+    if stopped {return}
+    update_progress(queue,job.id,"Transcribing announcer commentary",98.8)
+    let start=std.sys.Clock.now()
+    match try run_announcement(mut session,a.event,job.input.key,media,roster) {
+        .Ok(summary) => {
+            a.labels.insert("announcer",summary.clone())
+            a.times.insert("announcer",announce_seconds(elapsed_s(start)))
+        }
+        .Err(err) => {a.announcer_warning=.Some("Announcer transcript failed: ${err.message}")}
+    }
+}
+
+// Release the student process and its accelerator allocations before decoding
+// audio. The local judge stays warm between the last lineup and Whisper.
+priv fn read_and_announce(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut replay:vision.Replay,
+                          mut a:Analysis,fps:f64,db_path:str,before:u64)
+        needs {std.sys.Clock,std.sys.Process,std.sys.Env,std.sys.Fs,vision.Media,storage.SQLite,hud.Draw,std.tasks.Tasks}
+        fails {inference.Error} {
+    let session=identity.reader_session()
+    defer identity.ReaderSession.close(move session)
+    let reader=inference.Worker.open()?
+    let roster=identity.Roster{red:job.roster.red.clone(),blue:job.roster.blue.clone()}
+    let labels=try identity.run_with_session(mut session,mut reader,mut replay,job.input.video,a.views,roster,job.input.config,fps,db_path,job.id)
+    inference.Worker.close(move reader)
+    match move labels {
+        .Ok(data) => {a.labels=move data}
+        .Err(error) => fail error
+    }
+    a.times.insert("identity",elapsed_s(before))
+    apply_announcement(queue,job,mut a,mut session)
+}

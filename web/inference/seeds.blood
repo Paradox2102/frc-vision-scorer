@@ -155,54 +155,79 @@ priv fn matching_bands(bands:Vec<Detection>,wholes:Vec<Detection>,expand:f64,uni
 }
 
 pub fn seed_detections(v:View,frame:vision.Frame,objects:Objects,prev:[u8],current:[u8],scale:f64,top:f64,
-                       length:f64,width:f64,s:Map<str,std.json.Value>) -> Vec<TbdDetection> {
+                       length:f64,width:f64,s:Map<str,std.json.Value>,elapsed:f64=0.0,initial:bool=false) -> Vec<TbdDetection> {
     let max_frac=if (s.get("det_frac_backstop") ?? .Null).as_str()==.Some("uncalibrated") {0.9f64}else{0.5f64}
-    let use_motion=enabled(s,"motion_gated_conf",true) && !prev.is_empty()
-    let diff=if use_motion {motion_delta(prev,current,frame,objects)}else{Vec.new<u8>()}
+    let policy=seed_policy(s,elapsed,!prev.is_empty())
+    if initial {policy.corrob=0.0}
+    let diff=if policy.motion || policy.blobs {motion_delta(prev,current,frame,objects)}else{Vec.new<u8>()}
+    let zones=if policy.zones {vision.start_zones(length,width,policy.depth)}else{[]}
     let bands:Vec<Detection>=[]
     let weak:Vec<Detection>=[]
+    let corroboration:Vec<Detection>=[]
     let wholes:Vec<Detection>=[]
-    let energy=number(s,"motion_energy_thresh",0.04)
-    let floor=number(s,"det_conf_floor",0.12)
+    let low:Vec<Detection>=[]
+    let floor=if policy.motion || policy.zones {policy.floor}else{0.4}
     for d in coalesce(objects.bumpers) {
         if d.confidence>=0.4 {bands.push(d.clone())}
-        else if d.confidence>=floor && moving(diff,frame,d.box,energy) {weak.push(d.clone())}
+        else if d.confidence>=floor && boost_seed(policy,frame,diff,zones,v,d.box,scale,top) {weak.push(d.clone())}
+        else if policy.corrob>0.0 && d.confidence>=policy.corrob {corroboration.push(d.clone())}
     }
     for d in objects.robots {
         if d.box.width()>max_frac*frame.width.to_f64() || d.box.height()>max_frac*frame.height.to_f64() {continue}
         if fuel_like(frame,d.box,objects.balls,objects.bumpers) {continue}
         if d.confidence>=0.35 {wholes.push(d.clone())}
-        else if d.confidence>=floor && moving(diff,frame,d.box,energy) {weak.push(d.clone())}
+        else if d.confidence>=floor && boost_seed(policy,frame,diff,zones,v,d.box,scale,top) {low.push(d.clone())}
     }
-    let strong=matching_bands(bands,wholes,3.0,enabled(s,"seed_union_extent",false))
-    let list=strong.clone()
+    let list=matching_bands(bands,wholes,3.0,enabled(s,"seed_union_extent",false))
+    let strong=list.len()
+    // Keep the tier order. Motion-backed bumpers precede weak whole-robot
+    // boxes and then independent motion components. No tier can displace
+    // higher-confidence evidence or consume its quota twice.
     for d in weak {
+        if !admissible(d.box,wholes) {continue}
         let item=d.clone()
-        if !item.color.is_empty() {
-            if !admissible(d.box,wholes) {continue}
-            item.box=d.box.expand_up(3.0)
+        item.box=d.box.expand_up(3.0)
+        if !shadowed(item.box,list[0..strong],0.25,0.1) && !shadowed(item.box,list[strong..list.len()],0.0,0.5) {
+            list.push(move item)
         }
-        let dup=for j in 0..list.len() {
-            let b=list[j].box
-            if j<strong.len() {
-                let x=b.width()*0.25
-                let y=b.height()*0.25
-                if item.box.ios(Box{x1:b.x1-x,x2:b.x2+x,y1:b.y1-y,y2:b.y2+y})>0.1 {break true}
-            } else if item.box.ios(b)>0.5 {break true}
-        }else{false}
-        if !dup {list.push(move item)}
+    }
+    let combined=list.len()
+    for d in ordered(low) {
+        if !shadowed(d.box,list[0..combined],0.25,0.1) && !shadowed(d.box,list[combined..list.len()],0.0,0.5) {
+            list.push(d.clone())
+        }
+    }
+    let detected=list.len()
+    if policy.blobs {
+        for b in motion_components(diff,frame.width,frame.height,scale) {
+            if !shadowed(b,list[0..detected],0.25,0.1) {list.push(Detection{box:b,confidence:0.0})}
+        }
     }
     let out:Vec<TbdDetection>=[]
     let count:Vec<u64>=[0,0]
     for i in 0..list.len() {
-        let item=list[i].clone()
+        let item=list[i]
+        if ball_pile(item,objects.balls) {continue}
         let veto=for p in objects.people {if item.box.coverage(p)>=0.6 {break true}}else{false}
         if veto {continue}
-        let contact=point(v,item.box.source(scale,top),length,width,number(s,"ground_center_offset_m",0.0),max_frac>0.5) ?? continue
+        let contact=point(v,item.box.source(scale,top),length,width,policy.offset,max_frac>0.5) ?? continue
         let side:u64=if contact.x<length*0.5 {0}else{1}
-        if i>=strong.len() && (if enabled(s,"alliance_by_territory",true){count[side]>=3}else{count[0]+count[1]>=6}) {continue}
+        let quota=i>=strong || (initial && item.color.is_empty())
+        if quota && (if enabled(s,"alliance_by_territory",true){count[side]>=3}else{count[0]+count[1]>=6}) {continue}
         count[side]+=1
-        out.push(TbdDetection{box:item.box,color:item.color.clone(),conf:.Some(item.confidence)})
+        let confidence:Option<f64>=if i<detected {.Some(item.confidence)}else{.None}
+        out.push(TbdDetection{box:item.box,color:item.color.clone(),conf:confidence})
+    }
+    // Corroboration only counts as presence for an existing mask. Never give
+    // these boxes a prompt, a roster seat or an appearance embedding.
+    let kept:Vec<Detection>=[]
+    for d in corroboration {
+        if !admissible(d.box,wholes) {continue}
+        let b=d.box.expand_up(3.0)
+        if shadowed(b,list,0.25,0.1) || shadowed(b,kept,0.0,0.5) {continue}
+        let _=point(v,b.source(scale,top),length,width,policy.offset,max_frac>0.5) ?? continue
+        kept.push(Detection{box:b,confidence:d.confidence})
+        out.push(TbdDetection{box:b,color:d.color.clone(),corrob_only:true,conf:.Some(d.confidence)})
     }
     out
 }

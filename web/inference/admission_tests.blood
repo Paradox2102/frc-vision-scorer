@@ -1,0 +1,77 @@
+namespace inference
+
+priv fn sample_bot(x:f64,id:u64,colour:str) -> Fused {
+    let box=Box{x1:20.0,y1:40.0,x2:70.0,y2:90.0}
+    let p=vision.xy(x,3.0)
+    let obs=Observation{point:p,color:colour.clone(),camera:"main",box:.Some(box)}
+    Fused{point:p,color:colour.clone(),confidence:0.9,track_id:.Some(id),box:.Some(box),members:[move obs]}
+}
+
+test "tracker scales coast time and motion noise without rewriting settings" {
+    let cfg=Map.new<str,std.json.Value>()
+    cfg.insert("max_coast_open",.from_i64(7))
+    let tr=field_tracker(16.5,cfg,10.0,[],[],.None)
+    assert number(tr.settings,"max_coast_open",0.0)==14.0 && number(cfg,"max_coast_open",0.0)==7.0
+    assert number(tr.settings,"kf_q",0.0)==4.0
+    let decay=number(tr.settings,"coast_vel_decay",0.0)
+    assert (decay*decay-0.85).abs()<1e-8
+    cfg.insert("frame_knobs_fps_relative",.Bool(false))
+    assert number(field_tracker(16.5,cfg,10.0,[],[],.None).settings,"max_coast_open",0.0)==7.0
+}
+
+test "colourless detections continue known tracks without seeding arbitrary alliances" {
+    let tr=tracker(16.5,Map.new())
+    tr.advance([sample_bot(1.0,1,"unknown")],0.2,Map.new())
+    assert tr.slots[0].vector.is_empty()
+    tr.advance([sample_bot(1.0,1,"red")],0.2,Map.new())
+    tr.advance([sample_bot(1.4,1,"unknown")],0.2,Map.new())
+    assert tr.slots[3].hits==2 && tr.slots[3].binding==.Some(1)
+    tr.advance([sample_bot(1.5,1,"blue")],0.2,Map.new())
+    assert tr.slots[0].binding==.Some(1) && tr.slots[3].binding.is_none()
+    assert tr.slots[3].missed==1
+}
+
+test "sticky IDs prevail over proximity until the configured distance limit" {
+    let tr=tracker(16.5,Map.new())
+    tr.advance([sample_bot(1.0,1,"blue"),sample_bot(2.0,2,"blue")],0.2,Map.new())
+    tr.advance([sample_bot(2.0,1,"blue"),sample_bot(1.0,2,"blue")],0.2,Map.new())
+    assert tr.slots[0].detection==.Some(0) && tr.slots[1].detection==.Some(1)
+    tr.advance([sample_bot(9.0,1,"blue")],0.2,Map.new())
+    assert tr.slots[0].detection.is_none() && tr.slots[2].binding==.Some(1)
+}
+
+test "corner suppression respects colour and shared camera evidence" {
+    let main=sample_bot(3.0,10,"blue")
+    let other=sample_bot(3.3,11,"blue")
+    other.box=.None
+    assert !duplicates([main.clone(),other.clone()],1,0.5)
+    other.members[0].camera="corner_left"
+    assert duplicates([main.clone(),other.clone()],1,0.5)
+    other.color="red"
+    assert !duplicates([main.clone(),other.clone()],1,0.5)
+}
+
+test "stationary colourless clutter is vetoed only once the history covers the gate" {
+    let tr=tracker(16.5,Map.new())
+    tr.settings.insert("colourless_stationary_gate",.Bool(true))
+    tr.settings.insert("colourless_stationary_s",.from_i64(1))
+    let still=sample_bot(1.0,3,"unknown")
+    assert !gated(mut tr,[still.clone()],0.5).contains(0)
+    assert !gated(mut tr,[still.clone()],0.5).contains(0)
+    assert gated(mut tr,[still.clone()],0.5).contains(0)
+    assert !gated(mut tr,[sample_bot(3.0,3,"unknown")],0.5).contains(0)
+}
+
+test "an occluded slot waits for motion near field structures" {
+    let tr=tracker(16.5,Map.new())
+    tr.settings.insert("occlusion_rebind_guard",.Bool(true))
+    tr.suspect=[vision.RectZone{x1:0.0,x2:4.0,y1:0.0,y2:5.0}]
+    let hidden=Map.new<u64,Occlusion>()
+    hidden.insert(0,Occlusion{blocked:true})
+    tr.advance([sample_bot(2.0,1,"blue")],0.2,Map.new())
+    tr.advance([],0.2,hidden)
+    tr.advance([sample_bot(2.0,1,"blue")],0.2,hidden)
+    assert tr.slots[0].missed==2 && tr.slots[1].vector.is_empty()
+    tr.advance([sample_bot(2.4,1,"blue")],0.2,hidden)
+    assert tr.slots[0].hits==2 && !tr.slots[0].occluded
+}

@@ -34,54 +34,6 @@ priv fn layers(settings:Settings, job:Map<str,std.json.Value>) -> domain.Layers 
     layers
 }
 
-priv fn from_text(kind:str, text:str) -> Option<std.json.Value> {
-    if kind == "str" { return .Some(.Str(text.clone())) }
-    if kind == "bool" { return .Some(.Bool(domain.parse_flag(text))) }
-    if kind == "int" {
-        let n = std.num.parse_i64(text.trim()) ?? return .None
-        return .Some(std.json.Value.from_i64(n))
-    }
-    let x = std.num.parse_f64(text.trim()) ?? return .None
-    if !x.is_finite() { return .None }
-    .Some(std.json.Value.from_f64(x))
-}
-
-priv fn convert(kind:str, raw:std.json.Value) -> Option<std.json.Value> {
-    if raw.as_str() is .Some(s) { return from_text(kind,s) }
-    if kind == "str" {
-        if raw.is_null() { return .Some(.Str("None")) }
-        if raw.as_bool() is .Some(b) { return .Some(.Str(if b { "True" } else { "False" })) }
-        return .Some(.Str(raw.encode()))
-    }
-    if raw.as_bool() is .Some(b) { return from_text(kind,if b { "1" } else { "0" }) }
-    let x = raw.as_f64() ?? return .None
-    if !x.is_finite() { return .None }
-    if kind == "bool" { return .Some(.Bool(x != 0.0)) }
-    if kind == "int" {
-        if x < -9223372036854775808.0 || x >= 9223372036854775808.0 { return .None }
-        return .Some(std.json.Value.from_i64(x.to_i64()))
-    }
-    .Some(std.json.Value.from_f64(x))
-}
-
-priv fn limit(s:str) -> Option<f64> {
-    if s.is_empty() { return .None }
-    .Some(std.num.parse_f64(s) ?? return .None)
-}
-
-priv fn validation_error(knob:domain.Setting, value:std.json.Value) -> str {
-    let candidate = domain.Candidate {
-        choices:knob.choices.clone(), text:value.as_str() ?? value.encode(),
-        number:value.as_f64() ?? 0.0, lower:limit(knob.lower), upper:limit(knob.upper)
-    }
-    let issue = domain.violation(candidate)
-    if issue.is_empty() { return "" }
-    let prefix = "${knob.name}: ${value.encode()} is"
-    if issue == "low" { return "$prefix below minimum ${knob.lower}" }
-    if issue == "high" { return "$prefix above maximum ${knob.upper}" }
-    "$prefix not one of ${std.json.encode(knob.choices)}"
-}
-
 @derive(std.Json)
 priv struct Description {
     name:str, env:str, type:str, section:str, status:str,
@@ -91,9 +43,9 @@ priv struct Description {
 
 priv fn description(s:Settings, inputs:domain.Layers, knob:domain.Setting) -> Description {
     let choice = domain.select_setting(knob,inputs)
-    let base = from_text(knob.kind,knob.initial) ?? .Null
+    let base = domain.parse_setting(knob.kind,knob.initial) ?? .Null
     let launch = if s.launch.lookup(choice.environment) is .Some(raw) {
-        from_text(knob.kind,raw) ?? base.clone()
+        domain.parse_setting(knob.kind,raw) ?? base.clone()
     } else { base.clone() }
     let effective = s.runtime.get(knob.name) ?? launch.clone()
     Description {
@@ -137,8 +89,8 @@ priv fn update_setting(mut settings:Settings, data:[u8]) -> http.Response {
         if raw.is_null() {
             let _ = settings.runtime.remove(entry.name)
         } else {
-            let value = convert(entry.kind,raw) ?? return bad("$name: expected ${entry.kind}, got ${raw.encode()}")
-            let error = validation_error(entry,value)
+            let value = domain.coerce_setting(entry.kind,raw) ?? return bad("$name: expected ${entry.kind}, got ${raw.encode()}")
+            let error = domain.validation_error(entry,value)
             if !error.is_empty() { return bad(error) }
             settings.runtime.insert(entry.name.clone(),move value)
         }
@@ -172,8 +124,8 @@ priv fn snapshot(s:Settings, overrides:Map<str,std.json.Value>) -> Map<str,std.j
         } else {
             .Str(s.launch.get(use.environment) ?? knob.initial.clone())
         }
-        if convert(knob.kind,raw) is .Some(v) {
-            let issue = validation_error(knob,v)
+        if domain.coerce_setting(knob.kind,raw) is .Some(v) {
+            let issue = domain.validation_error(knob,v)
             if !issue.is_empty() { errors.push(issue.clone()) }
             data.insert(knob.name.clone(),v.clone())
         } else { errors.push("${knob.name}: expected ${knob.kind}, got ${raw.encode()}") }

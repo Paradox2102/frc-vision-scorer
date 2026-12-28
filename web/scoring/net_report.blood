@@ -1,0 +1,310 @@
+namespace scoring
+
+// Track entrances and persistent increases in turquoise net area are
+// independent evidence. Score tracks first to avoid double counting.
+priv fn delta_area(ts:Vec<f64>,area:Vec<f64>,t:f64) -> f64 {
+    let pre:Vec<f64> = []
+    let post:Vec<f64> = []
+    for i in 0..ts.len() {
+        if ts[i] >= t-1.2 && ts[i] <= t-0.35 {pre.push(area[i])}
+        if ts[i] >= t+0.45 && ts[i] <= t+1.5 {post.push(area[i])}
+    }
+    if pre.is_empty() || post.is_empty() {return 0.0}
+    median(post)-median(pre)
+}
+
+@derive(Copy)
+priv struct NetJump {t:f64,value:f64}
+priv fn by_jump(a:NetJump,b:NetJump) -> std.Ordering {compare_float(b.value,a.value)}
+priv fn by_jump_time(a:NetJump,b:NetJump) -> std.Ordering {compare_float(a.t,b.t)}
+
+priv fn jumps(ts:Vec<f64>,area:Vec<f64>,p:Periods) -> Vec<NetJump> {
+    if ts.len() < 30 {return []}
+    let dt:Vec<f64> = []
+    for i in 1..ts.len() {dt.push(ts[i]-ts[i-1])}
+    let step = std.num.max(1.0,(0.2/std.num.max(0.001,median(dt))).round_ties_even()).to_u64()
+    let raw:Vec<NetJump> = []
+    for i in 0..ts.len() {
+        if i%step != 0 || i < step*6 || i+step*6 >= ts.len() {continue}
+        if ts[i] < p.auto_start_s || ts[i] > p.match_end_s+3.0 {continue}
+        let pre:Vec<f64> = []
+        let post:Vec<f64> = []
+        for j in 1..7u64 {pre.push(area[i-step*j]);post.push(area[i+step*j])}
+        let delta = median(post)-median(pre)
+        if delta >= 0.022 {raw.push(NetJump {t:ts[i],value:delta})}
+    }
+    raw.sort_by(by_jump)
+    let out:Vec<NetJump> = []
+    for a in raw {
+        let close = for b in out {if (a.t-b.t).abs() < 3.0 {break true}} else {false}
+        if !close {out.push(a)}
+    }
+    out.sort_by(by_jump_time)
+    out
+}
+
+priv fn launch_before(side:str,t:f64,arcs:Vec<NetArc>,mid:f64) -> Vec<NetPoint> {
+    let best:f64 = 0.0
+    let result:Vec<NetPoint> = []
+    for tr in arcs {
+        if tr.points.len() < 3 {continue}
+        let a = tr.points[0]
+        let b = tr.points[tr.points.len()-1]
+        if b.t < t-2.2 || b.t > t+0.35 {continue}
+        let dx = b.p.x-a.p.x
+        let dy = b.p.y-a.p.y
+        let near = (b.p.x-mid).abs() < 280.0 && dy < -25.0
+        let plausible = if side == "blue" {
+            (a.p.x > mid+30.0 && a.p.y < 360.0 && (dx < -15.0 || dy < -20.0)) || (a.p.x < mid+40.0 && near)
+        } else {(a.p.x < mid-40.0 && dx > 40.0 && dy < -20.0) || near}
+        let score = dx.hypot(dy)+10.0*tr.points.len().to_f64()
+        if plausible && score > best {best = score;result = tr.points.clone()}
+    }
+    result
+}
+
+priv struct NetOwner {
+    team:Option<str> = .None,best:f64 = 0.0,second:f64 = 0.0,hp:f64 = 0.0,column:f64 = 1e9
+}
+
+priv fn bell(x:f64) -> f64 {(-0.5*x*x).exp()}
+
+priv fn barge_candidates(t:f64,n:Pocket,cx:f64,teams:Vec<TeamPath>,cam:vision.Camera,early:Vec<vision.XY>) -> NetOwner {
+    let out = NetOwner {}
+    for team in teams {
+        let nearest = team.rows.len()
+        let gap:f64 = 1e9
+        for j in 0..team.rows.len() {
+            let q = team.rows[j]
+            if q.t < t-3.2 || q.t > t+0.6 || q.trust <= 0.15 {continue}
+            if (q.t-t).abs() < gap {nearest = j;gap = (q.t-t).abs()}
+        }
+        if nearest == team.rows.len() {continue}
+        let row = team.rows[nearest]
+        let p = row.xy
+        let dx = (p.x-cx).abs()
+        if dx > 3.0 {continue}
+        let dy = std.num.max(0.0,std.num.max(n.y0-p.y,p.y-n.y1))
+        let prox = bell(dx/1.45)*bell(dy/1.8)
+        let distance:f64 = 1e9
+        if !early.is_empty() {
+            for z in 0..10u64 {
+                let q = cam.visible_point(vision.xyz(p.x,p.y,0.4+2.1*z.to_f64()/9.0),.None) ?? continue
+                for point in early {distance = std.num.min(distance,point.distance(q))}
+            }
+        }
+        let score = row.trust*(if distance < 1e9 {0.2*prox+0.8*bell(distance/55.0)} else {0.75*prox})
+        if score > out.best {
+            out.team = .Some(team.id.clone())
+            out.second = out.best;out.best = score;out.column = distance
+        } else {out.second = std.num.max(out.second,score)}
+    }
+    out
+}
+
+priv fn net_owner(mut e:AlgaeScore,a:NetOwner) {
+    num(mut e.evidence,"hp_score",a.hp,3)
+    num(mut e.evidence,"robot_score",a.best,3)
+    put(mut e.evidence,"best_robot_team",a.team)
+    if a.hp > a.best && a.hp >= 0.4 {
+        e.scorer_type = "human_player"
+        e.team = .Some("${e.alliance}_hp")
+        e.attr_conf = rounded(a.hp/(a.hp+a.best+0.08),3)
+    } else {
+        e.team = a.team.clone()
+        if a.team is .Some(_) {e.attr_conf = rounded(a.best/(a.best+a.second+a.hp+0.08),3)}
+    }
+}
+
+priv struct NetRules {
+    supply:Vec<f64> = [],limit:u64 = 0,total:Option<i64> = .None
+    fps:f64,all_teams:bool,periods:Periods
+}
+
+priv fn start_net(n:Pocket,t:f64,rules:NetRules,points:Vec<NetPoint>,delta:f64) -> AlgaeScore {
+    let e = AlgaeScore {target:"net",alliance:n.side.clone(),scorer_type:"robot",t:rounded(t,2),conf:0.0,
+        frame:(t*rules.fps).round_ties_even().to_i64(),clock:reef_clock(t,rules.periods),period:reef_period(t,rules.periods),points:4}
+    if !points.is_empty() {
+        e.origin_uv = .Some([rounded(points[0].p.x,1),rounded(points[0].p.y,1)])
+        for q in points {e.trajectory_uv.push([q.t,q.p.x,q.p.y,q.r])}
+    }
+    num(mut e.evidence,"area_delta",delta,4)
+    e
+}
+
+priv fn net_entry(tr:NetArc,s:Barge,n:Pocket,rules:NetRules,cam:vision.Camera,teams:Vec<TeamPath>) -> Option<AlgaeScore> {
+    if tr.points.len() < 4 || tr.index < 2 || tr.index >= tr.points.len() {return .None}
+    let p = tr.points[0]
+    let q = tr.points[tr.index]
+    let displacement = q.p.distance(p.p)
+    if q.t < rules.periods.auto_start_s || q.t > rules.periods.match_end_s+3.0 || displacement < 35.0 {return .None}
+    let delta = delta_area(s.times,n.area,q.t)
+    let settle:f64 = if delta >= 0.02 {1.0} else if delta >= 0.008 {0.72} else if delta >= -0.002 {0.35} else {0.15}
+    let value = 0.25*unit(tr.points.len().to_f64()/10.0)+0.25*unit(displacement/110.0)+0.5*settle
+    let e = start_net(n,q.t,rules,tr.points,delta)
+    e.entry_uv = .Some([rounded(q.p.x,1),rounded(q.p.y,1)])
+    if tr.bounced {e.points = 0;e.note = "bounced_out";e.made = false;e.counted = false;value *= 0.35}
+    e.conf = rounded(unit(value),3)
+    let rmax:f64 = 0.0
+    let first = tr.index
+    for i in 0..(tr.index+1) {
+        rmax = std.num.max(rmax,tr.points[i].r)
+        if tr.points[i].t >= q.t-1.6 {first = std.num.min(first,i)}
+    }
+    if first == tr.index {first = std.num.max(5u64,tr.index)-5}
+    let lift = tr.points[first]
+    let early:Vec<vision.XY> = []
+    let count = std.num.max(2.0,((tr.index+1-first).to_f64()*0.7).ceil()).to_u64()
+    for i in first..(first+count) {early.push(tr.points[i].p)}
+    let a = barge_candidates(0.5*(lift.t+q.t),n,s.field_mid,teams,cam,early)
+    let dx = q.p.x-p.p.x
+    let dx2 = q.p.x-lift.p.x
+    let dt = std.num.max(0.05,q.t-p.t)
+    let dt2 = std.num.max(0.05,q.t-lift.t)
+    let speed = displacement/dt
+    let fast = std.num.max(speed,lift.p.distance(q.p)/dt2)
+    if !rules.all_teams && (p.p.x-s.mid).abs() < 260.0 && speed < 480.0 {a.best = 0.55}
+    if rules.limit > 0 && (rules.supply.is_empty() || q.t >= rules.supply[0]+1.5) {
+        if n.side == "red" {
+            let right = std.num.max(dx,dx2) >= 90.0 || std.num.max(dx/dt,dx2/dt2) >= 140.0
+            if right && std.num.min(p.p.x,lift.p.x) < s.mid-70.0 {
+                a.hp = 0.5
+                if fast >= 180.0 {a.hp += 0.25}
+                if rmax >= 26.0 {a.hp += 0.2}
+                if std.num.max(p.p.y,lift.p.y) > 180.0 {a.hp += 0.1}
+            }
+        } else {
+            let left = std.num.min(dx,dx2) <= -75.0 || std.num.min(dx/dt,dx2/dt2) <= -95.0
+            if left && std.num.max(p.p.x,lift.p.x) > s.mid+55.0 && std.num.min(p.p.y,lift.p.y) < 360.0 {
+                a.hp = 0.55
+                if fast >= 160.0 {a.hp += 0.25}
+                if lift.p.distance(n.human) < 240.0 {a.hp += 0.2}
+            }
+        }
+        if a.column < 42.0 && fast < 340.0 {a.hp *= 0.25}
+    }
+    a.hp = unit(a.hp)
+    net_owner(mut e,a)
+    put(mut e.evidence,"source","track")
+    put(mut e.evidence,"n_pts",tr.points.len())
+    put(mut e.evidence,"bounced_out",tr.bounced)
+    num(mut e.evidence,"disp_px",displacement,1)
+    num(mut e.evidence,"mean_speed_px_s",speed,1)
+    num(mut e.evidence,"horiz_px",dx,1)
+    num(mut e.evidence,"max_r_px",rmax,1)
+    if a.column < 1e9 {num(mut e.evidence,"robot_col_px",a.column,1)} else {e.evidence.insert("robot_col_px",.Null)}
+    .Some(e)
+}
+
+priv fn net_jump(j:NetJump,points:Vec<NetPoint>,s:Barge,n:Pocket,rules:NetRules,cam:vision.Camera,teams:Vec<TeamPath>) -> AlgaeScore {
+    let e = start_net(n,j.t,rules,points,j.value)
+    e.conf = rounded(0.55+0.4*unit(j.value/0.07),3)
+    e.entry_uv = .Some([n.center.x,n.center.y])
+    e.note = if points.is_empty() {"net_area_step"} else {"scoreboard_arc"}
+    put(mut e.evidence,"source","area_step")
+    put(mut e.evidence,"launch_pts",points.len())
+    let early:Vec<vision.XY> = []
+    for i in 0..std.num.min(points.len(),std.num.max(2u64,points.len()/2)) {early.push(points[i].p)}
+    let a = barge_candidates(j.t-0.8,n,s.field_mid,teams,cam,early)
+    if rules.limit > 0 && (rules.supply.is_empty() || j.t >= rules.supply[0]-1.5) {
+        if a.best < 0.25 {a.hp = 0.75}
+        if !points.is_empty() {
+            let p = points[0].p
+            if n.side == "blue" && p.x > s.mid+30.0 && p.y < 360.0 {a.hp = 0.9}
+            if n.side == "red" && p.x < s.mid-40.0 && points[points.len()-1].p.x > p.x {a.hp = 0.9}
+        }
+    }
+    net_owner(mut e,a)
+    if e.scorer_type == "human_player" && points.is_empty() {e.origin_uv = .Some([rounded(n.human.x,1),rounded(n.human.y,1)])}
+    e
+}
+
+priv fn net_order(a:AlgaeScore,b:AlgaeScore) -> std.Ordering {
+    if a.made != b.made {if a.made {return .Less} else {return .Greater}}
+    algae_conf(a,b)
+}
+
+priv fn hp_margin(e:AlgaeScore) -> f64 {
+    value_number(e.evidence.get("hp_score") ?? .Null)-value_number(e.evidence.get("robot_score") ?? .Null)
+}
+
+priv fn hp_order(a:AlgaeScore,b:AlgaeScore) -> std.Ordering {compare_float(hp_margin(b),hp_margin(a))}
+
+priv fn reconcile_net(move candidates:Vec<AlgaeScore>,rules:NetRules) -> Vec<AlgaeScore> {
+    candidates.sort_by(algae_conf)
+    let out:Vec<AlgaeScore> = []
+    for e in candidates {
+        let close = for prev in out {if (prev.t-e.t).abs() < 2.2 {break true}} else {false}
+        if !close {out.push(e.clone())}
+    }
+    if rules.supply.is_empty() {out.sort_by(hp_order)}
+    let used = Vec.filled<bool>(rules.supply.len(),false)
+    let kept:u64 = 0
+    for i in 0..out.len() {
+        if out[i].scorer_type != "human_player" || !out[i].made {continue}
+        let selected = rules.supply.len()
+        for j in 0..rules.supply.len() {if !used[j] && rules.supply[j]+1.5 <= out[i].t {selected = j}}
+        if kept < rules.limit && (rules.supply.is_empty() || selected < used.len()) {
+            if selected < used.len() {used[selected] = true}
+            kept += 1
+            continue
+        }
+        let e = out[i].clone()
+        let suffix = if rules.supply.is_empty() {"hp_cap_exceeded"} else {"no_proc_supply"}
+        if value_number(e.evidence.get("robot_score") ?? .Null) > 0.15 {
+            e.scorer_type = "robot"
+            let team = text(e.evidence.get("best_robot_team") ?? .Null)
+            e.team = if team.is_empty() {.None} else {.Some(team)}
+            suffix = "hp_cap_to_robot"
+        } else {e.made = false;e.conf = rounded(0.25*e.conf,3)}
+        e.note = if e.note.is_empty() {suffix} else {"${e.note};$suffix"}
+        out[i] = e
+    }
+    out.sort_by(net_order)
+    let kept_rows:Vec<AlgaeScore> = []
+    for i in 0..out.len() {
+        let e = out[i].clone()
+        if rules.total is .Some(total) {
+            e.counted = i.to_i64() < total
+            if e.counted {e.made = true;e.points = 4}
+            else {e.points = 0;if e.note == "" {e.note = "miss_or_extra"}}
+        } else if e.conf < 0.45 {continue}
+        kept_rows.push(e)
+    }
+    kept_rows.sort_by(algae_time)
+    kept_rows
+}
+
+priv fn net_report(r:Reef,c:Config,paths:Paths,processors:Map<str,Vec<AlgaeScore>>) -> Map<str,Vec<AlgaeScore>> {
+    let rows:Map<str,Vec<AlgaeScore>> = Map.new()
+    if r.barges.is_empty() {return rows}
+    let s = r.barges[0]
+    let cam = for panel in r.panels {if panel.id == "main" {break panel.cam.clone()}} else {return rows}
+    let arcs = s.finished.clone()
+    for a in s.active {arcs.push(a.clone())}
+    let all = false
+    for name in paths.sides.keys() {for tr in (paths.sides.get(name) ?? []) {if !tr.rows.is_empty() {all = true}}}
+    for i in 0..s.nets.len() {
+        let n = s.nets[i]
+        let opp = if n.side == "red" {"blue"} else {"red"}
+        let teams = paths.sides.get(n.side) ?? []
+        let rules = NetRules {fps:c.fps,periods:r.periods,all_teams:all}
+        for supply in (processors.get(opp) ?? []) {if supply.counted {rules.supply.push(supply.t)}}
+        rules.limit = rules.supply.len()
+        if r.official.get_view(opp) is .Some(gt) {rules.limit = gt.processor_algae.to_u64()}
+        if r.official.get_view(n.side) is .Some(gt) {rules.total = .Some(gt.net_algae)}
+        let candidates:Vec<AlgaeScore> = []
+        for tr in arcs {
+            if tr.pocket != i.to_i64() {continue}
+            if net_entry(tr,s,n,rules,cam,teams) is .Some(e) {candidates.push(e)}
+        }
+        for j in jumps(s.times,n.area,r.periods) {
+            let close = for e in candidates {if e.made && (e.t-j.t).abs() <= 3.0 {break true}} else {false}
+            if close {continue}
+            let points = launch_before(n.side,j.t,arcs,s.mid)
+            candidates.push(net_jump(j,points,s,n,rules,cam,teams))
+        }
+        rows.insert(n.side.clone(),reconcile_net(move candidates,rules))
+    }
+    rows
+}

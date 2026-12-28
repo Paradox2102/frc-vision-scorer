@@ -19,6 +19,7 @@ pub struct Observation {
 }
 
 pub struct Fused {
+    track_id:Option<u64>=.None, margin:f64=1.0,link:str=""
     point:vision.XY, color:str, box:Option<Box> = .None,
     confidence:f64, tracking:Option<f64> = .None
     members:Vec<Observation>

@@ -17,6 +17,7 @@ class Models:
     def __init__(self):
         self.detectors = {}
         self.ocr = None
+        self.vlm = None
         self.digit_path = None
         self.sam = None
         self.embedders = {}
@@ -163,6 +164,10 @@ class Models:
             return self.embeddings(header, frame)
         if op in {"field_spec", "field_keypoints"}:
             return self.field_keypoints(header, frame)
+        if op.startswith("bench_"):
+            from web.model_bench import tensor_probe
+
+            return {"benchmark": tensor_probe(self, op, header["options"])}
         if op == "launch":
             return self.launch(header, frame)
         if op == "sam_load":
@@ -193,6 +198,12 @@ class Models:
                 self.detectors[path] = place_detector(YOLO(path))
             result = self.detectors[path](frame, **header["options"])[0]
             return {"names": result.names, "boxes": result.boxes.data.cpu().tolist()}
+        if op == "vlm":
+            from web.inference.vlm_worker import VisionLanguageModel
+
+            if self.vlm is None or self.vlm.name != header["weights"]:
+                self.vlm = VisionLanguageModel(header["weights"])
+            return self.vlm.generate(frame, header["options"])
         if op == "read":
             if self.ocr is None:
                 import easyocr

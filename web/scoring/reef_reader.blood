@@ -1,6 +1,7 @@
 namespace scoring
 
 pub struct Reef {
+    barges:Vec<Barge> = []
     initialized:bool = false
     slots:Vec<ReefSlot> = [],panels:Vec<ReefPanel> = []
     official:Map<str,AllianceReef> = Map.new()
@@ -19,6 +20,11 @@ priv fn init_panels(mut reef:Reef,c:Config) needs {ImageOps} {
     for id in c.calibrations.keys() {
         let cal = c.calibrations.get(id) ?? continue
         let panel = build_panel(id,cal,c.reef_faces.faces,reef.slots) ?? continue
+        if id == "main" {panel.processors = processor_zones(c,panel.cam)}
+        if id == "main" {reef.barges.push(barge(c,panel.cam))}
+        panel.end = reef.periods.match_end_s
+        panel.ground = ground_config(c,panel,reef.periods.auto_start_s)
+        if id == "barge" || (id == "main" && !c.calibrations.contains("barge")) {panel.cages = cage_regions(c,panel.cam)}
         reef.panels.push(panel)
     }
 }
@@ -107,6 +113,13 @@ priv fn read_mask(mut m:CoralMask,c:Colors) {
 priv fn read_panel(mut panel:ReefPanel,img:vision.Frame,t:f64,idx:u64) needs {ImageOps} {
     if panel.frames.len() > 0 && panel.frames[panel.frames.len()-1]+1 != idx.to_i64() {flush_layers(mut panel)}
     let c = reef_colors(img,panel.id != "main")
+    let aqua = turquoise(img.bgr,c.hsv)
+    observe_ground(mut panel.ground,panel.cam,panel.id,c,aqua,t,idx)
+    observe_algae(mut panel.algae,aqua)
+    processor_read(mut panel.processors,aqua)
+    if t >= panel.end-25.0 && t <= panel.end+3.0 {
+        for i in 0..panel.cages.len() {cage_read(mut panel.cages[i],t,img,c.hsv)}
+    }
     for i in 0..panel.slots.len() {read_mask(mut panel.slots[i],c)}
     for i in 0..panel.troughs.len() {
         let row:Vec<u8> = []
@@ -122,9 +135,13 @@ priv fn reef_step(mut r:Reef,c:Config,frame:vision.Frame,n:i64,views:Map<str,vis
     let fps = std.num.max(1.0,c.fps)
     let t = n.to_f64()/fps
     let stride = std.num.max(1.0,(fps/10.0).round_ties_even())
-    if !r.times.is_empty() && t-r.times[r.times.len()-1] < (stride-0.01)/fps {return}
     if t < r.periods.auto_start_s-10.0 || t > r.periods.match_end_s+4.0 {return}
     init_panels(mut r,c)
+    if !r.barges.is_empty() {
+        if views.get_view("main") is .Some(main) && main.valid() {net_read(mut r.barges[0],t,main)}
+        else if views.is_empty() && frame.valid() && camera_frame(frame,"main",c) is .Some(main) {net_read(mut r.barges[0],t,main)}
+    }
+    if !r.times.is_empty() && t-r.times[r.times.len()-1] < (stride-0.01)/fps {return}
     let active = false
     for i in 0..r.panels.len() {
         let id = r.panels[i].id.clone()

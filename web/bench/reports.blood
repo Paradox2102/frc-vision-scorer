@@ -1,0 +1,245 @@
+namespace bench
+
+priv fn digits(s:str) -> bool {
+    if s.is_empty() {return false}
+    for i in 0..s.len() {if s.byte(i) < '0' || s.byte(i) > '9' {return false}}
+    true
+}
+
+priv fn release(v:str) -> bool {
+    let a = v.split(".")
+    if a.len() != 4 || a[0].len() != 4 || !a[0].starts_with("20") || a[1] == "0" {return false}
+    for s in a {if !digits(s) || (s.len() > 1 && s.starts_with("0")) {return false}}
+    true
+}
+
+priv fn recommended(h:std.json.Value) -> str {
+    let system = jstr(h,"system")
+    let arch = jstr(h,"arch")
+    let gpu = jstr(h,"gpu")
+    let ram = jint(h,"vram")
+    if system == "Darwin" && arch == "arm64" {return "apple-silicon"}
+    if system != "Linux" {return "cpu"}
+    if arch == "aarch64" || arch == "arm64" {return if std.text.ascii_upper_str(gpu).contains("GB10") {"nvidia-spark"} else {"cpu"}}
+    if arch != "x86_64" {return "cpu"}
+    if gpu.starts_with("AMD") {return "amd-rocm"}
+    if gpu == "" {return "cpu"}
+    if jbool(h,"colab") {return "colab"}
+    if ram >= 64*1024 {return "nvidia-80gb"}
+    if ram >= 40*1024 {return "nvidia-48gb"}
+    if ram >= 29*1024 {return "nvidia-32gb"}
+    "nvidia-24gb"
+}
+
+priv fn keys(row:std.json.Value,names:str) -> bool {
+    let fields = names.split(" ")
+    if !row.is_object() || row.len() != fields.len() {return false}
+    for k in fields {if row.get_view(k) is .None {return false}}
+    true
+}
+
+priv fn integer(v:std.json.Value,lo:i64,hi:i64) -> bool {
+    let n = v.as_i64() ?? return false
+    n >= lo && n <= hi
+}
+
+priv fn timing(v:std.json.Value) -> bool {
+    let n = v.as_f64() ?? return false
+    n > 0.0 && n <= 1e7
+}
+
+priv fn allowed(s:str,extra:str,limit:u64) -> bool {
+    let n:u64 = 0
+    for c in s.chars() {
+        n += 1
+        if n > limit {return false}
+        if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {continue}
+        let ok = for d in extra.chars() {if c == d {break true}} else {false}
+        if !ok {return false}
+    }
+    true
+}
+
+priv fn workers(loads:std.json.Value) -> u64 {
+    if !timing(child(loads,"1")) {return 0}
+    let best:f64 = 1e30
+    if loads is .Object {keys,values} {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            let n = std.num.parse_u64(k) ?? return 0
+            if n == 0 || n > 16 || k != "$n" || !timing(values.get(i)) {return 0}
+            best = std.num.min(best,jnum(loads,k))
+        }
+    }
+    for i in 1..17u64 {if jnum(loads,"$i") <= 1.05*best {return i}}
+    0
+}
+
+priv fn validate_micro(m:std.json.Value) -> bool {
+    if !keys(m,"detector_ms cpus load_ms frame_workers hud_ms parallel_analysis") {return false}
+    if !timing(child(m,"detector_ms")) || !integer(child(m,"cpus"),1,10000000) {return false}
+    let count = workers(child(m,"load_ms"))
+    if count == 0 || child(m,"frame_workers").as_u64() != .Some(count) {return false}
+    let hud = child(m,"hud_ms")
+    if !keys(hud,"serial") && !keys(hud,"serial parallel") {return false}
+    if !timing(child(hud,"serial")) || (hud.len() == 2 && !timing(child(hud,"parallel"))) {return false}
+    let faster = hud.len() == 2 && jnum(hud,"parallel") <= 0.95*jnum(hud,"serial")
+    child(m,"parallel_analysis").as_bool() == .Some(faster)
+}
+
+priv fn validate_tracking(v:std.json.Value,apple:bool) -> bool {
+    if v.is_null() {return true}
+    if !keys(v,"loaders torch samples") || !integer(child(v,"loaders"),1,16) {return false}
+    let torch = jstr(v,"torch")
+    if torch == "" || !allowed(torch,".+_-",80) {return false}
+    let samples = child(v,"samples")
+    if !keys(samples,"speed balanced detail") {return false}
+    for mode in ["speed","balanced","detail"] {
+        let runs = child(samples,mode)
+        if !runs.is_array() || runs.len() != 3 {return false}
+        for i in 0..runs.len() {
+            let sample = runs.at(i) ?? return false
+            if !keys(sample,"seconds peak_mib") || !timing(child(sample,"seconds")) {return false}
+            let peak = child(sample,"peak_mib")
+            if !integer(peak,1,10000000) && !(apple && peak.is_null()) {return false}
+        }
+    }
+    true
+}
+
+priv const HARDWARE:str = "system arch gpu driver cpu cpus ram vram colab"
+
+priv fn validate(row:std.json.Value) -> bool {
+    if !keys(row,"schema date version provider hardware runtime profile cameras jobs micro tracking") {return false}
+    if !integer(child(row,"schema"),1,1) || !release(jstr(row,"version")) {return false}
+    let date = jstr(row,"date")
+    if std.time.format_date(std.time.parse_date(date) ?? return false) != date {return false}
+    let provider = jstr(row,"provider")
+    if provider != "local" && provider != "runpod" && provider != "vast" && provider != "colab" && provider != "other" {return false}
+    let h = child(row,"hardware")
+    if !keys(h,HARDWARE) || jstr(h,"gpu") == "" || child(h,"colab").as_bool() is .None {return false}
+    for k in ["cpu","system","arch","gpu","driver"] {
+        if !allowed(child(h,k).as_str() ?? return false,"_ .()+,®™@:/-",160) {return false}
+    }
+    for k in ["ram","vram","cpus"] {if !integer(child(h,k),if k == "cpus" {1} else {0},10000000) {return false}}
+    let profile = recommended(h)
+    let runtime = jstr(row,"runtime")
+    if profile == "cpu" || profile != jstr(row,"profile") {return false}
+    if runtime != "native" && (runtime != "docker" || profile == "apple-silicon") {return false}
+    if !integer(child(row,"cameras"),1,3) || !integer(child(row,"jobs"),1,4) {return false}
+    validate_micro(child(row,"micro")) && validate_tracking(child(row,"tracking"),profile == "apple-silicon")
+}
+
+// A benchmark record may be shared. Never serialize plan, inputs, credentials,
+// arbitrary environment keys, host paths, or raw diagnostics here.
+pub fn report(plan:std.json.Value,provider:str,micro:std.json.Value,tracking:std.json.Value) -> std.json.Value needs {std.sys.Clock,std.sys.Fs} fails {Error} {
+    let fields:Map<str,std.json.Value> = Map.new()
+    let h = child(plan,"hardware")
+    for k in HARDWARE.split(" ") {fields.insert(k.clone(),child(h,k))}
+    let env = child(plan,"env")
+    let out:Map<str,std.json.Value> = Map.new()
+    put(mut out,"schema",1i64)
+    let stamp = std.time.format_rfc3339(std.sys.Clock.wall())
+    put(mut out,"date",stamp[0..10])
+    put(mut out,"version",version())
+    put(mut out,"provider",provider)
+    put(mut out,"hardware",fields)
+    put(mut out,"runtime",jstr(plan,"runtime"))
+    put(mut out,"profile",jstr(plan,"recommended"))
+    put(mut out,"cameras",jint(env,"SAM3_PARALLEL_MAX"))
+    put(mut out,"jobs",jint(env,"MAX_CONCURRENT_JOBS"))
+    out.insert("micro",micro.clone())
+    out.insert("tracking",tracking.clone())
+    let result = json(out)
+    if !validate(result) {fail err("Invalid benchmark fields. No record was written.")}
+    result
+}
+
+priv fn summary(row:std.json.Value) -> std.json.Value {
+    let out:Map<str,std.json.Value> = Map.new()
+    let hw = child(row,"hardware")
+    let samples = child(child(row,"tracking"),"samples")
+    for k in ["gpu","cpus"] {out.insert(k.clone(),child(hw,k))}
+    for k in ["provider","version","date","profile","runtime"] {out.insert(k.clone(),child(row,k))}
+    let seconds:Map<str,f64> = Map.new()
+    let peak:i64 = 0
+    for mode in ["speed","balanced","detail"] {
+        let runs = child(samples,mode)
+        let times:Vec<f64> = []
+        for i in 0..runs.len() {
+            let v = runs.at(i) ?? continue
+            times.push(jnum(v,"seconds"));peak = std.num.max(peak,jint(v,"peak_mib"))
+        }
+        seconds.insert(mode.clone(),median(times))
+    }
+    if peak > 0 {put(mut out,"peak_mib",peak)} else {out.insert("peak_mib",.Null)}
+    put(mut out,"seconds",seconds)
+    json(out)
+}
+
+pub fn references(root:str) -> std.json.Value needs {std.sys.Fs} {
+    let empty:Vec<std.json.Value> = []
+    let dir = std.path.join(root,"benchmarks/results")
+    let files = std.sys.Fs.list(dir) ?? return json(empty)
+    let names:Vec<str> = []
+    for item in files {if item.name.ends_with(".json") {names.push(item.name.clone())}}
+    names.sort()
+    let out:Vec<std.json.Value> = []
+    let seen:Vec<std.json.Value> = []
+    for name in names {
+        let path = std.path.join(dir,name)
+        let info = std.sys.Fs.stat(path) ?? return json(empty)
+        if name.len() < 6 || !allowed(name[0..(name.len()-5)],"-",name.len()) || std.text.ascii_lower_str(name) != name
+            || info.len > 16384 || info.kind != .File {return json(empty)}
+        let row = read_json(path)
+        if !validate(row) {return json(empty)}
+        for previous in seen {if previous == row {return json(empty)}}
+        if !child(row,"tracking").is_null() {out.push(summary(row))}
+        seen.push(row)
+    }
+    json(out)
+}
+
+priv fn gpu(name:str) -> str {
+    let lower = std.text.ascii_lower_str(name)
+    let short = lower.strip_prefix("nvidia ") ?? lower.clone()
+    short.strip_prefix("geforce ") ?? short.clone()
+}
+
+priv fn find_reference(rows:std.json.Value,plan:std.json.Value,ver:str) -> std.json.Value {
+    let hw = child(plan,"hardware")
+    let best:Map<str,std.json.Value> = Map.new()
+    let matched = false
+    let gap:i64 = 10000000
+    let last = ""
+    for i in 0..rows.len() {
+        let row = rows.at(i) ?? continue
+        if jstr(row,"version") != ver || jstr(row,"runtime") != jstr(plan,"runtime") || jstr(row,"profile") != jstr(plan,"profile") {continue}
+        let same = gpu(jstr(row,"gpu")) == gpu(jstr(hw,"gpu"))
+        let delta = (jint(row,"cpus")-jint(hw,"cpus")).abs()
+        let date = jstr(row,"date")
+        if !best.is_empty() && ((!same && matched) || (same == matched && (delta > gap || (delta == gap && date <= last)))) {continue}
+        matched = same;gap = delta;last = date
+        best = Map.new()
+        if row is .Object {keys,values} {for j in 0..keys.len() {best.insert(keys.get(j).clone(),values.get(j).clone())}}
+        put(mut best,"same_gpu",same)
+    }
+    if best.is_empty() {.Null} else {json(best)}
+}
+
+pub fn preset_reference(rows:std.json.Value,plan:std.json.Value) -> std.json.Value needs {std.sys.Fs} {find_reference(rows,plan,version())}
+
+test "loaders use the smallest pool close to the fastest median" {
+    let a = std.json.Value.parse(r#"{"1":10,"2":5.25,"4":5}"#) ?? .Null
+    assert workers(a) == 2
+    let b = std.json.Value.parse(r#"{"1":10,"4":5,"17":1}"#) ?? .Null
+    assert workers(b) == 0
+}
+
+test "preset fallback prefers an exact GPU and filters releases and runtimes" {
+    let rows = std.json.Value.parse(r#"[{"gpu":"RTX 4070","cpus":8,"runtime":"native","version":"2026.1.0.0","profile":"nvidia-24gb"},{"gpu":"RTX 3090","cpus":16,"runtime":"native","version":"2026.1.0.0","profile":"nvidia-24gb"}]"#) ?? .Null
+    let plan = std.json.Value.parse(r#"{"hardware":{"gpu":"NVIDIA GeForce RTX 3090","cpus":8},"runtime":"native","profile":"nvidia-24gb"}"#) ?? .Null
+    let chosen = find_reference(rows,plan,"2026.1.0.0")
+    assert jstr(chosen,"gpu") == "RTX 3090" && jbool(chosen,"same_gpu")
+    assert find_reference(rows,plan,"2026.1.0.1").is_null()
+}

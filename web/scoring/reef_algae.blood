@@ -1,0 +1,213 @@
+namespace scoring
+
+pub struct AlgaeMask {
+    face:u64,depth:f64,valid:f64,pixels:Vec<u64>,weights:Vec<f64> = [],total:f64 = 0.0,readings:Vec<f64> = []
+}
+
+priv fn high_algae(f:ReefFace) -> bool {f.letters == "AB" || f.letters == "EF" || f.letters == "IJ"}
+
+priv fn algae_center(f:ReefFace) -> vision.XYZ {
+    vision.xyz(f.center.x-0.06*f.normal.x,f.center.y-0.06*f.normal.y,if high_algae(f) {1.34} else {0.93})
+}
+
+priv fn sphere_outline(c:vision.XYZ,eye:vision.XYZ,radius:f64) -> Vec<vision.XYZ> {
+    let delta = eye.sub(c)
+    let dist = delta.dot(delta).sqrt()
+    if dist <= 1e-6 {return []}
+    let d = delta.scale(1.0/dist)
+    let ref = if d.z.abs() < 0.9 {vision.xyz(0.0,0.0,1.0)} else {vision.xyz(1.0,0.0,0.0)}
+    let x = d.cross(ref)
+    let u = x.scale(1.0/x.dot(x).sqrt())
+    let v = d.cross(u)
+    let k = if dist > radius*1.05 {radius/dist} else {0.0}
+    let center = c.add(d.scale(radius*k))
+    let r = radius*(1.0-k*k).sqrt()
+    let out:Vec<vision.XYZ> = []
+    for i in 0..16u64 {
+        let theta = 3.141592653589793*i.to_f64()/8.0
+        out.push(center.add(u.scale(r*theta.cos())).add(v.scale(r*theta.sin())))
+    }
+    out
+}
+
+priv fn algae_masks(panel:ReefPanel,faces:Vec<ReefFace>,st:Stencil) -> Vec<AlgaeMask> needs {ImageOps} {
+    let eye = panel.cam.center ?? return []
+    let counts = Vec.filled<u8>(st.w*st.h,0)
+    let depth = Vec.filled<f32>(st.w*st.h,1e9)
+    let raw:Vec<AlgaeMask> = []
+    for i in 0..faces.len() {
+        let f = faces[i]
+        if panel.owner != "" && panel.owner != f.side {continue}
+        let c = algae_center(f)
+        let hull = project_hull(panel.cam,sphere_outline(c,eye,0.206375*0.82))
+        let fp = silhouette(hull,st.w,st.h,true) ?? continue
+        let area:u64 = 0
+        let pixels:Vec<u64> = []
+        for j in 0..fp.sil.len() {
+            if fp.sil[j] == 0 {continue}
+            area += 1
+            let k = index_of(fp,j,st.w)
+            if st.banner[k] == 0 {pixels.push(k)}
+        }
+        if area < 40 || pixels.len()*4 < area {continue}
+        let d = c.sub(eye)
+        let dist = d.dot(d).sqrt()
+        for k in pixels {counts[k] += 1; depth[k] = std.num.min(depth[k],dist.to_f32())}
+        raw.push(AlgaeMask {face:i,depth:dist,valid:0.0,pixels:pixels})
+    }
+    let out:Vec<AlgaeMask> = []
+    for i in 0..raw.len() {
+        let m = raw[i].clone()
+        let f = faces[m.face]
+        for k in m.pixels {
+            let wt:f64 = if depth[k].to_f64() < m.depth-0.15 {0.05} else if counts[k] > 1 {0.6} else {1.0}
+            m.weights.push(wt); m.total += wt
+        }
+        if m.total < 40.0 {continue}
+        let angle = face_angle(algae_center(f),f.normal,eye)
+        let base = if angle >= 0.15 {0.55+0.45*std.num.min(1.0,(angle-0.15)/0.85)}
+                   else if high_algae(f) {0.55} else {0.15}
+        m.valid = base*m.total/m.pixels.len().to_f64()*std.num.min(1.0,m.total/250.0)
+        if panel.owner == f.side && angle >= 0.45 {m.valid = std.num.min(1.5,m.valid*2.0)}
+        out.push(m)
+    }
+    out
+}
+
+priv fn turquoise(bgr:Vec<u8>,hsv:Vec<u8>) -> Vec<u8> {
+    let mask = Vec.filled<u8>(hsv.len()/3,0)
+    for i in 0..mask.len() {
+        let k = i*3
+        if hsv[k] < 79 || hsv[k] > 101 || hsv[k+1] < 62 || hsv[k+2] < 90 {continue}
+        let r = bgr[k+2].to_i64()
+        if bgr[k+1].to_i64()-r >= 15 && bgr[k].to_i64()-r >= 12 {mask[i] = 1}
+    }
+    mask
+}
+
+priv fn observe_algae(mut masks:Vec<AlgaeMask>,pixels:Vec<u8>) {
+    for i in 0..masks.len() {
+        let n:f64 = 0.0
+        for j in 0..masks[i].pixels.len() {
+            if pixels[masks[i].pixels[j]] != 0 {n += masks[i].weights[j]}
+        }
+        let score = n/masks[i].total
+        masks[i].readings.push(score.to_f32().to_f64())
+    }
+}
+
+priv struct NearbyRobot {id:str="",distance:f64=1e9,confidence:f64=0.0}
+
+priv fn at_target(teams:Vec<TeamPath>,t:f64,target:vision.XY,processor:bool) -> NearbyRobot {
+    let max_dist:f64 = if processor {2.0} else {1.85}
+    let scale:f64 = if processor {0.75} else {0.65}
+    let start = t-(if processor {2.8} else {3.0})
+    let total:f64 = if processor {0.06} else {0.08}
+    let best = NearbyRobot {}
+    for tr in teams {
+        let near:f64 = 1e9
+        let score:f64 = 0.0
+        for i in lower_pose(tr.rows,start)..tr.rows.len() {
+            let r = tr.rows[i]
+            if r.t > t+1.2 {break}
+            if r.trust <= 0.15 {continue}
+            let dist = target.distance(r.xy)
+            near = std.num.min(near,dist)
+            let v = dist/scale; let dt = (r.t-t)/1.5
+            score = std.num.max(score,r.trust*(-0.5*(v*v+dt*dt)).exp())
+        }
+        if near > max_dist {continue}
+        total += score
+        if score > best.confidence {best = NearbyRobot {id:tr.id.clone(),distance:near,confidence:score}}
+    }
+    best.confidence /= total
+    best
+}
+
+@derive(std.Json)
+pub struct AlgaeRemoval {
+    slot:str,alliance:str,face:str,level:str,removed:bool = false,t_removed:Option<f64> = .None
+    frame:Option<i64> = .None,clock:Option<str> = .None,period:Option<str> = .None
+    conf:f64 = 0.0,pre_score:f64 = 0.0,post_score:f64 = 0.0,team:Option<str> = .None
+    attr_conf:f64 = 0.0,attr_dist_m:Option<f64> = .None,note:str = ""
+}
+
+priv fn removal(t:Vec<f64>,s:Vec<f64>,w:Vec<f64>,f:ReefFace,p:Periods,fps:f64,teams:Vec<TeamPath>) -> AlgaeRemoval {
+    let e = AlgaeRemoval {slot:"${f.side}_${f.letters}_algae",face:f.letters.clone(),alliance:f.side.clone(),
+        level:if high_algae(f) {"high"} else {"low"}}
+    let lo = p.auto_start_s
+    let hi = p.match_end_s+1.0
+    let x = zeros(t.len())
+    let all:Vec<f64> = []
+    let count:u64 = 0
+    for i in 0..t.len() {
+        if w[i] <= 0.05 || !s[i].is_finite() {continue}
+        all.push(s[i])
+        if t[i] < lo || t[i] > hi {continue}
+        x[i] = w[i]*std.num.max(-2.5,std.num.min(2.5,(0.26-s[i])/0.1))
+        count += 1
+    }
+    if count < 6 {
+        e.note = "unseen"
+        e.pre_score = if all.is_empty() {0.0} else {median(all)}
+        e.post_score = e.pre_score
+        return e
+    }
+    let best = change_point(t,x,lo,hi,2.0) ?? return e
+    let a:Vec<f64> = []
+    let b:Vec<f64> = []
+    let pre:f64 = 0.0
+    let post:f64 = 0.0
+    for i in 0..t.len() {
+        if w[i] <= 0.05 || !s[i].is_finite() {continue}
+        if t[i] < best.at {
+            if t[i] >= lo-3.0 {a.push(s[i])}
+            if t[i] >= best.at-6.0 {pre += 1.0}
+        } else {
+            if t[i] <= hi {b.push(s[i])}
+            if t[i] <= best.at+6.0 {post += 1.0}
+        }
+    }
+    let before = if a.is_empty() {median(all)} else {median(a)}
+    let after = if b.is_empty() {median(all)} else {median(b)}
+    e.pre_score = rounded(before,3);e.post_score = rounded(after,3)
+    if best.gain < 4.0 || after > 0.22 || (before < 0.25 && a.len() >= 3) {e.note = "still_present";return e}
+    e.removed = true
+    e.t_removed = .Some(rounded(best.at,2))
+    e.frame = .Some((best.at*fps).round_ties_even().to_i64())
+    e.clock = .Some(reef_clock(best.at,p))
+    e.period = .Some(reef_period(best.at,p))
+    e.conf = rounded((1.0-(-best.margin/4.0).exp())*std.num.min(1.0,std.num.max(pre,1.0)/4.0)*std.num.min(1.0,post/4.0),3)
+    let pose = vision.xy(f.center.x+0.64*f.normal.x,f.center.y+0.64*f.normal.y)
+    let hit = at_target(teams,rounded(best.at,2),pose,false)
+    if hit.id != "" {
+        e.team = .Some(hit.id.clone())
+        e.attr_conf = rounded(hit.confidence,3);e.attr_dist_m = .Some(rounded(hit.distance,2))
+    }
+    e
+}
+
+priv fn reef_removals(r:Reef,c:Config,paths:Paths) -> Vec<AlgaeRemoval> {
+    let out:Vec<AlgaeRemoval> = []
+    for i in 0..c.reef_faces.faces.len() {
+        let f = c.reef_faces.faces[i]
+        let score = zeros(r.times.len())
+        let weight = zeros(r.times.len())
+        for p in r.panels {
+            for m in p.algae {
+                if m.face != i {continue}
+                for j in 0..p.frames.len() {
+                    let k = p.frames[j].to_u64()
+                    score[k] += m.readings[j]*m.valid
+                    weight[k] += m.valid
+                }
+            }
+        }
+        for k in 0..score.len() {
+            if weight[k] > 1e-6 {score[k] /= weight[k]}
+            weight[k] = std.num.min(2.5,weight[k])
+        }
+        out.push(removal(r.times,score,weight,f,r.periods,c.fps,paths.sides.get(f.side) ?? []))
+    }
+    out
+}

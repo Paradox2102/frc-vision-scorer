@@ -7,7 +7,7 @@ pub struct Piece {
     hits:u64 = 1,age:u64 = 1,missed:u64 = 0
 }
 
-pub struct Pieces {tracks:Vec<Piece> = [], next:u64 = 1, last:Option<f64> = .None}
+pub struct Pieces {max_speed:f64 = 4.5,tracks:Vec<Piece> = [], next:u64 = 1, last:Option<f64> = .None}
 
 priv fn visible_pieces(p:Pieces,minimum:u64) -> Vec<Map<str,std.json.Value>> {
     let out:Vec<Map<str,std.json.Value>> = []
@@ -80,11 +80,11 @@ priv fn predict(tr:Piece,f:Field,dt:f64) -> vision.XY {
     vision.xy(std.num.min(f.length,std.num.max(0.0,tr.x+tr.vx*dt)),std.num.min(f.width,std.num.max(0.0,tr.y+tr.vy*dt)))
 }
 
-priv fn measured(mut tr:Piece,d:Detection,p:vision.XY,dt:f64) {
+priv fn measured(mut tr:Piece,d:Detection,p:vision.XY,dt:f64,limit:f64) {
     let vx = (d.x-tr.x)/dt
     let vy = (d.y-tr.y)/dt
     let speed = vx.hypot(vy)
-    if speed > 4.5 {vx *= 4.5/speed; vy *= 4.5/speed}
+    if speed > limit {vx *= limit/speed; vy *= limit/speed}
     tr.vx = 0.65*tr.vx+0.35*vx
     tr.vy = 0.65*tr.vy+0.35*vy
     tr.x = (1.0-0.55)*p.x+0.55*d.x
@@ -117,7 +117,7 @@ priv fn update_pieces(mut pieces:Pieces,t:f64,dets:Vec<Detection>,seen:Vec<bool>
         let j = matches[i]
         tr.age += 1
         if j < n && cost[i*n+j] <= c.piece_match_gate_m {
-            measured(mut tr,dets[j],p,dt)
+            measured(mut tr,dets[j],p,dt,pieces.max_speed)
             used[j] = true
         } else {
             tr.missed += 1

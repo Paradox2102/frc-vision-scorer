@@ -1,0 +1,133 @@
+namespace launch
+
+priv fn ui_listen(port:u16) -> (http.BoundServer,http.ServerHandle) needs {std.sys.Net} fails {Error} {
+    let config=http.ServerConfig{addr:http.LOOPBACK,port:port,tick_ms:.Some(20),drain_ms:1000}
+    http.BoundServer.bind(move config) ?? fail problem("Launcher port $port is busy. Try ./parallax web --port 0.")
+}
+
+// Reserve the actual listener before publishing its port. A rejected ephemeral
+// assignment stays bound until a replacement socket exists.
+priv fn ui_bind(request:Option<u16>,scorer:u16) -> (http.BoundServer,http.ServerHandle)
+        needs {std.sys.Net} fails {Error} {
+    let wanted=request ?? 8003
+    if wanted!=0 && wanted<1024 {fail problem("Use a launcher port from 1024 to 65535, or 0 for automatic.")}
+    if wanted==8105 || wanted==scorer {
+        if request.is_some() {fail problem("The scorer or local judge uses that port. Choose another launcher port.")}
+    }else if wanted!=0 {
+        if request.is_some() {return ui_listen(wanted)?}
+        return ui_listen(wanted) ?? ui_bind(.Some(0),scorer)?
+    }
+    let (server,handle)=ui_listen(0)?
+    if handle.port()!=scorer && handle.port()!=8105 {return (move server,move handle)}
+    defer handle.release()
+    defer server.close()
+    ui_bind(.Some(0),scorer)?
+}
+
+priv fn ui_help(port:u16,scorer:u16,url:str) needs {std.sys.Fs,std.sys.Stdio} {
+    emit("Parallax Launcher ${version()} on port $port · Scorer on port $scorer")
+    emit("Keep this process running. Press Ctrl+C to stop the launcher and its scorer.\n")
+    emit("For SSH, run this in another terminal on your computer. Replace USER@HOST with your SSH destination and include any connection options you normally use.")
+    emit("  ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:$port:127.0.0.1:$port -L 127.0.0.1:$scorer:127.0.0.1:$scorer USER@HOST\n")
+    emit("Open this private link in your browser\n$url")
+}
+
+priv const UI_CHROME:str="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+
+priv fn ui_chrome(q:std.sync.Shared<std.sync.Mutex<UiState>>,url:str)
+        needs {std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random} fails {Error} {
+    let name=std.Uuid.v4() ?? fail problem("No private browser profile available.")
+    let dir=std.path.join(std.sys.temp_dir(),"parallax-${name.text()}")
+    std.sys.Fs.create_dir_mode(dir,448) ?? fail problem("Cannot create browser profile.")
+    defer {std.sys.Fs.remove_tree(dir) ?? ()}
+    let cmd=std.sys.argv_command([UI_CHROME,"--user-data-dir=$dir","--no-first-run","--no-default-browser-check","--app=$url"])
+    let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions{stdin:.Null,stdout:.Null,stderr:.Null,own_group:true,reset_sigpipe:true}) ??
+        fail problem("Cannot open Chrome.")
+    defer std.sys.IoChild.abort(move child)
+    loop {
+        if (q.with_mutex {mut s => s.closing}) {return}
+        let status=child.try_wait() ?? fail problem("Cannot monitor Chrome.")
+        if status is .Some(code) {
+            if !(code is .Code{code:0}) {fail problem("Chrome could not start.")}
+            q.with_mutex {mut s => s.closing=true}
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+priv fn ui_browser(q:std.sync.Shared<std.sync.Mutex<UiState>>,url:str,port:u16,scorer:u16,chrome:bool)
+        needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Random,std.sys.Stdio} {
+    if chrome {
+        if (try ui_chrome(q,url)).is_ok() {return}
+        q.with_mutex {mut s => s.browser=true}
+        ui_help(port,scorer,url)
+    }
+    let opener=if std.os.target() is .MacOs {"open"}else{"xdg-open"}
+    let cmd=std.sys.argv_command([opener.clone(),url.clone()])
+    cmd.timeout_ns=5000000000
+    cmd.stdout=.Null
+    cmd.stderr=.Null
+    let _=try std.sys.Process.run_status(cmd)
+}
+
+priv fn ui_close(q:std.sync.Shared<std.sync.Mutex<UiState>>) {
+    q.with_mutex {mut s => s.closing=true}
+}
+
+priv fn ui_session(desktop:bool,port:Option<u16>)
+    needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.Signals,
+        std.sys.Stdio,Window,vision.Media,hud.Draw,storage.SQLite,std.tasks.Tasks} fails {Error} {
+    let cfg=load_config()?
+    let scorer=cfg.port.to_u16()
+    let signals=std.sys.Signals.open([.Int,.Term]) ?? fail problem("Cannot open signal watcher")
+    defer {signals.close() ?? ()}
+    let secret=std.sys.Random.bytes(32) ?? fail problem("No secure random source.")
+    let token=std.enc.base64_str(secret,.UrlNoPad)
+    let (server,handle)=ui_bind(if desktop {.Some(0)}else{port},scorer)?
+    defer handle.release()
+    let bound=handle.port()
+    let host="127.0.0.1:$bound"
+    let url="http://$host/#$token"
+    let hw=detect()
+    let display=std.sys.Env.var_non_empty("DISPLAY").is_some() || std.sys.Env.var_non_empty("WAYLAND_DISPLAY").is_some()
+    let gtk=desktop && hw.system=="Linux" && display && Window.open(std.bytes.of_str(url))==1
+    defer {if gtk {Window.close()}}
+    let chrome=desktop && hw.system=="Darwin" && (std.sys.Fs.exists(UI_CHROME) ?? false)
+    let state=UiState{hardware:move hw,port:bound,browser:!gtk && !chrome,references:bench.references(".")}
+    if cfg.startup_updates!="manual" {ui_queue(mut state,"updates",cfg,true)}
+    if state.browser {ui_help(bound,scorer,url)}
+    let q=std.sync.Shared.new_mutex<UiState>(move state)
+    defer q.release_mutex()
+    let api=q.share()
+    let tick=q.share()
+    provide {UiServer(move api,move host,move token),UiEvents(move tick,gtk),http.Exchange.FromApp,
+                http.SseHub.None,http.WorkerLane.None,http.PipeLane.None} {
+        scope {
+            let env=std.sys.Env.snapshot()
+            let worker=fork {
+                let local=env.clone()
+                provide {std.sys.Env.Fixed(move local)} {ui_worker(q)}
+            }
+            defer {let _=std.tasks.Task.join<(),std.tasks.NoError>(move worker)}
+            let window=fork {
+                if desktop && !gtk {
+                    let local=env.clone()
+                    provide {std.sys.Env.Fixed(move local)} {ui_browser(q,url,bound,scorer,chrome)}
+                }
+            }
+            defer {let _=std.tasks.Task.join<(),std.tasks.NoError>(move window)}
+            defer ui_close(q)
+            server.run_on_signals(signals) ?? fail problem("Launcher HTTP service failed.")
+        }
+    }
+}
+
+priv fn ui_serve(desktop:bool,port:Option<u16>) -> u8
+    needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.Signals,
+        std.sys.Stdio,vision.Media,hud.Draw,storage.SQLite,Window,std.tasks.Tasks} {
+    match try ui_session(desktop,port) {
+        .Ok(_)=>0
+        .Err(err)=>{std.sys.Stdio.eprintln(err.message);2}
+    }
+}

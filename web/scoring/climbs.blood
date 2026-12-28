@@ -1,0 +1,187 @@
+namespace scoring
+
+@derive(std.Json,Copy)
+priv struct Alignment {
+    min_dist_m:f64 = 99.0,end_dist_m:f64 = 99.0,dwell_09_s:f64 = 0.0,dwell_07_s:f64 = 0.0
+    t_arrive:Option<f64> = .None
+}
+
+@derive(std.Json)
+priv struct BargeMetrics {
+    n_samples:u64,t_enter_barge:Option<f64> = .None,time_in_barge_s:f64 = 0.0
+    per_cage:Map<str,Alignment> = Map.new(),max_bumper_lift_px:f64 = 0.0
+}
+
+priv fn barge_metrics(c:Config,side:str,tr:TeamPath,list:Vec<Cage>,end:f64) -> BargeMetrics {
+    let rows:Vec<ReefPose> = []
+    for p in tr.rows {if p.t >= end-25.0 && p.t <= end+3.0 && p.trust > 0.12 {rows.push(p.clone())}}
+    let n = rows.len()
+    let m = BargeMetrics {n_samples:n}
+    let dt = zeros(n)
+    let edges:Vec<f64> = []
+    for i in 0..n {
+        let p = rows[i]
+        dt[i] = if i+1 < n {std.num.min(0.5,std.num.max(0.0,rows[i+1].t-p.t))} else {0.1}
+        if !contains_robot(c,side,p.xy) {continue}
+        if m.t_enter_barge.is_none() {m.t_enter_barge = .Some(rounded(p.t,2))}
+        m.time_in_barge_s += dt[i]
+        if p.bumper_v is .Some(y) {edges.push(y)}
+    }
+    if edges.len() >= 3 {
+        let base = quantile(edges.slice(0,std.num.max(2u64,edges.len()/3)),0.75)
+        m.max_bumper_lift_px = rounded(std.num.max(0.0,base-quantile(edges,0.1)),1)
+    }
+    m.time_in_barge_s = rounded(m.time_in_barge_s,2)
+    let start = lower_pose(rows,end-18.0)
+    if start == n {start = 0}
+    for cage in list {
+        let a = Alignment {}
+        let distances:Vec<f64> = [];let late:Vec<f64> = []
+        let center = vision.xy(cage.xy[0],cage.xy[1])
+        for i in start..n {
+            let d = rows[i].xy.distance(center)
+            distances.push(d)
+            if rows[i].t >= end-4.0 {late.push(d)}
+            if d <= 0.95 && a.t_arrive.is_none() {a.t_arrive = .Some(rounded(rows[i].t,2))}
+            if d <= 0.9 {a.dwell_09_s += dt[i]}
+            if d <= 0.72 {a.dwell_07_s += dt[i]}
+            a.min_dist_m = std.num.min(a.min_dist_m,d)
+        }
+        if !distances.is_empty() {a.end_dist_m = rounded(if late.is_empty() {median(distances)} else {median(late)},3)}
+        a.min_dist_m = rounded(a.min_dist_m,3)
+        a.dwell_09_s = rounded(a.dwell_09_s,2)
+        a.dwell_07_s = rounded(a.dwell_07_s,2)
+        m.per_cage.insert(cage.key.clone(),a)
+    }
+    m
+}
+
+priv fn climb_success(status:str) -> bool {status == "DeepCage" || status == "ShallowCage"}
+
+priv fn allocate_cages(mut list:Vec<Cage>,tracks:Vec<TeamPath>,m:Vec<BargeMetrics>,results:Vec<str>) -> Vec<u64> {
+    let chosen = Vec.filled<u64>(tracks.len(),list.len())
+    for strict in [false,true] {
+        let available:Vec<u64> = []
+        let robots:Vec<u64> = []
+        let cost:Vec<f64> = []
+        for i in 0..list.len() {if list[i].assigned_team.is_none() {available.push(i)}}
+        for i in 0..tracks.len() {
+            if i >= results.len() || climb_success(results[i]) == strict {continue}
+            robots.push(i)
+            for k in available {
+                let cage = list[k]
+                let a = m[i].per_cage.get(cage.key) ?? Alignment {}
+                let price:f64 = 1e6
+                if m[i].n_samples > 0 && (!strict || a.min_dist_m <= 1.15) {
+                    price = std.num.max(0.01,0.65*a.end_dist_m+0.35*a.min_dist_m-0.25*flag(cage.engaged))
+                } else if m[i].n_samples == 0 && !strict {price = 1.5-cage.engaged_score}
+                cost.push(price)
+            }
+        }
+        let result = assign(cost,robots.len(),available.len())
+        for i in 0..result.len() {
+            let j = result[i]
+            if j >= available.len() || cost[i*available.len()+j] >= 1e5 {continue}
+            chosen[robots[i]] = available[j]
+            list[available[j]].assigned_team = .Some(tracks[robots[i]].id.clone())
+        }
+    }
+    chosen
+}
+
+@derive(std.Json)
+pub struct Climb {
+    team:str,alliance:str,station:u64,tba_endgame:str,classification:str,conf:f64
+    cage:Option<str> = .None,t_enter_barge:Option<f64>,t_attempt_start:Option<f64> = .None
+    time_in_barge_s:f64,dwell_at_cage_s:f64 = 0.0,min_cage_dist_m:Option<f64> = .None
+    climb_duration_s:Option<f64> = .None,cage_engaged_score:f64 = 0.0,max_cage_tilt_deg:f64 = 0.0
+    max_bumper_lift_px:f64,attempt_score:f64 = 0.0,reason:str = "",evidence:Map<str,std.json.Value> = Map.new()
+}
+
+priv fn climb_status(c:Config,list:Vec<Cage>,teams:Vec<TeamPath>,results:Vec<str>,end:f64) -> Vec<Climb> {
+    let out:Vec<Climb> = []
+    if list.is_empty() {return out}
+    let side = list[0].alliance.clone()
+    let metrics:Vec<BargeMetrics> = []
+    for tr in teams {metrics.push(barge_metrics(c,side,tr,list,end))}
+    let updated = list.clone()
+    let chosen = allocate_cages(mut updated,teams,metrics,results)
+    for i in 0..teams.len() {
+        if i >= results.len() {continue}
+        let m = metrics[i]
+        let status = results[i]
+        let assigned = chosen[i] < updated.len()
+        let eg = Climb {team:teams[i].id.clone(),alliance:side.clone(),station:i+1,tba_endgame:status.clone(),
+            classification:"no_attempt",conf:0.0,t_enter_barge:m.t_enter_barge,time_in_barge_s:m.time_in_barge_s,
+            max_bumper_lift_px:m.max_bumper_lift_px}
+        put(mut eg.evidence,"barge_metrics",m)
+        let attempt = m.t_enter_barge
+        let key = ""
+        let align:f64 = 0.0
+        let tilted = false
+        if assigned {
+            let cage = updated[chosen[i]]
+            key = cage.key.clone()
+            let a = m.per_cage.get(key) ?? Alignment {}
+            eg.dwell_at_cage_s = a.dwell_09_s
+            eg.min_cage_dist_m = .Some(a.min_dist_m)
+            eg.cage_engaged_score = cage.engaged_score
+            eg.max_cage_tilt_deg = cage.max_tilt_deg
+            attempt = if cage.t_engage.is_some() {cage.t_engage} else {a.t_arrive}
+            tilted = cage.engaged && cage.max_tilt_deg >= 18.0
+            if a.min_dist_m <= 0.72 && a.dwell_07_s >= 2.0 {align = unit(a.dwell_07_s/6.0)}
+            put(mut eg.evidence,"cage_summary",cage)
+        } else {eg.evidence.insert("cage_summary",.Null)}
+        if climb_success(status) {
+            eg.classification = "climb_success";eg.conf = 1.0;eg.attempt_score = 1.0
+            eg.t_attempt_start = attempt
+            if attempt is .Some(at) {eg.climb_duration_s = .Some(rounded(std.num.max(0.0,end-at),2))}
+            if assigned {eg.cage = .Some(key.clone())}
+            eg.reason = "TBA ${status}"
+            out.push(eg)
+            continue
+        }
+        let lift = unit((m.max_bumper_lift_px-5.0)/12.0)
+        let score = unit(0.72*eg.cage_engaged_score+0.25*lift+0.18*align)
+        if tilted {score = std.num.max(0.78,score)}
+        eg.attempt_score = rounded(score,3)
+        let parked = status == "Parked"
+        let cutoff:f64 = if parked {0.45} else {0.62}
+        if parked && m.n_samples == 0 {
+            eg.classification = "unknown_no_track";eg.reason = "No trajectory near the barge"
+        } else if assigned && score >= cutoff {
+            eg.classification = "climb_attempted_failed";eg.cage = .Some(key.clone())
+            eg.t_attempt_start = attempt
+            eg.conf = if parked {std.num.min(0.98,0.55+0.45*unit((score-cutoff)/0.4))}
+                      else {std.num.min(0.92,0.5+0.42*unit((score-cutoff)/0.35))}
+            eg.reason = "Unclaimed cage ${key} moved during the attempt"
+        } else if parked {
+            eg.classification = "intentional_park"
+            eg.conf = std.num.min(0.95,0.55+0.4*unit((cutoff-score)/0.35))
+            eg.reason = "Parked without sustained cage engagement"
+        } else {
+            eg.conf = if m.time_in_barge_s < 1.5 {0.95} else {0.75}
+            eg.reason = "No cage engagement"
+        }
+        eg.conf = rounded(eg.conf,3)
+        out.push(eg)
+    }
+    out
+}
+
+priv fn endgame_report(r:Reef,c:Config,paths:Paths) -> Vec<Climb> {
+    let out:Vec<Climb> = []
+    for side in ["blue","red"] {
+        let gt = r.official.get(side) ?? continue
+        let list = cages(c,side)
+        for p in r.panels {
+            for zone in p.cages {
+                if zone.cage.alliance == side {list[zone.cage.index] = cage_report(zone)}
+            }
+        }
+        let teams = paths.sides.get(side) ?? []
+        let result = climb_status(c,list,teams,gt.endgame,r.periods.match_end_s)
+        for row in result {out.push(row.clone())}
+    }
+    out
+}

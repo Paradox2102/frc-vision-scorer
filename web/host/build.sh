@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 dest="$PWD/../.parallax-dev/blood"
 mkdir -p "$dest"
 if [[ ${1:-} == --if-needed && -x "$dest/parallax" && -x "$dest/judge" && -x "$dest/launcher" ]]; then
-    if ! find . -type f \( -name '*.blood' -o -name '*.c' -o -name '*.cpp' -o -name package.lock \) \
+    if ! find . -type f \( -name '*.blood' -o -name '*.c' -o -name '*.cpp' -o -name '*.h' -o -name '*.hpp' -o -name package.lock \) \
         \( -newer "$dest/parallax" -o -newer "$dest/judge" -o -newer "$dest/launcher" \) -print -quit | grep -q .; then
         exit 0
     fi

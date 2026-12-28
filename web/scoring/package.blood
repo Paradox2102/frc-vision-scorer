@@ -6,7 +6,7 @@ Package {
         linux: Link {
             c_sources: ["image.cpp"]
             c_flags: ["-I/usr/include/opencv4"]
-            libs: ["opencv_core", "opencv_imgproc", "stdc++"]
+            libs: ["opencv_core", "opencv_imgproc", "opencv_photo", "stdc++"]
         }
     }
     deps: [

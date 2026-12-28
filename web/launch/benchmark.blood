@@ -1,0 +1,62 @@
+namespace launch
+
+priv fn measurement(args:Vec<str>,plan:Plan,secrets:Map<str,str>) -> std.json.Value
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Random,std.tasks.Tasks,vision.Media,hud.Draw} fails {Error} {
+    if args.contains("--clear") {
+        for arg in args {if arg=="--export" || arg.starts_with("--export=") {fail problem("Cannot export a cleared benchmark.")}}
+        clear_tuning()?
+        return json(Report{message:"Saved benchmark cleared."})
+    }
+    let raw=bench.benchmark(args,json(plan),overrides(plan,secrets)) catch {bench.Error{message,..}=>fail problem(message)}
+    if !args.contains("--apply") {return raw}
+    let candidate=Map.new<str,std.json.Value>()
+    candidate.insert("context",tuning_context(plan))
+    candidate.insert("result",raw.get("benchmark") ?? .Null)
+    apply_tuning(plan,json(candidate))?
+    let report=as_map(raw)
+    report.insert("message",.Str("Benchmark settings saved."))
+    json(report)
+}
+
+priv fn print_tracking(tracking:std.json.Value) needs {std.sys.Stdio} {
+    let samples=tracking.get("samples") ?? return
+    for name in ["speed","balanced","detail"] {
+        let rows=samples.get(name) ?? continue
+        let times:Vec<f64>=[]
+        for i in 0..rows.len() {
+            let row=rows.at(i) ?? continue
+            times.push((row.get("seconds") ?? .Null).as_f64() ?? continue)
+        }
+        if times.is_empty() {continue}
+        times.sort_by(|a,b| if a<b {.Less}else if a>b {.Greater}else{.Equal})
+        let mid=times.len()/2
+        let value=(times[mid]+times[(times.len()-1)/2])*0.5
+        emit("$name · ${std.text.fmt_f64_fixed_ties_even(value,2)} s median per 20 s synthetic clip")
+    }
+}
+
+priv fn benchmark_cli(args:Vec<str>,plan:Plan,secrets:Map<str,str>) -> u8
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Random,std.tasks.Tasks,vision.Media,hud.Draw,std.sys.Stdio} {
+    let raw=measurement(args,plan,secrets) catch {Error{message,..}=>json(Report{message:message.clone(),ok:false})}
+    let ok=(raw.get("ok") ?? .Null).as_bool() ?? false
+    let result=raw.get("benchmark") ?? .Null
+    let tracking=raw.get("tracking") ?? .Null
+    if args.contains("--json") {
+        let obj=as_map(raw)
+        obj.insert("benchmark",result.clone())
+        obj.insert("tracking",tracking.clone())
+        emit(std.json.encode(obj))
+    }else{
+        let checks=std.json.decode<Vec<Check>>((raw.get("checks") ?? .Null).encode()) ?? []
+        for row in checks {emit("[${row.status}] ${row.name} · ${row.detail}")}
+        print_tracking(tracking)
+        if !result.is_null() {
+            let loaders=(result.get("frame_workers") ?? .Null).encode()
+            let analysis=if (result.get("parallel_analysis") ?? .Null).as_bool() ?? false {"on"}else{"off"}
+            emit("Suggested · $loaders frame loader workers · parallel analysis $analysis")
+        }
+        let message=(raw.get("message") ?? .Null).as_str() ?? ""
+        if ok {emit(message)}else{std.sys.Stdio.eprintln(message)}
+    }
+    if ok {0}else{1}
+}

@@ -2,6 +2,8 @@ namespace inference
 
 priv struct UniformConfig {
     sam2:bool
+    retire_culled:bool
+    mine:bool
     chunk:u64
     reseed_age:u64
     retirement:u64
@@ -88,6 +90,7 @@ priv fn uniform_config(inputs:TrackingInputs,s:Map<str,std.json.Value>) -> Unifo
     let evict_dark = selective_frames(number(s,"evict_dark_frames",8.0),rate)
     let backfill_min = selective_frames(uniform_env("BACKFILL_MIN_LIVED",8.0),rate)
     UniformConfig{
+        retire_culled:enabled(s,"sam3_retire_culled",true),mine:enabled(s,"hardneg_mine",false),
         sam2:backend == "sam2",chunk:if backend == "sam2" { inputs.frames.len() } else { cap },
         reseed_age:uniform_int("RESEED_MAX_AGE",24),retirement:selective_frames(15.0,rate),
         every:every,opening:opening,window:(fps*number(s,"opening_window_seconds",6.0)).round_ties_even().clamp(0.0,1e8).to_u64(),

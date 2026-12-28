@@ -77,3 +77,87 @@ test "persistent L1 onsets merge across cameras and exclude brief reveals" {
     let merged = merge_additions(move [a,b])
     assert merged.len() == 1 && merged[0].t == 2.9 && merged[0].cams.len() == 2
 }
+
+test "a successful climb claims its cage before failed attempts and intentional parking" {
+    let cfg = reef_fixture()
+    let list = cages(cfg,"red")
+    list[0].engaged = true;list[0].engaged_score = 0.92;list[0].max_tilt_deg = 50.0
+    list[2].engaged = true;list[2].engaged_score = 0.80;list[2].max_tilt_deg = 35.0
+    let ids = ["5985","10224","2706"]
+    let spots = [vision.xy(list[0].xy[0]+0.2,list[0].xy[1]),vision.xy(list[2].xy[0]+0.1,list[2].xy[1]),
+                 vision.xy(list[0].xy[0]-0.55,list[0].xy[1]+0.15)]
+    let teams:Vec<TeamPath> = []
+    for i in 0..3u64 {
+        let tr = TeamPath {id:ids[i].clone()}
+        for j in 0..111u64 {
+            tr.rows.push(ReefPose {t:130.0+0.2*j.to_f64(),xy:spots[i],slot:"r",team:ids[i].clone(),state:"visible",trust:1.0,confirmed:true})
+        }
+        teams.push(tr)
+    }
+    let result = climb_status(cfg,list,teams,["DeepCage","Parked","Parked"],150.0)
+    assert result[0].classification == "climb_success" && result[0].cage == .Some("R0")
+    assert result[1].classification == "climb_attempted_failed" && result[1].cage == .Some("R2")
+    assert result[2].classification == "intentional_park" && result[2].cage.is_none()
+}
+
+test "ground observations merge across cameras and persist per type" {
+    let f = grid(reef_fixture(),FloorConfig {})
+    let obs = Vec.filled<bool>(f.nx*f.ny,true)
+    let a = GroundHit {kind:"algae",view:"main",x:2.0,y:3.0,z:0.206375,area_px:150.0,conf:0.9,uv:[4.0,5.0]}
+    let b = a.clone()
+    b.x = 2.05; b.view = "corner_left"
+    let p = Pieces {max_speed:6.5}
+    let row:Map<str,std.json.Value> = Map.new()
+    for i in 0..2u64 {
+        let obs_list:Vec<GroundHit> = [b.clone(),a.clone()]
+        ground_merge(move obs_list,mut p,i.to_f64()*0.2,obs,f,true,mut row)
+    }
+    assert (row.get("algae_dets") ?? .Null).len() == 1
+    assert (row.get("algae_tracks") ?? .Null).len() == 1
+    assert p.tracks[0].x == 2.0
+}
+
+test "the barge requires outside motion before entry and reconciles human-player supply" {
+    let cam = side_camera().prepare()?
+    let n = Pocket {side:"red",y0:0.14,y1:3.8,bottom:240.0,center:vision.xy(600.0,160.0),
+                    human:vision.xy(200.0,250.0),inner:Vec.filled<u8>(640*360,0),entry:Vec.filled<u8>(640*360,0)}
+    for y in 65..107u64 {for x in 285..330u64 {n.inner[y*640+x] = 1}}
+    let s = Barge {w:640,h:360,mid:600.0,field_mid:8.775,nets:[n.clone()]}
+    for i in 0..12u64 {
+        let t = 60.0+i.to_f64()/30.0
+        let p = vision.xy(350.0+24.0*i.to_f64(),270.0-9.0*i.to_f64())
+        associate_arcs(mut s,t,[NetPoint {t:t,p:p,r:28.0,inside:point_net(s,p,false)}])
+    }
+    assert s.active.len() == 1 && s.active[0].pocket == 0 && s.active[0].index == 10
+    let rules = NetRules {fps:30.0,periods:Periods {},all_teams:false,supply:[55.0],limit:1,total:.Some(1)}
+    let .Some(e) = net_entry(s.active[0],s,n,rules,cam,[]) else {assert false;return}
+    assert e.scorer_type == "human_player" && e.team == .Some("red_hp")
+    let extra = e.clone()
+    extra.conf = 0.42;extra.t = 70.0
+    let candidates:Vec<AlgaeScore> = [e.clone(),e.clone(),extra]
+    let final = reconcile_net(move candidates,rules)
+    assert final.len() == 2 && final[0].points == 4 && final[1].points == 0 && final[1].note == "no_proc_supply"
+}
+
+test "sustained pocket change supplies independent evidence after an occluded flight" {
+    let ts:Vec<f64> = []
+    let area:Vec<f64> = []
+    for i in 0..400u64 {
+        ts.push(i.to_f64()/30.0)
+        area.push(if i >= 200 {0.04} else {0.0})
+    }
+    let changes = jumps(ts,area,Periods {})
+    assert changes.len() == 1 && changes[0].value == 0.04 && (changes[0].t-6.67).abs() < 1.0
+}
+
+test "reef algae removal needs both a present baseline and a persistent disappearance" {
+    let t:Vec<f64> = []
+    let score:Vec<f64> = []
+    for i in 0..300u64 {t.push(i.to_f64()/10.0);score.push(if i < 135 {0.76} else {0.04})}
+    let f = face_fixture("blue",4.5)
+    let weights = Vec.filled<f64>(300,1.0)
+    let e = removal(t,score,weights,f,Periods {},30.0,[])
+    assert e.removed && e.t_removed == .Some(13.5) && e.frame == .Some(405)
+    assert !removal(t,weights,weights,f,Periods {},30.0,[]).removed
+    assert removal(t,weights,zeros(300),f,Periods {},30.0,[]).note == "unseen"
+}

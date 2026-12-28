@@ -1,0 +1,131 @@
+namespace bench
+
+@derive(std.Json)
+priv struct Check {name:str,status:str = "pass",detail:str}
+priv fn check(mut checks:Vec<Check>,name:str,detail:str) {checks.push(Check {name:name.clone(),detail:detail.clone()})}
+
+priv fn environment(inputs:Map<str,str>) -> Vec<str> needs {std.sys.Env} {
+    let vars:Vec<str> = []
+    for (key,value) in std.sys.Env.vars() {
+        if !inputs.contains(key) && key != "JEV_TYPESAFE_API_TOKEN" {vars.push("$key=$value")}
+    }
+    for key in inputs.keys_view() {
+        if key == "JEV_TYPESAFE_API_TOKEN" || key == "TBA_API_KEY" {continue}
+        let value = inputs.get(key) ?? continue
+        vars.push("$key=$value")
+    }
+    vars
+}
+
+priv fn probe(mut w:inference.Worker,op:str,options:Map<str,std.json.Value>) -> std.json.Value fails {Error} {
+    let frame = vision.Frame {width:1,height:1,bgr:[0,0,0]}
+    let args = options.clone()
+    let reply = w.request(frame,op,"",move args) ?? fail err("The model worker could not complete $op.")
+    reply.benchmark.clone()
+}
+
+priv fn device(mut w:inference.Worker,backend:str,mut checks:Vec<Check>) -> str fails {Error} {
+    let v = probe(mut w,"bench_device",Map.new())?
+    let name = jstr(v,"device")
+    if (name != "cuda" && name != "mps") || (backend == "Metal" && name != "mps") {fail err("No compatible accelerator available for $backend.")}
+    let torch = jstr(v,"torch")
+    check(mut checks,"Accelerator","$backend · torch $torch")
+    torch
+}
+
+priv fn loader_times(mut w:inference.Worker,dir:str,limit:u64) -> std.json.Value needs {std.sys.Clock} fails {Error} {
+    let timings:Map<str,f64> = Map.new()
+    for n in 1..(limit+1) {
+        if n != 1 && n != 2 && n != 4 && n != 8 && n != 16 && n != limit {continue}
+        let options:Map<str,std.json.Value> = Map.new()
+        put(mut options,"path",dir)
+        put(mut options,"workers",n)
+        let samples:Vec<f64> = []
+        for i in 0..4u64 {
+            let start = std.sys.Clock.now()
+            let count = probe(mut w,"bench_load",options)?
+            if i > 0 {samples.push((std.sys.Clock.now()-start).to_f64()*1e-6)}
+            if count.as_u64() != .Some(16) {fail err("SAM frame loader dropped frames.")}
+        }
+        if n > 1 && probe(mut w,"bench_equal",Map.new())?.as_bool() != .Some(true) {fail err("Threaded frame output differs from serial.")}
+        timings.insert("$n",rounded(median(samples),3))
+    }
+    json(timings)
+}
+
+priv fn detector(mut w:inference.Worker,img:vision.Frame) -> f64 needs {std.sys.Clock,std.sys.Fs,std.sys.Env} fails {Error} {
+    let path = std.path.join(inference.model_root(),"runs/train/frc_bumpers_2026cur_v3/weights/best.pt")
+    if !(std.sys.Fs.exists(path) ?? false) {fail err("Install the bumper detector weights first.")}
+    let samples:Vec<f64> = []
+    for i in 0..6u64 {
+        let start = std.sys.Clock.now()
+        let _ = w.detect(img,path,0.25,.Some(640)) ?? fail err("Bumper detector inference failed.")
+        if i > 0 {samples.push((std.sys.Clock.now()-start).to_f64()*1e-6)}
+    }
+    rounded(median(samples),3)
+}
+
+priv fn loader_images(dir:str,img:vision.Frame) needs {std.sys.Fs,vision.Media} fails {Error} {
+    let width = img.width.to_u64()*3
+    for i in 0..16u64 {
+        let shifted = img.clone()
+        let mid = width-i*3
+        for y in 0..img.height.to_u64() {
+            let start = y*width
+            let end = start+width
+            let x = start+width-mid
+            let _ = std.slice.copy_bytes(mut shifted.bgr[start..x],img.bgr[(start+mid)..end])
+            let _ = std.slice.copy_bytes(mut shifted.bgr[x..end],img.bgr[start..(start+mid)])
+        }
+        vision.write_jpeg(inference.image_path(dir,i),shifted,1.0) ?? fail err("Could not write frame for loader measurement.")
+    }
+}
+
+priv fn temporary() -> str needs {std.sys.Env,std.sys.Fs,std.sys.Random} fails {Error} {
+    let root = std.sys.Env.var_non_empty("TMPDIR") ?? ".parallax-dev"
+    std.sys.Fs.make_dir_all(root) ?? fail err("Cannot create benchmark directory.")
+    let id = std.Uuid.v4() ?? fail err("Cannot generate a unique benchmark path.")
+    let path = std.path.join(root,"bench-${id.text()}")
+    std.sys.Fs.create_dir_mode(path,448) ?? fail err("Cannot open a private benchmark directory.")
+    std.sys.Fs.resolve(path) ?? path.clone()
+}
+
+priv fn components(plan:std.json.Value,inputs:Map<str,str>,cpus:u64,one:bool,mut checks:Vec<Check>) -> std.json.Value
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Process,std.sys.Random,hud.Draw,vision.Media,std.tasks.Tasks} fails {Error} {
+    let env = child(plan,"env")
+    let cameras = if one {1u64} else {std.num.max(1i64,jint(env,"SAM3_PARALLEL_MAX")).to_u64()}
+    let jobs = if one {1u64} else {std.num.max(1i64,jint(env,"MAX_CONCURRENT_JOBS")).to_u64()}
+    let w = inference.Worker.open(.Some(environment(inputs))) ?? fail err("Cannot start benchmark worker.")
+    defer {inference.Worker.close(move w)}
+    let _ = device(mut w,jstr(plan,"backend"),mut checks)?
+    let image = vision.Frame {width:960,height:540,bgr:std.rand.stream_bytes(2102,960*540*3)}
+    let ms = detector(mut w,image)?
+    check(mut checks,"Bumper detector","${fixed(ms,1)} ms per frame")
+    let dir = temporary()?
+    defer {std.sys.Fs.remove_tree(dir) ?? ()}
+    loader_images(dir,image)?
+    let loads = loader_times(mut w,dir,std.num.max(1u64,std.num.min(16u64,cpus/cameras)))?
+    let count = workers(loads)
+    let label = "16 frames · serial ${fixed(jnum(loads,"1"),1)} ms"
+    if count > 1 {label.push(" · $count workers ${fixed(jnum(loads,"$count"),1)} ms")}
+    check(mut checks,"SAM 3 frame loading",label)
+    let hud_time = drawing(image,cpus >= 4*jobs)?
+    let serial = hud_time.get("serial") ?? fail err("Missing serial timing.")
+    let faster = false
+    let message = "serial ${fixed(serial,1)} ms"
+    if hud_time.get_view("parallel") is .Some(parallel) {
+        faster = parallel <= serial*0.95
+        message.push(" · parallel ${fixed(parallel,1)} ms")
+    }
+    check(mut checks,"HUD drawing",message)
+    let out:Map<str,std.json.Value> = Map.new()
+    put(mut out,"frame_workers",count)
+    put(mut out,"parallel_analysis",faster)
+    put(mut out,"detector_ms",ms)
+    out.insert("load_ms",loads)
+    put(mut out,"hud_ms",hud_time)
+    put(mut out,"cpus",cpus)
+    let result = json(out)
+    if !validate_micro(result) {fail err("Benchmark returned no usable results.")}
+    result
+}

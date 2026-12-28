@@ -1,0 +1,240 @@
+namespace bench
+
+priv const EPS:f64 = 1e-6
+@derive(std.Json)
+pub struct Evaluation {
+    match_key:str = "",period:str = "full",eval_step_s:f64 = 0.25,lag_ms:f64 = 0.0
+    match_radius_m:f64 = 1.0,interp_max_gap_s:f64 = 1.0,details:bool = false,force:bool = false
+    source_fps:f64 = 0.0,fingerprint:str = "",roster:Map<str,str> = Map.new()
+    field_length_m:Option<f64> = .None
+}
+
+priv struct Located {slot:str,team:str,xy:vision.XY}
+priv struct Frame {num:f64,robots:Map<str,Located> = Map.new()}
+@derive(Copy)
+priv struct Interval {a:f64,b:f64}
+priv struct Replay {
+    frames:Vec<Frame> = [],slots:Vec<str> = [],spacing:f64 = 1.0,ranges:Vec<Interval> = []
+    auto_start:Option<f64> = .None,auto_end:Option<f64> = .None,fps:f64 = 60.0
+}
+priv struct Point {g:f64,rf:f64,state:str,xy:Option<vision.XY> = .None}
+priv struct Truth {
+    team:str,side:str,station:std.json.Value,fps:f64,mode:str,scale:f64 = 1.0,offset:f64 = 0.0,start:Option<f64> = .None
+    rows:Vec<Point> = [],no_xy:u64 = 0,unknown:u64 = 0,samples:Vec<Sample> = []
+}
+
+priv fn team(v:std.json.Value) -> str {
+    let name = std.text.ascii_lower_str(text(v).trim())
+    name.strip_prefix("frc") ?? name.clone()
+}
+
+priv fn position(a:std.json.Value) -> Option<vision.XY> {
+    if a.len() < 2 {return .None}
+    let x = index_number(a,0)
+    let y = index_number(a,1)
+    if !x.is_finite() || !y.is_finite() {return .None}
+    .Some(vision.xy(x,y))
+}
+
+priv fn replay_frames(meta:std.json.Value,c:Evaluation) -> Replay {
+    let rt = Replay {}
+    let summary = child(meta,"summary")
+    let frames = meta.get_view("frames") ?? return rt
+    let by_frame:Map<i64,u64> = Map.new()
+    for i in 0..frames.len() {
+        let row = frames.at_view(i) ?? continue
+        if child(row,"frame_num").is_null() {continue}
+        by_frame.insert(jint(row,"frame_num"),i)
+    }
+    let nums = by_frame.keys()
+    nums.sort()
+    let gaps:Vec<f64> = []
+    for i in 0..nums.len() {
+        let n = nums[i]
+        if i > 0 {gaps.push(n.to_f64()-nums[i-1].to_f64())}
+        let row = frames.at_view(by_frame.get(n) ?? continue) ?? continue
+        let robots = child(row,"robots")
+        let frame = Frame {num:n.to_f64()}
+        let occurrences:Map<str,u64> = Map.new()
+        for j in 0..robots.len() {
+            let r = robots.at_view(j) ?? continue
+            let pos = position(child(r,"field_pos")) ?? continue
+            let base = text(child(r,"slot"))
+            if base.is_empty() {base = "?"}
+            let count = (occurrences.get(base) ?? 0u64)+1
+            occurrences.insert(base.clone(),count)
+            let key = if count == 1 {base.clone()} else {"$base#$count"}
+            if !rt.slots.contains(key) {rt.slots.push(key.clone())}
+            frame.robots.insert(key.clone(),Located {slot:key,team:team(child(r,"team_number")),xy:pos})
+        }
+        rt.frames.push(frame)
+    }
+    if !gaps.is_empty() {rt.spacing = median(gaps)}
+    let ranges = child(summary,"processing_ranges")
+    for i in 0..ranges.len() {
+        let a = position(ranges.at(i) ?? continue) ?? continue
+        rt.ranges.push(Interval {a:a.x,b:a.y})
+    }
+    if rt.ranges.is_empty() && !rt.frames.is_empty() {rt.ranges.push(Interval {a:rt.frames[0].num,b:rt.frames[rt.frames.len()-1].num})}
+    let periods = child(summary,"periods")
+    for i in 0..periods.len() {
+        let p = periods.at(i) ?? continue
+        if jstr(p,"label") != "auto" || !jnum(p,"start_frame").is_finite() {continue}
+        rt.auto_start = .Some(jnum(p,"start_frame"))
+        if jnum(p,"end_frame").is_finite() {rt.auto_end = .Some(jnum(p,"end_frame"))}
+        break
+    }
+    if c.source_fps > 0.0 {rt.fps = c.source_fps}
+    else if jnum(summary,"fps") > 0.0 && nums.len() > 1 {rt.fps = jnum(summary,"fps")*rt.spacing}
+    rt
+}
+
+priv fn frame_rows(rt:Replay,i:u64) -> Vec<Located> {
+    let out:Vec<Located> = []
+    for slot in rt.slots {if rt.frames[i].robots.get_view(slot) is .Some(p) {out.push(p.to_owned())}}
+    out
+}
+
+priv fn lerp(a:vision.XY,b:vision.XY,w:f64) -> vision.XY {vision.xy(a.x+(b.x-a.x)*w,a.y+(b.y-a.y)*w)}
+
+priv fn predicted(rt:Replay,t:f64) -> Vec<Located> {
+    let n = rt.frames.len()
+    let i:u64 = 0
+    let hi = n
+    while i < hi {
+        let j = (i+hi)/2
+        if rt.frames[j].num < t {i = j+1} else {hi = j}
+    }
+    let left = if i > 0 {t-rt.frames[i-1].num} else {1e30f64}
+    let right = if i < n {rt.frames[i].num-t} else {1e30f64}
+    if i < n && right.abs() < EPS {return frame_rows(rt,i)}
+    let half = 0.5*rt.spacing+EPS
+    if i == 0 || i == n || left+right > 2.0*rt.spacing+EPS {
+        if std.num.min(left,right) > half {return []}
+        return frame_rows(rt,if left <= right {i-1} else {i})
+    }
+    let out:Vec<Located> = []
+    for slot in rt.slots {
+        let a = rt.frames[i-1].robots.get_view(slot)
+        let b = rt.frames[i].robots.get_view(slot)
+        if a is .Some(x) {
+            if b is .Some(y) {
+                let who = if left <= right {x.team.clone()} else {y.team.clone()}
+                out.push(Located {slot:slot.clone(),team:who,xy:lerp(x.xy,y.xy,left/(left+right))})
+            } else if left <= half {out.push(x.to_owned())}
+        } else if right <= half && b is .Some(y) {out.push(y.to_owned())}
+    }
+    out
+}
+
+priv fn by_frame(a:Point,b:Point) -> std.Ordering {compare_float(a.g,b.g)}
+
+priv fn align(doc:std.json.Value,rt:Replay,c:Evaluation,mut warnings:Vec<str>) -> Truth fails {Error} {
+    let video = child(doc,"video")
+    let fps = if jnum(video,"fps") > 0.0 {jnum(video,"fps")} else {60.0f64}
+    let ref = jstr(video,"fingerprint")
+    let t0 = jnum(doc,"match_t0_frame")
+    let tr = Truth {team:team(child(doc,"team")),side:jstr(doc,"alliance"),station:child(doc,"station"),fps:fps,mode:"fingerprint"}
+    if ref.is_empty() || ref != c.fingerprint {
+        if t0.is_finite() && rt.auto_start is .Some(start) {
+            tr.mode = "match_t0"
+            tr.scale = rt.fps/fps
+            tr.offset = start-t0*tr.scale
+        } else {
+            let why = "video fingerprints differ and match-time alignment needs both match_t0_frame and the replay's auto start_frame"
+            if !c.force {fail err("team ${tr.team}: cannot align — $why")}
+            tr.mode = "forced"
+            warnings.push("team ${tr.team}: FORCED identity alignment — $why")
+        }
+    }
+    if t0.is_finite() {tr.start = .Some(tr.scale*t0+tr.offset)}
+    let rows = doc.get_view("keyframes") ?? return tr
+    for i in 0..rows.len() {
+        let row = rows.at_view(i) ?? continue
+        let g = jnum(row,"frame")
+        if !g.is_finite() {continue}
+        if c.lag_ms != 0.0 && jstr(row,"src") == "follow" {
+            let rate = otherwise(jnum(row,"rate"),1.0)
+            g -= c.lag_ms/1000.0*(if rate == 0.0 {1.0} else {rate})*fps
+        }
+        let st = jstr(row,"state")
+        let p = Point {g:g,rf:g*tr.scale+tr.offset,state:st.clone()}
+        if st == "visible" || st == "estimated" {
+            let xy = child(row,"field_xy")
+            if xy.len() == 2 {p.xy = position(xy)}
+            if p.xy is .None {tr.no_xy += 1}
+        }
+        tr.rows.push(p)
+    }
+    tr.rows.sort_by(by_frame)
+    tr
+}
+
+priv fn at(tr:Truth,rf:f64,gap:f64) -> Option<vision.XY> {
+    let i:u64 = 0
+    let hi = tr.rows.len()
+    while i < hi {
+        let m = (i+hi)/2
+        if tr.rows[m].rf < rf {i = m+1} else {hi = m}
+    }
+    if i >= tr.rows.len() {return .None}
+    let b = tr.rows[i]
+    if (b.rf-rf).abs() < EPS {return b.xy}
+    if i == 0 {return .None}
+    let a = tr.rows[i-1]
+    if (b.g-a.g)/tr.fps > gap+EPS {return .None}
+    .Some(lerp(a.xy ?? return .None,b.xy ?? return .None,(rf-a.rf)/(b.rf-a.rf)))
+}
+
+priv fn nearest(tr:Truth,indices:Vec<u64>,t:f64,half:f64) -> Option<u64> {
+    if indices.is_empty() {return .None}
+    let i:u64 = 0
+    let hi = indices.len()
+    while i < hi {
+        let j = (i+hi)/2
+        if tr.rows[indices[j]].rf < t {i = j+1} else {hi = j}
+    }
+    let left = indices[std.num.max(1u64,i)-1]
+    let right = indices[std.num.min(i,indices.len()-1)]
+    let a = (tr.rows[left].rf-t).abs()
+    let b = (tr.rows[right].rf-t).abs()
+    if std.num.min(a,b) > half {return .None}
+    .Some(if a <= b {left} else {right})
+}
+
+priv fn selected(tr:Truth,rt:Replay,c:Evaluation) -> Vec<u64> fails {Error} {
+    let n = tr.rows.len()
+    if n == 0 {return []}
+    let all:Vec<u64> = []
+    let pos:Vec<u64> = []
+    let missing:Vec<u64> = []
+    for i in 0..n {
+        all.push(i)
+        if tr.rows[i].xy is .Some(_) {pos.push(i)} else {missing.push(i)}
+    }
+    if c.eval_step_s <= 0.0 {return all}
+    let step = c.eval_step_s*rt.fps
+    let base = rt.auto_start ?? 0.0
+    let start = ((tr.rows[0].rf-base)/step).floor()
+    let last = ((tr.rows[n-1].rf-base)/step).ceil()
+    if !(last-start <= 10000000.0) {fail err("Invalid evaluation interval.")}
+    let use = Vec.filled<bool>(n,false)
+    for k in 0..((last-start).to_u64()+1) {
+        let t = base+step*(start+k.to_f64())
+        if nearest(tr,pos,t,step*0.5+EPS) is .Some(i) {use[i] = true}
+        else if nearest(tr,missing,t,step*0.5+EPS) is .Some(j) {use[j] = true}
+    }
+    let result:Vec<u64> = []
+    for i in 0..n {if use[i] {result.push(i)}}
+    result
+}
+
+priv fn window(rt:Replay,tracks:Vec<Truth>,c:Evaluation,season:domain.Season) -> Option<Interval> fails {Error} {
+    if c.period == "full" {return .None}
+    if c.period != "auto" {fail err("Period must be auto or full.")}
+    if rt.auto_start is .Some(a) && rt.auto_end is .Some(b) {return .Some(Interval {a:a,b:b})}
+    for tr in tracks {
+        if tr.start is .Some(a) {return .Some(Interval {a:a,b:a+season.auto_s*tr.fps*tr.scale})}
+    }
+    fail err("period=auto: replay has no auto period and no GT doc has match_t0_frame")
+}

@@ -73,7 +73,12 @@ and reconciles actual score changes with the launch timeline. Call
   cluster tracks, launch activity, individual airborne trajectories,
   volleys and attribution evidence.
 - `reef_events.json` contains the 2025 branch and trough timeline, team
-  attribution evidence, official snapshots and observations summary.
+  attribution evidence, official snapshots, staged algae removals,
+  processor and net scores, endgame cage assignments and ground tracks.
+  The single-pass ground tracker samples a median carpet background
+  as frames arrive and applies delayed robot occlusion and staged-piece
+  filtering to detections after the replay. Earlier observations use local
+  contrast until all three background frames arrive.
   The reader uses calibrated crop geometry. Match-specific empirical
   masks and hand-label evaluation files are optional research inputs
   outside this replay contract.

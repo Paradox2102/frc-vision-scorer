@@ -114,6 +114,9 @@ priv fn setup_docker(plan:Plan,inputs:Map<str,str>) -> Map<str,str>
 }
 
 pub fn install(plan:Plan,inputs:Map<str,str>,repair:bool) -> str needs {std.sys.Fs,std.sys.Process,std.sys.Env} fails {Error} {
+    if std.sys.Env.var("PARALLAX_SHARED_MODELS")==.Some("1") {
+        fail setup_error("This worktree borrows model files. Run ./parallax install in the worktree to create local environments.")
+    }
     let blocker = install_blocker(plan,repair)
     if !blocker.is_empty() {fail setup_error(blocker)}
     if plan.backend != "CUDA" && plan.backend != "ROCm" && plan.backend != "MPS" {

@@ -1,0 +1,154 @@
+namespace host
+
+priv struct ScoreRead {blue:Option<i64>=.None,red:Option<i64>=.None}
+
+priv struct Prefetched {
+    enabled:bool=false
+    frames:u64=0,seconds:f64=0.0
+    scenes:Map<u64,inference.Scene>=Map.new()
+    scores:Map<u64,ScoreRead>=Map.new()
+    background:Option<BumperPass>=.None,background_s:f64=0.0
+    main_hits:u64=0,person_hits:u64=0,ocr_hits:u64=0
+    main_miss:u64=0,person_miss:u64=0,ocr_miss:u64=0
+    error:str=""
+}
+
+priv struct PrefetchPlan {
+    stream:bool,detectors:bool,background:bool
+    views:Vec<inference.View>,mirrors:Vec<vision.CameraLayout>,periods:inference.Windows
+    frames:Vec<f64>,roi:inference.Regions,length:f64,width:f64
+}
+
+priv fn overlap_detectors(s:Map<str,std.json.Value>,free:u64) -> bool {
+    // Non-CUDA workers report zero available CUDA memory. Preserve the SAM
+    // budget on fitted jobs and the vLLM hand-off before analysis.
+    if free<4*1073741824 || inference.number(s,"sam3_max_gpu_frames",0.0)>0.0 {return false}
+    let reader=(s.get("team_reader") ?? .Null).as_str() ?? "jev"
+    !(reader=="vllm" && inference.enabled(s,"vllm_phase_exclusive",true))
+}
+
+priv fn should_read_score(i:u64) -> bool {i>=10 && i%5==0}
+
+priv fn scoreboard(frame:vision.Frame,roi:inference.Regions) -> ScoreRead needs {vision.Media,std.sys.Process} {
+    ScoreRead{blue:inference.read_number(frame,roi.blue,false),red:inference.read_number(frame,roi.red,false)}
+}
+
+priv fn prefetch_cancelled(stop:std.tasks.CancelSource,queue:std.sync.Shared<std.sync.Mutex<Jobs>>,id:str) -> bool {
+    if stop.is_cancelled() {return true}
+    queue.with_mutex {mut jobs =>
+        if jobs.closing {true}
+        else if locate(jobs,id) is .Some(i) {jobs.items[i].stopped || jobs.items[i].paused}
+        else {true}
+    }
+}
+
+// Keep only compact outputs. Even on long videos a prefetch miss falls back
+// to the ordinary frame pass, with the same detector settings and transforms.
+priv fn prefetch_frames(mut cache:Prefetched,stop:std.tasks.CancelSource,queue:std.sync.Shared<std.sync.Mutex<Jobs>>,
+                        job:Job,p:PrefetchPlan,mut worker:inference.Worker)
+    needs {std.sys.Env,std.sys.Fs,std.sys.Process,vision.Media} {
+    let r=vision.Reader.open(job.input.video) ?? return
+    defer vision.Reader.close(move r)
+    for i in 0..p.frames.len() {
+        if prefetch_cancelled(stop,queue,job.id) {break}
+        let n=p.frames[i].to_u64()
+        let frame=r.at(n) ?? break
+        orient_job(mut frame,p.mirrors) ?? break
+        let scene=inference.observe(mut worker,frame,n,p.views,p.length,p.width,job.input.config) catch {
+            inference.Error{message}=>{cache.error=message.clone();break}
+        }
+        cache.scenes.insert(n,move scene)
+        if should_read_score(i) {cache.scores.insert(n,scoreboard(frame,p.roi))}
+        cache.frames+=1
+    }
+}
+
+priv fn prefetch_scores(mut cache:Prefetched,stop:std.tasks.CancelSource,queue:std.sync.Shared<std.sync.Mutex<Jobs>>,
+                        job:Job,p:PrefetchPlan)
+    needs {std.sys.Process,vision.Media} {
+    let r=vision.Reader.open(job.input.video) ?? return
+    defer vision.Reader.close(move r)
+    for i in 0..p.frames.len() {
+        if !should_read_score(i) {continue}
+        if prefetch_cancelled(stop,queue,job.id) {break}
+        let n=p.frames[i].to_u64()
+        if cache.scores.contains(n) {continue}
+        let frame=r.at(n) ?? break
+        orient_job(mut frame,p.mirrors) ?? break
+        cache.scores.insert(n,scoreboard(frame,p.roi))
+        cache.frames+=1
+    }
+}
+
+priv fn prefetch(stop:std.tasks.CancelSource,queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,p:PrefetchPlan)
+    -> Prefetched needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock,vision.Media} {
+    let cache=Prefetched{enabled:p.stream}
+    if p.background {
+        let t0=std.sys.Clock.now()
+        cache.background=.Some(bumper_for(p.views,p.periods,p.mirrors,job))
+        cache.background_s=elapsed_s(t0)
+    }
+    if !p.stream || prefetch_cancelled(stop,queue,job.id) {return cache}
+    let start=std.sys.Clock.now()
+    if p.detectors {
+        match try inference.Worker.open() {
+            .Ok(worker)=>{
+                defer inference.Worker.close(move worker)
+                prefetch_frames(mut cache,stop,queue,job,p,mut worker)
+            }
+            .Err(e)=>cache.error=e.message.clone()
+        }
+    }
+    if !p.detectors || !cache.error.is_empty() {
+        prefetch_scores(mut cache,stop,queue,job,p)
+    }
+    cache.seconds=elapsed_s(start)
+    cache
+}
+
+priv fn prefetched_score(mut cache:Prefetched,frame:vision.Frame,roi:inference.Regions,n:u64)
+        -> ScoreRead needs {vision.Media,std.sys.Process} {
+    if cache.scores.remove(n) is .Some(score) {cache.ocr_hits+=2;return score}
+    cache.ocr_miss+=2
+    scoreboard(frame,roi)
+}
+
+priv fn prefetched_scene(mut cache:Prefetched,mut worker:inference.Worker,frame:vision.Frame,n:u64,
+                         views:Vec<inference.View>,field:vision.FieldModel,s:Map<str,std.json.Value>)
+    -> inference.Scene needs {std.sys.Fs,std.sys.Env} fails {inference.Error} {
+    if cache.scenes.remove(n) is .Some(row) {
+        cache.main_hits+=1
+        cache.person_hits+=row.cameras.len()
+        return row
+    }
+    let result=inference.observe(mut worker,frame,n,views,field.length_m,field.width_m,s)?
+    cache.main_miss+=1
+    cache.person_miss+=result.cameras.len()
+    result
+}
+
+priv fn prefetch_stats(cache:Prefetched,mut times:Map<str,f64>) {
+    if !cache.enabled {return}
+    times.insert("stream.prefetch_s",cache.seconds)
+    times.insert("stream.prefetch_frames",cache.frames.to_f64())
+    times.insert("stream.hit.main",cache.main_hits.to_f64())
+    times.insert("stream.hit.person",cache.person_hits.to_f64())
+    times.insert("stream.hit.ocr",cache.ocr_hits.to_f64())
+    times.insert("stream.miss.main",cache.main_miss.to_f64())
+    times.insert("stream.miss.person",cache.person_miss.to_f64())
+    times.insert("stream.miss.ocr",cache.ocr_miss.to_f64())
+}
+
+test "stream analysis restricts extra models while preserving OCR cadence" {
+    let cfg:Map<str,std.json.Value>=Map.new()
+    let cuda:u64=16*1073741824
+    assert !overlap_detectors(cfg,0) && overlap_detectors(cfg,cuda)
+    cfg.insert("team_reader",.Str("vllm"))
+    assert !overlap_detectors(cfg,cuda)
+    cfg.insert("vllm_phase_exclusive",.Bool(false))
+    assert overlap_detectors(cfg,cuda)
+    cfg.insert("sam3_max_gpu_frames",std.json.Value.from_i64(100))
+    assert !overlap_detectors(cfg,cuda)
+    assert !should_read_score(5) && !should_read_score(9)
+    assert should_read_score(10) && !should_read_score(13) && should_read_score(15)
+}

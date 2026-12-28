@@ -39,17 +39,26 @@ priv fn available_memory() -> u64 needs {std.sys.Fs} {
     available
 }
 
-priv fn view_count(s:Map<str,std.json.Value>,views:u64,free:u64)
-        -> u64 needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
-    if free==0 || views<2 || (s.get("tracking_backend") ?? .Null).as_str()!=.Some("sam3") {return 1}
-    if !inference.enabled(s,"sam3_view_processes",false) && !inference.enabled(s,"sam3_parallel_views",false) {return 1}
-    let count=std.num.min(views,inference.number(s,"sam3_parallel_max",3.0).to_u64())
+priv fn effective_cpus() -> u64 needs {std.sys.Process,std.sys.Fs} {
     let cmd=std.sys.argv_command(["nproc"])
     cmd.stdout=.Capture
     let result=std.sys.Process.run(cmd) ?? return 1
     let cpus=std.num.parse_u64(result.stdout.trim()) ?? return 1
     let (quota,period)=std.sys.parse_cgroup_cpu_max(std.sys.Fs.read_text("/sys/fs/cgroup/cpu.max") ?? "")
     if quota>0 && period>0 {cpus=std.num.min(cpus,1+(quota-1)/period)}
+    std.num.max(1u64,cpus)
+}
+
+priv fn view_count(s:Map<str,std.json.Value>,views:u64,free:u64)
+        -> u64 needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+    if free==0 || views<2 || (s.get("tracking_backend") ?? .Null).as_str()!=.Some("sam3") {return 1}
+    // Isolated interpreter processes always have independent CUDA contexts.
+    // Without separate streams the legacy shared-stream mode serializes GPU
+    // execution. Use one predictor to enforce that ordering across contexts.
+    if !inference.enabled(s,"sam3_view_processes",false) &&
+        (!inference.enabled(s,"sam3_parallel_views",false) || !inference.enabled(s,"sam3_parallel_streams",true)) {return 1}
+    let count=std.num.min(views,inference.number(s,"sam3_parallel_max",3.0).to_u64())
+    let cpus=effective_cpus()
     slots(Budget{cpus:cpus,available:available_memory(),free:free,chunk:inference.number(s,"sam3_chunk_frames",200.0),
         model:env_decimal("SAM3_PARALLEL_MODEL_GIB",3.5),margin:env_decimal("SAM3_PARALLEL_MARGIN_GIB",4.0),
         session:env_decimal("SAM3_PARALLEL_SESSION_OVERHEAD_GIB",2.0),frame:env_decimal("SAM3_PARALLEL_FRAME_MIB",14.0)},count)

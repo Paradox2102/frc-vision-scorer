@@ -1,0 +1,377 @@
+namespace scoring
+
+// Sparse detections are saved until final identities are available. The
+// earlier camera buffers can be released immediately after sampling.
+@derive(std.Json)
+pub struct GroundHit {
+    kind:str,x:f64,y:f64,z:f64,conf:f64,view:str,category:str = "floor",uv:Vec<f64>,area_px:f64
+}
+
+pub struct Ground {
+    width:f64 = 0.0,length:f64 = 0.0,owner:Option<vision.XY> = .None
+    centers:Vec<vision.XY> = [],marks:Vec<vision.XY> = []
+    valid:Vec<u8> = [],mark_mask:Vec<u8> = [],staged:Vec<u8> = []
+    reference:Vec<Vec<u8>> = [],bg:Vec<u8> = []
+    auto:f64 = 0.0,observations:Map<u64,Vec<GroundHit>> = Map.new()
+}
+
+priv fn reef_centers(faces:Vec<ReefFace>) -> Vec<vision.XY> {
+    let out:Vec<vision.XY> = []
+    for side in ["blue","red"] {
+        let x:f64 = 0.0
+        let y:f64 = 0.0
+        let n:f64 = 0.0
+        for f in faces {
+            if f.side != side {continue}
+            x += f.center.x; y += f.center.y; n += 1.0
+        }
+        if n > 0.0 {out.push(vision.xy(x/n,y/n))}
+    }
+    out
+}
+
+priv fn carpet(cam:vision.Camera,g:Ground) -> Vec<u64> needs {ImageOps} {
+    let points:Vec<vision.XY> = []
+    let w = cam.width.to_u64()
+    let h = cam.height.to_u64()
+    for i in 0..24u64 {
+        let x = -0.1+(g.length+0.2)*i.to_f64()/23.0
+        let y = -0.1+(g.width+0.2)*i.to_f64()/13.0
+        for z in [0.0f64,0.52] {
+            if g.owner is .Some(_) && z != 0.0 {continue}
+            for q in [vision.xyz(x,-0.1,z),vision.xyz(x,g.width+0.1,z),vision.xyz(-0.1,y,z),vision.xyz(g.length+0.1,y,z)] {
+                if q.y > g.width+0.101 {continue}
+                let uv = cam.visible_point(q,.None) ?? continue
+                if g.owner is .Some(_) && (uv.x < -50.0 || uv.x > w.to_f64()+50.0 || uv.y < 0.0 || uv.y > h.to_f64()+50.0) {continue}
+                points.push(uv)
+            }
+        }
+    }
+    let hull = vision.convex_hull(points)
+    let mask = silhouette(hull,w,h,false) ?? return []
+    let pixels = morph(mask.sil,mask.w,if g.owner is .Some(_) {0} else {6},true)
+    let out:Vec<u64> = []
+    for j in 0..pixels.len() {if pixels[j] != 0 {out.push(index_of(mask,j,w))}}
+    out
+}
+
+priv fn ground_config(c:Config,p:ReefPanel,auto:f64) -> Ground needs {ImageOps} {
+    if p.id == "barge" {return Ground {}}
+    let cam = p.cam
+    let eye = cam.center ?? return Ground {}
+    let n = cam.width.to_u64()*cam.height.to_u64()
+    let l = field_length(c)
+    let w = field_width(c)
+    let cx = l*0.5
+    let g = Ground {width:w,length:l,auto:auto,centers:reef_centers(c.reef_faces.faces),
+                    mark_mask:Vec.filled<u8>(n,0),valid:Vec.filled<u8>(n,0),staged:Vec.filled<u8>(n,0)}
+    if p.owner != "" && g.centers.len() >= 2 {g.owner = .Some(g.centers[if p.owner == "blue" {0u64} else {1u64}])}
+    let mask = carpet(cam,g)
+    if mask.is_empty() {g.valid = Vec.filled<u8>(n,2)}
+    else {for k in mask {g.valid[k] = 2}}
+    for center in g.centers {
+        let points:Vec<vision.XYZ> = []
+        for i in 0..6u64 {
+            let a = (i.to_f64()+0.5)*3.141592653589793/3.0
+            for z in [0.05f64,1.98] {points.push(vision.xyz(center.x+1.201*a.cos(),center.y+1.201*a.sin(),z))}
+        }
+        for k in signal_mask(cam,points,6) {if g.valid[k] > 0 {g.valid[k] = 1}}
+    }
+    for i in 0..7u64 {
+        let step = (w-0.2)/7.0
+        let lo = 0.1+i.to_f64()*step
+        for k in signal_mask(cam,cuboid(cx-0.58,cx+0.58,lo,lo+step,1.92,2.58),2) {g.valid[k] = 0}
+    }
+    for k in signal_mask(cam,cuboid(cx-0.65,cx+0.65,0.12,0.45,1.92,2.42),2) {g.valid[k] = 0}
+    for k in signal_mask(cam,cuboid(cx-0.22,cx+0.22,-0.15,0.3,0.0,2.55),2) {g.valid[k] = 0}
+    for x in [1.2192f64,l-1.2192] {for y in [w*0.5-1.8288,w*0.5,w*0.5+1.8288] {
+        g.marks.push(vision.xy(x,y))
+        for k in signal_mask(cam,cuboid(x-0.26,x+0.26,y-0.26,y+0.26,0.0,0.72),4) {g.mark_mask[k] = 255}
+    }}
+    for i in 0..c.reef_faces.faces.len() {
+        let shape = sphere_outline(algae_center(c.reef_faces.faces[i]),eye,0.206375*1.18)
+        for k in signal_mask(cam,shape,4) {g.staged[k] = (i+1).to_u8()}
+    }
+    g
+}
+
+priv fn carpet_position(g:Ground,p:vision.XY,cam:vision.Camera) -> bool {
+    if !(p.x >= 0.08 && p.y >= 0.08 && p.x <= g.length-0.08 && p.y <= g.width-0.08) {return false}
+    if g.owner is .Some(center) {
+        if center.distance(p) > 5.0 {return false}
+        let d = (cam.center ?? return false).sub(vision.xyz(p.x,p.y,0.0))
+        if d.z.abs() < 0.12*d.dot(d).sqrt() {return false}
+    }
+    for center in g.centers {
+        if p.distance(center) > 1.100710847 {continue}
+        let x = (p.x-center.x).abs()
+        let y = (p.y-center.y).abs()
+        if std.num.max(x,0.5*x+0.8660254037844386*y) <= 0.972 {return false}
+    }
+    true
+}
+
+priv fn sphere_size(cam:vision.Camera,c:vision.XYZ,r:f64) -> Option<f64> {
+    let delta = (cam.center ?? return .None).sub(c)
+    let distance = delta.dot(delta).sqrt()
+    if distance <= r*1.1 {return .None}
+    let d = delta.scale(1.0/distance)
+    let ref = if d.z.abs() < 0.9 {vision.xyz(0.0,0.0,1.0)} else {vision.xyz(1.0,0.0,0.0)}
+    let x = d.cross(ref)
+    let u = x.scale(1.0/x.dot(x).sqrt())
+    let v = d.cross(u)
+    let uv = cam.visible_point(c,.None) ?? return .None
+    let sum:f64 = 0.0
+    for vec in [u,v] {
+        for scale in [r,-r] {sum += uv.distance(cam.visible_point(c.add(vec.scale(scale)),.None) ?? return .None)}
+    }
+    .Some(sum/4.0)
+}
+
+@derive(Copy)
+priv struct RegionStats {
+    x0:u64 = 99999,y0:u64 = 99999,x1:u64 = 0,y1:u64 = 0,x:u64 = 0,y:u64 = 0,n:u64 = 0
+    contrast:f64 = 0.0
+}
+
+priv struct LabelMap {labels:Vec<i32>,regions:Vec<RegionStats>}
+
+priv fn component_stats(mask:Vec<u8>,w:u64,contrast:Vec<f32>) -> LabelMap needs {ImageOps} {
+    let labels = Vec.filled<i32>(mask.len(),0)
+    let n = ImageOps.labels(mask,w.to_u32(),(mask.len()/w).to_u32(),mut labels)
+    let regions = Vec.filled<RegionStats>(n.to_u64(),RegionStats {})
+    for k in 0..labels.len() {
+        if labels[k] <= 0 || labels[k] >= n {continue}
+        let i = labels[k].to_u64()
+        let x = k%w
+        let y = k/w
+        let m = regions[i]
+        m.x0 = std.num.min(m.x0,x); m.x1 = std.num.max(m.x1,x)
+        m.y0 = std.num.min(m.y0,y); m.y1 = std.num.max(m.y1,y)
+        m.x += x; m.y += y; m.n += 1
+        if !contrast.is_empty() {m.contrast += contrast[k].to_f64()}
+        regions[i] = m
+    }
+    LabelMap {labels:labels,regions:regions}
+}
+
+priv fn region_mask(m:LabelMap,i:u64,w:u64) -> Vec<u8> {
+    let r = m.regions[i]
+    let mask:Vec<u8> = []
+    for y in r.y0..(r.y1+1) {for x in r.x0..(r.x1+1) {mask.push(if m.labels[y*w+x] == i.to_i32() {1u8} else {0u8})}}
+    mask
+}
+
+priv fn split_algae(m:LabelMap,i:u64,w:u64,r:f64) -> Vec<vision.XY> needs {ImageOps} {
+    let stats = m.regions[i]
+    let width = stats.x1-stats.x0+1
+    let height = stats.y1-stats.y0+1
+    let mask = region_mask(m,i,w)
+    let dist = Vec.filled<f32>(mask.len(),0.0)
+    let maxima = Vec.filled<f32>(mask.len(),0.0)
+    let radius = std.num.max(3.0,(r*0.75).round_ties_even()).to_u32()
+    if ImageOps.spread(mask,width.to_u32(),height.to_u32(),radius,mut dist,mut maxima) != 1 {return []}
+    let peaks:Vec<Detection> = []
+    for j in 0..mask.len() {
+        if dist[j] < maxima[j]-0.0001 || dist[j].to_f64() < 0.4*r {continue}
+        peaks.push(Detection {x:(stats.x0+j%width).to_f64(),y:(stats.y0+j/width).to_f64(),confidence:dist[j].to_f64()})
+    }
+    if peaks.len() < 2 {return []}
+    peaks.sort_by(by_conf)
+    let out:Vec<vision.XY> = []
+    for d in peaks {if !occupied(out,d.x,d.y,0.85*r) {out.push(vision.xy(d.x,d.y))}}
+    out
+}
+
+priv fn ground_candidates(mut out:Vec<GroundHit>,g:Ground,cam:vision.Camera,id:str,
+                           mask:Vec<u8>,contrast:Vec<f32>,algae:bool) needs {ImageOps} {
+    let w = cam.width.to_u64()
+    let open = morph(morph(mask,w,-1,true),w,1,true)
+    let m = component_stats(open,w,contrast)
+    let kind = if algae {"algae"} else {"coral"}
+    let floor:f64 = if algae {0.206375} else {0.05715}
+    let mark:f64 = if algae {0.483} else {0.1508125}
+    let minimum:u64 = if algae {35} else {22}
+    for i in 1..m.regions.len() {
+        let b = m.regions[i]
+        if b.n < minimum {continue}
+        let area = b.n.to_f64()
+        let uv = vision.xy(b.x.to_f64()/area,b.y.to_f64()/area)
+        let p = cam.image_to_field(uv,floor) ?? continue
+        let z = floor
+        if cam.image_to_field(uv,mark) is .Some(up) && occupied(g.marks,up.x,up.y,0.34) {p = up; z = mark}
+        let xyz = vision.xyz(p.x,p.y,z)
+        let bw = b.x1-b.x0+1
+        let bh = b.y1-b.y0+1
+        let conf:f64 = 0.0
+        if algae {
+            let r = sphere_size(cam,xyz,0.206375) ?? continue
+            if r < 3.0 {continue}
+            let prefer:f64 = if id == "main" {1.08} else {0.96}
+            let expected = 3.141592653589793*r*r
+            if area > expected*1.65 && r >= 6.0 {
+                let split = split_algae(m,i,w,r)
+                for q in split {
+                    let sub = cam.image_to_field(q,0.206375) ?? continue
+                    if !carpet_position(g,sub,cam) {continue}
+                    out.push(GroundHit {kind:"algae",x:sub.x,y:sub.y,z:floor,conf:rounded(0.85*prefer,3),
+                                       view:id.clone(),uv:[q.x,q.y],area_px:rounded(expected,1)})
+                }
+                if !split.is_empty() {continue}
+            }
+            let ratio = (area/expected).sqrt()
+            if ratio < 0.38 || ratio > 1.85 {continue}
+            let aspect = std.num.max(bw,bh).to_f64()/std.num.min(bw,bh).to_f64()
+            let fill = area/(bw*bh).to_f64()
+            if aspect > 2.3 || fill < 0.35 {continue}
+            let delta = (ratio-1.0)/0.45
+            conf = (0.35+0.65*(-0.5*delta*delta).exp()*unit(fill/0.62))*prefer
+        } else {
+            if !carpet_position(g,p,cam) {continue}
+            let d = 2.0*(sphere_size(cam,xyz,0.05715) ?? continue)
+            let l = 2.0*(sphere_size(cam,xyz,0.1508125) ?? continue)
+            if area < 0.32*d*d || area > 2.6*d*l {continue}
+            let vals = zeros(3)
+            if ImageOps.bounds(region_mask(m,i,w),bw.to_u32(),bh.to_u32(),mut vals) != 1 {continue}
+            let shorter = std.num.min(vals[1],vals[2])
+            let longer = std.num.max(vals[1],vals[2])
+            if vals[0] <= 1.0 || area < 0.55*vals[0] || shorter < 2.0 || longer > 4.6*shorter {continue}
+            if longer > l*1.9 || shorter > d*2.1 {continue}
+            conf = (0.45+0.55*unit((b.contrast/area-25.0)/80.0))*(if id == "main" {1.05f64} else {0.98})
+        }
+        if !carpet_position(g,p,cam) {continue}
+        out.push(GroundHit {kind:kind.clone(),x:p.x,y:p.y,z:z,conf:rounded(unit(conf),3),view:id.clone(),
+                            category:if z == floor {"floor"} else {"coral_mark"},uv:[rounded(uv.x,1),rounded(uv.y,1)],area_px:area})
+    }
+}
+
+priv fn ground_background(mut g:Ground,cam:vision.Camera,v:Vec<f32>,t:f64) needs {ImageOps} {
+    if !g.bg.is_empty() {return}
+    let next = g.reference.len().to_f64()
+    let at = if g.owner is .Some(_) {g.auto+3.0+next*2.0} else {std.num.max(0.0,g.auto-4.0+next)}
+    if t < at-0.04 {return}
+    let row:Vec<u8> = []
+    for x in v {row.push(x.to_u8())}
+    g.reference.push(row)
+    if g.reference.len() != 3 {return}
+    let med = Vec.filled<u8>(v.len(),0)
+    for i in 0..v.len() {
+        let a = g.reference[0][i]
+        let b = g.reference[1][i]
+        let c = g.reference[2][i]
+        med[i] = std.num.max(std.num.min(a,b),std.num.min(std.num.max(a,b),c))
+    }
+    let bg = Vec.filled<u8>(v.len(),0)
+    if ImageOps.inpaint(med,cam.width,cam.height,g.mark_mask,mut bg) == 1 {g.bg = bg}
+    else {g.bg = med}
+    g.reference = []
+}
+
+priv fn observe_ground(mut g:Ground,cam:vision.Camera,id:str,c:Colors,aqua:Vec<u8>,t:f64,idx:u64) needs {ImageOps} {
+    if g.valid.len() != aqua.len() || idx%2 != 0 {return}
+    let n = aqua.len()
+    let w = cam.width.to_u64()
+    let value = Vec.filled<f32>(n,0.0)
+    for i in 0..n {value[i] = c.hsv[3*i+2].to_f32()}
+    ground_background(mut g,cam,value,t)
+    if t < g.auto {return}
+    let contrast = Vec.filled<f32>(n,0.0)
+    let _ = ImageOps.box(value,cam.width,cam.height,41,mut contrast)
+    let dilated = morph(aqua,w,2,true)
+    let green = Vec.filled<u8>(n,0)
+    let white = Vec.filled<u8>(n,0)
+    for i in 0..n {
+        if g.valid[i] == 0 {continue}
+        green[i] = aqua[i]
+        if g.valid[i] == 1 || dilated[i] > 0 || c.hsv[3*i+1] > 52 || value[i] < 175.0 {continue}
+        contrast[i] = value[i]-contrast[i]
+        if contrast[i] < 32.0 || (!g.bg.is_empty() && value[i]-g.bg[i].to_f32() < 28.0) {continue}
+        white[i] = 1
+    }
+    let out:Vec<GroundHit> = []
+    ground_candidates(mut out,g,cam,id,green,[],true)
+    ground_candidates(mut out,g,cam,id,white,contrast,false)
+    g.observations.insert(idx,out)
+}
+
+priv fn preferred(a:GroundHit,b:GroundHit) -> std.Ordering {
+    if a.conf != b.conf {return compare_float(b.conf,a.conf)}
+    if a.view == "main" && b.view != "main" {return .Less}
+    if a.view != "main" && b.view == "main" {return .Greater}
+    .Equal
+}
+
+priv fn ground_merge(move hits:Vec<GroundHit>,mut pieces:Pieces,t:f64,obs:Vec<bool>,
+                      f:Field,algae:bool,mut result:Map<str,std.json.Value>) {
+    let name = if algae {"algae"} else {"coral"}
+    let radius:f64 = if algae {0.36} else {0.28}
+    let config = FloorConfig {piece_match_gate_m:if algae {0.7} else {0.55},piece_min_hits:if algae {2} else {3},
+                              piece_max_missed_visible:3,piece_max_missed_occluded:18}
+    let unique:Vec<GroundHit> = []
+    let dets:Vec<Detection> = []
+    hits.sort_by(preferred)
+    for h in hits {
+        let covered = for q in unique {if (h.x-q.x).hypot(h.y-q.y) <= radius {break true}} else {false}
+        if covered {continue}
+        unique.push(h.clone())
+        dets.push(Detection {x:h.x,y:h.y,confidence:h.conf})
+    }
+    update_pieces(mut pieces,t,dets,obs,f,config)
+    put(mut result,"${name}_dets",unique)
+    put(mut result,"${name}_tracks",visible_pieces(pieces,config.piece_min_hits))
+}
+
+priv fn grid_obstruction(mut obs:Vec<bool>,f:Field,center:vision.XY,r:f64) {
+    let x = (center.x/f.cell).round_ties_even()
+    let y = (center.y/f.cell).round_ties_even()
+    let radius = (r/f.cell).ceil()
+    for i in 0..obs.len() {
+        let u = (i%f.nx).to_f64()-x
+        let v = (i/f.nx).to_f64()-y
+        if u*u+v*v <= radius*radius {obs[i] = false}
+    }
+}
+
+priv fn ground_timeline(r:Reef,c:Config,tracks:Vec<ReefTrack>,removals:Vec<AlgaeRemoval>) -> Vec<Map<str,std.json.Value>> {
+    let out:Vec<Map<str,std.json.Value>> = []
+    let f = grid(c,FloorConfig {})
+    let clear = Vec.filled<bool>(f.nx*f.ny,true)
+    for center in reef_centers(c.reef_faces.faces) {grid_obstruction(mut clear,f,center,1.111)}
+    let algae = Pieces {max_speed:6.5}
+    let coral = Pieces {max_speed:5.5}
+    for i in 0..r.times.len() {
+        let t = r.times[i]
+        if i%2 != 0 || t < r.periods.auto_start_s || t > r.periods.match_end_s+3.0 {continue}
+        let obs = clear.clone()
+        let robots:Vec<vision.XY> = []
+        for tr in tracks {
+            let p = robot_at(tr.rows,t) ?? continue
+            robots.push(p); grid_obstruction(mut obs,f,p,0.71)
+        }
+        let a:Vec<GroundHit> = []
+        let b:Vec<GroundHit> = []
+        for panel in r.panels {
+            let hits = panel.ground.observations.get_view(i) ?? continue
+            if hits.is_empty() {continue}
+            let hulls = robot_hulls(panel.cam,t,tracks)
+            for h in hits {
+                if occupied(robots,h.x,h.y,0.56) {continue}
+                let q = vision.xy(h.uv[0],h.uv[1])
+                if obstructed([q],1e7,hulls,1.0) {continue}
+                if h.kind == "algae" {
+                    let k = q.y.to_u64()*panel.cam.width.to_u64()+q.x.to_u64()
+                    if k >= panel.ground.staged.len() {continue}
+                    let j = panel.ground.staged[k].to_u64()
+                    if j > 0 && (j > removals.len() || t < (removals[j-1].t_removed ?? 1e9)) {continue}
+                    a.push(h.clone())
+                } else {b.push(h.clone())}
+            }
+        }
+        let result:Map<str,std.json.Value> = Map.new()
+        num(mut result,"t",t,2)
+        ground_merge(move a,mut algae,t,obs,f,true,mut result)
+        ground_merge(move b,mut coral,t,obs,f,false,mut result)
+        out.push(result)
+    }
+    out
+}

@@ -8,11 +8,15 @@ priv fn emit(text:str) needs {std.sys.Stdio} {
 
 priv fn print_help() needs {std.sys.Stdio} {
     emit("Usage: parallax [command] [options]")
+    emit("  desktop | web [--port PORT]  Open the launcher window or serve it on localhost")
+    emit("  install-desktop              Create a shortcut for this checkout")
     emit("  profiles                     List hardware profiles")
     emit("  config | setup               Inspect or save the launch plan")
     emit("  install [--dry-run|--repair] Install missing dependencies and model files")
     emit("  update [--install]           Check or install a stable release")
     emit("  doctor [--json] [--models]   Check GPU, dependencies and optionally model inference")
+    emit("  dev                         List, prepare, run and evaluate reference matches")
+    emit("  benchmark [--apply|--presets|--clear] [--export FILE] [--provider NAME] [--json]")
     emit("  start                        Run the scorer in the foreground")
     emit("  --profile auto|NAME --runtime native|docker --mode speed|balanced|detail")
     emit("  --reader auto|local|hosted --port PORT --workers N --frame-workers N")
@@ -44,10 +48,11 @@ priv fn parse_config(args:Vec<str>,base:Config) -> Config fails {Error} {
         if action=="install" && (arg=="--dry-run" || arg=="--repair") {continue}
         if action=="setup" && (arg=="--reset" || arg=="--keys") {continue}
         if action=="doctor" && (arg=="--json" || arg=="--models") {continue}
+        if action=="benchmark" && (arg=="--apply" || arg=="--clear" || arg=="--presets" || arg=="--json") {continue}
         if !arg.starts_with("--") {fail problem("Unexpected positional argument")}
         let eq=arg.find("=") ?? arg.len()
         let key=arg[2..eq].clone().replace("-","_")
-        if !fields.contains(key) || (key=="startup_updates" && action!="setup") {fail problem("Unknown launcher option")}
+
         let value=""
         if eq<arg.len() {value=arg[eq+1..arg.len()].clone()}
         else {
@@ -55,6 +60,15 @@ priv fn parse_config(args:Vec<str>,base:Config) -> Config fails {Error} {
             value=args[i].clone()
             i+=1
         }
+        if action=="benchmark" && (key=="export" || key=="provider") {
+            if value.is_empty() || value.starts_with("--") {fail problem("Missing value for $key")}
+            if key=="provider" {
+                let choices:Vec<str>=["local","vast","runpod","colab","other"]
+                if !choices.contains(value) {fail problem("Unknown benchmark provider")}
+            }
+            continue
+        }
+        if !fields.contains(key) || (key=="startup_updates" && action!="setup") {fail problem("Unknown launcher option")}
         if value=="auto" && (key=="workers" || key=="frame_workers" || key=="jobs") {value="0"}
         if (fields.get(key) ?? .Null).as_i64().is_some() {
             let n=std.num.parse_i64(value) ?? fail problem("Choose a whole number for $key")
@@ -64,12 +78,33 @@ priv fn parse_config(args:Vec<str>,base:Config) -> Config fails {Error} {
     settings(fields)?
 }
 
+priv fn default_action() -> str needs {std.sys.Env,std.sys.Process} {
+    for name in ["SSH_CONNECTION","SSH_CLIENT","SSH_TTY"] {
+        if std.sys.Env.var_non_empty(name).is_some() {return "web"}
+    }
+    let headless=std.sys.Env.var_non_empty("DISPLAY").is_none() && std.sys.Env.var_non_empty("WAYLAND_DISPLAY").is_none()
+    if headless && probe(["uname","-s"])=="Linux" {"web"}else{"desktop"}
+}
+
+priv fn ui_port(args:Vec<str>) -> Option<u16> fails {Error} {
+    if args.len()<=1 {return .None}
+    let value=if args[0]=="web" && args.len()==3 && args[1]=="--port" {args[2].clone()}
+        else if args[0]=="web" && args.len()==2 && args[1].starts_with("--port=") {args[1][7..args[1].len()].clone()}
+        else {fail problem("Expected web [--port PORT] or desktop")}
+    let port=std.num.parse_u64(value) ?? fail problem("Invalid web port")
+    if port>65535 {fail problem("Invalid web port")}
+    .Some(port.to_u16())
+}
+
 priv fn cli(args:Vec<str>) -> u8
-    needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Signals,std.sys.Net,std.sys.Random,std.sys.Stdio}
+    needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Signals,std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.Stdio,vision.Media,hud.Draw,storage.SQLite,Window,std.tasks.Tasks}
     fails {Error} {
-    if args.is_empty() || args.contains("--help") || args.contains("-h") {print_help();return 0}
+    if args.is_empty() {return ui_serve(default_action()=="desktop",.None)}
+    if args.contains("--help") || args.contains("-h") {print_help();return 0}
     let action=args[0]
     if action=="--version" {emit(version());return 0}
+    if action=="web" || action=="desktop" {return ui_serve(action=="desktop",ui_port(args)?)}
+    if action=="install-desktop" {emit(ui_shortcut()?);return 0}
     if action=="profiles" {
         for name in profile_names() {
             let line=name.clone()
@@ -86,14 +121,30 @@ priv fn cli(args:Vec<str>) -> u8
         return 0
     }
     let base=if action=="setup" && args.contains("--reset") {Config{}}else{load_config()?}
+    if action=="dev" {
+        let info=inputs()?
+        let launch=plan_for(detect(),base,info,.Null)
+        return bench.run(args,json(launch),overrides(launch,info))
+    }
     let cfg=parse_config(args,base)?
+    if action=="benchmark" {
+        let choices:u64=0
+        for name in ["--clear","--apply","--presets"] {if args.contains(name) {choices+=1}}
+        if choices>1 {fail problem("Choose one of --apply, --clear or --presets.")}
+        if args.contains("--presets") {cfg=Config{runtime:cfg.runtime.clone(),workers:1,jobs:1}}
+    }
     if action=="setup" {
         let credentials=if args.contains("--keys") {read_credentials()?}else{Map.new<str,str>()}
         save_config(cfg,credentials)?
     }
     let secrets=inputs()?
     let plan=plan_for(detect(),cfg,secrets,.Null)
-    if action=="config" || action=="setup" {emit(std.json.encode(plan));return 0}
+    if action=="config" || action=="setup" {
+        plan.preset_reference=bench.preset_reference(bench.references("."),json(plan))
+        emit(std.json.encode(plan))
+        return 0
+    }
+    if action=="benchmark" {return benchmark_cli(args,plan,secrets)}
     if action=="doctor" {
         let report=doctor(plan,secrets,args.contains("--models"))
         if args.contains("--json") {
@@ -125,7 +176,7 @@ priv fn cli(args:Vec<str>) -> u8
 }
 
 pub fn main() -> u8 {
-    provide {std.sys.Host,vision.Media} {
+    provide {std.sys.Host,vision.Media,hud.Draw,storage.SQLite,Window,std.tasks.PoolTasks} {
         if diagnostic_cli() is .Some(code) {return code}
         let args=std.os.args()
         match try cli(args) {

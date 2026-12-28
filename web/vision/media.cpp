@@ -280,3 +280,22 @@ extern "C" int pxcv_contour(const uint8_t *src,size_t n,uint32_t w,uint32_t h,
         return int(points.size());
     } catch (...) { return -1; }
 }
+
+extern "C" int pxcv_hsv(const uint8_t *src,size_t n,uint32_t w,uint32_t h,
+                         uint8_t *dst,size_t m) noexcept {
+    if (!size_ok(w,h,n) || n!=m) return 0;
+    try {
+        cv::Mat hsv(int(h),int(w),CV_8UC3,dst);
+        cv::cvtColor(bgr(src,w,h),hsv,cv::COLOR_BGR2HSV);
+        return hsv.data == dst;
+    } catch (...) { return 0; }
+}
+
+extern "C" int pxcv_dilate_rect(uint8_t *src,size_t n,uint32_t w,uint32_t h,uint32_t k) noexcept {
+    if (!size_ok(w,h,n*3) || k<1 || k>255) return 0;
+    try {
+        cv::Mat data(int(h),int(w),CV_8UC1,src);
+        cv::dilate(data,data,cv::getStructuringElement(cv::MORPH_RECT,cv::Size(k,k)));
+        return data.data == src;
+    } catch (...) { return 0; }
+}

@@ -3,9 +3,10 @@ namespace host
 /// Share one decode pass between cameras. Local camera indices may diverge
 /// after corner decimation, an endgame cut or a change of calibration.
 priv fn export_cameras(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut source:vision.Reader,
-                       inputs:Vec<inference.TrackingInputs>,frames:Vec<f64>,mirrors:[vision.CameraLayout])
-        needs {std.sys.Clock,std.sys.Fs,vision.Media} fails {inference.Error} {
+                       inputs:Vec<inference.TrackingInputs>,frames:Vec<f64>,mirrors:[vision.CameraLayout],workers:u64)
+        needs {std.sys.Clock,std.sys.Fs,vision.Media,std.tasks.Tasks} fails {inference.Error} {
     let cursor=Vec.filled<u64>(inputs.len(),0)
+    let items:Vec<ExportImage>=[]
     for i in 0..frames.len() {
         let n=frames[i].to_u64()
         if !job_control(queue,job.id,n.to_i64()) {fail inference.Error{message:"Stopped by user"}}
@@ -13,11 +14,17 @@ priv fn export_cameras(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut s
         orient_job(mut frame,mirrors)?
         for j in 0..inputs.len() {
             if cursor[j]>=inputs[j].frames.len() || inputs[j].frames[cursor[j]]!=n {continue}
-            inference.export_view(inputs[j],frame,cursor[j])?
+            if workers<=1 {inference.export_view(inputs[j],frame,cursor[j])?}
+            else {
+                let crop=inference.camera_crop(inputs[j],frame)?
+                items.push(ExportImage{path:inference.image_path(inputs[j].folder,cursor[j]),frame:move crop,scale:inputs[j].scale})
+                if items.len()>=workers {export_group(mut items)?}
+            }
             cursor[j]+=1
         }
         if i%50==0 {update_progress(queue,job.id,"Preparing camera frames",15.0*i.to_f64()/frames.len().to_f64())}
     }
+    export_group(mut items)?
 }
 
 priv fn track_cameras(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut source:vision.Reader,
@@ -35,11 +42,20 @@ priv fn track_cameras(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut so
         let dir=std.path.join(temp,"$i")
         let input=inference.track_inputs(a.views[i],field,a.event,s,frames,fps,dir,a.capture.prisms) ?? continue
         std.sys.Fs.make_dir_all(dir) ?? fail inference.Error{message:"Cannot prepare camera images"}
+        input.video=job.input.video.clone()
+        input.source_fps=source.info.fps
+        input.mirrors=a.mirrors.clone()
         cameras.push(move input)
     }
     if cameras.is_empty() {a.backend="detector";return}
     let export_start=std.sys.Clock.now()
-    export_cameras(queue,job,mut source,cameras,frames,a.mirrors)?
+    let cpus=effective_cpus()
+    let writers=vision.worker_count(inference.enabled(s,"parallel_video_io",false),cpus)
+    if writers>0 {a.times.insert("video_io_workers",writers.to_f64())}
+    if inference.number(s,"sam3_frame_load_workers",0.0)==0.0 {
+        s.insert("sam3_frame_load_workers",std.json.Value.from_u64(std.num.min(16u64,cpus)))
+    }
+    export_cameras(queue,job,mut source,cameras,frames,a.mirrors,writers)?
     a.times.insert("export",elapsed_s(export_start))
     // Decode before admission so a second match can prepare frames during SAM.
     let exclusive=std.sys.Env.var("SAM_PHASE_EXCLUSIVE")!=.Some("0")
@@ -76,6 +92,34 @@ priv fn track_export(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut cam
     update_progress(queue,job.id,"Loading ${a.backend}",15.0)
     let free=inference.sam_capacity(mut worker,s)?
     let simultaneous=view_count(s,cameras.len(),free)
+    let stream=inference.enabled(s,"stream_analysis",true)
+    let background=a.times.contains("video_io_workers")
+    if !stream && !background {return track_batches(queue,job,mut worker,cameras,mut a,s,model,simultaneous)?}
+    let plan=PrefetchPlan{stream:stream,detectors:stream && overlap_detectors(s,free),background:background,
+        views:a.views.clone(),mirrors:a.mirrors.clone(),periods:a.plan.clone(),frames:schedule_for_video(a.plan,a.stride)?,
+        roi:a.roi.clone(),length:cameras[0].length,width:cameras[0].field_width}
+    let stop=std.tasks.CancelSource.new()
+    defer stop.close()
+    scope {
+        let env=std.sys.Env.snapshot()
+        let task=fork {
+            let local=env.clone()
+            provide {std.sys.Env.Fixed(move local)} {prefetch(stop,queue,job,plan)}
+        }
+        let result=try track_batches(queue,job,mut worker,cameras,mut a,s,model,simultaneous)
+        stop.cancel()
+        a.stream=std.tasks.Task.join_ok<Prefetched>(move task)
+        if !a.stream.error.is_empty() {
+            a.messages.push("Detector prefetch stopped, remaining frames will run inline: ${a.stream.error}")
+        }
+        if result is .Err(err) {fail inference.Error{message:err.message.clone()}}
+    }
+}
+
+priv fn track_batches(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut worker:inference.Worker,cameras:Vec<inference.TrackingInputs>,
+                      mut a:Analysis,s:Map<str,std.json.Value>,model:Option<inference.Appearance>,limit:u64)
+        needs {std.sys.Clock,std.sys.Fs,std.sys.Process,std.sys.Env,vision.Media,std.tasks.Tasks} fails {inference.Error} {
+    let simultaneous=limit
     let base:u64=0
     while base<cameras.len() {
         let count=std.num.min(simultaneous,cameras.len()-base)
@@ -102,6 +146,28 @@ priv fn track_export(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut cam
 
 priv struct CameraResult {camera:inference.TrackingInputs,output:inference.TrackingOutput,detected:f64,tracked:f64}
 
+// Uniform tracking only needs detections at the initial prompt and
+// reprompt boundaries. Decode them from the original footage rather than
+// repeatedly compressing or keeping a second full-resolution frame cache.
+priv fn uniform_camera(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,id:str,mut worker:inference.Worker,
+                       mut camera:inference.TrackingInputs,s:Map<str,std.json.Value>)
+        needs {std.sys.Clock,std.sys.Fs,std.sys.Env,vision.Media} fails {inference.Error} {
+    let reader=vision.Reader.open(camera.video) ?? fail inference.Error{message:"Cannot open uniform seed video"}
+    defer vision.Reader.close(move reader)
+    camera.seeds=[]
+    camera.sampled=Set.new()
+    camera.people=[]
+    let first:Option<u64>=.None
+    let index=camera.prompt
+    while index<camera.frames.len() {
+        let source_id=camera.frames[index]
+        if !job_control(queue,id,source_id.to_i64()) {fail inference.Error{message:"Stopped by user"}}
+        let (start,next)=inference.uniform_seed_frame(mut worker,mut camera,mut reader,s,index,first)?
+        first=start
+        index=next
+    }
+}
+
 priv fn one_camera(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,id:str,mut worker:inference.Worker,
                    input:inference.TrackingInputs,s:Map<str,std.json.Value>,model:Option<inference.Appearance>,i:u64,total:u64)
         -> CameraResult needs {std.sys.Clock,std.sys.Fs,std.sys.Env,vision.Media} fails {inference.Error} {
@@ -110,7 +176,10 @@ priv fn one_camera(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,id:str,mut worker
     let start=std.sys.Clock.now()
     let prev:Vec<u8>=[]
     let n=camera.frames.len()
-    for index in 0..n {
+    let selective=inference.enabled(s,"selective_mask_prop",true)
+    if !selective {uniform_camera(queue,id,mut worker,mut camera,s)?}
+    let detect_count=if selective {n}else{0u64}
+    for index in 0..detect_count {
         let source_id=camera.frames[index]
         if !job_control(queue,id,source_id.to_i64()) {fail inference.Error{message:"Stopped by user"}}
         if index%25==0 {
@@ -123,7 +192,20 @@ priv fn one_camera(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,id:str,mut worker
     let track_start=std.sys.Clock.now()
     let pct=15.0+45.0*(i.to_f64()+0.7)/total.to_f64()
     update_progress(queue,id,"Propagating masks in $name",pct)
-    let result=propagate(queue,id,name,pct,mut worker,camera,s)?
+    let result=propagate(queue,id,name,pct,mut worker,camera,s) catch {
+        inference.Error{message}=>{
+            if !selective || message=="Stopped by user" || !job_control(queue,id,0) {
+                fail inference.Error{message:message.clone()}
+            }
+            update_progress(queue,id,"Retrying $name with uniform mask propagation",pct)
+            let fallback=s.clone()
+            fallback.insert("selective_mask_prop",.Bool(false))
+            uniform_camera(queue,id,mut worker,mut camera,fallback)?
+            let output=propagate(queue,id,name,pct,mut worker,camera,fallback)?
+            output.stats.insert("selective_error",.Str(message.clone()))
+            output
+        }
+    }
     CameraResult{camera:move camera,output:move result,detected:detected,tracked:elapsed_s(track_start)}
 }
 

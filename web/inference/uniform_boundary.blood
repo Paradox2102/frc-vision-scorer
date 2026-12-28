@@ -10,6 +10,12 @@ priv fn uniform_add(mut state:UniformState,index:u64,det:TbdDetection,overlap:f6
     state.stats.new_tracks += 1
 }
 
+priv fn uniform_reject(mut state:UniformState,inputs:TrackingInputs,index:u64,b:Box,reason:str,oid:Option<u64>) {
+    if index>=inputs.frames.len() || inputs.scale<=0.0 {return}
+    state.output.rejected.push(RejectedDetection{frame:inputs.frames[index],view:inputs.view.view.name.clone(),
+        box:b.source(inputs.scale,inputs.top),reason:reason.clone(),oid:oid})
+}
+
 priv fn uniform_bootstrap(mut state:UniformState,inputs:TrackingInputs,cfg:UniformConfig) -> Option<u64> {
     for index in inputs.prompt..std.num.min(inputs.frames.len(),inputs.seeds.len()) {
         for det in inputs.seeds[index] {
@@ -110,7 +116,10 @@ priv fn uniform_candidates(mut state:UniformState,inputs:TrackingInputs,index:u6
     let mis_hits:Set<u64> = Set.new()
     for j in fresh {
         let det = detections[j]
-        if !plausible_seed_box(det.box,cfg.max_aspect) { continue }
+        if !plausible_seed_box(det.box,cfg.max_aspect) {
+            if cfg.mine {uniform_reject(mut state,inputs,index,det.box,"implausible_seed_box",.None)}
+            continue
+        }
         let b = clip_seed(det.box,inputs.width,inputs.height)
         if b.area() <= 0.0 { continue }
         if cfg.misalign {
@@ -132,7 +141,11 @@ priv fn uniform_candidates(mut state:UniformState,inputs:TrackingInputs,index:u6
                 continue
             }
         }
-        if !uniform_gate(inputs,det.box,cfg,false) || !uniform_capacity(mut state,index,moving[j],cfg) { continue }
+        if !uniform_gate(inputs,det.box,cfg,false) {
+            if cfg.mine {uniform_reject(mut state,inputs,index,det.box,"static_structure",.None)}
+            continue
+        }
+        if !uniform_capacity(mut state,index,moving[j],cfg) {continue}
         let (_,overlap) = best_claim(state,index,det,b,inputs,cfg,"birth")
         uniform_add(mut state,index,det,overlap,uniform_negatives(detections,j,cfg),cfg.backfill)
     }

@@ -1,6 +1,10 @@
 namespace scoring
 
 pub shareable extern service ImageOps {
+    fn box(src:[f32],w:u32,h:u32,k:u32,mut dst:[f32]) -> i32 = "pximage_box"
+    fn inpaint(src:[u8],w:u32,h:u32,mask:[u8],mut dst:[u8]) -> i32 = "pximage_inpaint"
+    fn spread(src:[u8],w:u32,h:u32,r:u32,mut dist:[f32],mut maxima:[f32]) -> i32 = "pximage_spread"
+    fn bounds(src:[u8],w:u32,h:u32,mut dst:[f64]) -> i32 = "pximage_bounds"
     fn hsv(src:[u8],mut dst:[u8]) -> i32 = "pximage_hsv"
     fn polygon(xy:[i32],w:u32,h:u32,shift:i32,mut mask:[u8]) -> i32 = "pximage_polygon"
     fn morph(src:[u8],w:u32,h:u32,radius:i32,ellipse:i32,mut dst:[u8]) -> i32 = "pximage_morph"

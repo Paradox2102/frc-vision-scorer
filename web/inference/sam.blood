@@ -7,7 +7,7 @@ pub struct MaskFrame {
 }
 @derive(std.Json)
 priv struct ModelOptions {
-    backend:str,config:str,multiplex:bool,compile:bool,skip_heads:bool,workers:u64,capacity:u64
+    backend:str,config:str,multiplex:bool,compile:bool,skip_heads:bool,workers:u64,capacity:u64,vos_optimized:bool,parallel_stream:bool
 }
 @derive(std.Json)
 priv struct OpenOptions {path:str,offload_video:bool=true,offload_state:bool=true}
@@ -47,6 +47,9 @@ pub fn sam_capacity(mut w:Worker,config:Map<str,std.json.Value>) -> u64 needs {s
         path=configured("SAM3_CHECKPOINT")
     }
     let settings=ModelOptions{backend:backend.clone(),multiplex:multiplex,config:move yaml,
+        parallel_stream:backend=="sam3" && enabled(config,"sam3_parallel_views",false) &&
+            !enabled(config,"sam3_view_processes",false) && enabled(config,"sam3_parallel_streams",true),
+        vos_optimized:backend=="sam2" && enabled(config,"sam2_vos_optimized",false),
         compile:enabled(config,"sam3_compile",false),capacity:if multiplex{64}else{20},
         skip_heads:enabled(config,"sam3_skip_detector_heads",true),
         workers:number(config,"sam3_frame_load_workers",0.0).to_u64()}

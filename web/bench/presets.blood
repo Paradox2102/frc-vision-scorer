@@ -1,0 +1,89 @@
+namespace bench
+
+priv fn synthetic(dir:str,fps:u64,count:u64) -> inference.TrackingInputs needs {std.sys.Fs,hud.Draw,vision.Media} fails {Error} {
+    std.sys.Fs.make_dir_all(dir) ?? fail err("Cannot create benchmark image sequence.")
+    let view = vision.CameraView {name:"main",crop:vision.Rect {x:0,y:0,width:960,height:540},masks:[]}
+    let input = inference.TrackingInputs {folder:dir.clone(),width:960,height:540,view:inference.View {view:view,weights:""},
+        frames:[],prompt:0,fps:fps.to_f64(),scale:1.0,top:0.0,length:16.54,field_width:8.07,reprompt_every:count+1}
+    let colors = [hud.bgr(255,95,65),hud.bgr(235,235,235),hud.bgr(60,75,250)]
+    for i in 0..count {
+        let img = vision.Frame {width:960,height:540,bgr:Vec.filled<u8>(960*540*3,32)}
+        let targets:Vec<inference.TbdDetection> = []
+        let t = i.to_f64()/fps.to_f64()
+        for j in 0..3u64 {
+            let x = 104.0+j.to_f64()*310.0+(65.0*(1.5*t+j.to_f64()).sin()).round_ties_even()
+            let y = 200.0+(100.0*(t+j.to_f64()).cos()).round_ties_even()
+            let rect = hud.box(x.to_i32(),y.to_i32(),x.to_i32()+120,y.to_i32()+100)
+            hud.rect(mut img,rect,colors[j],-1)
+            if i == 0 {targets.push(inference.TbdDetection {box:inference.Box {x1:x,y1:y,x2:x+120.0,y2:y+100.0}})}
+        }
+        vision.write_jpeg(inference.image_path(dir,i),img,1.0) ?? fail err("Could not write benchmark frame.")
+        input.frames.push(i)
+        input.seeds.push(targets)
+        input.people.push([])
+    }
+    input
+}
+
+priv fn sam_measure(mut worker:inference.Worker,inputs:inference.TrackingInputs,config:Map<str,std.json.Value>) -> Map<str,std.json.Value>
+    needs {std.sys.Fs,std.sys.Env,std.sys.Clock,vision.Media} fails {Error} {
+    let _ = probe(mut worker,"bench_reset",Map.new())?
+    let start = std.sys.Clock.now()
+    let output = provide {inference.MaskProgress.Offline} {
+        inference.uniform(mut worker,inputs,config) ?? fail err("SAM 3 failed to propagate benchmark masks.")
+    }
+    let peak = probe(mut worker,"bench_peak",Map.new())?
+    let secs = (std.sys.Clock.now()-start).to_f64()*1e-9
+    for i in 0..inputs.frames.len() {
+        let .Some(row) = output.history.get_view(i) else {fail err("SAM 3 dropped benchmark frame $i.")}
+        if row.len() != 3 {fail err("SAM 3 lost a benchmark target at frame $i.")}
+    }
+    let out:Map<str,std.json.Value> = Map.new()
+    num(mut out,"seconds",secs,3)
+    if peak.as_u64() is .Some(bytes) {put(mut out,"peak_mib",(bytes.to_f64()/1048576.0).round_ties_even().to_u64())}
+    else {out.insert("peak_mib",.Null)}
+    out
+}
+
+priv fn preset_timings(plan:std.json.Value,env:Map<str,str>,cpu:u64,mut checks:Vec<Check>) -> std.json.Value
+    needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Random,hud.Draw,vision.Media} fails {Error} {
+    let worker = inference.Worker.open(.Some(environment(env))) ?? fail err("Cannot start SAM worker.")
+    defer {inference.Worker.close(move worker)}
+    let torch = device(mut worker,jstr(plan,"backend"),mut checks)?
+    let dir = temporary()?
+    defer {std.sys.Fs.remove_tree(dir) ?? ()}
+    let config:Map<str,std.json.Value> = Map.new()
+    let loaders = std.num.min(cpu,16u64)
+    put(mut config,"sam3_frame_load_workers",loaders)
+    put(mut config,"sam3_chunk_frames",200u64)
+    put(mut config,"sam3_skip_detector_heads",true)
+    put(mut config,"sam3_retire_culled",true)
+    put(mut config,"sam3_multiplex",false)
+    put(mut config,"opening_reprompt_seconds",0.0f64)
+    inference.sam_load(mut worker,config) ?? fail err("Could not load SAM 3. Verify model access and the local checkpoint.")
+    let _ = sam_measure(mut worker,synthetic("$dir/warm",10,8)?,config)?
+    let modes = ["speed","balanced","detail"]
+    let names = ["Speed","Balanced","Detail"]
+    let inputs:Vec<inference.TrackingInputs> = []
+    let samples:Map<str,Vec<Map<str,std.json.Value>>> = Map.new()
+    for j in 0..3u64 {
+        let fps = (j+1)*5
+        inputs.push(synthetic("$dir/${modes[j]}",fps,20*fps)?)
+    }
+    for cycle in 0..3u64 {
+        for j in 0..3u64 {
+            let i = (j+cycle)%3
+            let sample = sam_measure(mut worker,inputs[i],config)?
+            let seconds = text(sample.get("seconds") ?? .Null)
+            check(mut checks,"${names[i]} · run ${cycle+1}","${inputs[i].frames.len()} frames in $seconds s")
+            let rows = samples.get(modes[i]) ?? []
+            rows.push(sample)
+            samples.insert(modes[i].clone(),rows)
+        }
+    }
+    let out:Map<str,std.json.Value> = Map.new()
+    put(mut out,"torch",torch)
+    put(mut out,"loaders",loaders)
+    put(mut out,"samples",samples)
+    json(out)
+}

@@ -205,6 +205,12 @@ priv fn uniform_guard(mut state:UniformState,inputs:TrackingInputs,index:u64,cfg
     for i in 0..state.tracks.len() {
         if !active(state.tracks[i],index,cfg) { state.tracks[i].misaligned = 0; continue }
         let reason = corroborate(mut state.tracks[i],inputs,index,cfg)
+        if cfg.mine && (reason=="person" || reason=="size") {
+            let label=if reason=="person" {"person_overlap"}else{"size_prior_violation"}
+            let oid=state.tracks[i].oid
+            let box=state.tracks[i].raw
+            uniform_reject(mut state,inputs,index,box,label,.Some(oid))
+        }
         if !reason.is_empty() { retire_uniform(mut state,i,reason) }
     }
 }

@@ -1,0 +1,95 @@
+namespace launch
+
+priv fn ui_error(status:u16,message:str) -> http.Response {
+    let body=std.json.object()
+    body.push("error",.Str(message.clone()))
+    http.Response.json(status,std.json.ObjectBuilder.finish(move body))
+}
+
+priv fn ui_get(id:u32) -> http.Response needs {std.sys.Fs} {
+    let (path,mime)=match id {
+        1=>("launcher/index.html","text/html; charset=utf-8")
+        2=>("launcher/launcher.js","text/javascript; charset=utf-8")
+        3=>("launcher/launcher.css","text/css")
+        4=>("web/static/brand/wordmark-header.svg","image/svg+xml")
+        5=>("web/static/brand/favicon.ico","image/x-icon")
+        6=>("docs/blog/img/hud_casnd_qm14.jpg","image/jpeg")
+        _=>return ui_error(404,"Not found")
+    }
+    let bytes=std.sys.Fs.read(path) ?? return ui_error(404,"Not found")
+    http.Response.bytes(200,move bytes).with_content_type(mime)
+}
+
+priv fn ui_request(q:std.sync.Shared<std.sync.Mutex<UiState>>,req:http.Request,host:str,token:str) -> http.Response
+        needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock} {
+    let ours=(req.header("host") ?? "")==host && req.query().is_empty()
+    if req.method() is .Get {
+        if !ours {return ui_error(404,"Not found")}
+        return ui_get(req.route_id())
+    }
+    if !(req.method() is .Post) {return ui_error(405,"Method not allowed")}
+    let mime=req.header("content-type") ?? ""
+    let origin=req.header("origin") ?? ""
+    let key=req.header("x-launcher") ?? ""
+    if !ours || origin!="http://$host" || std.text.lower(mime.split(";")[0].trim())!="application/json" ||
+            !std.crypto.ct_eq(std.bytes.of_str(key),std.bytes.of_str(token)) {
+        return ui_error(403,"Forbidden")
+    }
+    let n=std.num.parse_u64(req.header("content-length") ?? "") ?? 0
+    if n==0 || n>16384 || n!=req.body_bytes().len() {return ui_error(400,"Invalid request size.")}
+    let data=std.json.Value.parse_bytes(req.body_bytes()) ?? return ui_error(400,"Invalid JSON.")
+    if !data.is_object() {return ui_error(400,"Expected a JSON object.")}
+    let action=req.param(0) ?? return ui_error(400,"Unknown operation.")
+    let result=q.with_mutex {mut s => try ui_api(mut s,action,data)}
+    let reply=match result {
+        .Ok(value)=>http.Response.json(200,value)
+        .Err(err)=>return ui_error(400,err.message)
+    }
+    // POST /start returns a launch error synchronously, without sharing the
+    // child's linear process handle across the HTTP and worker threads.
+    if action=="start" {
+        loop {
+            let (waiting,error)=q.with_mutex {mut s => (s.status.task=="start",s.status.message.clone())}
+            if !waiting {
+                if !error.is_empty() {return ui_error(400,error)}
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+    }
+    reply
+}
+
+priv fn ui_take(move text:str) -> str {text}
+
+priv layer UiServer(move state:std.sync.Shared<std.sync.Mutex<UiState>>,move address:str,move nonce:str): http.App
+        needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock} {
+    let q:std.sync.Shared<std.sync.Mutex<UiState>>=ui_share(move state)
+    let host:str=ui_take(move address)
+    let token:str=ui_take(move nonce)
+    fn routes(mut b:http.RouterBuilder) fails {http.RouteConflict} {
+        b.add(.Get,"/",1)?
+        b.add(.Get,"/launcher.js",2)?
+        b.add(.Get,"/launcher.css",3)?
+        b.add(.Get,"/logo.svg",4)?
+        b.add(.Get,"/favicon.ico",5)?
+        b.add(.Get,"/field.jpg",6)?
+        b.add(.Post,"/{action}",7,http.RoutePolicy{max_body:.Some(65536)})?
+    }
+    fn handle(mut req:http.Request) -> http.Response {
+        ui_request(q,req,host,token)
+            .with_header("Cache-Control","no-store")
+            .with_header("X-Content-Type-Options","nosniff")
+            .with_header("Content-Security-Policy","default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'")
+            .with_header("Referrer-Policy","no-referrer")
+    }
+}
+
+priv layer UiEvents(move state:std.sync.Shared<std.sync.Mutex<UiState>>,gtk:bool): http.Ticker needs {Window} {
+    let q:std.sync.Shared<std.sync.Mutex<UiState>>=ui_share(move state)
+    let opened:bool=gtk
+    fn on_tick(_ms:u64) -> http.TickAction {
+        if (opened && Window.poll()==0) || (q.with_mutex {mut s => s.closing}) {return .Stop}
+        .Continue
+    }
+}

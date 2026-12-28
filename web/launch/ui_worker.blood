@@ -1,0 +1,116 @@
+namespace launch
+
+// The same worker starts and reaps the child, including cleanup after a signal.
+// Scorer is linear. The browser can query its state but cannot own the child.
+priv fn ui_scorer(q:std.sync.Shared<std.sync.Mutex<UiState>>,plan:Plan,secrets:Map<str,str>) -> str
+        needs {std.sys.Fs,std.sys.Env,std.sys.Net,std.sys.Process,std.sys.Random,std.sys.Clock} fails {Error} {
+    let child=start(plan,secrets)?
+    defer stop(move child)
+    let port=child.port
+    q.with_mutex {mut s =>
+        s.status.running=true
+        s.status.ready=false
+        s.status.port=.Some(port)
+        s.status.task=""
+    }
+    let ready=false
+    loop {
+        if (q.with_mutex {mut s => s.closing || s.status.task=="stop"}) {return "Parallax stopped."}
+        if !running(mut child) {
+            let log=log_path()
+            return "Server exited. See $log."
+        }
+        if !ready && listening(port) {
+            ready=true
+            q.with_mutex {mut s => if s.status.running {s.status.ready=true}}
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+priv fn ui_updates(q:std.sync.Shared<std.sync.Mutex<UiState>>,job:UiCommand) -> str
+        needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Net} fails {Error} {
+    let available=job.release.clone()
+    if job.action=="updates" {
+        available=latest()?
+        q.with_mutex {mut s => s.status.available=available.clone()}
+        let release=available.clone() ?? return "No newer stable GitHub release is available."
+        if !job.automatic || job.cfg.startup_updates!="install" {return "Parallax $release is available."}
+        q.with_mutex {mut s => s.status.task="update"}
+    }
+    let release=available ?? fail problem("Check for updates first.")
+    let cfg=load_config()?
+    if !port_free(cfg.port.to_u16()) {fail problem("Stop the scorer before installing an update.")}
+    let message=upgrade(release)?
+    q.with_mutex {mut s =>
+        s.status.available=.None
+        s.status.updated=true
+    }
+    message
+}
+
+priv fn ui_operation(q:std.sync.Shared<std.sync.Mutex<UiState>>,job:UiCommand) -> str
+        needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Net,std.sys.Random,std.sys.Clock,
+            std.sys.Stdio,std.tasks.Tasks,vision.Media,hud.Draw,storage.SQLite} fails {Error} {
+    if job.action=="updates" || job.action=="update" {return ui_updates(q,job)?}
+    if job.action=="stop" {return ""}
+    if job.action=="rescan" {
+        let hw=detect()
+        q.with_mutex {mut s => s.hardware=hw.clone()}
+        return "Hardware refreshed."
+    }
+    let secrets=inputs()?
+    let plan=plan_for(job.hardware,job.cfg,secrets,.Null)
+    if job.action=="start" {return ui_scorer(q,plan,secrets)?}
+    if job.action=="install" || job.action=="repair" {return install(plan,secrets,job.action=="repair")?}
+    if job.action=="benchmark" {
+        if !plan.benchmark_issue.is_empty() {fail problem(plan.benchmark_issue)}
+        let raw=bench.measure(json(plan),overrides(plan,secrets),false) catch {bench.Error{message,..}=>fail problem(message)}
+        let checks=raw.get("checks") ?? .Null
+        let rows=std.json.decode<Vec<Check>>(checks.encode()) ?? []
+        q.with_mutex {mut s => s.status.report=rows.clone()}
+        let ctx=tuning_context(plan)
+        let candidate=Map.new<str,std.json.Value>()
+        candidate.insert("context",ctx.clone())
+        candidate.insert("result",raw.get("benchmark") ?? .Null)
+        let result=json(candidate)
+        if tuned(result,ctx).is_null() {fail problem("Benchmark returned no usable results.")}
+        q.with_mutex {mut s => s.candidate=result.clone()}
+        return "Benchmark complete. Review the suggested settings."
+    }
+    let result=doctor(plan,secrets,job.action=="models")
+    q.with_mutex {mut s => s.status.report=result.checks.clone()}
+    result.message.clone()
+}
+
+priv fn ui_worker(q:std.sync.Shared<std.sync.Mutex<UiState>>)
+        needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Net,std.sys.Random,std.sys.Clock,
+            std.sys.Stdio,std.tasks.Tasks,vision.Media,hud.Draw,storage.SQLite} {
+    loop {
+        let (closing,job)=q.with_mutex {mut s =>
+            let cmd=s.pending.clone()
+            s.pending=.None
+            (s.closing,move cmd)
+        }
+        if closing {return}
+        let .Some(cmd)=job else {std.sys.Clock.sleep(std.time.millis(20));continue}
+        let result=try ui_operation(q,cmd)
+        q.with_mutex {mut s =>
+            s.status.message=match result {
+                .Ok(text)=>text.clone()
+                .Err(err)=>err.message.clone()
+            }
+            if cmd.action=="start" {
+                // Stop can arrive while a spontaneously exited process is being reaped.
+                s.pending=.None
+                s.status.running=false
+                s.status.ready=false
+                s.status.port=.None
+            }
+            if (cmd.action=="update" || cmd.action=="updates") && !s.status.updated {
+                s.status.update_notice=s.status.message.clone()
+            }
+            s.status.task=""
+        }
+    }
+}

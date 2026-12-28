@@ -1,0 +1,15 @@
+web/model_worker.py
+web/model_bench.py
+web/mask_model.py
+web/student_models.py
+web/device.py
+web/students/parseq.py
+web/students/field_keypoints.py
+web/field/sam3_bindings.py
+web/field/sam3_checkpoint.py
+web/field/sam3_mps.py
+web/field/sam3_rocm.py
+web/frc_judge/worker.py
+web/hud/appearance_worker.py
+web/inference/vlm_worker.py
+web/launch/model_probe.py

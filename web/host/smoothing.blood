@@ -1,0 +1,85 @@
+namespace host
+
+// Record the measurements, including the live filter's variance inflation.
+// A new seed or processing range starts an independent backward pass.
+priv struct MotionSample {index:i64,measured:bool,corner:bool,pos:vision.XY,scale:f64}
+priv struct MotionSegment {slot:u64,generation:u64,dt:f64,q:f64,rows:Vec<MotionSample>=[]}
+priv struct Motion {segments:Vec<MotionSegment>=[],active:Map<u64,u64>=Map.new()}
+
+priv fn record_motion(mut m:Motion,tr:inference.Tracker,index:i64,dt:f64,reset:bool) {
+    if reset {m.active=Map.new()}
+    for t in tr.slots {
+        if t.vector.is_empty() {m.active.remove(t.id);continue}
+        let k=m.active.get(t.id) ?? m.segments.len()
+        if k==m.segments.len() || m.segments[k].generation!=t.generation {
+            k=m.segments.len()
+            m.segments.push(MotionSegment{slot:t.id,generation:t.generation,dt:dt,q:inference.number(tr.settings,"kf_q",2.0)})
+            m.active.insert(t.id,k)
+        }
+        m.segments[k].rows.push(MotionSample{index:index,measured:t.detection.is_some(),
+                                            corner:t.corner,pos:t.last,scale:t.noise_scale})
+    }
+}
+
+priv fn smooth_export(mut paths:Map<str,Vec<PathPoint>>,motion:Motion,fps:f64,views:Vec<inference.View>,offset:f64) {
+    for seg in motion.segments {
+        let n=seg.rows.len()
+        while n>0 && !seg.rows[n-1].measured {n-=1}
+        if n==0 {continue}
+        let label=hud.slot_label(seg.slot.to_i64())
+        let points=paths.remove(label) ?? continue
+        let start=points[0].frame_num
+        let stop=points[points.len()-1].frame_num
+        if seg.rows[n-1].index>=start && seg.rows[0].index<=stop {
+            let args:Vec<f64>=[seg.q,0.05]
+            for i in 0..n {
+                let row=seg.rows[i]
+                args.append_copy([if i==0 {0.0}else{seg.dt},if row.measured {1.0}else{0.0},row.pos.x,row.pos.y,row.scale])
+            }
+            let out=Vec.filled<f64>(4*n,0.0)
+            if scorer.smooth(args,mut out)==1 {
+                let by_frame=Map.new<i64,u64>()
+                for i in 0..points.len() {by_frame.insert(points[i].frame_num,i)}
+                for k in 0..n {
+                    let row=seg.rows[k]
+                    let index=row.index
+                    if index<start || index>stop {continue}
+                    let pos:Vec<f64>=[precision(out[k*4]),precision(out[k*4+1])]
+                    if offset>0.0 && main_axis(views,index) is .Some(origin) {
+                        let _=scorer.project([pos[0],pos[1],origin[0],origin[1],offset,0.0],mut pos)
+                    }
+                    if by_frame.get_view(index) is .Some(j) {points[j].field_pos=move pos}
+                    else if index>start && index<stop {
+                        points.push(PathPoint{frame_num:index,timestamp:precision(index.to_f64()/fps),field_pos:move pos,
+                             interpolated:true,corner_only:row.corner,tracker_prob:.None,det_conf:.None})
+                    }
+                }
+                points.sort_by(|a,b| if a.frame_num<b.frame_num {.Less}else if a.frame_num>b.frame_num {.Greater}else{.Equal})
+            }
+        }
+        paths.insert(label.clone(),move points)
+    }
+}
+
+test "offline smoothing fills internal gaps only and preserves detector confidence" {
+    let tr=inference.tracker(16.5,Map.new())
+    let motion=Motion{}
+    let paths=Map.new<str,Vec<PathPoint>>()
+    let points:Vec<PathPoint>=[]
+    for i in 0..4u64 {
+        let obs:Vec<inference.Fused>=[]
+        if i==0 || i==2 {
+            obs.push(inference.Fused{point:vision.xy(1.0+i.to_f64(),3.0),color:"blue",confidence:0.8,members:[]})
+            points.push(PathPoint{frame_num:i.to_i64(),timestamp:i.to_f64(),corner_only:false,
+                field_pos:[0.0,0.0],tracker_prob:.None,det_conf:.Some(0.8)})
+        }
+        tr.advance(obs,1.0,Map.new())
+        record_motion(mut motion,tr,i.to_i64(),1.0,false)
+    }
+    paths.insert("B1",move points)
+    smooth_export(mut paths,motion,1.0,[],0.0)
+    let rows=paths.get("B1") ?? []
+    assert rows.len()==3 && rows[2].frame_num==2
+    assert rows[0].det_conf==.Some(0.8) && rows[1].det_conf.is_none()
+    assert rows[1].interpolated && rows[1].field_pos[0]>1.0 && rows[1].field_pos[0]<3.0
+}

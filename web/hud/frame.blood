@@ -116,8 +116,11 @@ priv fn dashboard_map(mut overhead:vision.Frame,mut fuel:Floor,r:Radar,record:st
     img
 }
 
-pub fn draw_frame(mut ctx:Context,frame:vision.Frame,record:std.json.Value,rows:Map<str,Label>,frame_num:i64) -> vision.Frame
-    needs { Draw,vision.Media } fails { vision.Error } {
+priv struct CameraImages {overhead:vision.Frame,panels:Vec<vision.Frame>,phantoms:u64}
+
+priv fn camera_images(ctx:Context,frame:vision.Frame,record:std.json.Value,rows:Map<str,Label>,frame_num:i64)
+    -> CameraImages needs { Draw,vision.Media } fails { vision.Error } {
+    let phantoms:u64=0
     let overhead = frame.crop(vision.Rect {x:0,y:0,width:frame.width,height:ctx.overhead_height})?
     if ctx.main_crop is .Some(rect) {
         let main = overhead.crop(rect)?
@@ -136,9 +139,9 @@ pub fn draw_frame(mut ctx:Context,frame:vision.Frame,record:std.json.Value,rows:
     if record.get_view("main") is .Some(items) {
         if ctx.main_crop is .Some(rect) {
             let main = overhead.crop(rect)?
-            ctx.phantoms += entries(mut main,items,rows,ctx.flags,false)
+            phantoms += entries(mut main,items,rows,ctx.flags,false)
             paste(mut overhead,main,rect.x,rect.y)
-        } else { ctx.phantoms += entries(mut overhead,items,rows,ctx.flags,false) }
+        } else { phantoms += entries(mut overhead,items,rows,ctx.flags,false) }
     }
     if record.get_view("hubs") is .Some(items) {
         for i in 0..items.len() {
@@ -148,18 +151,44 @@ pub fn draw_frame(mut ctx:Context,frame:vision.Frame,record:std.json.Value,rows:
     }
     if ctx.ocr_regions.len() != 0 { draw_ocr_regions(mut overhead,ctx.ocr_regions) }
     if in_gap(ctx,"main",frame_num) { draw_note(mut overhead,"camera moving") }
-    let radar = dashboard_map(mut overhead,mut ctx.fuel,ctx.radar,record,rows)
     let panels:Vec<vision.Frame> = []
     let corners = field(record,"corners")
     for view in ctx.views {
         let panel = frame.extract(view.crop,view.masks)?
         if in_gap(ctx,view.name,frame_num) { draw_note(mut panel,"camera moving") }
         if corners.get_view(view.name) is .Some(items) {
-            ctx.phantoms += entries(mut panel,items,rows,ctx.flags,true)
+            phantoms += entries(mut panel,items,rows,ctx.flags,true)
         }
         panels.push(camera_panel(view.name,panel,ctx.panel_max_width)?)
     }
-    let out = compose(overhead,radar,panels)?
-    if ctx.approx { draw_note(mut out,"approx boxes") }
+    CameraImages{overhead:move overhead,panels:move panels,phantoms:phantoms}
+}
+
+priv fn finish_frame(mut ctx:Context,images:CameraImages,radar:vision.Frame) -> vision.Frame
+    needs { Draw,vision.Media } fails { vision.Error } {
+    ctx.phantoms+=images.phantoms
+    let out=compose(images.overhead,radar,images.panels)?
+    if ctx.approx {draw_note(mut out,"approx boxes")}
     out
+}
+
+pub fn draw_frame(mut ctx:Context,frame:vision.Frame,record:std.json.Value,rows:Map<str,Label>,frame_num:i64) -> vision.Frame
+    needs { Draw,vision.Media } fails { vision.Error } {
+    let images=camera_images(ctx,frame,record,rows,frame_num)?
+    let radar=dashboard_map(mut images.overhead,mut ctx.fuel,ctx.radar,record,rows)
+    finish_frame(mut ctx,images,radar)?
+}
+
+// Live analysis has no offline fuel overlay. Only immutable radar state
+// crosses the task boundary, and the caller retains the ordered HUD counters.
+pub fn draw_frame_parallel(mut ctx:Context,frame:vision.Frame,record:std.json.Value,rows:Map<str,Label>,frame_num:i64)
+    -> vision.Frame needs { Draw,vision.Media,std.tasks.Tasks } fails { vision.Error } {
+    if !ctx.fuel.frames.is_empty() {return draw_frame(mut ctx,frame,record,rows,frame_num)?}
+    scope {
+        let task=fork {render_radar(ctx.radar,field(record,"radar"),rows,.Null)}
+        let layers=try camera_images(ctx,frame,record,rows,frame_num)
+        let radar=std.tasks.Task.join_ok<vision.Frame>(move task)
+        let images=match move layers {.Ok(data)=>data,.Err(e)=>fail e}
+        return finish_frame(mut ctx,images,radar)?
+    }
 }

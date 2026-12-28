@@ -1,0 +1,84 @@
+namespace bench
+
+priv struct Canvas {
+    radar:hud.Radar,tracks:std.json.Value,labels:Map<str,hud.Label>,items:Vec<std.json.Value>
+}
+
+priv fn canvas() -> Canvas needs {std.sys.Fs,hud.Draw,vision.Media} fails {Error} {
+    let field = vision.FieldModel {length_m:16.54,width_m:8.07,season:"",source_frame:"",tag_size_m:0.1651,
+                                   tag_family:"tag36h11",tags:Map.new()}
+    let radar = hud.new_radar(field,60.0) ?? fail err("Radar initialization failed.")
+    let items:Vec<std.json.Value> = []
+    let labels:Map<str,hud.Label> = Map.new()
+    for i in 0..6i64 {
+        let team = "${2102+i}"
+        let side = if i > 2 {"red"} else {"blue"}
+        let item:Map<str,std.json.Value> = Map.new()
+        let pos:Vec<i64> = [2+i*2,2+i%2]
+        let box:Vec<i64> = [60+i*145,150,170+i*145,270]
+        put(mut item,"box",box)
+        put(mut item,"pos",pos)
+        put(mut item,"slot",team)
+        put(mut item,"alliance",side)
+        put(mut item,"slot_id",i)
+        labels.insert(team.clone(),hud.Label {team:.Some(team.clone()),confirmed:true,alliance:side.clone()})
+        items.push(json(item))
+    }
+    Canvas {radar:radar,tracks:json(items),labels:labels,items:items}
+}
+
+priv fn panels(c:Canvas,image:vision.Frame) -> Vec<vision.Frame> needs {hud.Draw,vision.Media} fails {Error} {
+    let out:Vec<vision.Frame> = []
+    for name in ["left","right"] {
+        let img = image.clone()
+        for v in c.items {let _ = hud.draw_entry(mut img,v,c.labels,hud.HudFlags {},true)}
+        out.push(hud.camera_panel(name,img,960) ?? fail err("Could not draw camera panel."))
+    }
+    out
+}
+
+priv fn draw(c:Canvas,image:vision.Frame,parallel:bool) -> Vec<vision.Frame>
+    needs {hud.Draw,vision.Media,std.tasks.Tasks} fails {Error} {
+    let out:Vec<vision.Frame> = []
+    for _ in 0..12u64 {
+        if parallel {
+            scope {
+                let field = fork {hud.render_radar(c.radar,c.tracks,c.labels,.Null)}
+                let other = try panels(c,image)
+                let joined = std.tasks.Task.join<vision.Frame,std.tasks.NoError>(move field)
+                out = match move other {.Ok(val)=>val,.Err(e)=>fail e}
+                match move joined {.Ok(img)=>out.push(img),.Err(_)=>fail err("Radar task cancelled.")}
+            }
+        } else {
+            let field = hud.render_radar(c.radar,c.tracks,c.labels,.Null)
+            out = panels(c,image)?
+            out.push(field)
+        }
+    }
+    out
+}
+
+priv fn drawing(image:vision.Frame,eligible:bool) -> Map<str,f64>
+    needs {std.sys.Fs,std.sys.Clock,hud.Draw,vision.Media,std.tasks.Tasks} fails {Error} {
+    let c = canvas()?
+    let timings:Map<str,f64> = Map.new()
+    let reference:Vec<vision.Frame> = []
+    for parallel in [false,true] {
+        if parallel && !eligible {break}
+        let samples:Vec<f64> = []
+        for i in 0..6u64 {
+            let start = std.sys.Clock.now()
+            let imgs = draw(c,image,parallel)?
+            if i > 0 {samples.push((std.sys.Clock.now()-start).to_f64()*1e-6)}
+            if i != 5 {continue}
+            if !parallel {reference = imgs}
+            else {
+                for j in 0..imgs.len() {
+                    if reference[j].bgr != imgs[j].bgr {fail err("Parallel HUD pixels differ from serial.")}
+                }
+            }
+        }
+        timings.insert(if parallel {"parallel"} else {"serial"},rounded(median(samples),3))
+    }
+    timings
+}

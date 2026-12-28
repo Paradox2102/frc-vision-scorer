@@ -1,0 +1,256 @@
+namespace host
+
+priv struct AnnounceItems {items:Vec<std.json.Value>=[],truncated:bool=false}
+
+// Strip only trailing commas outside quoted strings. Incomplete generations
+// can still supply every fully closed top-level object preceding the cut.
+priv fn parse_announcements(raw:str) -> Option<AnnounceItems> {
+    let first=raw.find("[") ?? return .None
+    let depth:u64=0
+    let quoted=false
+    let escaped=false
+    let safe_end:u64=0
+    let text=""
+    let start=first
+    for i in first..raw.len() {
+        let c=raw.byte(i)
+        if quoted {
+            if escaped {escaped=false}
+            else if c==92 {escaped=true}
+            else if c==34 {quoted=false}
+            continue
+        }
+        if c==34 {quoted=true;continue}
+        if c==44 {
+            let j=i+1
+            while j<raw.len() && std.text.is_ascii_space(raw.byte(j)) {j+=1}
+            if j<raw.len() && (raw.byte(j)==93 || raw.byte(j)==125) {
+                text.push(raw[start..i])
+                start=j
+            }
+        } else if c==91 || c==123 {depth+=1}
+        else if c==93 || c==125 {
+            if depth==0 {break}
+            depth-=1
+            if c==125 && depth==1 {safe_end=text.len()+i+1-start}
+            if depth==0 {
+                text.push(raw[start..i+1])
+                start=raw.len()
+                let full=try std.json.decode<Vec<std.json.Value>>(text)
+                if full is .Ok(items) {return .Some(AnnounceItems{items:items.clone()})}
+                break
+            }
+        }
+    }
+    if safe_end==0 {return .None}
+    text.push(raw[start..raw.len()])
+    if safe_end>text.len() {return .None}
+    let span=text[0..safe_end].clone()
+    span.push("]")
+    let items=std.json.decode<Vec<std.json.Value>>(span) ?? return .None
+    .Some(AnnounceItems{items:move items,truncated:true})
+}
+
+priv fn announce_value(v:std.json.Value) -> str {
+    if v.is_null() {return ""}
+    v.as_str() ?? v.encode()
+}
+
+priv fn first_digits(s:str) -> Option<(u64,u64)> {
+    for i in 0..s.len() {
+        if std.text.is_ascii_digit(s.byte(i)) {
+            let j=i+1
+            while j<s.len() && std.text.is_ascii_digit(s.byte(j)) {j+=1}
+            return .Some((i,j))
+        }
+    }
+    .None
+}
+
+priv fn announce_time(value:std.json.Value) -> Option<f64> {
+    if value.as_f64() is .Some(n) {return .Some(n)}
+    let text=value.as_str() ?? return .None
+    let (i,j)=first_digits(text) ?? return .None
+    let a=if i>0 && text.byte(i-1)==45 {i-1}else{i}
+    let b=j
+    if b+1<text.len() && text.byte(b)==46 && std.text.is_ascii_digit(text.byte(b+1)) {
+        b+=1
+        while b<text.len() && std.text.is_ascii_digit(text.byte(b)) {b+=1}
+    }
+    let parsed=std.num.parse_f64(text[a..b]) ?? return .None
+    if parsed.is_finite() {.Some(parsed)}else{.None}
+}
+
+priv fn announced_name(text:str,raw:str) -> bool {
+    let pattern=std.text.lower(raw)
+    if pattern.is_empty() {return false}
+    let start:u64=0
+    while start<text.len() {
+        let a=text.find_from(pattern,start) ?? break
+        let b=a+pattern.len()
+        if (a==0 || !std.text.is_ascii_alnum(text.byte(a-1))) &&
+           (b==text.len() || !std.text.is_ascii_alnum(text.byte(b))) {return true}
+        start=a+std.text.decode_char(text,a).len
+    }
+    false
+}
+
+priv fn announce_resolve(raw:str,quote:str,roster:AnnounceRoster) -> Option<str> {
+    let key=announce_number(raw)
+    if roster.teams.contains(key) {return .Some(key)}
+    if first_digits(raw) is .Some((a,b)) {
+        let number=raw[a..b].clone()
+        if roster.teams.contains(number) {return .Some(move number)}
+    }
+    for item in [raw.clone(),quote.clone()] {
+        let text=std.text.lower(item)
+        if text.is_empty() {continue}
+        let found:Option<str>=.None
+        for num in roster.order {
+            let info=roster.teams.get(num) ?? continue
+            let hit=announced_name(text,num)
+            for alias in info.aliases {if announced_name(text,alias) {hit=true;break}}
+            if !hit {continue}
+            if found.is_some() {found=.None;break}
+            found=.Some(num.clone())
+        }
+        if found.is_some() {return found}
+    }
+    .None
+}
+
+priv fn mention_end(s:str,at:u64,compound:bool) -> u64 {
+    let pos=at
+    while pos<s.len() {
+        let ch=std.text.decode_char(s,pos)
+        if !(std.text.is_alphanumeric(ch.c) || ch.c==95 ||
+              (compound && (ch.c==39 || ch.c==8217 || ch.c==45))) {break}
+        pos+=ch.len
+    }
+    pos
+}
+
+priv fn mention_space(s:str,at:u64) -> u64 {
+    let pos=at
+    while pos<s.len() {
+        let ch=std.text.decode_char(s,pos)
+        if !std.text.is_whitespace(ch.c) && ch.c!=44 {break}
+        pos+=ch.len
+    }
+    pos
+}
+
+priv fn issue_end(s:str,a:u64) -> Option<u64> {
+    let end=mention_end(s,a,false)
+    if end==a {return .None}
+    let term=s[a..end]
+    if term=="stuck" || term=="hung" || term=="heels" {return .Some(end)}
+    for p in ["beach","highcent","hang","wedg","tip","spill","topple","flip","fall"] {
+        if term.starts_with(p) {return .Some(end)}
+    }
+    if term=="high" && end<s.len() {
+        let sep=std.text.decode_char(s,end)
+        if sep.c==45 || std.text.is_whitespace(sep.c) {
+            let i=end+sep.len
+            if s[i..s.len()].starts_with("cent") {return .Some(mention_end(s,i,false))}
+        }
+    }
+    .None
+}
+
+priv fn hedge_end(s:str,start:u64) -> Option<u64> {
+    let pos=mention_end(s,start,false)
+    let word=s[start..pos]
+    if word=="close" && s[pos..s.len()].starts_with(" to") && mention_end(s,pos+1,false)==pos+3 {
+        pos+=3
+    } else if word!="nearly" && word!="almost" && word!="avoid" && word!="avoids" && word!="avoided" && word!="avoiding" {
+        return .None
+    }
+    for _ in 0..4 {
+        let first=mention_space(s,pos)
+        if first==pos {return .None}
+        if issue_end(s,first) is .Some(end) {return .Some(end)}
+        let next=s[first..mention_end(s,first,false)]
+        for stop in ["but","still","yet","though","however","then","and","now"] {
+            if next==stop {return .None}
+        }
+        pos=mention_end(s,first,true)
+        if pos==first {return .None}
+    }
+    .None
+}
+
+// An issue outside a hedged phrase wins. "Almost tipping but still stuck"
+// contains an actual incident and must retain the original type.
+priv fn near_miss(quote:str) -> bool {
+    let text=std.text.lower(quote)
+    let hedged=false
+    let i:u64=0
+    while i<text.len() {
+        let end=mention_end(text,i,false)
+        if end==i {i+=std.text.decode_char(text,i).len;continue}
+        if hedge_end(text,i) is .Some(stop) {i=stop;hedged=true;continue}
+        if issue_end(text,i).is_some() {return false}
+        i=end
+    }
+    hedged
+}
+
+@derive(std.Json)
+priv struct DroppedMention {reason:str,raw:std.json.Value}
+
+priv struct AnnounceNotes {events:Vec<std.json.Value>=[],dropped:Vec<DroppedMention>=[]}
+
+priv fn mention_type(s:str) -> str {
+    let word=std.text.lower(s.trim())
+    for value in ["dead","stuck","broken","tipped","defense_played","defended","penalty"] {
+        if word==value {return word}
+    }
+    "other"
+}
+
+priv fn link_announcements(items:[std.json.Value],roster:AnnounceRoster,words:[Spoken]) -> AnnounceNotes {
+    let out=AnnounceNotes{}
+    let index=quote_index(words)
+    let seen=Set.new<str>()
+    for item in items {
+        if !item.is_object() {out.dropped.push(DroppedMention{reason:"not an object",raw:item.clone()});continue}
+        let raw=announce_value(item.get("team") ?? .Null).trim()
+        let quote=announce_value(item.get("quote") ?? .Null).trim()
+        let .Some(team)=announce_resolve(raw,quote,roster) else {
+            out.dropped.push(DroppedMention{reason:"team not in roster",raw:item.clone()})
+            continue
+        }
+        let info=roster.teams.get(team) ?? continue
+        let tokens=announce_tokens(quote)
+        if tokens.is_empty() {out.dropped.push(DroppedMention{reason:"empty quote",raw:item.clone()});continue}
+        let model=announce_time(item.get("t") ?? .Null)
+        let hit=best_quote(index,words,tokens,model)
+        if hit.ratio<0.5 {out.dropped.push(DroppedMention{reason:"quote not in transcript",raw:item.clone()});continue}
+        let matched=hit.ratio>=0.6
+        let start=words[hit.first].t0
+        let stop=words[hit.last].t1
+        if !matched {
+            start=announce_seconds(std.num.min(std.num.max(0.0,model ?? start),words[words.len()-1].t1))
+            stop=start
+        }
+        let kind=mention_type(announce_value(item.get("type") ?? .Null))
+        if !seen.insert("$team|$kind|$start") {continue}
+        let event=std.json.object()
+        event.push("t0",std.json.Value.from_f64(start))
+        event.push("t1",std.json.Value.from_f64(stop))
+        event.push("team",.Str(team.clone()))
+        event.push("alliance",.Str(info.alliance.clone()))
+        event.push("quote",.Str(quote.clone()))
+        event.push("matched",.Bool(matched))
+        if (kind=="tipped" || kind=="stuck") && near_miss(quote) {
+            event.push("demoted_from",.Str(kind.clone()))
+            kind="other"
+        }
+        event.push("type",.Str(move kind))
+        let at=out.events.len()
+        while at>0 && ((out.events[at-1].get("t0") ?? .Null).as_f64() ?? 0.0)>start {at-=1}
+        out.events.insert(at,std.json.ObjectBuilder.finish(move event)) ?? continue
+    }
+    out
+}

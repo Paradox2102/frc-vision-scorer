@@ -260,10 +260,22 @@ class WeightSpec:
     required: bool = True
     judge: bool = False  # local FRC Judge only; skipped by `up --no-judge`
     sam2: bool = False   # skipped by `up --no-sam2-fallback`
+    fallback: str = ""   # select this relative path only when the preferred detector is absent
 
-# The deployment baseline uses the split hub and bumper detectors.
+# Mirror the native detector and calibration choices on a fresh pod. The
+# split detectors remain available for explicit overrides and cross-view checks.
 # Load actual checkpoints from the model checkout, never LFS pointers.
 WEIGHTS = (
+    WeightSpec("runs/train/det_v5_yolo26l_1280/weights/best.pt",
+               "unified main-view detector", required=False,
+               fallback="runs/train/det_v4_yolo26l_synth/weights/best.pt"),
+    WeightSpec("runs/train/det_v5_rtdetrl_1024/weights/best.pt",
+               "unified corner detector", required=False,
+               fallback="runs/train/det_v4_rtdetrl_1024/weights/best.pt"),
+    WeightSpec("data/teacher/models/field_keypoints_2026.pt",
+               "automatic field calibration", required=False),
+    WeightSpec("models/fuel_yolo26s.pt", "floor fuel detector", required=False),
+    WeightSpec("models/fuel_launch_net.pt", "fuel launch prediction", required=False),
     WeightSpec("runs/train/hub_zone_yolo26s_2026cur_v2/weights/best.pt",
                "hub detector (main 3-class detector; preferred over hub_zone_yolo26s base)"),
     WeightSpec("runs/train/frc_bumpers_equipment_hardneg/weights/best.pt",
@@ -394,14 +406,17 @@ def weights_manifest(main: Path, include_optional: bool = True, include_judge: b
             continue
         if w.judge and not include_judge:
             continue
-        p = main / w.rel
+        rel = w.rel
+        if w.fallback and not (main / rel).exists():
+            rel = w.fallback
+        p = main / rel
         if not p.exists():
             if w.required:
                 raise SystemExit(f"required weight missing in main checkout: {p}")
             continue
         if p.stat().st_size < 4096:
             raise SystemExit(f"{p} looks like a git-LFS pointer ({p.stat().st_size} B)")
-        rows.append((p, w.rel, "weights"))
+        rows.append((p, rel, "weights"))
     return rows
 
 

@@ -77,3 +77,35 @@ def test_up_accepts_no_judge():
     assert ap.parse_args(["up", "--no-judge"]).no_judge is True
     assert ap.parse_args(["up"]).no_judge is False
     assert ap.parse_args(["up", "--no-vllm"]).no_vllm is True
+
+
+def test_detector_manifest_uses_preferred_checkpoints_with_per_view_fallback(tmp_path):
+    root = _fake_checkout(tmp_path, with_judge=False)
+    models = [item for item in cli.WEIGHTS if item.fallback]
+    assert len(models) == 2
+    extras = {
+        "data/teacher/models/field_keypoints_2026.pt",
+        "models/fuel_yolo26s.pt",
+        "models/fuel_launch_net.pt",
+    }
+
+    def names():
+        return {
+            rel for _, rel, _ in cli.weights_manifest(
+                root, include_optional=False, include_judge=False
+            )
+        }
+
+    # A fresh source-only checkout still supports the split models.
+    assert not names().intersection(extras)
+    for rel in extras.union({m.rel for m in models}, {m.fallback for m in models}):
+        p = root / rel
+        p.parent.mkdir(exist_ok=True, parents=True)
+        p.write_bytes(b"0" * 8192)
+    assert extras | {m.rel for m in models} <= names()
+    assert not names().intersection({m.fallback for m in models})
+    (root / models[1].rel).unlink()
+    assert {models[0].rel, models[1].fallback} <= names()
+    (root / models[0].rel).write_text("version https://git-lfs.github.com/spec/v1\n")
+    with pytest.raises(SystemExit, match="git-LFS pointer"):
+        names()

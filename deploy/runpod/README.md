@@ -105,13 +105,25 @@ Weights manifest (from the main checkout, never LFS pointers):
 
 | file | size | read by |
 |---|---|---|
-| runs/train/hub_zone_yolo26s_2026cur_v2/weights/best.pt | 20 MB | hub detector |
+| runs/train/det_v5_yolo26l_1280/weights/best.pt | 51 MiB | main view |
+| runs/train/det_v5_rtdetrl_1024/weights/best.pt | 64 MiB | corner views |
+| data/teacher/models/field_keypoints_2026.pt | 105 MiB | field calibration |
+| models/fuel_yolo26s.pt | 20 MiB | floor fuel |
+| models/fuel_launch_net.pt | 8 MiB | shot detection |
+| runs/train/hub_zone_yolo26s_2026cur_v2/weights/best.pt | 20 MB | fallback hub detector |
 | runs/train/frc_bumpers_equipment_hardneg/weights/best.pt | 52 MB | bumper detector |
 | runs/train/frc_bumpers_2026cur_v3/weights/best.pt | 52 MB | window-label student detector |
 | yolo26n.pt | 5.5 MB | person detector, bundled if cached |
 | data/teacher/models/s1_digits.pt | 48 MB | window_labels_reader=student_only |
 | data/teacher/models/s4_embedder.pt | 44 MB | robot_embedder=s4 |
 | checkpoints/sam2.1_hiera_small.pt | 184 MB | tracking_backend=sam2 fallback only (`--no-sam2-fallback`) |
+
+Use actual model files in the main checkout. The deployment selects the cached
+v5 detector for each view, then v4 if v5 is absent. Older installations can use
+the split detectors when neither unified model is available. Calibration and
+fuel checkpoints ship when present. A Git LFS pointer fails the bundle check.
+The [whole-match pass](../../docs/whole-match-jobs.md) uses the bumper detector,
+S1 and S4. SAM is optional for tracking and deferred overlays.
 
 On a fresh checkout the pod downloads `yolo26n.pt` from the pinned Ultralytics
 release on GitHub and verifies its SHA-256 before use. With `--no-prefetch`,

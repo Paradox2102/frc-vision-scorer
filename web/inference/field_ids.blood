@@ -9,6 +9,14 @@ pub struct FieldIds {
     owners:Map<str,u64>=Map.new(),models:Map<u64,FieldTrack>=Map.new()
     serial:u64=0,stats:Map<str,u64>=Map.new()
 }
+// Gallery queries follow the physical field track across camera handoffs.
+// The identity registry has separate templates for comparing associations.
+pub fn FieldIds.embedding(r:FieldIds,id:u64) -> Option<Vec<f64>> {
+    let model=r.models.get_view(id) ?? return .None
+    if model.global.average.is_empty() {return .None}
+    .Some(model.global.average.clone())
+}
+
 priv fn FieldIds.hit(mut r:FieldIds,name:str) {
     r.stats.insert(name.clone(),(r.stats.get(name) ?? 0)+1)
 }

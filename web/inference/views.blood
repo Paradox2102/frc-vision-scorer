@@ -47,6 +47,7 @@ pub struct CameraData {
     balls:Vec<Piece>=[], hubs:Vec<Hub>=[], robot_xyxy:Vec<Vec<f64>>=[], persons:Vec<Vec<f64>>=[]
 }
 pub struct Scene {
+    previews:Map<str,Vec<u8>>=Map.new()
     observations:Vec<Observation>=[], cameras:Map<str,CameraData>=Map.new()
     bands:Map<str,Vec<Detection>>=Map.new()
     names:Map<str,str>=Map.new()

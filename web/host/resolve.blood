@@ -41,11 +41,12 @@ priv fn slot_scores(mut evidence:Evidence,slot:u64,r:inference.RobotIdentity,g:G
             scores.insert(hit.team.clone(),(scores.get(hit.team) ?? 0.0)+hit.weight)
         }
     }
-    if r.appearances.get_view("") is .Some(m) {
+    let vector=gallery_vector(r)
+    if !vector.is_empty() {
         let best:Map<str,f64>=Map.new()
         for ref in g.entries {
             if ref.side!=r.alliance {continue}
-            let sim=inference.similarity(m.average,ref.vector)
+            let sim=inference.similarity(vector,ref.vector)
             if sim>(best.get(ref.team) ?? -1.0) {best.insert(ref.team.clone(),sim)}
         }
         for key in best.keys_view() {

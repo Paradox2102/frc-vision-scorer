@@ -107,8 +107,22 @@ priv fn unlock_contradiction(mut r:inference.RobotIdentity,g:identity.LiveGuess,
     true
 }
 
+// The confidence tier sets only the additive vote weight. Every legible
+// non-tentative team read advances the same consecutive lock, including
+// ordinary reads of a different team after an earlier confirmation.
+priv fn add_read(mut r:inference.RobotIdentity,g:identity.LiveGuess,team:str,weight:f64) -> (bool,bool) {
+    let votes=(r.votes.get(team) ?? 0.0)+weight
+    r.votes.insert(team.clone(),votes)
+    if g.tentative {return (false,false)}
+    let unlocked=unlock_contradiction(mut r,g,team)
+    // An exact contradiction clears the old lock and seeds the new run
+    // before the normal read update, as in the reference reader.
+    let locked=lock_vote(mut r,team,"ocr")
+    (unlocked,locked)
+}
+
 priv fn live_vote(mut a:Analysis,job:Job,j:u64,req:ReadRequest,g:identity.LiveGuess,weight:f64,strong:bool,won:bool)
-    -> str needs {std.sys.Fs,std.sys.Clock} {
+    -> str needs {std.sys.Fs,std.sys.Clock,vision.Media} {
     let p=a.live.policy
     let attempt=a.live.attempts.remove(req.identity_id) ?? Attempt{}
     if req.trigger=="early_ocr" {
@@ -127,35 +141,43 @@ priv fn live_vote(mut a:Analysis,job:Job,j:u64,req:ReadRequest,g:identity.LiveGu
     }
     a.live.attempts.insert(req.identity_id,move attempt)
     let team=g.team_number ?? return "unreadable"
-    if !won {return "batch-dup"}
-    let d=inference.vote_decision(inference.VoteInput{live:.Some(a.ids.live[j].pos),crop:.Some(req.point),
-        surface:g.surface.clone()},a.live.zones,job.input.config)
+    let fused=req.trigger!="early_ocr"
+    let stage=fused && a.backend!="detector" && a.gallery.enabled
+    if stage && strong && a.ids.live[j].confirmed && a.ids.live[j].team==.Some(team.clone()) {
+        stage_photo(mut a.gallery,a.ids.live[j],req,g.confidence)
+    }
+    if fused && !won {return "batch-dup"}
+    let input=inference.VoteInput{surface:g.surface.clone()}
+    if fused {
+        input.live=.Some(a.ids.live[j].pos)
+        input.crop=.Some(req.point)
+    }
+    let d=inference.vote_decision(input,a.live.zones,job.input.config)
     if !d.permitted {return d.reason.clone()}
-    let locked=claimed(a.ids)
-    let r=a.ids.live[j]
-    if r.confirmed {
-        let old=r.team.clone()
-        let current=r.votes.get(old ?? "") ?? 0.0
-        let votes=(r.votes.get(team) ?? 0.0)+weight
-        a.ids.live[j].votes.insert(team.clone(),votes)
-        if unlock_contradiction(mut a.ids.live[j],g,team) {
-            let retry=a.live.attempts.remove(req.identity_id) ?? Attempt{}
-            for_reread(mut retry,a.live.last,p,"contradiction")
-            a.live.attempts.insert(req.identity_id,move retry)
-            flush_bands(mut a.live,req.identity_id,"contradiction")
-            let row=Map.new<str,std.json.Value>()
-            cp_field(mut row,"type","overturn")
-            cp_field(mut row,"frame",req.n)
-            cp_field(mut row,"robot_id",req.identity_id)
-            cp_field(mut row,"old_team",old)
-            cp_field(mut row,"challenger_team",team)
-            cp_field(mut row,"current_votes",current)
-            cp_field(mut row,"challenger_votes",votes)
-            diagnostic_line(job,move row)
-            return "contradiction"
-        }
-    } else {
-        vote_for(mut a.ids.live[j],team,weight,strong,"ocr",locked)
+    let old=a.ids.live[j].team.clone()
+    let current=a.ids.live[j].votes.get(old ?? "") ?? 0.0
+    let votes=(a.ids.live[j].votes.get(team) ?? 0.0)+weight
+    let (unlocked,locked)=add_read(mut a.ids.live[j],g,team,weight)
+    if locked {
+        let id=a.ids.live[j].id
+        clear_claims(mut a.ids,mut a.live,id,team)
+        if stage {stage_photo(mut a.gallery,a.ids.live[j],req,g.confidence)}
+    }
+    if unlocked {
+        let retry=a.live.attempts.remove(req.identity_id) ?? Attempt{}
+        for_reread(mut retry,a.live.last,p,"contradiction")
+        a.live.attempts.insert(req.identity_id,move retry)
+        flush_bands(mut a.live,req.identity_id,"contradiction")
+        let row=Map.new<str,std.json.Value>()
+        cp_field(mut row,"type","overturn")
+        cp_field(mut row,"frame",req.n)
+        cp_field(mut row,"robot_id",req.identity_id)
+        cp_field(mut row,"old_team",old)
+        cp_field(mut row,"challenger_team",team)
+        cp_field(mut row,"current_votes",current)
+        cp_field(mut row,"challenger_votes",votes)
+        diagnostic_line(job,move row)
+        return "contradiction"
     }
     if g.tentative {"tentative"}else{"applied"}
 }
@@ -190,6 +212,7 @@ priv fn apply_wave(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Ana
     let remap=group_reads(mut a,wave)
     let results:Vec<Map<str,std.json.Value>>=[]
     let crops:Vec<Map<str,std.json.Value>>=[]
+    let fused=false
     for i in 0..wave.requests.len() {
         let req=wave.requests[i]
         let g=if i<wave.guesses.len() {wave.guesses[i].clone()}else{identity.LiveGuess{error:.Some("Missing read result")}}
@@ -201,6 +224,7 @@ priv fn apply_wave(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Ana
             if !evicted {observe_verdict(mut a.live,job,req,g)}
             continue
         }
+        if req.trigger!="early_ocr" {fused=true}
         if evicted {
             live_count(mut a.live,"reads.dropped_evicted")
             count_trigger(mut a.live.dropped,req.trigger)
@@ -236,6 +260,7 @@ priv fn apply_wave(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Ana
         cp_field(mut info,"weight",weight)
         trace_event(mut a.decisions,"vlm.result",.Some(req.slot),.Some(req.identity_id),.None,info)
     }
+    if fused && a.backend!="detector" {gallery_wave(a.gallery,mut a.ids,mut a.live,mut crops)}
     if !results.is_empty() {
         a.live.latest=cj(results)
         a.live.status.last_results=move results

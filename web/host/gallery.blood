@@ -1,7 +1,10 @@
 namespace host
 
-priv struct ReferencePhoto {team:str,side:str,vector:Vec<f64>,verified:bool}
+priv struct ReferencePhoto {team:str,side:str,vector:Vec<f64>,verified:bool=false,quality:f64=0.0}
+priv struct Deposit {photo:ReferencePhoto,image:Option<Vec<u8>>}
 priv struct Gallery {
+    staged:Vec<Deposit>=[],recent:Vec<ReferencePhoto>=[]
+    strong:f64=1.0,weak:f64=0.4,verified_weight:f64=2.0,cap:u64=12
     model:str="",entries:Vec<ReferencePhoto>=[],enabled:bool=false
     threshold:f64=0.865,gap:f64=0.023,supplement:f64=0.753,dedup:f64=0.95
 }
@@ -25,13 +28,15 @@ priv fn vector_values(data:Vec<u8>) -> Vec<f64> {
 
 priv fn image_gallery(job:Job,event:str,path:str) -> Gallery needs {std.sys.Fs,std.sys.Env,storage.SQLite}
     fails {inference.Error} {
-    let g=Gallery{}
+    let g=Gallery{strong:env_decimal("GALLERY_STRONG_VOTE_WEIGHT",1.0),weak:env_decimal("GALLERY_WEAK_VOTE_WEIGHT",0.4),
+        verified_weight:env_decimal("GALLERY_VERIFIED_VOTE_WEIGHT",2.0),
+        cap:std.num.parse_u64(std.sys.Env.var("GALLERY_MAX_EXEMPLARS") ?? "") ?? 12}
     if text_field(job.input.config,"robot_embedder")=="dinov3" {
         g.model=storage.active_model()
-        g.threshold=0.88
-        g.gap=0.06
-        g.supplement=0.80
-        g.dedup=0.92
+        g.threshold=env_decimal("GALLERY_CONFIRM_SIM",0.88)
+        g.gap=env_decimal("GALLERY_CONFIRM_GAP",0.06)
+        g.supplement=env_decimal("GALLERY_SUPPLEMENT_SIM",0.80)
+        g.dedup=env_decimal("GALLERY_DEDUP_SIM",0.92)
     } else {
         let checkpoint=std.path.join(inference.model_root(),"data/teacher/models/s4_embedder.pt")
         let data=std.sys.Fs.read(checkpoint) ?? return g
@@ -50,23 +55,10 @@ priv fn image_gallery(job:Job,event:str,path:str) -> Gallery needs {std.sys.Fs,s
     for row in rows {
         let v=vector_values(row.embedding ?? continue)
         if v.is_empty() {continue}
-        g.entries.push(ReferencePhoto{team:text_field(row.fields,"team"),side:text_field(row.fields,"alliance_color"),
-            vector:move v,verified:(optional_int(row.fields,"verified") ?? 0)!=0})
+        retain_photo(mut g.entries,g.cap,ReferencePhoto{quality:c_num(row.fields,"legibility",0.0),team:text_field(row.fields,"team"),side:text_field(row.fields,"alliance_color"),
+            vector:move v,verified:(optional_int(row.fields,"verified") ?? 0)!=0},true)
     }
     g
-}
-
-priv fn vote_for(mut robot:inference.RobotIdentity,team:str,weight:f64,strong:bool,source:str,live:Vec<str>) {
-    if robot.confirmed || team.is_empty() || weight<=0.0 {return}
-    robot.votes.insert(team.clone(),(robot.votes.get(team) ?? 0.0)+weight)
-    if !strong {return}
-    robot.streak=if robot.last_vote==.Some(team.clone()){robot.streak+1}else{1}
-    robot.last_vote=.Some(team.clone())
-    if robot.streak>=3 && !live.contains(team) {
-        robot.team=.Some(team.clone())
-        robot.source=source.clone()
-        robot.confirmed=true
-    }
 }
 
 priv fn candidate(r:inference.RobotIdentity) -> (Option<str>,f64) {
@@ -79,47 +71,170 @@ priv fn candidate(r:inference.RobotIdentity) -> (Option<str>,f64) {
     (move choice,best)
 }
 
-priv fn gallery_vote(g:Gallery,mut robot:inference.RobotIdentity,locked:Vec<str>) {
-    if robot.confirmed || g.entries.is_empty() {return}
-    let model=robot.appearances.get_view("") ?? return
+// A read can advance the streak even at half vote weight. Tentative guesses
+// and weak gallery matches contribute evidence without touching that streak.
+priv fn lock_vote(mut r:inference.RobotIdentity,team:str,source:str) -> bool {
+    if team.is_empty() {return false}
+    let same=r.last_vote==.Some(team.clone())
+    let different=r.team.is_some() && r.team!=.Some(team.clone())
+    let args=[reader_float(same),r.streak.to_f64(),reader_float(r.confirmed),reader_float(different),3.0,2.0]
+    let next=Vec.filled<f64>(2,0.0)
+    if scorer.lock_read(args,mut next)!=1 {return false}
+    r.last_vote=.Some(team.clone())
+    r.streak=next[0].to_u64()
+    if next[1]==0.0 || (r.confirmed && !different) {return false}
+    if different && source=="ocr" {
+        if r.team is .Some(old) {let _=r.votes.remove(old)}
+    }
+    r.team=.Some(team.clone())
+    r.confirmed=true
+    r.source=source.clone()
+    true
+}
+
+priv fn clear_claims(mut ids:inference.Registry,mut live:ReaderState,winner:u64,team:str) {
+    for r in mut ids.live {
+        if r.id==winner {continue}
+        let _=r.votes.remove(team)
+        if r.team!=.Some(team.clone()) {continue}
+        r.team=.None
+        r.confirmed=false
+        r.confidence=std.num.min(r.confidence,0.4)
+        let attempt=live.attempts.remove(r.id) ?? Attempt{}
+        for_reread(mut attempt,live.last,live.policy,"roster_clear")
+        live.attempts.insert(r.id,move attempt)
+        flush_bands(mut live,r.id,"roster_clear")
+    }
+}
+
+// Keep a bounded set per team and bumper colour. Loading the append-only
+// database preserves earlier rows on exact ties. Fresh deposits evict the
+// oldest lowest-quality example. Verified photos have first priority.
+priv fn retain_photo(mut pool:Vec<ReferencePhoto>,cap:u64,item:ReferencePhoto,loading:bool) {
+    let n=0u64
+    let worst=pool.len()
+    for i in 0..pool.len() {
+        let p=pool[i]
+        if p.team!=item.team || p.side!=item.side {continue}
+        n+=1
+        if worst==pool.len() || (pool[worst].verified && !p.verified) ||
+            (p.verified==pool[worst].verified && (p.quality<pool[worst].quality ||
+             (loading && p.quality==pool[worst].quality))) {worst=i}
+    }
+    if n>=cap {
+        if worst==pool.len() {return}
+        let old=pool[worst]
+        if old.verified && !item.verified {return}
+        if old.verified==item.verified && (old.quality>item.quality || (loading && old.quality==item.quality)) {return}
+        let _=pool.remove(worst) ?? return
+    }
+    pool.push(item.clone())
+}
+
+// Store one bounded thumbnail and one current field embedding per live
+// identity. Coasting preserves the last clear view. A corner-only track can
+// still match by its field embedding and keep a camera example for review.
+priv fn mirror_gallery(mut ids:inference.Registry,tr:inference.Tracker,fields:inference.FieldIds,
+                       scene:inference.Scene,fused:Vec<inference.Fused>) {
+    for t in tr.slots {
+        let j=ids.canonical.get(t.id) ?? continue
+        if ids.live[j].slot!=.Some(t.id) {continue}
+        if t.binding is .Some(key) {
+            if fields.embedding(key) is .Some(vec) {ids.live[j].gallery_vector=vec.clone()}
+        }
+        let k=t.detection ?? continue
+        for d in fused[k].members {
+            if !vision.is_main_camera(d.camera) {continue}
+            let oid=d.object ?? continue
+            let preview=scene.previews.get("${d.camera}:$oid") ?? continue
+            ids.live[j].gallery_image=move preview
+            break
+        }
+    }
+}
+
+priv fn gallery_vector(r:inference.RobotIdentity) -> Vec<f64> {
+    if !r.gallery_vector.is_empty() {return r.gallery_vector.clone()}
+    let model=r.appearances.get_view("") ?? return []
+    model.average.clone()
+}
+
+priv struct GalleryVote {team:str,sim:f64,weight:f64,confirm:bool}
+
+priv fn gallery_match(g:Gallery,r:inference.RobotIdentity) -> Option<GalleryVote> {
+    if r.confirmed || g.entries.is_empty() {return .None}
+    let vector=gallery_vector(r)
+    if vector.is_empty() {return .None}
     let best:f64= -1.0
     let runner:f64= -1.0
     let team=""
     let verified=false
     for item in g.entries {
-        if item.side!=robot.alliance {continue}
-        let sim=inference.similarity(model.average,item.vector)
-        if sim>best {
+        if (r.alliance=="blue" || r.alliance=="red") && item.side!=r.alliance {continue}
+        let sim=inference.similarity(vector,item.vector)
+        if sim>best || (sim==best && item.verified && !verified) {
             if item.team!=team {runner=best}
             team=item.team.clone()
             best=sim
             verified=item.verified
         }else if item.team!=team {runner=std.num.max(runner,sim)}
     }
-    if best<g.supplement {return}
-    let strong=best>=g.threshold && best-runner>=g.gap
-    let weight:f64=if verified {2.0}else if strong {1.0}else{0.4}
-    vote_for(mut robot,team,weight,strong,"gallery",locked)
+    let strong=best>=g.threshold && best-std.num.max(runner,0.0)>=g.gap
+    if team.is_empty() || (!strong && best<g.supplement) {return .None}
+    let weight=if verified {g.verified_weight}else if strong {g.strong}else{g.weak}
+    .Some(GalleryVote{team:move team,sim:best,weight:weight,confirm:strong})
 }
 
-// A match can only contribute to a later match. The snapshot used for votes
-// is never mutated, and an automated label never receives the verified flag.
-priv fn gallery_deposits(a:Analysis,job:Job,db:storage.Database) needs {storage.SQLite} fails {storage.Error} {
-    if !a.gallery.enabled || a.stopped {return}
-    let rows:Vec<storage.Exemplar>=[]
-    for r in a.ids.live {
-        if !r.confirmed {continue}
-        let team=r.team ?? continue
-        let vectors:Vec<Vec<f64>>=[]
-        for item in r.examples {
-            if item.embedding.is_empty() {continue}
-            let duplicate=for x in vectors {if inference.similarity(item.embedding,x)>=a.gallery.dedup {break true}}else{false}
-            if duplicate {continue}
-            vectors.push(item.embedding.clone())
-            rows.push(storage.Exemplar{team:team.clone(),event_key:a.event.clone(),source_match_key:.Some(job.input.key.clone()),
-                alliance_color:r.alliance.clone(),embedding:vector_bytes(item.embedding),legibility:.Some(item.quality),
-                image:.Some(item.jpeg.clone()),job_id:.Some(job.id.clone()),embed_model:.Some(a.gallery.model.clone())})
+// Match the frozen prior-match gallery after a fused read wave, even for
+// unconfirmed identities whose OCR cooldown skipped this particular batch.
+priv fn gallery_wave(g:Gallery,mut ids:inference.Registry,mut live:ReaderState,mut cards:Vec<Map<str,std.json.Value>>) {
+    if !g.enabled || g.entries.is_empty() {return}
+    for i in 0..ids.live.len() {
+        let hit=gallery_match(g,ids.live[i]) ?? continue
+        let id=ids.live[i].id
+        let weight=(ids.live[i].votes.get(hit.team) ?? 0.0)+hit.weight
+        ids.live[i].votes.insert(hit.team.clone(),weight)
+        for card in mut cards {
+            if c_item(card,"robot_id").as_u64()!=.Some(id) || !text_field(card,"matched").is_empty() {continue}
+            cp_field(mut card,"matched",hit.team)
+            cp_field(mut card,"via","gallery")
+            cp_field(mut card,"gallery_sim",(hit.sim*1000.0).round_ties_even()*0.001)
         }
+        if hit.confirm && lock_vote(mut ids.live[i],hit.team,"gallery") {clear_claims(mut ids,mut live,id,hit.team)}
+    }
+}
+
+priv fn gallery_thumbnail(r:inference.RobotIdentity,req:ReadRequest) -> Option<Vec<u8>> needs {vision.Media} {
+    if !r.gallery_image.is_empty() {return .Some(r.gallery_image.clone())}
+    if !r.examples.is_empty() {return .Some(r.examples[0].jpeg.clone())}
+    if req.item.images.is_empty() {return .None}
+    inference.thumbnail(req.item.images[0])
+}
+
+// Only a confirming OCR read can stage an exemplar. The query gallery stays
+// frozen. Later slot reassignment and post-match relabeling must not rewrite
+// the team, crop or embedding that accompanied the original read.
+priv fn stage_photo(mut g:Gallery,r:inference.RobotIdentity,req:ReadRequest,confidence:f64) needs {vision.Media} {
+    if !g.enabled || !r.confirmed || (r.alliance!="blue" && r.alliance!="red") {return}
+    let team=r.team ?? return
+    let vector=gallery_vector(r)
+    if team.is_empty() || vector.is_empty() {return}
+    for row in g.recent {
+        if row.team==team && row.side==r.alliance && inference.similarity(row.vector,vector)>=g.dedup {return}
+    }
+    let photo=ReferencePhoto{team:team.clone(),side:r.alliance.clone(),vector:move vector,quality:confidence}
+    retain_photo(mut g.recent,g.cap,photo,false)
+    g.staged.push(Deposit{photo:move photo,image:gallery_thumbnail(r,req)})
+}
+
+priv fn gallery_deposits(g:Gallery,event:str,job:Job,db:storage.Database) needs {storage.SQLite} fails {storage.Error} {
+    if !g.enabled || g.staged.is_empty() {return}
+    let rows:Vec<storage.Exemplar>=[]
+    for deposit in g.staged {
+        let p=deposit.photo
+        rows.push(storage.Exemplar{team:p.team.clone(),event_key:event.clone(),source_match_key:.Some(job.input.key.clone()),
+            alliance_color:p.side.clone(),embedding:vector_bytes(p.vector),legibility:.Some(p.quality),
+            image:deposit.image.clone(),job_id:.Some(job.id.clone()),embed_model:.Some(g.model.clone())})
     }
     storage.insert_gallery_exemplars(db,rows)?
 }

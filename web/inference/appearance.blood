@@ -202,6 +202,36 @@ priv fn black_background(mut image:vision.Frame,mask:SelectiveMask) {
     }
 }
 
+// The gallery shows the entire robot, including when S4 consumes an
+// unmasked, padded tensor. Bound both thumbnail dimensions for thin boxes.
+pub fn thumbnail(crop:vision.Frame,upscale:bool=false) -> Option<Vec<u8>> needs {vision.Media} {
+    if crop.width==0 || crop.height==0 {return .None}
+    let w=crop.width.to_f64()
+    let h=crop.height.to_f64()
+    let ratio=std.num.min(512.0/w,128.0/h)
+    if !upscale {ratio=std.num.min(1.0,ratio)}
+    let width=std.num.max(1u32,(w*ratio).round_ties_even().to_u32())
+    let height=std.num.max(1u32,(h*ratio).round_ties_even().to_u32())
+    if ratio==1.0 {return .Some(crop.jpeg(80) ?? return .None)}
+    let thumb=if ratio>1.0 {crop.resize(width,height) ?? return .None}
+        else {crop.resize_area(width,height) ?? return .None}
+    .Some(thumb.jpeg(80) ?? return .None)
+}
+
+priv fn robot_previews(mut scene:Scene,image:vision.Frame,indices:[u64],scale:f64,cutouts:Map<str,SelectiveMask>)
+        needs {vision.Media} {
+    for index in indices {
+        let ob=scene.observations[index]
+        let oid=ob.object ?? continue
+        let key="${ob.camera}:$oid"
+        let box=scale_seed(ob.box ?? continue,scale)
+        let crop=image.crop(box.rect(image) ?? continue) ?? continue
+        if cutouts.get_view(key) is .Some(mask) {black_background(mut crop,mask)}
+        let data=thumbnail(crop,true) ?? continue
+        scene.previews.insert(move key,move data)
+    }
+}
+
 /// Seed descriptors serve camera tracking only. Re-ID uses all surviving
 /// tracked boxes, including propagated frames with no detector result.
 pub fn embed_scene(mut worker:Worker,model:Appearance,crops:Map<str,vision.Frame>,mut scene:Scene,
@@ -224,14 +254,15 @@ pub fn embed_scene(mut worker:Worker,model:Appearance,crops:Map<str,vision.Frame
         }
         if boxes.is_empty() {continue}
         let image=crops.get_view(name) ?? continue
-        if model.vit {
+        let main=vision.is_main_camera(name)
+        if model.vit || main {
             let w=(image.width.to_f64()*scale).to_u32()
             let h=(image.height.to_f64()*scale).to_u32()
             let small=image.resize_area(w,h) ?? fail problem("Cannot resize appearance view")
-            dino_batch(mut worker,model.path,small,mut boxes,masks)?
-        }else{
-            embed_boxes(mut worker,model,image,mut boxes)?
+            if main {robot_previews(mut scene,small,indices,scale,cutouts)}
+            if model.vit {dino_batch(mut worker,model.path,small,mut boxes,masks)?}
         }
+        if !model.vit {embed_boxes(mut worker,model,image,mut boxes)?}
         for j in 0..indices.len() {scene.observations[indices[j]].appearance=boxes[j].emb.clone()}
     }
 }
@@ -245,4 +276,24 @@ test "DINO uses a box-local mask before nearest scaling without the unmasked ins
     let img=vision.Frame{width:6,height:6,bgr:Vec.filled<u8>(108,255)}
     black_background(mut img,local)
     assert img.bgr[0]==0 && img.bgr[42]==255 && img.bgr[107]==0
+}
+
+test "main gallery thumbnails mask the raw tracker box and bound very wide crops" {
+    provide {vision.Media} {
+        let image=vision.Frame{width:100,height:80,bgr:Vec.filled<u8>(24000,220)}
+        let masks=Map.new<str,SelectiveMask>()
+        masks.insert("main:3",SelectiveMask{x:5,y:5,width:2,height:2,pixels:[1,0,1,0]})
+        let box=Box{x1:10.0,y1:10.0,x2:138.0,y2:138.0}
+        let scene=Scene{observations:[Observation{point:vision.xy(2.0,3.0),camera:"main",color:"blue",
+            object:.Some(3),box:.Some(box)}]}
+        robot_previews(mut scene,image,[0u64],0.5,masks)
+        let data=scene.previews.get("main:3")?
+        let tile=vision.Frame.decode(data)?
+        assert tile.width==128 && tile.height==128
+        assert tile.bgr[48]>200 && tile.bgr[312]<15
+        let thin=vision.Frame.black(1280,5)?
+        let .Some(jpeg)=thumbnail(thin) else {assert false;return}
+        let narrow=vision.Frame.decode(jpeg)?
+        assert narrow.width==512 && narrow.height==2
+    }
 }

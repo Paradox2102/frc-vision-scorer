@@ -10,22 +10,14 @@ priv fn retain_example(mut r:inference.RobotIdentity,image:vision.Frame,quality:
     needs {vision.Media} {
     let pos=for i in 0..r.examples.len() {if quality>r.examples[i].quality {break i}}else{r.examples.len()}
     if pos>=3 {return}
-    let thumb=if image.height>128 {
-        image.resize_area(std.num.max(1u32,(image.width.to_u64()*128/image.height.to_u64()).to_u32()),128) ?? return
-    }else{image.clone()}
-    let jpeg=thumb.jpeg(80) ?? return
-    let vec:Vec<f64>=[]
-    if r.appearances.get_view(view) is .Some(m) {vec=m.average.clone()}
-    else if r.appearances.get_view("") is .Some(m) {vec=m.average.clone()}
+    let jpeg=if !r.gallery_image.is_empty() {r.gallery_image.clone()}else{inference.thumbnail(image) ?? return}
+    let vec=gallery_vector(r)
+    if vec.is_empty() {
+        if r.appearances.get_view(view) is .Some(m) {vec=m.average.clone()}
+    }
     let ex=inference.Example{quality:quality,frame:index,jpeg:move jpeg,embedding:move vec}
     r.examples.insert(pos,move ex) ?? return
     if r.examples.len()>3 {let _=r.examples.pop() ?? return}
-}
-
-priv fn claimed(ids:inference.Registry) -> Vec<str> {
-    let teams:Vec<str>=[]
-    for r in ids.live {if r.confirmed {teams.push((r.team ?? continue).clone())}}
-    teams
 }
 
 priv fn observed_band(scene:inference.Scene,view:vision.Frame,camera:str,box:inference.Box,img:vision.Frame)
@@ -137,8 +129,6 @@ priv fn propose(mut a:Analysis,job:Job,t:inference.Track,j:u64,scene:inference.S
     }
     if due {
         a.live.status.due_count+=1
-        let locked=claimed(a.ids)
-        gallery_vote(a.gallery,mut a.ids.live[j],locked)
         if !panels.visible && p.occlusion {
             trace_read(mut a.decisions,"vlm.deferred",t.id,id,ob.track_id,"occluded",priority,"")
             live_count(mut a.live,"reads.occluded_skip")
@@ -165,6 +155,7 @@ priv fn read_robots(mut a:Analysis,bus:std.sync.Shared<std.sync.Mutex<ReaderBus>
     if scorer.read_time([0.0,reader_float(p.clock_fix),index.to_f64(),a.done.to_f64(),fps],mut clock)!=1 {return}
     a.live.last=clock[0]
     read_occlusions(mut a.live.occlusion,mut a.decisions,a.ids,a.tr,fused,index)
+    mirror_gallery(mut a.ids,a.tr,a.field_ids,scene,fused)
     let free=collect_reads(queue,job,mut a,bus)
     let unconfirmed:u32=0
     let active=Set.new<u64>()
@@ -279,5 +270,5 @@ priv fn final_labels(mut a:Analysis,job:Job,path:str) needs {storage.SQLite} fai
         a.ids.live[j].confirmed=(optional_int(row,"confirmed") ?? 0)!=0
         a.ids.live[j].source=text_field(row,"source")
     }
-    gallery_deposits(a,job,db) ?? fail inference.Error{message:"Cannot save match gallery"}
+    if !a.stopped {gallery_deposits(a.gallery,a.event,job,db) ?? fail inference.Error{message:"Cannot save match gallery"}}
 }

@@ -12,6 +12,7 @@ pub struct RobotIdentity {
     id:u64, alliance:str, slot:Option<u64>=.None, pos:vision.XY, last:i64, born:i64
     count:u64=0, confidence:f64=0.5, appearances:Map<str,Template>=Map.new()
     votes:Map<str,f64>=Map.new(),colors:Map<str,u64>=Map.new(), examples:Vec<Example>=[]
+    gallery_vector:Vec<f64>=[],gallery_image:Vec<u8>=[]
     last_vote:Option<str>=.None, streak:u64=0
     team:Option<str>=.None, confirmed:bool=false, source:str="ocr", next_read:i64=0
 }

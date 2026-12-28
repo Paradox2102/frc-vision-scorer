@@ -1,0 +1,137 @@
+namespace host
+
+priv fn gallery_robot(id:u64) -> inference.RobotIdentity {
+    let r=inference.RobotIdentity{id:id,slot:.Some(id),alliance:"blue",pos:vision.xy(0.0,1.0),born:0,last:45}
+    r.appearances.insert("",inference.Template{average:[1.0,0.0]})
+    r
+}
+
+test "ordinary low-confidence OCR locks in three reads and replaces a wrong lock in two" {
+    let r=gallery_robot(2)
+    let weak=identity.LiveGuess{team_number:.Some("1678"),confidence:0.68}
+    let tentative=identity.LiveGuess{team_number:.Some("254"),confidence:0.18,tentative:true}
+    let alternate=identity.LiveGuess{team_number:.Some("254"),confidence:0.75}
+    for _ in 0..2u64 {
+        let (_,locked)=add_read(mut r,weak,"1678",0.5)
+        assert !locked
+    }
+    let _=add_read(mut r,tentative,"254",0.18)
+    assert r.streak==2 && r.votes.get("254")?==0.18
+    let (_,locked)=add_read(mut r,weak,"1678",0.5)
+    assert locked && r.confirmed && r.team==.Some("1678")
+    assert r.votes.get("1678")?==1.5
+    let _=add_read(mut r,alternate,"254",0.5)
+    assert r.confirmed && r.team==.Some("1678") && r.streak==1
+    let _=add_read(mut r,alternate,"254",0.5)
+    assert r.team==.Some("254") && r.confirmed && r.source=="ocr"
+    assert r.votes.lookup("1678").is_none()
+    let exact=identity.LiveGuess{team_number:.Some("1678"),raw_read:.Some("1678"),confidence:0.91}
+    let (unlocked,replaced)=add_read(mut r,exact,"1678",0.25)
+    assert unlocked && !replaced && !r.confirmed && r.team.is_none()
+    assert r.streak==2 && r.votes.get("1678")?==3.0
+    let _=add_read(mut r,weak,"1678",0.5)
+    assert r.confirmed && r.team==.Some("1678")
+}
+
+test "gallery votes once per fused batch and annotates only unmatched cards" {
+    let g=Gallery{enabled:true,entries:[ReferencePhoto{team:"254",side:"blue",vector:[1.0,0.0],verified:true}]}
+    let ids=inference.Registry{live:[gallery_robot(0),gallery_robot(1)]}
+    let state=ReaderState{last:12.0}
+    let cards=std.json.decode<Vec<Map<str,std.json.Value>>>(r#"[{"robot_id":0,"matched":"111","via":"ocr"},{"robot_id":1,"matched":null,"via":"ocr"}]"#)?
+    ids.live[0].team=.Some("254")
+    ids.live[0].confirmed=true
+    ids.live[0].votes.insert("254",9.0)
+    gallery_wave(g,mut ids,mut state,mut cards)
+    assert text_field(cards[0],"matched")=="111" && text_field(cards[0],"via")=="ocr"
+    assert text_field(cards[1],"matched")=="254" && text_field(cards[1],"via")=="gallery"
+    assert c_num(cards[1],"gallery_sim",0.0)==1.0
+    assert ids.live[1].streak==1 && ids.live[1].votes.get("254")?==2.0
+    let empty:Vec<Map<str,std.json.Value>>=[]
+    gallery_wave(g,mut ids,mut state,mut empty)
+    gallery_wave(g,mut ids,mut state,mut empty)
+    assert ids.live[1].confirmed && ids.live[1].source=="gallery" && ids.live[1].team==.Some("254")
+    assert ids.live[1].votes.get("254")?==6.0
+    assert ids.live[0].team.is_none() && !ids.live[0].confirmed
+    assert ids.live[0].votes.lookup("254").is_none() && ids.live[0].confidence==0.4
+    assert state.attempts.get(0)?.immediate=="roster_clear"
+    assert g.staged.is_empty()
+}
+
+test "verified photos survive per-team limits and win ambiguous ties without locking" {
+    let g=Gallery{cap:1,enabled:true}
+    let a=ReferencePhoto{team:"254",side:"blue",vector:[1.0,0.0],quality:0.95}
+    let b=ReferencePhoto{team:"1678",side:"blue",vector:[1.0,0.0],quality:0.46,verified:true}
+    retain_photo(mut g.entries,g.cap,a,true)
+    retain_photo(mut g.entries,g.cap,b,true)
+    let c=a.clone()
+    c.team="1678"
+    c.vector=[0.0,1.0]
+    retain_photo(mut g.entries,g.cap,c,true)
+    assert g.entries.len()==2
+    let .Some(match_)=gallery_match(g,gallery_robot(1)) else {assert false;return}
+    assert match_.team=="1678" && match_.weight==2.0 && !match_.confirm
+    c.side="red"
+    retain_photo(mut g.entries,g.cap,c,true)
+    assert g.entries.len()==3
+}
+
+test "OCR deposits freeze the read's team and embedding and never enter this job's gallery" {
+    provide {vision.Media,storage.SQLite} {
+        let db=storage.open(":memory:")?
+        defer storage.close(move db)
+        storage.init_db(db)?
+        let g=Gallery{model:"fixture",enabled:true}
+        let req=fixture_request(vision.Frame.black(280,168)?)
+        let job=Job{id:"example",input:Submission{video:"",key:"event_qm5",config:Map.new()},
+            roster:Roster{},event:Session{data:Map.new()},started_at:0.0}
+        let r=gallery_robot(0)
+        r.team=.Some("1678")
+        stage_photo(mut g,r,req,0.75)
+        assert g.staged.is_empty()
+        r.confirmed=true
+        stage_photo(mut g,r,req,0.86)
+        stage_photo(mut g,r,req,0.90)
+        assert g.staged.len()==1 && g.entries.is_empty()
+        r.appearances.insert("",inference.Template{average:[0.0,1.0]})
+        stage_photo(mut g,r,req,0.97)
+        r.team=.Some("254")
+        gallery_deposits(g,"event",job,db)?
+        let rows=storage.get_gallery_exemplars(db,"event",["1678"],"fixture")?
+        assert rows.len()==2
+        assert vector_values(rows[0].embedding ?? [])==[1.0,0.0]
+        assert vector_values(rows[1].embedding ?? [])==[0.0,1.0]
+        assert c_num(rows[0].fields,"legibility",0.0)==0.86 && optional_int(rows[0].fields,"verified")==.Some(0)
+        assert text_field(rows[0].fields,"source_match_key")=="event_qm5"
+        assert vision.Frame.decode(rows[0].image ?? [])?.height==128
+    }
+}
+
+test "gallery uses the fused embedding with one main preview and a corner-only fallback" {
+    let ids=inference.Registry{live:[gallery_robot(0),gallery_robot(1)]}
+    ids.canonical.insert(0,0)
+    ids.canonical.insert(1,1)
+    let tr=inference.tracker(16.5,Map.new())
+    let fields=inference.FieldIds{}
+    let scene=inference.Scene{}
+    let fused:Vec<inference.Fused>=[]
+    for i in 0..2u64 {
+        let p=vision.xy(1.0+6.0*i.to_f64(),1.0)
+        let member=inference.Observation{camera:if i==0 {"main"}else{"corner_left"},point:p,color:"blue",
+            object:.Some(5),appearance:if i==0 {[0.0,1.0]}else{[-1.0,0.0]}}
+        fused.push(inference.Fused{point:p,color:"blue",confidence:0.9,members:[member]})
+    }
+    fields.assign(mut fused,Map.new())
+    for i in 0..2u64 {tr.slots[i].binding=fused[i].track_id;tr.slots[i].detection=.Some(i)}
+    scene.previews.insert("main:5",[10,11,12])
+    scene.previews.insert("corner_left:5",[20,21])
+    mirror_gallery(mut ids,tr,fields,scene,fused)
+    assert ids.live[0].gallery_image==[10u8,11,12] && ids.live[1].gallery_image.is_empty()
+    assert gallery_vector(ids.live[0])==[0.0,1.0] && gallery_vector(ids.live[1])==[-1.0,0.0]
+    let g=Gallery{enabled:true,entries:[ReferencePhoto{team:"3128",side:"blue",vector:[-1.0,0.0]}]}
+    assert gallery_match(g,ids.live[0]).is_none()
+    let .Some(v)=gallery_match(g,ids.live[1]) else {assert false;return}
+    assert v.team=="3128" && v.confirm
+    scene.previews.insert("main:5",[14])
+    mirror_gallery(mut ids,tr,fields,scene,fused)
+    assert ids.live[0].gallery_image==[14u8]
+}

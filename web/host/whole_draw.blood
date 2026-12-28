@@ -1,0 +1,88 @@
+namespace host
+
+priv fn path_boxes(entries:std.json.Value,rows:[PathRobot]) -> Vec<Map<str,std.json.Value>> {
+    let out:Vec<Map<str,std.json.Value>>=[]
+    for i in 0..entries.len() {
+        let box=c_map(entries.at(i) ?? continue)
+        let label=text_field(box,"slot")
+        if label.is_empty() {
+            box.insert("live_text",.Str(""))
+            out.push(move box)
+            continue
+        }
+        for r in rows {
+            if r.tracking_slot!=.Some(label.clone()) {continue}
+            cp_field(mut box,"slot",r.slot)
+            cp_field(mut box,"alliance",r.alliance)
+            cp_field(mut box,"slot_id",hud.slot_id_from_label(r.slot))
+            cp_field(mut box,"score",r.scores)
+            out.push(move box)
+            break
+        }
+    }
+    out
+}
+@derive(std.Json)
+priv struct SolvedRadar {slot:str,alliance:str,pos:Vec<f64>,state:str,trail:Vec<Vec<f64>>}
+
+priv fn relabel_draw(mut doc:Map<str,std.json.Value>,frame:PathFrame,mut trails:Map<str,Vec<Vec<f64>>>) {
+    let main=path_boxes(c_item(doc,"main"),frame.robots)
+    cp_field(mut doc,"main",main)
+    let corners=c_map(c_item(doc,"corners"))
+    let updated=Map.new<str,Vec<Map<str,std.json.Value>>>()
+    for name in corners.keys_view() {
+        updated.insert(name.clone(),path_boxes(c_item(corners,name),frame.robots))
+    }
+    cp_field(mut doc,"corners",updated)
+    let radar:Vec<SolvedRadar>=[]
+    for r in frame.robots {
+        let tail=trails.remove(r.path_segment) ?? []
+        if tail.len()==16 {let _=tail.remove(0) ?? continue}
+        tail.push(r.field_pos.clone())
+        radar.push(SolvedRadar{slot:r.slot.clone(),alliance:r.alliance.clone(),pos:r.field_pos.clone(),
+            state:r.state.clone(),trail:tail.clone()})
+        trails.insert(r.path_segment.clone(),move tail)
+    }
+    cp_field(mut doc,"radar",radar)
+}
+
+priv fn rewrite_draw(path:str,temp:str,frames:[PathFrame]) needs {vision.Media} fails {inference.Error} {
+    let reader=vision.GzipReader.open(path) ?? fail inference.Error{message:"Cannot read replay draw list"}
+    let result=try write_draw(mut reader,temp,frames)
+    let closed=try vision.GzipReader.close(move reader)
+    if result is .Err(e) {fail e}
+    if closed is .Err(_) {fail inference.Error{message:"Damaged draw list"}}
+}
+
+priv fn write_draw(mut reader:vision.GzipReader,temp:str,frames:[PathFrame]) needs {vision.Media} fails {inference.Error} {
+    let writer=vision.GzipWriter.open(temp) ?? fail inference.Error{message:"Cannot open revised draw list"}
+    let result=try process_draw(mut reader,mut writer,frames)
+    let closed=try vision.GzipWriter.close(move writer)
+    if result is .Err(e) {fail e}
+    if closed is .Err(_) {fail inference.Error{message:"Cannot finish revised draw list"}}
+}
+
+priv fn process_draw(mut reader:vision.GzipReader,mut writer:vision.GzipWriter,frames:[PathFrame])
+        needs {vision.Media} fails {inference.Error} {
+    let trails=Map.new<str,Vec<Vec<f64>>>()
+    loop {
+        let data=reader.read_line(16777216) ?? fail inference.Error{message:"Cannot read draw row"}
+        let .Some(raw)=data else {break}
+        let doc=std.json.decode_bytes<Map<str,std.json.Value>>(raw) ?? fail inference.Error{message:"Invalid draw row"}
+        let idx=c_item(doc,"i").as_u64() ?? fail inference.Error{message:"Missing draw index"}
+        if idx>=frames.len() || c_item(doc,"frame_num").as_u64()!=.Some(frames[idx].frame_num) {
+            fail inference.Error{message:"Draw list and replay frames disagree"}
+        }
+        relabel_draw(mut doc,frames[idx],mut trails)
+        writer.write_line(std.json.encode(doc)) ?? fail inference.Error{message:"Cannot write draw row"}
+    }
+}
+
+priv fn remap_draw(dir:str,frames:[PathFrame]) needs {std.sys.Fs,vision.Media} fails {inference.Error} {
+    let path=std.path.join(dir,"draw.jsonl.gz")
+    if !(std.sys.Fs.exists(path) ?? false) {return}
+    let temp="$path.whole.tmp"
+    defer {std.sys.Fs.remove(temp) ?? ()}
+    rewrite_draw(path,temp,frames)?
+    std.sys.Fs.rename(temp,path) ?? fail inference.Error{message:"Cannot replace draw list"}
+}

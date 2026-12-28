@@ -1,0 +1,182 @@
+namespace host
+
+@derive(std.Json)
+priv struct SnapshotDetection {
+    pos:Vec<f64>,color:str,main_box:Option<Vec<f64>>,has_main_box:bool
+}
+
+@derive(std.Json)
+priv struct DetectorSnapshot {
+    frame:u64,det_to_slot:Map<str,u64>=Map.new(),fused:Vec<SnapshotDetection>=[]
+}
+
+// Keep unassigned detections as well. The second pass can reconstruct a path
+// that the streaming tracker lost or associated with the wrong slot.
+priv fn whole_snapshot(n:u64,fused:[inference.Fused],tr:inference.Tracker) -> DetectorSnapshot {
+    let out=DetectorSnapshot{frame:n}
+    for track in tr.slots {
+        if track.detection is .Some(i) {out.det_to_slot.insert("$i",track.id)}
+    }
+    for d in fused {
+        let box:Option<Vec<f64>>=if d.box is .Some(b) {.Some(b.coords())}else{.None}
+        out.fused.push(SnapshotDetection{pos:[d.point.x,d.point.y],color:d.color.clone(),
+            main_box:move box,has_main_box:d.box.is_some()})
+    }
+    out
+}
+
+priv struct WholeEvidence {
+    projected:Map<u64,Vec<std.json.Value>>=Map.new()
+    vectors:Map<str,Vec<f64>>=Map.new()
+    serial:u64=0,panels:u64=0
+}
+priv struct PanelBatch {
+    name:str,frames:Vec<vision.Frame>=[],indices:Vec<u64>=[],views:Vec<u64>=[]
+}
+@derive(std.Json)
+priv struct PanelPoint {
+    xy:Vec<f64>,view:str,team:Option<str>,color:Option<str>,ref:u64,exact:bool,confidence:f64
+}
+priv struct PanelBox {index:u64,box:inference.Bumper}
+
+priv fn project_panel(cam:vision.Camera,size:[f64],name:str,item:inference.Bumper,read:inference.Read,
+                      roster:Map<str,str>,serial:u64) -> Option<PanelPoint> {
+    let box=item.box
+    let xy=cam.image_to_field(vision.xy((box[0]+box[2])*0.5,(box[1]+box[3])*0.5),0.10) ?? return .None
+    let width=if size.len()==2 {size[0]}else{16.55}
+    let height=if size.len()==2 {size[1]}else{8.22}
+    if !(xy.x>=0.0 && xy.x<=width && xy.y>=0.0 && xy.y<=height) {return .None}
+    let team:Option<str>=.None
+    if read.team is .Some(t) {
+        if roster.contains(t) && (roster.get(t) ?? "")==(item.colour ?? "unknown") && (read.digits==t || (read.probs.get(t) ?? 0.0)>=0.95) {
+            team=.Some(t.clone())
+        }
+    }
+    let exact=team==.Some(read.digits.clone())
+    .Some(PanelPoint{xy:[xy.x,xy.y],view:name.clone(),team:move team,color:item.colour.clone(),
+                     ref:serial,exact:exact,confidence:item.conf})
+}
+
+priv fn scan_panels(mut worker:inference.Worker,mut evidence:WholeEvidence,batches:[PanelBatch],
+                    a:Analysis,roster:Map<str,str>,red:Vec<str>,blue:Vec<str>)
+        needs {std.sys.Env,std.sys.Fs,vision.Media} fails {inference.Error} {
+    for group in batches {
+        let detected=inference.student_panels(mut worker,group.frames)?
+        let crops:Vec<vision.Frame>=[]
+        let colours:Vec<Option<str>>=[]
+        let boxes:Vec<PanelBox>=[]
+        for i in 0..detected.len() {
+            let img=group.frames[i]
+            for item in detected[i] {
+                let b=item.box
+                if item.conf<0.4 || std.num.min(b[2]-b[0],b[3]-b[1])<20.0 {continue}
+                let rect=identity.padded(b,img.width,img.height) ?? continue
+                let crop=img.crop(rect) ?? continue
+                if b[0]<0.0 || b[1]<0.0 || b[2]>img.width.to_f64() || b[3]>img.height.to_f64() {
+                    fail inference.Error{message:"Invalid panel bounds"}
+                }
+                crops.push(vision.deinterlace_crop(crop))
+                colours.push(item.colour.clone())
+                boxes.push(PanelBox{index:i,box:item.clone()})
+            }
+        }
+        let reads=inference.student_read(mut worker,crops,red,blue,colours,true)?
+        for j in 0..boxes.len() {
+            let i=boxes[j].index
+            let n=group.indices[i]
+            let .Some(cam)=a.views[group.views[i]].calibration else {fail inference.Error{message:"Missing camera pose"}}
+            let serial=evidence.serial
+            evidence.serial+=1
+            let point=project_panel(cam,a.game.cfg.field_m,group.name,boxes[j].box,reads[j],roster,serial) ?? continue
+            let rows=evidence.projected.remove(n) ?? []
+            rows.push(cj(point))
+            evidence.projected.insert(n,move rows)
+            evidence.panels+=1
+        }
+    }
+}
+
+priv struct FeatureBatch {tiles:vision.Frame,keys:Vec<str>=[]}
+
+priv fn embed_snapshot(mut worker:inference.Worker,mut out:WholeEvidence,mut batch:FeatureBatch,model:inference.Appearance)
+        fails {inference.Error} {
+    if batch.keys.is_empty() {return}
+    let embeddings=worker.request(batch.tiles,"embed",model.path,Map.new())?
+    if embeddings.vectors.len()!=batch.keys.len() {fail inference.Error{message:"Incomplete S4 batch"}}
+    for i in 0..batch.keys.len() {out.vectors.insert(batch.keys[i].clone(),embeddings.vectors[i].clone())}
+    batch.tiles.bgr=[]
+    batch.tiles.height=0
+    batch.keys=[]
+}
+
+// Decode each sampled source frame once for both S1 and S4, including offset
+// strides at a period boundary. Never retain a match's worth of video.
+priv fn whole_evidence(job:Job,a:Analysis,roster:Map<str,str>,fps:f64) -> WholeEvidence
+        needs {std.sys.Process,std.sys.Fs,std.sys.Env,vision.Media} fails {inference.Error} {
+    let reader=vision.Reader.open(job.input.video) ?? fail inference.Error{message:"Cannot reopen source video"}
+    defer vision.Reader.close(move reader)
+    if !(fps>0.0 && (reader.info.fps-fps).abs()<=2.23e-16*fps) {fail inference.Error{message:"Source video clock changed"}}
+    let worker=inference.Worker.open()?
+    defer inference.Worker.close(move worker)
+    let model=inference.appearance(mut worker,Map.new())?
+    let out=WholeEvidence{}
+    let red=job.roster.red.clone()
+    let blue=job.roster.blue.clone()
+    red.sort()
+    blue.sort()
+    let batch=FeatureBatch{tiles:vision.Frame{width:model.size,height:0,bgr:[]}}
+    let groups:Vec<PanelBatch>=[]
+    let keys=Map.new<str,u64>()
+    for i in 0..a.snapshots.len() {
+        let update=a.snapshots[i]
+        let n=update.frame
+        if reader.position()>n {fail inference.Error{message:"Unordered detector snapshots"}}
+        while reader.position()<=n {
+            if !(reader.grab() ?? false) {fail inference.Error{message:"Video ends before frame $n"}}
+        }
+        let frame=reader.retrieve() ?? fail inference.Error{message:"Cannot decode frame $n"}
+        orient_job(mut frame,a.mirrors)?
+        let active=Map.new<str,bool>()
+        for j in 0..a.views.len() {
+            let v=a.views[j]
+            if v.calibration.is_none() || !v.view.active_at(n) {continue}
+            let name=v.view.physical_camera()
+            if active.contains(name) {fail inference.Error{message:"Overlapping camera slices for $name"}}
+            active.insert(name.clone(),true)
+            let r=v.view.crop
+            let key="$name/${r.x}/${r.y}/${r.width}/${r.height}"
+            if !keys.contains(key) {
+                keys.insert(key.clone(),groups.len())
+                groups.push(PanelBatch{name:name.clone()})
+            }
+            let k=keys.get(key) ?? continue
+            let panel=frame.crop(r) ?? fail inference.Error{message:"Invalid $name panel"}
+            if name=="main" {
+                for idx in 0..update.fused.len() {
+                    let .Some(b)=update.fused[idx].main_box else {continue}
+                    let box=inference.Box{x1:b[0],y1:b[1],x2:b[2],y2:b[3]}
+                    let tile=inference.s4_tile(box,panel,model.size)? ?? continue
+                    batch.keys.push("$n:$idx")
+                    batch.tiles.bgr.append_copy(tile.bgr)
+                    batch.tiles.height+=model.size
+                    if batch.keys.len()>=128 || batch.tiles.height+model.size>32768 {
+                        embed_snapshot(mut worker,mut out,mut batch,model)?
+                    }
+                }
+            }
+            groups[k].frames.push(move panel)
+            groups[k].views.push(j)
+            groups[k].indices.push(n)
+        }
+        if i%8==7 || i+1==a.snapshots.len() {
+            scan_panels(mut worker,mut out,groups,a,roster,red,blue)?
+            groups=[]
+            keys=Map.new()
+        }
+    }
+    embed_snapshot(mut worker,mut out,mut batch,model)?
+    if out.vectors.is_empty() || out.projected.is_empty() {
+        fail inference.Error{message:"Missing main-camera embeddings or projected bumper detections"}
+    }
+    out
+}

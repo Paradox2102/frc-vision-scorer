@@ -58,6 +58,25 @@ pub fn get_match_crops(db:Database, job_id:str, identity_id:i64) -> Vec<BinaryRo
 pub fn replace_match_identity_segments(db:Database, job_id:str, rows:Vec<Map<str,std.json.Value>>) needs { SQLite } fails { Error } {
     run_script(db,"BEGIN IMMEDIATE")?
     errdefer rollback(db)
+    write_segments(db,job_id,rows)?
+    run_script(db,"COMMIT")?
+}
+
+// Switch the review data from transient identities to the solved stations
+// in a single transaction. A failed crop or span never leaves mixed slots.
+pub fn publish_paths(db:Database,job_id:str,identities:Vec<Map<str,std.json.Value>>,
+        crops:Vec<BinaryRow>,segments:Vec<Map<str,std.json.Value>>) needs {SQLite} fails {Error} {
+    run_script(db,"BEGIN IMMEDIATE")?
+    errdefer rollback(db)
+    execute(db,"DELETE FROM match_robot_crop WHERE job_id = ?",[text(job_id)])?
+    execute(db,"DELETE FROM match_robot_identity WHERE job_id = ?",[text(job_id)])?
+    for row in identities {upsert_match_robot_identity(db,row)?}
+    for crop in crops {insert_match_robot_crop(db,crop)?}
+    write_segments(db,job_id,segments)?
+    run_script(db,"COMMIT")?
+}
+
+priv fn write_segments(db:Database,job_id:str,rows:Vec<Map<str,std.json.Value>>) needs {SQLite} fails {Error} {
     execute_named(db,"replace_match_identity_segments_1",[text(job_id)])?
     for row in rows {
         execute_named(db,"replace_match_identity_segments_2",[
@@ -66,7 +85,7 @@ pub fn replace_match_identity_segments(db:Database, job_id:str, rows:Vec<Map<str
             field(row,"score")?,field(row,"source")?
         ])?
     }
-    run_script(db,"COMMIT")?
+
 }
 
 pub fn get_match_identity_segments(db:Database, job_id:str) -> Vec<Map<str,std.json.Value>> needs { SQLite } fails { Error } {

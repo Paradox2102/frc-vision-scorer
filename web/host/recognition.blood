@@ -15,7 +15,7 @@ priv fn retain_example(mut r:inference.RobotIdentity,image:vision.Frame,quality:
     if vec.is_empty() {
         if r.appearances.get_view(view) is .Some(m) {vec=m.average.clone()}
     }
-    let ex=inference.Example{quality:quality,frame:index,jpeg:move jpeg,embedding:move vec}
+    let ex=inference.Example{quality:quality,frame:index,tracking_slot:r.slot,jpeg:move jpeg,embedding:move vec}
     r.examples.insert(pos,move ex) ?? return
     if r.examples.len()>3 {let _=r.examples.pop() ?? return}
 }

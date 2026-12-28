@@ -3,7 +3,7 @@ namespace inference
 @derive(std.Json)
 pub struct Bumper {box:Vec<f64>,conf:f64,colour:Option<str>}
 @derive(std.Json)
-pub struct Read {team:Option<str>,probs:Map<str,f64>}
+pub struct Read {team:Option<str>,probs:Map<str,f64>,digits:str=""}
 
 @derive(std.Json)
 pub struct Rule {
@@ -19,19 +19,62 @@ pub fn student_detect(mut w:Worker,images:[vision.Frame]) -> Vec<Vec<Bumper>>
     let out:Vec<Vec<Bumper>>=[]
     for frame in images {
         let predict=w.detect(frame,path,0.40,.Some(640))?
-        let row:Vec<Bumper>=[]
-        for entry in predict.boxes {
-            if entry.len()<6 {continue}
-            let id=entry[5].to_i64()
-            let name=std.text.lower(predict.names.get("$id") ?? "")
-            let color:Option<str>=.None
-            if name.starts_with("red") {color=.Some("red")}
-            if name.starts_with("blue") {color=.Some("blue")}
-            row.push(Bumper{box:[entry[0],entry[1],entry[2],entry[3]],conf:entry[4],colour:move color})
-        }
+        let row=bumper_predictions(predict.boxes,predict.names)
         out.push(move row)
     }
     out
+}
+
+priv fn bumper_predictions(boxes:[Vec<f64>],names:Map<str,str>) -> Vec<Bumper> {
+    let row:Vec<Bumper>=[]
+    for entry in boxes {
+        if entry.len()<6 {continue}
+        let id=entry[5].to_i64()
+        let name=std.text.lower(names.get("$id") ?? "")
+        let color:Option<str>=.None
+        if name.starts_with("red") {color=.Some("red")}
+        if name.starts_with("blue") {color=.Some("blue")}
+        row.push(Bumper{box:[entry[0],entry[1],entry[2],entry[3]],conf:entry[4],colour:move color})
+    }
+    row
+}
+
+// Only stack equal-sized panels. YOLO letterboxes each batch as a unit.
+pub fn student_panels(mut w:Worker,frames:[vision.Frame]) -> Vec<Vec<Bumper>>
+        needs {std.sys.Env,std.sys.Fs,vision.Media} fails {Error} {
+    if frames.is_empty(){return []}
+    let path=std.path.join(model_root(),"runs/train/frc_bumpers_2026cur_v3/weights/best.pt")
+    if !(std.sys.Fs.exists(path) ?? false) {fail problem("Missing S1 bumper detector")}
+    let batch=vision.Frame{width:frames[0].width,height:0,bgr:[]}
+    for frame in frames {
+        if frame.width!=batch.width || frame.height!=frames[0].height {fail problem("Mismatched camera panel sizes")}
+        let field=vision.field_frame(frame) ?? fail problem("Cannot prepare camera panel")
+        batch.height+=field.height
+        batch.bgr.append_copy(field.bgr)
+    }
+    let options=Map.new<str,std.json.Value>()
+    options.insert("conf",std.json.Value.from_f64(0.40))
+    options.insert("imgsz",std.json.Value.from_i64(640))
+    options.insert("verbose",.Bool(false))
+    options.insert("batch_rows",std.json.Value.from_i64(frames.len().to_i64()))
+    let result=w.request(batch,"detect",path,move options)?
+    if result.batch_boxes.len()!=frames.len() {fail problem("Incomplete panel detections")}
+    let detections:Vec<Vec<Bumper>>=[]
+    for row in result.batch_boxes {detections.push(bumper_predictions(row,result.names))}
+    detections
+}
+
+priv fn read_ids(ids:[u64]) -> str {
+    let value=""
+    for token in ids {
+        if token==0 {break}
+        if token<=10 {value.push("${token-1}")}
+    }
+    value
+}
+
+test "PARSeq free text stops at EOS and preserves zeroes" {
+    assert read_ids([1,4,2,3,9,0,1])=="03128"
 }
 
 priv fn digit_tile(frame:vision.Frame,trim:f64) -> vision.Frame needs {vision.Media} fails {Error} {
@@ -86,7 +129,7 @@ priv fn digit_decision(teams:Vec<str>,red:u64,colour:Option<str>,lp:[f64],bias:[
     Read{team:move selected,probs:move probs}
 }
 
-pub fn student_read(mut w:Worker,crops:[vision.Frame],red:Vec<str>,blue:Vec<str>,colours:[Option<str>]) -> Vec<Read>
+pub fn student_read(mut w:Worker,crops:[vision.Frame],red:Vec<str>,blue:Vec<str>,colours:[Option<str>],decode:bool=false) -> Vec<Read>
     needs {std.sys.Fs,std.sys.Env,vision.Media} fails {Error} {
     if crops.len()==0 {return []}
     if crops.len()!=colours.len() {fail problem("Bumper colors and crops differ in length")}
@@ -109,12 +152,16 @@ pub fn student_read(mut w:Worker,crops:[vision.Frame],red:Vec<str>,blue:Vec<str>
             batch.bgr.append_copy(tile.bgr)
         }
         let opts:Map<str,std.json.Value>=Map.new()
+        if decode {opts.insert("decode",.Bool(true))}
         opts.insert("teams",std.json.Value.parse(std.json.encode(teams)) ?? .Null)
         let res=w.request(batch,"digit_scores",path,move opts)?
         if res.logp.len()!=end-begin || res.bias.len()!=teams.len() {fail problem("Invalid PARSeq output")}
+        if decode && res.digit_ids.len()!=res.logp.len() {fail problem("Missing PARSeq free reads")}
         for i in 0..res.logp.len() {
             if res.logp[i].len()!=teams.len() {fail problem("Invalid PARSeq roster dimensions")}
-            out.push(digit_decision(teams,red.len(),colours[begin+i].clone(),res.logp[i],res.bias,spec.lam,rule))
+            let result=digit_decision(teams,red.len(),colours[begin+i].clone(),res.logp[i],res.bias,spec.lam,rule)
+            if decode {result.digits=read_ids(res.digit_ids[i])}
+            out.push(move result)
         }
         begin=end
     }

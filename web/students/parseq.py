@@ -177,6 +177,23 @@ class PARSeq(nn.Module):
         tgt_query = self.dropout(tgt_query)
         return self.decoder(tgt_query, tgt_emb, memory, tgt_query_mask, tgt_mask, tgt_padding_mask)
 
+    def greedy_ids(self, memory: Tensor) -> Tensor:
+        """Autoregressive tokens independent of the roster-conditioned scores."""
+        n, device = memory.shape[0], memory.device
+        steps = self.max_label_length + 1
+        mask = torch.ones((steps, steps), dtype=torch.bool, device=device).triu_(1)
+        ids = torch.full((n, steps), self.tok.pad_id, dtype=torch.long, device=device)
+        ids[:, 0] = self.tok.bos_id
+        queries = self.pos_queries[:, :steps].expand(n, -1, -1)
+        for i in range(self.max_label_length):
+            j = i + 1
+            out = self.decode(
+                ids[:, :j], memory, mask[:j, :j],
+                tgt_query=queries[:, i:j], tgt_query_mask=mask[i:j, :j],
+            )
+            ids[:, j] = self.head(out)[:, 0].float().log_softmax(-1).argmax(-1)
+        return ids[:, 1:]
+
     def score_strings(self, memory: Tensor, cands: List[List[str]]) -> Tensor:
         """Teacher-forced log P(string, [E] | image) under the forward (left-to-right) order.
         ``memory`` [N, T, D]; ``cands`` N lists of K digit strings -> [N, K] log-likelihoods."""

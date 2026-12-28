@@ -327,6 +327,7 @@ def test_native_driver_tracks_and_evaluates_with_real_server(tmp_path, native_se
     load_fixture(client, tmp_path)
     out = tmp_path / "timings.json"
     config = {
+        "tracking_backend": "sam3", "whole_match": False,
         "team_reader": "local", "window_labels": False, "robot_orientation": False,
         "hud_post_render": False, "floor_fuel_track": False, "selective_app_weight": 0.0,
         "gdrive_upload": False, "gdrive_upload_video": False,

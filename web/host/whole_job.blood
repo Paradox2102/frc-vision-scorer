@@ -1,0 +1,134 @@
+namespace host
+
+priv fn path_reviews(a:Analysis,job:Job,delivery:WholeDelivery,db_path:str)
+        needs {storage.SQLite} fails {inference.Error} {
+    let stations=Map.new<str,u64>()
+    for f in delivery.frames {
+        for r in f.robots {
+            if r.tracking_slot is .Some(label) {
+                let sid=hud.slot_id_from_label(r.slot) ?? continue
+                stations.insert("${f.frame_num}/$label",sid.to_u64())
+            }
+        }
+    }
+    let chosen=Map.new<u64,Vec<inference.Example>>()
+    for robot in a.ids.live {
+        for item in robot.examples {
+            let slot=item.tracking_slot ?? continue
+            let label=hud.slot_label(slot.to_i64())
+            let station=stations.get("${item.frame}/$label") ?? continue
+            let bucket=chosen.remove(station) ?? []
+            let pos=for i in 0..bucket.len() {if item.quality>bucket[i].quality {break i}}else{bucket.len()}
+            if pos<3 {
+                bucket.insert(pos,item.clone()) ?? fail inference.Error{message:"Cannot rank review crops"}
+                if bucket.len()>3 {let _=bucket.pop() ?? fail inference.Error{message:"Cannot trim review crops"}}
+            }
+            chosen.insert(station,move bucket)
+        }
+    }
+    let rows:Vec<Map<str,std.json.Value>>=[]
+    let crops:Vec<storage.BinaryRow>=[]
+    let segments:Vec<Map<str,std.json.Value>>=[]
+    for r in delivery.robots {
+        let row=Map.new<str,std.json.Value>()
+        cp_field(mut row,"job_id",job.id)
+        cp_field(mut row,"identity_id",r.id)
+        cp_field(mut row,"slot",r.slot_id)
+        cp_field(mut row,"slot_label",r.slot)
+        cp_field(mut row,"alliance",r.alliance)
+        cp_field(mut row,"team_number",r.team_number)
+        cp_field(mut row,"confirmed",r.confirmed)
+        cp_field(mut row,"source","whole_match")
+        if chosen.get_view(r.id) is .Some(items) {
+            if !items.is_empty() {cp_field(mut row,"confidence",items[0].quality)}
+            for item in items {
+                let crop=storage.BinaryRow{fields:Map.new(),image:.Some(item.jpeg.clone())}
+                cp_field(mut crop.fields,"job_id",job.id)
+                cp_field(mut crop.fields,"identity_id",r.id)
+                cp_field(mut crop.fields,"legibility",item.quality)
+                if !item.embedding.is_empty() && !a.gallery.model.is_empty() {
+                    crop.embedding=.Some(vector_bytes(item.embedding))
+                    cp_field(mut crop.fields,"embed_model",a.gallery.model)
+                }
+                crops.push(move crop)
+            }
+        }
+        rows.push(move row)
+        for segment in delivery.spans {
+            if segment.slot==r.slot_id {segments.push(c_map(cj(segment)))}
+        }
+    }
+    let db=storage.open(db_path) ?? fail inference.Error{message:"Cannot open identity database"}
+    defer storage.close(move db)
+    storage.publish_paths(db,job.id,rows,crops,segments) ?? fail inference.Error{message:"Cannot persist path reviews"}
+}
+
+priv fn whole_job(a:Analysis,job:Job,replay:vision.Replay,fps:f64,push:std.json.Value,spans:Vec<Vec<u64>>)
+        -> WholeDelivery needs {std.sys.Clock,std.sys.Fs,std.sys.Env,std.sys.Process,vision.Media} fails {inference.Error} {
+    let start=std.sys.Clock.now()
+    let teams=job.roster.blue.clone()
+    for t in job.roster.red {teams.push(t.clone())}
+    let roster=Map.new<str,str>()
+    for i in 0..teams.len() {
+        let t=teams[i]
+        if t.is_empty() || (for j in 0..t.len() {if t.byte(j)<'0' || t.byte(j)>'9' {break true}}else{false}) {continue}
+        roster.insert(t.clone(),if i<3 {"blue"}else{"red"})
+    }
+    if job.roster.red.len()!=3 || job.roster.blue.len()!=3 || roster.len()!=6 {
+        fail inference.Error{message:"Whole-match tracking requires six roster teams"}
+    }
+    if replay.metadata.frames.is_empty() || replay.metadata.frames.len()!=a.snapshots.len() {
+        fail inference.Error{message:"Detector snapshots do not match the replay"}
+    }
+    if a.backend!="detector" && a.backend!="sam3" && a.backend!="sam2" {
+        fail inference.Error{message:"No usable view tracker"}
+    }
+    let trace:Vec<std.json.Value>=[]
+    let frames:Vec<std.json.Value>=[]
+    for i in 0..a.snapshots.len() {
+        if c_item(replay.metadata.frames[i],"frame_num").as_u64()!=.Some(a.snapshots[i].frame) {
+            fail inference.Error{message:"Detector snapshots do not match the replay"}
+        }
+        trace.push(cj(a.snapshots[i]))
+        frames.push(cj(replay.metadata.frames[i]))
+    }
+    if job_limit()==1 && inference.enabled(job.input.config,"judge_phase_exclusive",true) {identity.stop_warm_judge()}
+    let evidence=whole_evidence(job,a,roster,fps)?
+    let prep=elapsed_s(start)
+    let begin=std.sys.Clock.now()
+    let solved=match try identity.solve_whole(frames,trace,push,roster,fps,spans,evidence.vectors,evidence.projected,cj(a.plan.periods)) {
+        .Ok(value)=>move value
+        .Err(err)=>fail inference.Error{message:err.message.clone()}
+    }
+    let seconds=elapsed_s(begin)
+    let paths=solved.get("frames") ?? fail inference.Error{message:"No solved frames"}
+    let output=whole_delivery(replay.metadata.frames,replay.metadata.events,paths,a.snapshots,teams,a.plan,fps)?
+    if output.visible==0 {fail inference.Error{message:"Whole-match solver found no paths"}}
+    let info=Map.new<str,std.json.Value>()
+    cp_field(mut info,"status","complete")
+    cp_field(mut info,"file","whole_match.json")
+    cp_field(mut info,"roster",roster)
+    cp_field(mut info,"frames",output.frames.len())
+    cp_field(mut info,"visible",output.visible)
+    cp_field(mut info,"estimated",output.estimated)
+    cp_field(mut info,"panels",evidence.panels)
+    cp_field(mut info,"embeddings",evidence.vectors.len())
+    cp_field(mut info,"prepare_s",(prep*1000.0).round_ties_even()/1000.0)
+    cp_field(mut info,"solve_s",(seconds*1000.0).round_ties_even()/1000.0)
+    output.info=cj(info)
+    let summary=c_map(solved.get("summary") ?? .Null)
+    cp_field(mut summary,"replay_id",job.id)
+    cp_field(mut summary,"match_key",job.input.key)
+    cp_field(mut summary,"source_fps",fps)
+    cp_field(mut summary,"fps",replay.fps)
+    cp_field(mut summary,"tracking_backend_used",a.backend)
+    cp_field(mut summary,"whole_match",info)
+    let doc=Map.new<str,std.json.Value>()
+    doc.insert("frames",move paths)
+    doc.insert("summary",cj(summary))
+    let path=std.path.join(replay.dir,"whole_match.json")
+    std.sys.Fs.write_atomic(path,std.bytes.of_str(std.json.encode(doc))) ?? fail inference.Error{message:"Cannot save whole_match.json"}
+    errdefer {std.sys.Fs.remove(path) ?? ()}
+    remap_draw(replay.dir,output.frames)?
+    output
+}

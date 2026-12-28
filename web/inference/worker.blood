@@ -38,6 +38,7 @@ pub struct Generation { text:str,tokens:Vec<str>=[],probs:Vec<f64>=[] }
 @derive(std.Json)
 pub struct Prediction {
     generations:Vec<Generation>=[]
+    digit_ids:Vec<Vec<u64>>=[], batch_boxes:Vec<Vec<Vec<f64>>>=[]
     benchmark:std.json.Value = .Null
     free_bytes:u64=0,sam_device:str="",device:str=""
     field_spec:Option<FieldSpec> = .None

@@ -35,7 +35,7 @@ priv fn auto_paths(replay:vision.Replay,plan:inference.Windows,fps:f64) -> Map<s
     result
 }
 
-priv fn save_row(job:Job,a:Analysis,files:vision.ReplayResult,db_path:str)
+priv fn save_row(job:Job,a:Analysis,files:vision.ReplayResult,db_path:str,solved:bool)
     needs {storage.SQLite,std.sys.Clock,std.sys.Fs} fails {inference.Error} {
     let row=c_map(cj(files))
     row.insert("id",.Str(job.id.clone()))
@@ -49,8 +49,13 @@ priv fn save_row(job:Job,a:Analysis,files:vision.ReplayResult,db_path:str)
     cp_field(mut row,"red_score",a.scores.red)
     let blue:Vec<Option<str>>=[]
     let red:Vec<Option<str>>=[]
-    for review in review_labels(a) {
-        if review.slot<3 {blue.push(review.team_number.clone())}else{red.push(review.team_number.clone())}
+    if solved {
+        for team in job.roster.blue {blue.push(.Some(team.clone()))}
+        for team in job.roster.red {red.push(.Some(team.clone()))}
+    }else{
+        for review in review_labels(a) {
+            if review.slot<3 {blue.push(review.team_number.clone())}else{red.push(review.team_number.clone())}
+        }
     }
     row.insert("blue_teams",.Str(std.json.encode(blue)))
     row.insert("red_teams",.Str(std.json.encode(red)))
@@ -75,7 +80,7 @@ priv fn save_results(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut rep
     let metadata:Map<str,std.json.Value>=Map.new()
     metadata.insert("status",.Str(status.clone()))
     cp_field(mut metadata,"frames",replay.metadata.frames)
-    let summary=c_map(scoring.finish(mut a.game,cj(metadata)))
+    let summary=Map.new<str,std.json.Value>()
     camera_summary(mut summary,a.camera_report)
     let label=video_stem(job)
     let config=job_config(job.input.config)
@@ -91,8 +96,57 @@ priv fn save_results(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut rep
     if !a.motion.segments.is_empty() {
         smooth_export(mut paths,a.motion,info.fps,a.views,if target>0.0 {target-applied}else{0.0})
     }
-    a.times.insert("total",precision(elapsed_s(start)))
     let warnings:Vec<std.json.Value>=[]
+    let solved=false
+    cp_field(mut summary,"autonomous_paths",paths)
+    if inference.enabled(job.input.config,"whole_match",true) {
+        if a.stopped || job.input.key.is_empty() {
+            let reason=Map.new<str,str>()
+            reason.insert("status","skipped")
+            reason.insert("reason",if a.stopped {"partial replay"}else{"no match selected"})
+            cp_field(mut summary,"whole_match",reason)
+        }else{
+            update_progress(queue,job.id,"Solving whole-match paths",99.0)
+            let before=std.sys.Clock.now()
+            let push=summary.get("output_center_push") ?? cj(Map.new<str,str>())
+            match try whole_job(a,job,replay,info.fps,push,spans) {
+                .Ok(delivery)=>{
+                    path_reviews(a,job,delivery,db_path)?
+                    for i in 0..delivery.frames.len() {
+                        cp_field(mut replay.metadata.frames[i],"robots",delivery.frames[i].robots)
+                    }
+                    replay.metadata.events=delivery.events.clone()
+                    metadata.insert("path_source",.Str("whole_match"))
+                    cp_field(mut metadata,"solved_frames",replay.metadata.frames)
+                    cp_field(mut metadata,"frames",delivery.fuel)
+                    summary.insert("whole_match",delivery.info.clone())
+                    summary.insert("path_source",.Str("whole_match"))
+                    cp_field(mut summary,"slot_labels",delivery.labels)
+                    cp_field(mut summary,"autonomous_paths",delivery.auto)
+                    cp_field(mut summary,"robots",delivery.robots)
+                    solved=true
+                }
+                .Err(e)=>{
+                    let reason=Map.new<str,str>()
+                    reason.insert("status","failed")
+                    reason.insert("error",e.message.clone())
+                    cp_field(mut summary,"whole_match",reason)
+                    let issue=Map.new<str,std.json.Value>()
+                    cp_field(mut issue,"component","whole_match")
+                    cp_field(mut issue,"message","Using tracker labels because whole-match paths failed: ${e.message}")
+                    cp_field(mut issue,"count",1u64)
+                    warnings.push(cj(issue))
+                    issue.insert("type",.Str("warning"))
+                    send_job(queue,job.id,std.json.encode(issue))
+                }
+            }
+            a.times.insert("whole_match",precision(elapsed_s(before)))
+        }
+    }
+    a.snapshots=[]
+    let results=c_map(scoring.finish(mut a.game,cj(metadata)))
+    for key in results.keys_view() {summary.insert(key.clone(),results.get(key) ?? continue)}
+    a.times.insert("total",precision(elapsed_s(start)))
     if a.plan.auto_warning is .Some(message) {
         let issue=Map.new<str,std.json.Value>()
         cp_field(mut issue,"component","auto_period_only")
@@ -133,9 +187,11 @@ priv fn save_results(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut rep
     cp_field(mut summary,"match_label",label)
     cp_field(mut summary,"blue_score",a.scores.blue)
     cp_field(mut summary,"red_score",a.scores.red)
-    if !replay.metadata.frames.is_empty() {
-        summary.insert("robots",c_item(replay.metadata.frames[0],"robots"))
-    }else{cp_field(mut summary,"robots",Vec.new<RobotRow>())}
+    if !solved {
+        if !replay.metadata.frames.is_empty() {
+            summary.insert("robots",c_item(replay.metadata.frames[0],"robots"))
+        }else{cp_field(mut summary,"robots",Vec.new<RobotRow>())}
+    }
     cp_field(mut summary,"timings",a.times)
     cp_field(mut summary,"processing_sec",a.times.get("total") ?? 0.0)
     cp_field(mut summary,"periods",a.plan.periods)
@@ -150,13 +206,12 @@ priv fn save_results(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut rep
     // was scored. In particular, absent tracking rates mean historical 5 Hz.
     let provenance=config.clone()
     for key in ["window_labels","window_labels_reader","auto_period_only","ground_center_offset_m",
-                "sam3_track_fps","frame_knobs_fps_relative"] {
+                "sam3_track_fps","frame_knobs_fps_relative","tracking_backend","whole_match"] {
         provenance.insert(key.clone(),job.input.config.get(key) ?? continue)
     }
     if !summary.contains("calibration_version") {summary.insert("calibration_version",.Null)}
     cp_field(mut summary,"config",provenance)
     cp_field(mut summary,"degradation_warnings",warnings)
-    cp_field(mut summary,"autonomous_paths",paths)
     if a.post {
         let layout=c_map(cj(a.layout))
         replay_orientation(mut layout,a.views,job.input.config)
@@ -168,7 +223,7 @@ priv fn save_results(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut rep
     }
     let files=replay.finalize(status,move summary,.Some(trace_result(a))) ?? fail inference.Error{message:"Failed to write replay metadata"}
     scoring.write_sidecars(a.game,replay.dir)
-    save_row(job,a,files,db_path)?
+    save_row(job,a,files,db_path,solved)?
     h_finish(mut a.hindsight,job,replay.metadata.frames,replay.metadata.summary,status,a.views)
     queue.with_mutex {mut jobs =>
         queue_exports(mut jobs,job.id,a.event,job.input.key,status,job.input.config,a.post,files.video_path)
@@ -182,11 +237,21 @@ priv fn save_results(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut rep
     let complete:Map<str,std.json.Value>=Map.new()
     complete.insert("type",.Str("complete"))
     cp_field(mut complete,"total_frames",info.frames)
-    cp_field(mut complete,"robots",live_rows(a.tr,a.ids,a.points))
-    cp_field(mut complete,"scoring_events",replay.metadata.events)
+    if solved {
+        complete.insert("robots",c_item(replay.metadata.summary,"robots"))
+        let recent:Vec<Map<str,std.json.Value>>=[]
+        let n=replay.metadata.events.len()
+        for i in (n-std.num.min(n,10u64))..n {recent.push(replay.metadata.events[i].clone())}
+        cp_field(mut complete,"scoring_events",recent)
+    }else{
+        cp_field(mut complete,"robots",live_rows(a.tr,a.ids,a.points))
+        cp_field(mut complete,"scoring_events",replay.metadata.events)
+    }
+    for key in ["path_source","whole_match","autonomous_paths","corner_calibration"] {
+        complete.insert(key.clone(),replay.metadata.summary.get(key) ?? continue)
+    }
     cp_field(mut complete,"final_scores",a.scores)
     cp_field(mut complete,"periods",a.plan.periods)
-    cp_field(mut complete,"autonomous_paths",paths)
     cp_field(mut complete,"timings",a.times)
     cp_field(mut complete,"processing_sec",a.times.get("total") ?? 0.0)
     cp_field(mut complete,"config",config)

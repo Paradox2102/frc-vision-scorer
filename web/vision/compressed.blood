@@ -35,3 +35,19 @@ pub fn GzipReader.read_line(mut input:GzipReader,limit:u64) -> Option<Vec<u8>> n
         bytes.push(b)
     }
 }
+
+pub linear struct GzipWriter { priv handle:Compressed }
+
+pub fn GzipWriter.open(path:str) -> GzipWriter needs {Media} fails {Error} {
+    let .Some(stream)=Media.gzip(path,1) else {fail .Open}
+    GzipWriter{handle:move stream}
+}
+
+pub fn GzipWriter.write_line(mut output:GzipWriter,line:str) needs {Media} fails {Error} {
+    if Media.gzip_write(output.handle,line)==0 || Media.gzip_write(output.handle,"\n")==0 {fail .Write}
+}
+
+pub fn GzipWriter.close(move output:GzipWriter) needs {Media} fails {Error} {
+    let GzipWriter{handle}=move output
+    if Media.gzip_close(handle)==0 {fail .Write}
+}

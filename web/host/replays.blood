@@ -111,12 +111,23 @@ priv fn transfer_request(req:http.Request, db_path:str, id:u64, mut open:Map<u64
     let route = req.route_id()
     let mode = std.text.ascii_lower_str(param(req,"orientation"))
     let overlay = route == 33 || ((route == 30 || route == 31) && (mode == "true" || mode == "1" || mode == "yes"))
+    let whole_mode = std.text.ascii_lower_str(param(req,"whole_match"))
+    let whole = route == 32 && (whole_mode=="true" || whole_mode=="1" || whole_mode=="yes" || whole_mode=="on")
     let json = route == 32 || route == 33
     let video = text_field(row,"video_path")
     let path = if overlay {
         let stats = load_object(sibling(video,"render.json")) ?? .Null
         if !overlay_available(row,stats) { return .Reply(not_found("Orientation unavailable.")) }
         sibling(video,if json { OVERLAY_DATA } else { OVERLAY_VIDEO })
+    } else if whole {
+        let meta=text_field(row,"meta_path")
+        let doc=load_object(meta) ?? return .Reply(not_found("paths unavailable"))
+        let summary=doc.get("summary") ?? .Null
+        let info=summary.get("whole_match") ?? .Null
+        if (info.get("status") ?? .Null).as_str()!=.Some("complete") {return .Reply(not_found("paths unavailable"))}
+        let file=sibling(meta,"whole_match.json")
+        if !(std.sys.Fs.exists(file) ?? false) {return .Reply(not_found("paths unavailable"))}
+        file
     } else if json { text_field(row,"meta_path") } else { video.clone() }
     let st = std.sys.Fs.lstat(path) ?? return .Reply(not_found("not found"))
     if st.kind != .File { return .Reply(not_found("not found")) }
@@ -136,7 +147,7 @@ priv fn transfer_request(req:http.Request, db_path:str, id:u64, mut open:Map<u64
     head = head.with_header("Accept-Ranges","bytes")?
     if route != 30 {
         let ext = if json { "json" } else { "mp4" }
-        let suffix = if overlay { "orientation.$ext" } else { ext.clone() }
+        let suffix = if whole { "whole_match.json" } else if overlay { "orientation.$ext" } else { ext.clone() }
         let label = file_name(text_field(row,"label"),suffix)
         head = head.with_header("Content-Disposition","attachment; filename=\"$label\"")?
     }

@@ -1,6 +1,7 @@
 namespace host
 
 priv struct Analysis {
+    snapshots:Vec<DetectorSnapshot>=[]
     digests:Map<str,ViewDigest>=Map.new()
     view_stats:Map<str,Map<str,std.json.Value>>=Map.new()
     live:ReaderState=ReaderState{}
@@ -154,6 +155,9 @@ priv fn analyze(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Analys
         }
         let portals:Map<str,Vec<f64>>=if a.hindsight.active {h_portals(a.tr)}else{Map.new()}
         a.tr.advance(fused,a.stride.to_f64()/info.fps,hidden)
+        if inference.enabled(job.input.config,"whole_match",true) && !job.input.key.is_empty() {
+            a.snapshots.push(whole_snapshot(n,fused,a.tr))
+        }
         if inference.enabled(job.input.config,"rts_smooth",false) {
             record_motion(mut a.motion,a.tr,index,a.stride.to_f64()/info.fps,delta>2*a.stride)
         }

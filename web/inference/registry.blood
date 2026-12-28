@@ -6,7 +6,7 @@ pub struct Template {
     anchor:Vec<f64>=[], average:Vec<f64>=[], recent:Vec<Vec<f64>>=[]
 }
 pub struct Example {
-    quality:f64, frame:i64, jpeg:Vec<u8>, embedding:Vec<f64>
+    quality:f64, frame:i64, jpeg:Vec<u8>, embedding:Vec<f64>,tracking_slot:Option<u64>=.None
 }
 pub struct RobotIdentity {
     id:u64, alliance:str, slot:Option<u64>=.None, pos:vision.XY, last:i64, born:i64

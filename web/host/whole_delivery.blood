@@ -1,0 +1,220 @@
+namespace host
+
+// The public replay uses alliance stations. tracking_slot is time-dependent
+// and used only to associate a particular observation, crop or scoring event.
+@derive(std.Json)
+priv struct PathRobot {
+    slot:str,alliance:str,team_number:str,field_pos:Vec<f64>,state:str,source:Option<str>
+    path_segment:str="",tracking_slot:Option<str>=.None,confirmed:bool=false,scores:u64=0
+    tracker_prob:Option<f64>=.None,det_conf:Option<f64>=.None
+}
+@derive(std.Json)
+priv struct PathFrame {frame_num:u64,robots:Vec<PathRobot>}
+@derive(std.Json)
+priv struct PathAuto {
+    frame_num:u64,timestamp:f64,field_pos:Vec<f64>,state:str,det_conf:Option<f64>,tracker_prob:Option<f64>
+}
+@derive(std.Json)
+priv struct PathSpan {
+    slot:u64,slot_label:str,start_frame:u64,end_frame:u64,team_number:str,source:str,score:f64=0.0,confirmed:bool
+}
+@derive(std.Json)
+priv struct PathSummary {
+    id:u64,slot:str,slot_id:u64,alliance:str,team_number:Option<str>=.None,
+    confirmed:bool=false,position:Option<Vec<f64>>=.None,scores:u64=0
+}
+@derive(std.Json)
+priv struct FuelAnchor {field_pos:Vec<f64>,team_number:str,alliance:str}
+@derive(std.Json)
+priv struct AnchorFrame {frame_num:u64,robots:Vec<FuelAnchor>=[]}
+
+priv struct WholeDelivery {
+    frames:Vec<PathFrame>,events:Vec<Map<str,std.json.Value>>,auto:Map<str,Vec<PathAuto>>=Map.new()
+    fuel:Vec<AnchorFrame>=[],spans:Vec<PathSpan>=[],robots:Vec<PathSummary>=[],labels:Vec<LabelReview>=[]
+    visible:u64=0,estimated:u64=0,info:std.json.Value=.Null
+}
+priv struct PathLink {distance:f64,team:str,slot:str}
+priv fn path_link_order(a:PathLink,b:PathLink) -> std.Ordering {
+    if a.distance!=b.distance {return if a.distance<b.distance {.Less}else{.Greater}}
+    if a.team!=b.team {return if a.team<b.team {.Less}else{.Greater}}
+    if a.slot!=b.slot {return if a.slot<b.slot {.Less}else{.Greater}}
+    .Equal
+}
+
+priv fn source_detection(r:PathRobot) -> Option<str> {
+    let origin=r.source ?? return .None
+    if !origin.starts_with("fused/") {return .None}
+    .Some(origin.split("/")[1].clone())
+}
+
+priv fn path_links(live:Map<str,RobotRow>,rows:[PathRobot],update:DetectorSnapshot) -> Map<str,str> {
+    let counts=Map.new<u64,u64>()
+    for k in update.det_to_slot.keys_view() {
+        let slot=update.det_to_slot.get(k) ?? continue
+        counts.insert(slot,1+(counts.get(slot) ?? 0))
+    }
+    let matches=Map.new<str,str>()
+    let used=Map.new<str,bool>()
+    for r in rows {
+        let k=source_detection(r) ?? continue
+        let slot=update.det_to_slot.get(k) ?? continue
+        if (counts.get(slot) ?? 0)!=1 {continue}
+        let label=hud.slot_label(slot.to_i64())
+        if used.contains(label) {continue}
+        matches.insert(r.team_number.clone(),label.clone())
+        used.insert(move label,true)
+    }
+    let candidates:Vec<PathLink>=[]
+    for r in rows {
+        if matches.contains(r.team_number) || r.field_pos.len()!=2 {continue}
+        for label in live.keys_view() {
+            if used.contains(label) {continue}
+            let .Some(old)=live.get_view(label) else {continue}
+            if old.field_pos.len()!=2 || old.alliance!=r.alliance {continue}
+            let d=vision.xy(old.field_pos[0],old.field_pos[1]).distance(vision.xy(r.field_pos[0],r.field_pos[1]))
+            if d<=0.6 {candidates.push(PathLink{distance:d,team:r.team_number.clone(),slot:label.clone()})}
+        }
+    }
+    candidates.sort_by(path_link_order)
+    for candidate in candidates {
+        if used.contains(candidate.slot) || matches.contains(candidate.team) {continue}
+        used.insert(candidate.slot.clone(),true)
+        matches.insert(candidate.team.clone(),candidate.slot.clone())
+    }
+    matches
+}
+
+priv fn path_events(mut delivery:WholeDelivery) {
+    let by_index=Map.new<str,u64>()
+    for i in 0..delivery.events.len() {
+        let e=delivery.events[i].clone()
+        let n=optional_int(e,"frame_num") ?? -1
+        let label=text_field(e,"slot")
+        let side=text_field(e,"alliance")
+        cp_field(mut e,"processed_frame",n)
+        e.insert("slot",.Null)
+        e.insert("team_number",.Null)
+        e.insert("robot_label",.Str("Unassigned"))
+        if n>=0 && n.to_u64()<delivery.frames.len() {
+            let f=delivery.frames[n.to_u64()]
+            cp_field(mut e,"frame_num",f.frame_num)
+            for r in f.robots {
+                if label.is_empty() || r.tracking_slot!=.Some(label.clone()) || r.alliance!=side {continue}
+                cp_field(mut e,"slot",r.slot)
+                cp_field(mut e,"team_number",r.team_number)
+                cp_field(mut e,"robot_label",r.team_number)
+                let key="$n/${r.team_number}"
+                by_index.insert(key.clone(),(by_index.get(key) ?? 0)+1)
+                break
+            }
+        }
+        delivery.events[i]=move e
+    }
+    let credits=Map.new<str,u64>()
+    for i in 0..delivery.frames.len() {
+        for j in 0..delivery.frames[i].robots.len() {
+            let team=delivery.frames[i].robots[j].team_number.clone()
+            let total=(credits.get(team) ?? 0)+(by_index.get("$i/$team") ?? 0)
+            credits.insert(team.clone(),total)
+            delivery.frames[i].robots[j].scores=total
+        }
+    }
+    for i in 0..delivery.robots.len() {
+        if delivery.robots[i].team_number is .Some(t) {
+            delivery.robots[i].scores=credits.get(t) ?? 0
+        }
+    }
+}
+
+priv fn whole_delivery(frames:[Map<str,std.json.Value>],events:[Map<str,std.json.Value>],paths:std.json.Value,
+        snapshots:[DetectorSnapshot],teams:Vec<str>,plan:inference.Windows,fps:f64) -> WholeDelivery fails {inference.Error} {
+    let solved=std.json.decode<Vec<PathFrame>>(paths.encode()) ?? fail inference.Error{message:"Invalid whole-match output"}
+    if frames.len()!=snapshots.len() || frames.len()!=solved.len() || teams.len()!=6 {
+        fail inference.Error{message:"Whole-match delivery lengths disagree"}
+    }
+    let output=WholeDelivery{frames:move solved,events:[]}
+    for e in events {output.events.push(e.clone())}
+    let ids=Map.new<str,u64>()
+    for sid in 0..teams.len() {
+        ids.insert(teams[sid].clone(),sid)
+        output.robots.push(PathSummary{id:sid,slot:hud.slot_label(sid.to_i64()),slot_id:sid,
+            alliance:if sid<3 {"blue"}else{"red"}})
+    }
+    let previous=Map.new<str,u64>()
+    let span=Map.new<str,u64>()
+    let last=Map.new<str,PathRobot>()
+    for i in 0..frames.len() {
+        let n=snapshots[i].frame
+        if optional_int(frames[i],"frame_num")!=.Some(n.to_i64()) || output.frames[i].frame_num!=n {
+            fail inference.Error{message:"Whole-match delivery clocks disagree"}
+        }
+        let auto=if match_instant(plan,n.to_i64()) is .Some(at) {!at.teleop}else{false}
+        let live=Map.new<str,RobotRow>()
+        let old_rows=std.json.decode<Vec<RobotRow>>(c_item(frames[i],"robots").encode()) ??
+            fail inference.Error{message:"Cannot read tracker positions"}
+        for r in old_rows {live.insert(r.slot.clone(),r.clone())}
+        let matches=path_links(live,output.frames[i].robots,snapshots[i])
+        let anchors=AnchorFrame{frame_num:n}
+        for j in 0..output.frames[i].robots.len() {
+            let row=output.frames[i].robots[j].clone()
+            let team=row.team_number.clone()
+            let sid=ids.get(team) ?? fail inference.Error{message:"Unrecognized team in solved path"}
+            let prev=previous.get(team) ?? frames.len()
+            if output.robots[sid].alliance!=row.alliance || prev==i || row.field_pos.len()!=2 {
+                fail inference.Error{message:"Invalid team in solved path"}
+            }
+            let measured=row.state=="visible"
+            if measured {output.visible+=1}else{output.estimated+=1}
+            row.path_segment=row.slot.clone()
+            row.slot=hud.slot_label(sid.to_i64())
+            if matches.get_view(team) is .Some(origin) {
+                row.tracking_slot=.Some(origin.to_owned())
+                if measured {
+                    if live.get_view(origin) is .Some(old) {
+                        row.confirmed=old.confirmed && old.team_number==.Some(team.clone())
+                        row.tracker_prob=old.tracker_prob
+                        row.det_conf=old.det_conf
+                    }
+                }
+            }
+            let pos=row.field_pos.clone()
+            if source_detection(row) is .Some(k) {
+                let index=std.num.parse_u64(k) ?? fail inference.Error{message:"Invalid fused observation"}
+                if index>=snapshots[i].fused.len() {fail inference.Error{message:"Missing fused observation"}}
+                pos=snapshots[i].fused[index].pos.clone()
+            }
+            anchors.robots.push(FuelAnchor{field_pos:move pos,team_number:team.clone(),alliance:row.alliance.clone()})
+            if auto {
+                let points=output.auto.remove(row.slot) ?? []
+                points.push(PathAuto{frame_num:n,timestamp:precision(n.to_f64()/fps),field_pos:row.field_pos.clone(),
+                    state:row.state.clone(),det_conf:row.det_conf,tracker_prob:row.tracker_prob})
+                output.auto.insert(row.slot.clone(),move points)
+            }
+            let extend=if last.get_view(team) is .Some(before) {
+                prev+1==i && before.path_segment==row.path_segment && before.state==row.state
+            }else{false}
+            if extend {
+                let idx=span.get(team) ?? fail inference.Error{message:"Missing path segment"}
+                output.spans[idx].end_frame=n
+                if !row.confirmed {output.spans[idx].confirmed=false}
+            }else{
+                span.insert(team.clone(),output.spans.len())
+                output.spans.push(PathSpan{slot:sid,slot_label:row.slot.clone(),start_frame:n,end_frame:n,
+                    team_number:team.clone(),source:if measured {"whole_match"}else{"whole_match_estimated"},
+                    confirmed:row.confirmed})
+            }
+            output.robots[sid].team_number=.Some(team.clone())
+            output.robots[sid].confirmed=row.confirmed
+            output.robots[sid].position=.Some(row.field_pos.clone())
+            previous.insert(team.clone(),i)
+            last.insert(team.clone(),row.clone())
+            output.frames[i].robots[j]=move row
+        }
+        output.fuel.push(move anchors)
+    }
+    for robot in output.robots {
+        output.labels.push(LabelReview{slot:robot.slot_id,slot_label:robot.slot.clone(),team_number:robot.team_number.clone()})
+    }
+    path_events(mut output)
+    output
+}

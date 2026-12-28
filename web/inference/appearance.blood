@@ -107,6 +107,20 @@ test "DINO bounds clamp and truncate before insetting and retain ten-pixel crops
     assert dino_bounds(Box{x1:119.0,y1:70.0,x2:150.0,y2:80.0},frame).is_none()
 }
 
+pub fn s4_tile(b:Box,frame:vision.Frame,size:u32) -> Option<vision.Frame>
+        needs {vision.Media} fails {Error} {
+    let bounds=b.rect(frame) ?? return .None
+    if bounds.width<10 || bounds.height<10 {return .None}
+    let dx=0.1*b.width()
+    let dy=0.1*b.height()
+    let pad=Box{x1:(b.x1-dx).floor(),y1:(b.y1-dy).floor(),x2:(b.x2+dx).ceil(),y2:(b.y2+dy).ceil()}
+    let crop=frame.crop(pad.rect(frame) ?? return .None) ?? return .None
+    let field=if vision.comb_ratio(crop)>0.9 {
+        vision.field_frame(crop) ?? crop.clone()
+    }else{crop.clone()}
+    .Some(letterbox(field,size)?)
+}
+
 pub fn embed_boxes(mut worker:Worker,model:Appearance,frame:vision.Frame,mut dets:Vec<TbdDetection>)
         needs {vision.Media} fails {Error} {
     if dets.is_empty(){return}
@@ -114,17 +128,7 @@ pub fn embed_boxes(mut worker:Worker,model:Appearance,frame:vision.Frame,mut det
     let slots:Vec<u64>=[]
     let batch=vision.Frame{width:model.size,height:0,bgr:[]}
     for i in 0..dets.len() {
-        let b=dets[i].box
-        let bounds=b.rect(frame) ?? continue
-        if bounds.width<10 || bounds.height<10 {continue}
-        let dx=0.1*b.width()
-        let dy=0.1*b.height()
-        let pad=Box{x1:(b.x1-dx).floor(),y1:(b.y1-dy).floor(),x2:(b.x2+dx).ceil(),y2:(b.y2+dy).ceil()}
-        let crop=frame.crop(pad.rect(frame) ?? continue) ?? continue
-        let field=if vision.comb_ratio(crop)>0.9 {
-            vision.field_frame(crop) ?? crop.clone()
-        }else{crop.clone()}
-        let tile=letterbox(field,model.size)?
+        let tile=s4_tile(dets[i].box,frame,model.size)? ?? continue
         batch.bgr.append_copy(tile.bgr)
         batch.height+=model.size
         slots.push(i)

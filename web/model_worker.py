@@ -20,6 +20,7 @@ class Models:
         self.vlm = None
         self.digit_path = None
         self.sam = None
+        self.image_masks = None
         self.embedders = {}
         self.launch_net = None
         self.field_detectors = {}
@@ -83,7 +84,9 @@ class Models:
             x = torch.from_numpy(frame.reshape(-1, 32, 128, 3)).flip(-1)
             x = x.float().div_(255).sub_(0.5).div_(0.5)
             x = x.permute(0, 3, 1, 2).to(next(net.parameters()))
-            lp = net.score_strings(net.encode(x), [teams] * len(x))
+            encoded = net.encode(x)
+            lp = net.score_strings(encoded, [teams] * len(x))
+            tokens = net.greedy_ids(encoded).tolist() if header["options"].get("decode") else []
             if self.bank is not None:
                 missing = sorted(set(teams).difference(self.bias))
                 for i in range(0, len(missing), 8):
@@ -92,6 +95,7 @@ class Models:
                     self.bias.update(zip(chunk, logits.float().mean(0).cpu().tolist()))
         return {
             "logp": lp.cpu().tolist(),
+            "digit_ids": tokens,
             "bias": [self.bias.get(k, 0.0) for k in teams],
         }
 
@@ -206,6 +210,12 @@ class Models:
             return {"benchmark": tensor_probe(self, op, header["options"])}
         if op == "launch":
             return self.launch(header, frame)
+        if op == "sam_overlay":
+            if self.image_masks is None:
+                from web.mask_model import ImageMasks
+
+                self.image_masks = ImageMasks(header["weights"])
+            return self.image_masks.predict(frame, header["options"]["boxes"])
         if op == "sam_load":
             from web.mask_model import MaskModel
 
@@ -233,6 +243,17 @@ class Models:
             path = header["weights"]
             if path not in self.detectors:
                 self.detectors[path] = place_detector(YOLO(path))
+            rows = header["options"].pop("batch_rows", 0)
+            if rows:
+                import numpy as np
+
+                results = self.detectors[path](
+                    list(np.split(frame, rows)), **header["options"]
+                )
+                return {
+                    "names": results[0].names,
+                    "batch_boxes": [r.boxes.data.cpu().tolist() for r in results],
+                }
             result = self.detectors[path](frame, **header["options"])[0]
             return {"names": result.names, "boxes": result.boxes.data.cpu().tolist()}
         if op == "vlm":

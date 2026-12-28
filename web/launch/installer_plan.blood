@@ -2,6 +2,7 @@ namespace launch
 
 priv const SETUP_APP:str = ".venv/bin/python"
 priv const SETUP_JUDGE:str = ".venv-gemma4/bin/python"
+priv const SETUP_MAIN:str = "runs/train/det_v5_yolo26l_1280/weights/best.pt"
 priv const SETUP_BUMPER:str = "runs/train/frc_bumpers_2026cur_v3/weights/best.pt"
 priv const SETUP_MARKER:str = ".parallax-installing"
 priv const SETUP_STAMP:str = ".parallax-requirements"
@@ -11,7 +12,7 @@ priv fn setup_local(plan:Plan) -> bool {plan.reader == "local" && plan.backend =
 
 priv fn setup_files(local:bool) -> Vec<str> {
     let paths:Vec<str> = [
-        "runs/train/det_v5_yolo26l_1280/weights/best.pt",
+        SETUP_MAIN,
         "runs/train/det_v5_rtdetrl_1024/weights/best.pt",
         SETUP_BUMPER,
         "data/teacher/models/s1_digits.pt",

@@ -53,7 +53,8 @@ while line := source.readline():
 """)
     if detector_fails:
         (tmp_path / "fail").touch()
-    machine.update(PARALLAX_MODEL_PYTHON=sys.executable, TRACKING_BACKEND=tracker)
+    # An ad-hoc hub override must not replace the required main checkpoint.
+    machine.update(PARALLAX_MODEL_PYTHON=sys.executable, TRACKING_BACKEND=tracker, FRC_HUB_MODEL="absent.pt")
     result = run(
         tmp_path, machine, "__doctor", "CUDA", "x86_64", "native", "models", "hosted",
         code=returncode,

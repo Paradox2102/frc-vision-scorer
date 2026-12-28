@@ -129,7 +129,7 @@ priv fn doctor_detector() -> bool needs {std.sys.Env,std.sys.Process,std.sys.Fs,
     let model = inference.Worker.open() ?? return false
     defer inference.Worker.close(move model)
     let image = doctor_image() ?? return false
-    let weights = inference.detectors().fuel_hub_model
+    let weights = std.path.join(model_root(),SETUP_MAIN)
     let reply = model.detect(image,weights,0.25,.Some(320)) ?? return false
     !reply.names.is_empty()
 }

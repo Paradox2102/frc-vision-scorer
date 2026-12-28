@@ -1,0 +1,138 @@
+namespace inference
+
+priv fn uniform_inputs() -> TrackingInputs {
+    let cv = vision.CameraView{name:"main",crop:vision.Rect{x:0,y:0,width:160,height:120},masks:[]}
+    let homography = vision.Matrix.intrinsics(0.1,0.1,0.0,0.0)
+    let cam = vision.Camera.ground(homography,160,120) ?? return uniform_empty(cv)
+    let inputs = uniform_empty(cv)
+    inputs.view.calibration = .Some(move cam)
+    inputs
+}
+
+priv fn uniform_empty(cv:vision.CameraView) -> TrackingInputs {
+    let v = View{weights:"",view:cv.clone()}
+    let inputs = TrackingInputs{view:move v,frames:[],folder:"",width:160,height:120,prompt:0,fps:5.0,scale:1.0,
+                                top:0.0,length:16.0,field_width:8.0}
+    for f in 0..12u64 { inputs.frames.push(f); inputs.seeds.push([]); inputs.people.push([]) }
+    inputs
+}
+
+priv fn uniform_blank() -> UniformState { UniformState{stats:UniformStats{},output:TrackingOutput{}} }
+
+priv fn uniform_hit(mut state:UniformState,inputs:TrackingInputs,cfg:UniformConfig,index:u64,x:u32) {
+    let frame = MaskFrame{index:index}
+    frame.masks.insert(1,selective_blob(x,40))
+    frame.probs.insert(1,0.82)
+    uniform_record(mut state,index,frame,cfg,inputs.prompt,false)
+}
+
+test "uniform cleanup keeps near bumper fragments while removing a distant leak" {
+    let plane = Vec.filled<u8>(80*40,0)
+    for y in 10..30u64 { for x in 5..25u64 { plane[y*80+x] = 1 } }
+    plane[20*80+30] = 1
+    plane[20*80+75] = 1
+    let before = SelectiveMask.from_plane(plane,80,40) ?? selective_blob(0,0)
+    assert before.area() == 402
+    let after = clean_disconnected_leaks(move before)
+    assert after.area() == 401 && after.x == 5 && after.width == 26
+    let foot = after.bottom_center()
+    if foot is .Some(point) { assert point.x == 14.5 && point.y == 29.0 }
+    let thin = SelectiveMask{x:0,y:0,width:10,height:40,pixels:Vec.filled<u8>(400,1)}
+    for y in 30..40u64 { for x in 1..10u64 { thin.pixels[y*10+x] = 0 } }
+    assert !plausible_robot_mask(thin)
+    assert !plausible_seed_box(thin.box(),3.0)
+    assert thin.ios_box(selective_box(0.0,10.0)) > 0.6
+}
+
+test "uniform bootstrap and corroboration respect static zones and vote color" {
+    provide {std.sys.Host,vision.Media} {
+        let inputs = uniform_inputs()
+        let cfg = uniform_config(inputs,Map.new())
+        let state = uniform_blank()
+        let box = selective_box(40.0,40.0)
+        let det = TbdDetection{box:box,color:"red",corrob_only:true}
+        inputs.static_zones = [vision.RectZone{x1:0.0,y1:0.0,x2:2.0,y2:8.0}]
+        inputs.seeds[0] = [det.clone(),TbdDetection{box:selective_box(0.0,40.0)}]
+        inputs.seeds[1] = [TbdDetection{box:box}]
+        assert uniform_bootstrap(mut state,inputs,cfg) == .Some(1)
+        for f in 1..3u64 {
+            inputs.seeds[f] = [det.clone()]
+            uniform_hit(mut state,inputs,cfg,f,40)
+            uniform_boundary(mut state,inputs,f,cfg)
+        }
+        assert state.tracks.len() == 1 && state.tracks[0].color == "red"
+        assert uniform_stationary(state.tracks[0],cfg)
+        assert absent(state.tracks[0]) == 0
+        uniform_hit(mut state,inputs,cfg,6,42)
+        let row = state.output.history.get(6)?.get(1)?
+        assert row.evidence.kind == "reappeared_same_id" && row.evidence.gap_len == 3
+    }
+}
+
+test "uniform dark and misaligned tracks reuse an existing identifier" {
+    provide {std.sys.Host,vision.Media} {
+        let inputs = uniform_inputs()
+        let cfg = uniform_config(inputs,Map.new())
+        let state = uniform_blank()
+        let det = TbdDetection{box:selective_box(40.0,40.0),color:"blue"}
+        uniform_add(mut state,0,det,0.0,[],false)
+        uniform_hit(mut state,inputs,cfg,0,40)
+        inputs.seeds[2] = [det.clone()]
+        uniform_boundary(mut state,inputs,2,cfg)
+        assert state.stats.reanchors == 1 && state.tracks[0].dark_count == 1
+        det.box = selective_box(54.0,40.0)
+        for i in 3..5u64 {
+            uniform_hit(mut state,inputs,cfg,i,40)
+            inputs.seeds[i] = [det.clone()]
+            uniform_boundary(mut state,inputs,i,cfg)
+        }
+        assert state.tracks.len() == 1 && state.stats.reanchors == 2
+    }
+}
+
+test "uniform culling distinguishes corroborated, stationary and probability-immune tracks" {
+    provide {std.sys.Host,vision.Media} {
+        let inputs = uniform_inputs()
+        let cfg = uniform_config(inputs,Map.new())
+        cfg.cull = true
+        cfg.cull_prob = 0.5
+        cfg.immune = 0.8
+        let state = uniform_blank()
+        let det = TbdDetection{box:selective_box(40.0,40.0),color:"red"}
+        uniform_add(mut state,0,det,0.0,[],false)
+        for f in 0..4u64 {
+            uniform_hit(mut state,inputs,cfg,f,40)
+            uniform_boundary(mut state,inputs,f,cfg)
+        }
+        assert !state.tracks[0].culled
+        assert pick_evictable(state.tracks,3,false,cfg).is_none()
+        cfg.immune = 0.0
+        assert pick_evictable(state.tracks,3,false,cfg) == .Some(0)
+        cfg.cull_prob = 0.0
+        uniform_boundary(mut state,inputs,4,cfg)
+        assert state.tracks[0].culled && state.stats.culls == 1
+    }
+}
+
+test "uniform backfill rejects overlapping masks and preserves existing evidence" {
+    provide {std.sys.Host} {
+        let inputs = uniform_inputs()
+        let cfg = uniform_config(inputs,Map.new())
+        let state = uniform_blank()
+        let det = TbdDetection{box:selective_box(40.0,40.0)}
+        uniform_add(mut state,0,det,0.0,[],false)
+        uniform_add(mut state,6,det,0.3,[],true)
+        uniform_hit(mut state,inputs,cfg,1,40)
+        let targets:Set<u64> = Set.new()
+        let _ = targets.insert(2)
+        let f = MaskFrame{index:1}
+        f.masks.insert(2,selective_blob(45,40))
+        assert !backfill_record(mut state,1,f,cfg,targets)
+        f.masks.insert(2,selective_blob(60,40))
+        assert backfill_record(mut state,1,f,cfg,targets)
+        assert !backfill_record(mut state,1,f,cfg,targets)
+        let row = state.output.history.get(1)?
+        assert row.get(1)?.evidence.kind == "initial" && row.get(2)?.evidence.kind == "backfilled"
+        assert row.get(2)?.evidence.detector_overlap == 0.3
+    }
+}

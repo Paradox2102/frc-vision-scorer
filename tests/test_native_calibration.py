@@ -221,3 +221,36 @@ def test_manual_fit_holdouts_borrow_and_joint_lens(calibration):
         assert version["source"]["lens_kind"] == "joint"
         ids.append(version["source"]["joint_id"])
     assert ids[0] == ids[1]
+
+
+def test_layout_edits_keep_crop_provenance_and_invalidate_stale_candidates(calibration):
+    client, uploads = calibration
+    params = {"event": EVENT}
+    root = f"{API}/layout"
+    initial = client.get(root, params=params).json()
+    assert initial["record"] is None
+    assert initial["effective"]["cameras"]["main"]["crop"] == [0, 0, 1920, 723]
+    assert client.get(f"{root}/frame", params=params).status_code == 404
+    assert client.get(f"{root}/preview", params=params).status_code == 404
+    assert client.post(root, json={**params, "cameras": {}}).status_code == 400
+    assert client.post(root, json={**params, "cameras": {"main": {"crop": [0, 0, 0, 9]}}}).status_code == 400
+    client.post(f"{API}/masks", json={**params, "masks": [[1, 2, 3, 4]]}).raise_for_status()
+    body = {**params, "cameras": {"main": {"crop": [9, 0, 1911, 720], "masks": [[10, 10, 20, 30]]}}}
+    blocked = client.post(root, json=body)
+    assert blocked.status_code == 409, blocked.text
+    assert blocked.json()["conflicts"] == ["main x 0 vs new 9"]
+    rec = uploads / f"calibration_auto_{EVENT}_main.json"
+    rec.write_text('{"status":"ready"}')
+    frame = uploads / f"composite_layout_{EVENT}_frame.jpg"
+    frame.write_bytes(b"P6\n200 100\n255\n" + bytes(200 * 100 * 3))
+    updated = client.post(root, json={**body, "force": True}).json()
+    assert updated["record"]["source"] == "manual"
+    assert updated["record"]["status"] == "confirmed"
+    assert "diag" not in updated["record"]
+    assert updated["effective"]["cameras"] == body["cameras"]
+    assert updated["has_preview"]
+    assert json.loads(rec.read_text())["status"] == "failed"
+    assert client.get(f"{root}/preview", params=params).content.startswith(b"\xff\xd8")
+    saved = client.get(f"{root}/frame", params={**params, "saved": True})
+    assert saved.content == frame.read_bytes()
+    assert saved.headers["X-Frame-Source"] == "saved"

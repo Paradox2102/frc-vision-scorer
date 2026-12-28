@@ -1,0 +1,80 @@
+namespace identity
+
+@derive(Copy)
+pub struct Target { u:f64,v:f64,side:u32 }
+
+pub fn target(cam:vision.Camera,position:vision.XY,gco:f64) -> Option<Target> {
+    let p = cam.push_from_camera(position,std.num.max(0.0,0.475-gco))
+    let center = cam.visible_point(vision.xyz(p.x,p.y,0.1),.None) ?? return .None
+    let span = 0.0
+    for d in [vision.xy(0.475,0.0),vision.xy(0.0,0.475)] {
+        let a = cam.visible_point(vision.xyz(p.x-d.x,p.y-d.y,0.1),.None) ?? return .None
+        let b = cam.visible_point(vision.xyz(p.x+d.x,p.y+d.y,0.1),.None) ?? return .None
+        span = std.num.max(span,a.distance(b))
+    }
+    .Some(Target {u:center.x,v:center.y,side:std.num.clamp(150.0+0.5*span,120.0,420.0).round_ties_even().to_u32()})
+}
+
+pub fn Target.in_view(t:Target,crop:vision.Rect) -> bool {
+    t.u >= 0.0 && t.u <= crop.width.to_f64() && t.v >= -40.0 && t.v <= crop.height.to_f64()+40.0
+}
+
+priv fn tick(mut tile:vision.Frame,x:i32,y:i32,dx:i32,dy:i32) needs {hud.Draw} {
+    let pts = [hud.pt(x+dx*12,y+dy*12),hud.pt(x-dy*6,y-dx*6),hud.pt(x+dy*6,y+dx*6)]
+    hud.polygon(mut tile,pts,16777215,1.0)
+    hud.polyline(mut tile,pts,0,1,8,true)
+}
+
+pub fn wide_tile(img:vision.Frame,t:Target,deinterlace:bool) -> (vision.Frame,bool)
+    needs {vision.Media,hud.Draw} fails {vision.Error} {
+    let side = std.num.min(t.side,std.num.min(img.width,img.height))
+    if side < 2 { fail .Dimensions }
+    let n = side.to_f64()
+    let x = std.num.clamp(t.u-n*0.5,0.0,(img.width-side).to_f64()).to_u32()
+    let y = std.num.clamp(t.v-n*0.62,0.0,(img.height-side).to_f64()).to_u32()
+    let square = img.crop(vision.Rect {x:x,y:y,width:side,height:side})?
+    let fired = false
+    if deinterlace {
+        let result = vision.deinterlace_if_combed(square)
+        if move result is .Some(updated) { square = move updated; fired = true }
+    }
+    let tile = square.resize_cubic(240,240)?
+    let tx = std.num.clamp((t.u-x.to_f64())/n*240.0,0.0,239.0).to_i32()
+    let ty = std.num.clamp((t.v-y.to_f64())/n*240.0,0.0,239.0).to_i32()
+    tick(mut tile,tx,0,0,1); tick(mut tile,tx,239,0,-1)
+    tick(mut tile,0,ty,1,0); tick(mut tile,239,ty,-1,0)
+    (move tile,fired)
+}
+
+pub fn zoom_tile(tile:vision.Frame) -> vision.Frame needs {vision.Media} fails {vision.Error} {
+    tile.crop(vision.Rect {x:36,y:44,width:168,height:168})?.resize_cubic(504,504)?
+}
+
+pub fn grid_image(tiles:[vision.Frame]) -> vision.Frame needs {vision.Media} fails {vision.Error} {
+    let img = vision.Frame.black(960,960)?
+    std.slice.fill(mut img.bgr,128)
+    for i in 0..std.num.min(tiles.len(),4u64) {
+        let piece = tiles[i].resize_cubic(480,480)?
+        hud.paste(mut img,piece,(i%2).to_u32()*480,(i/2).to_u32()*480)
+    }
+    img
+}
+
+pub fn lineup_card(rows:[Vec<vision.Frame>],sides:[str]) -> vision.Frame needs {hud.Draw} fails {vision.Error} {
+    if rows.is_empty() || rows.len() > 6 { fail .Dimensions }
+    let img = vision.Frame.black(1536,240*rows.len().to_u32())?
+    std.slice.fill(mut img.bgr,30)
+    let letters = "ABCDEF"
+    for i in 0..rows.len() {
+        let y = i.to_i32()*240
+        hud.text(mut img,letters[i..i+1].clone(),hud.pt(20,y+134),1.6,16777215,3,8)
+        if i < sides.len() && (sides[i] == "red" || sides[i] == "blue") {
+            let color = if sides[i] == "red" { hud.bgr(0,0,255) } else { hud.bgr(255,0,0) }
+            hud.fill(mut img,hud.box(12,y+180,84,y+224),color,1.0)
+        }
+        for j in 0..std.num.min(rows[i].len(),6u64) {
+            hud.paste(mut img,rows[i][j],96+240*j.to_u32(),y.to_u32())
+        }
+    }
+    img
+}

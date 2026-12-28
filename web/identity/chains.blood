@@ -1,0 +1,265 @@
+namespace identity
+
+pub struct Chain { slot:str,ids:Vec<u64> }
+pub struct Chains { items:Vec<Chain> = [],bridged:u64 = 0 }
+pub struct Signals {
+    points:Map<u64,Map<u64,Map<str,f64>>> = Map.new(),
+    colours:Map<u64,Vec<Option<str>>> = Map.new()
+}
+
+priv fn bridge(a:Frame,b:Frame,slot:str,fps:f64) -> bool {
+    let first = slot_xy(a,slot) ?? return false
+    let last = slot_xy(b,slot) ?? return false
+    let start = a.number ?? return false
+    let end = b.number ?? return false
+    let dt = (end-start).to_f64()/fps
+    dt <= 2.0+1e-9 && first.distance(last) <= 1.0+6.0*dt+1e-9
+}
+
+pub fn fill_chains(frames:[Frame],windows:[Window],fps:f64) -> Chains {
+    let out = Chains {}
+    for w in windows {
+        if w.idx.is_empty() { continue }
+        let n = out.items.len()
+        if n != 0 && out.items[n-1].slot == w.slot {
+            let ids = out.items[n-1].ids
+            let prev = windows[ids[ids.len()-1]]
+            let last = prev.idx[prev.idx.len()-1]
+            if w.run == prev.run || bridge(frames[last],frames[w.idx[0]],w.slot,fps) {
+                if w.run != prev.run { out.bridged += 1 }
+                out.items[n-1].ids.push(w.wid)
+                continue
+            }
+        }
+        out.items.push(Chain {slot:w.slot.clone(),ids:[w.wid]})
+    }
+    out
+}
+
+priv fn most_common(names:[str]) -> str {
+    let best = ""
+    let count:u64 = 0
+    let tally = Map.new<str,u64>()
+    for name in names {
+        let n = (tally.get(name) ?? 0)+1
+        tally.insert(name.clone(),n)
+    }
+    for name in names {
+        let n = tally.get(name) ?? 0
+        if n > count { count = n; best = name.clone() }
+    }
+    best
+}
+
+priv fn window_vote(w:Window,lab:Labels) -> Option<Decision> {
+    let names:Vec<str> = []
+    let probs = Map.new<str,f64>()
+    for i in w.idx {
+        let .Some(e) = lab.rows[i].get_view(w.slot) else { continue }
+        if e.rank == 0 || e.team.is_empty() { continue }
+        names.push(e.team.clone())
+        let p = std.num.max(probs.get(e.team) ?? 0.0,e.p)
+        probs.insert(e.team.clone(),p)
+    }
+    let team = most_common(names)
+    if team.is_empty() { return .None }
+    let p = probs.get(team) ?? 0.0
+    .Some(Decision {team:move team,rank:0,p:p,length:w.idx.len()})
+}
+
+priv struct End {chain:u64,point:vision.XY}
+
+priv fn endpoints(frames:[Frame],windows:[Window],chains:Chains,slack:i64) -> Map<i64,Vec<End>> {
+    let result = Map.new<i64,Vec<End>>()
+    for i in 0..chains.items.len() {
+        let chain = chains.items[i]
+        let last = windows[chain.ids[chain.ids.len()-1]]
+        for index in [windows[chain.ids[0]].idx[0],last.idx[last.idx.len()-1]] {
+            let point = slot_xy(frames[index],chain.slot) ?? continue
+            for j in 0..(2*slack+1).to_u64() {
+                let n = index.to_i64()+j.to_i64()-slack
+                let ends = result.take_or(n,[])
+                ends.push(End {chain:i,point:point})
+                result.insert(n,move ends)
+            }
+        }
+    }
+    result
+}
+
+priv fn hazard(ends:Map<i64,Vec<End>>,frames:[Frame],index:u64,chain:u64,slot:str) -> bool {
+    let .Some(near) = ends.get_view(index.to_i64()) else { return false }
+    let xy = slot_xy(frames[index],slot) ?? return false
+    for entry in near { if entry.chain != chain && entry.point.distance(xy) < 3.0 { return true } }
+    false
+}
+
+priv struct Candidate {index:u64,wid:u64,team:str,p:f64,distance:u64}
+
+priv fn candidates(mut out:Vec<Candidate>,frames:[Frame],windows:[Window],lab:Labels,signals:Signals,
+                   roster:Roster,ends:Map<i64,Vec<End>>,chain:Chain,ci:u64) {
+    let seq:Vec<u64> = []
+    let ids:Vec<u64> = []
+    let votes = Map.new<u64,Decision>()
+    for id in chain.ids {
+        let w = windows[id]
+        let vote = window_vote(w,lab)
+        for i in w.idx {
+            seq.push(i)
+            ids.push(id)
+            if vote is .Some(v) { votes.insert(i,v.clone()) }
+        }
+    }
+    if votes.len() == 0 { return }
+    for id in chain.ids {
+        let .Some(points) = signals.points.get_view(id) else { continue }
+        for k in points.keys_view() {
+            if k == 0 || k > windows[id].samples.len() { continue }
+            let i = windows[id].samples[k-1]
+            if votes.contains(i) { continue }
+            let .Some(probs) = points.get_view(k) else { continue }
+            let .Some((team,p)) = top(probs,0.5) else { continue }
+            if roster.side(team).is_empty() { continue }
+            votes.insert(i,Decision {team:team.clone(),rank:0,p:p})
+        }
+    }
+    let teams = Map.new<str,u64>()
+    let values:Vec<f64> = []
+    for i in seq {
+        let code:u64 = 0
+        if votes.get_view(i) is .Some(vote) {
+            code = teams.get(vote.team) ?? teams.len()+1
+            teams.insert(vote.team.clone(),code)
+        }
+        values.push(code.to_f64())
+        values.push(if hazard(ends,frames,i,ci,chain.slot) {1.0} else {0.0})
+    }
+    let origins = Vec.filled<f64>(seq.len(),0.0)
+    if scorer.extend(values,mut origins) != 1 { return }
+    for j in 0..seq.len() {
+        if origins[j] <= 0.0 || lab.rows[seq[j]].contains(chain.slot) { continue }
+        let anchor = origins[j].to_u64()-1
+        let e = votes.get(seq[anchor]) ?? continue
+        let d = if anchor > j {anchor-j} else {j-anchor}
+        out.push(Candidate {index:seq[j],wid:ids[j],team:e.team.clone(),p:e.p,distance:d})
+    }
+}
+
+pub struct FillStats {frames:u64 = 0, windows:u64 = 0, bridged:u64 = 0}
+
+pub fn fill_runs(frames:[Frame],windows:[Window],mut lab:Labels,chains:Chains,signals:Signals,roster:Roster,slack:i64) -> FillStats {
+    let ends = endpoints(frames,windows,chains,std.num.clamp(slack,0i64,1000i64))
+    let pending:Vec<Candidate> = []
+    for i in 0..chains.items.len() {
+        candidates(mut pending,frames,windows,lab,signals,roster,ends,chains.items[i],i)
+    }
+    let values:Vec<f64> = []
+    let groups = Map.new<str,u64>()
+    for item in pending {
+        let key = "${item.index}/${item.team}"
+        let id = groups.get(key) ?? groups.len()
+        groups.insert(move key,id)
+        let held = false
+        for slot in lab.rows[item.index].keys_view() {
+            let e = lab.rows[item.index].get(slot) ?? continue
+            if e.team == item.team && slot != windows[item.wid].slot { held = true; break }
+        }
+        values.push(id.to_f64())
+        values.push(item.distance.to_f64())
+        values.push(if held {1.0} else {0.0})
+    }
+    let keep = Vec.filled<f64>(pending.len(),0.0)
+    let used = Set.new<u64>()
+    let total:u64 = 0
+    if scorer.nearest(values,mut keep) == 1 {
+        for i in 0..pending.len() {
+            if keep[i] == 0.0 { continue }
+            let item = pending[i]
+            let w = windows[item.wid]
+            lab.rows[item.index].insert(w.slot.clone(),Decision {team:item.team.clone(),rank:0,p:item.p,length:w.idx.len()})
+            let _ = used.insert(item.wid)
+            total += 1
+        }
+    }
+    FillStats {frames:total,windows:used.len(),bridged:chains.bridged}
+}
+
+pub struct ElimStats {frames:u64 = 0,chains:u64 = 0,skipped:u64 = 0}
+priv struct Pending {index:u64,wid:u64,chain:u64}
+
+priv fn append_partners(mut values:Vec<f64>,pending:Pending,w:Window,frames:[Frame],lab:Labels,ids:Map<str,u64>,teams:[str]) {
+    let i = pending.index
+    values.push(i.to_f64())
+    for t in teams { values.push((ids.get(t) ?? 0).to_f64()) }
+    let count = values.len()
+    values.push(0.0)
+    let own = slot_xy(frames[i],w.slot)
+    for key in lab.rows[i].keys_view() {
+        let .Some(e) = lab.rows[i].get_view(key) else { continue }
+        if e.team.is_empty() { continue }
+        values[count] += 1.0
+        values.push((ids.get(e.team) ?? 0).to_f64())
+        values.push(if e.rank > 0 && slot_side(key) == slot_side(w.slot) {1.0} else {0.0})
+        if own is .Some(a) && slot_xy(frames[i],key) is .Some(b) {
+            values.push(1.0); values.push(a.x-b.x); values.push(a.y-b.y)
+        } else { values.push(0.0); values.push(0.0); values.push(0.0) }
+    }
+}
+
+pub fn eliminate_chains(frames:[Frame],windows:[Window],mut lab:Labels,chains:Chains,signals:Signals,roster:Roster) -> ElimStats {
+    let red = distinct(roster.red)
+    let blue = distinct(roster.blue)
+    let all = distinct(roster.teams())
+    let ids = Map.new<str,u64>()
+    for i in 0..all.len() { ids.insert(all[i].clone(),i+1) }
+    let gate:Vec<f64> = [1.0,1.0,0.0]
+    let pending:Vec<Pending> = []
+    for j in 0..chains.items.len() {
+        let chain = chains.items[j]
+        let side = slot_side(chain.slot)
+        let count = if side == "red" {red.len()} else if side == "blue" {blue.len()} else {0u64}
+        let start = pending.len()
+        let seen:u64 = 0
+        let same:u64 = 0
+        for id in chain.ids {
+            for i in windows[id].idx {
+                if !lab.rows[i].contains(chain.slot) { pending.push(Pending {index:i,wid:id,chain:j}) }
+            }
+            if signals.colours.get_view(id) is .Some(colours) {
+                for colour in colours {
+                    if colour is .Some(c) { seen += 1; if c == side { same += 1 } }
+                }
+            }
+        }
+        gate.push(count.to_f64()); gate.push((pending.len()-start).to_f64())
+        gate.push(seen.to_f64()); gate.push(same.to_f64()); gate.push(0.0)
+    }
+    let decisions = Vec.filled<f64>(chains.items.len(),0.0)
+    if scorer.chain_gate(gate,mut decisions) != 1 { return ElimStats {} }
+    let skipped:u64 = 0
+    for d in decisions { if d < 0.0 { skipped += 1 } }
+    let todo:Vec<Pending> = []
+    for p in pending { if decisions[p.chain] > 0.0 { todo.push(p.clone()) } }
+    todo.sort_by {a,b => if a.index < b.index {.Less} else if a.index > b.index {.Greater} else {.Equal}}
+    let values:Vec<f64> = [1.8]
+    for p in todo {
+        let w = windows[p.wid]
+        if slot_side(w.slot) == "blue" { append_partners(mut values,p,w,frames,lab,ids,blue) }
+        else { append_partners(mut values,p,w,frames,lab,ids,red) }
+    }
+    let keep = Vec.filled<f64>(todo.len(),0.0)
+    let used = Set.new<u64>()
+    let count:u64 = 0
+    if scorer.remaining_team(values,mut keep) == 1 {
+        for i in 0..todo.len() {
+            if keep[i] < 1.0 { continue }
+            let p = todo[i]
+            let w = windows[p.wid]
+            let team = all[keep[i].to_u64()-1].clone()
+            lab.rows[p.index].insert(w.slot.clone(),Decision {team:move team,rank:-1,p:0.0,length:w.idx.len()})
+            let _ = used.insert(p.chain)
+            count += 1
+        }
+    }
+    ElimStats {frames:count,chains:used.len(),skipped:skipped}
+}

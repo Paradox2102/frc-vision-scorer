@@ -1,0 +1,165 @@
+namespace hud
+
+priv struct LensView {
+    name:str,cam:vision.Camera,crop:vision.Rect,masks:Vec<vision.Rect>,
+    start:Option<i64>,end:Option<i64>
+}
+
+priv struct Tracker {
+    requested:bool = false,key:str = "",fps:f64 = 60.0,
+    cameras:Vec<LensView> = [],prisms:Vec<Prism> = [],
+    previous:Map<str,Motion> = Map.new(),samples:Vec<Sample> = [],
+    pending:Vec<Pending> = [],pack:Option<Pack> = .None,sources:Vec<str> = []
+}
+
+priv fn tracker(info:std.json.Value,ctx:Context,model:vision.FieldModel,key:str,video:vision.VideoInfo) -> Tracker needs {std.sys.Fs} {
+    if !flag(info,"robot_orientation",false) { return Tracker {} }
+    let tracker = Tracker {requested:true,key:key.clone(),fps:if video.fps > 0.0 {video.fps} else {60.0}}
+    if ctx.approx { return tracker }
+    let specs = field(info,"orientation_cameras")
+    for i in 0..specs.len() {
+        let .Some(spec) = specs.at_view(i) else { continue }
+        let name = string(spec,"name")
+        let data = field(spec,"calibration")
+        let source = data.as_str() ?? data.encode()
+        let raw = std.json.decode<vision.CameraCalibration>(source) ?? continue
+        let cam = raw.prepare() ?? continue
+        if cam.center.is_none() { continue }
+        let crop = ctx.main_crop.unwrap_or(vision.Rect {x:0,y:0,width:video.width,height:ctx.overhead_height})
+        let masks:Vec<vision.Rect> = []
+        if name == "main" {
+            for rect in raw.masks { masks.push(vision.Rect.from_array(rect) ?? continue) }
+        } else {
+            let found = false
+            for v in ctx.views {
+                if v.name == name { crop = v.crop; masks = v.masks.clone(); found = true; break }
+            }
+            if !found { continue }
+        }
+        tracker.cameras.push(LensView {name:move name,cam:move cam,crop:crop,masks:move masks,
+                              start:opt_number(spec,"start"),end:opt_number(spec,"end")})
+    }
+    if !tracker.cameras.is_empty() {
+        tracker.prisms = obstacles(model)
+        tracker.pack = select_pack(key,string(info,"event_key"))
+    }
+    tracker
+}
+
+priv fn unique_team(team:Option<str>,rows:Map<str,Label>,roster:Map<str,str>) -> Option<str> {
+    let .Some(name) = team else { return .None }
+    if roster.len() > 0 && !roster.contains(name) { return .None }
+    let count:u64 = 0
+    for key in rows.keys_view() {
+        let .Some(row) = rows.get_view(key) else { continue }
+        if row.team == team { count += 1 }
+    }
+    if count == 1 { return .Some(name.clone()) }
+    .None
+}
+
+priv fn observed_samples(frame:std.json.Value,index:u64,rows:Map<str,Label>,roster:Map<str,str>) -> Vec<Sample> {
+    let out:Vec<Sample> = []
+    let .Some(robots) = frame.get_view("robots") else { return out }
+    for i in 0..robots.len() {
+        let .Some(robot) = robots.at_view(i) else { continue }
+        let slot = string(robot,"slot")
+        let .Some(row) = rows.get_view(slot) else { continue }
+        if row.alliance != "blue" && row.alliance != "red" { continue }
+        let p = field(robot,"field_pos")
+        if p.len() != 2 { continue }
+        let x = (p.at(0) ?? .Null).as_f64() ?? continue
+        let y = (p.at(1) ?? .Null).as_f64() ?? continue
+        if !x.is_finite() || !y.is_finite() { continue }
+        out.push(Sample {slot:move slot,index:index,frame:integer(frame,"frame_num",0),red:row.alliance=="red",
+                         xy:vision.xy(x,y),team:unique_team(row.team,rows,roster)})
+    }
+    out
+}
+
+priv fn seen_robot(entries:std.json.Value,slot:str) -> bool {
+    for i in 0..entries.len() {
+        let .Some(e) = entries.at_view(i) else { continue }
+        if string(e,"slot") == slot && !flag(e,"ghost",false) { return true }
+    }
+    false
+}
+
+priv fn clear_view(j:u64,tr:Transform,transforms:[Option<Transform>],masks:[vision.Rect],seen:bool) -> bool {
+    let size = tr.size
+    let u = tr.center.x
+    let v = tr.center.y
+    for mask in masks {
+        if u > mask.x.to_f64()-0.4*size && u < (mask.x+mask.width).to_f64()+0.4*size &&
+           v > mask.y.to_f64()-0.42*size && v < (mask.y+mask.height).to_f64() { return false }
+    }
+    for i in 0..transforms.len() {
+        if i == j { continue }
+        let .Some(other) = transforms[i] else { continue }
+        let delta = minus(other.center,tr.center)
+        if other.size > 1.05*size && delta.x.abs() < 0.58*other.size && delta.y.abs() < 0.42*other.size { return false }
+        if !seen && magnitude(delta) < 0.52*(other.size+size) { return false }
+    }
+    true
+}
+
+priv fn track_key(sample:Sample) -> str { "${sample.slot}/${sample.team.clone().unwrap_or("")}/${sample.red}" }
+
+priv fn motion(mut previous:Map<str,Motion>,mut sample:Sample,crop:vision.Frame,camera:u64,bearing:f64,center:vision.XYZ,fps:f64)
+    needs {Draw,vision.Media} {
+    let key = track_key(sample)
+    let gray = crop.gray() ?? return
+    let (ink,body,quality) = regions(crop,sample.red)
+    let next = Motion {gray:move gray,ink:move ink,body:move body,quality:quality,index:sample.index,
+                       frame:sample.frame,xy:sample.xy,camera:camera,bearing:bearing}
+    if previous.get_view(key) is .Some(prior) {
+        let (rate,trust) = estimate_turn(prior,next,center,fps)
+        sample.rate = rate
+        sample.trust = trust
+    }
+    previous.insert(move key,move next)
+}
+
+priv fn queue_appearance(mut pending:Vec<Pending>,pack:Option<Pack>,crop:vision.Frame,team:Option<str>,sample:u64,view:u64)
+    needs {vision.Media} {
+    let .Some(models) = pack else { return }
+    let .Some(key) = team else { return }
+    for i in 0..models.teams.len() {
+        if models.teams[i] != key { continue }
+        let img = crop.resize_area(64,64) ?? return
+        pending.push(Pending {sample:sample,view:view,head:i,bgr:move img.bgr})
+        return
+    }
+}
+
+priv fn observe(mut tracker:Tracker,ctx:Context,frame:vision.Frame,mf:std.json.Value,line:std.json.Value,index:u64,
+                rows:Map<str,Label>,roster:Map<str,str>) needs {Draw,vision.Media} {
+    if tracker.cameras.is_empty() { return }
+    let samples = observed_samples(mf,index,rows,roster)
+    if samples.is_empty() { return }
+    let n = integer(mf,"frame_num",0)
+    for i in 0..tracker.cameras.len() {
+        let camera = tracker.cameras[i]
+        if camera.start is .Some(a) && n < a { continue }
+        if camera.end is .Some(b) && n >= b { continue }
+        if in_gap(ctx,camera.name,n) { continue }
+        let center = camera.cam.center ?? continue
+        let main = camera.name == "main"
+        let entries = if main {field(line,"main")} else {field(field(line,"corners"),camera.name)}
+        let panel = frame.crop(camera.crop) ?? continue
+        let transforms:Vec<Option<Transform>> = []
+        for sample in samples { transforms.push(heading_transform(camera.cam,sample.xy,panel.width,panel.height)) }
+        for j in 0..samples.len() {
+            let .Some(tr) = transforms[j] else { continue }
+            let seen = seen_robot(entries,samples[j].slot)
+            if !clear_view(j,tr,transforms,camera.masks,seen) || blocked(center,samples[j].xy,tracker.prisms) { continue }
+            let img = tile(panel,tr) ?? continue
+            let fit = fit_square(img,samples[j].red,camera.cam,samples[j].xy,tr) ?? continue
+            if !seen && (fit.score < 0.24 || magnitude(fit.axis) < 0.2) { continue }
+            if main { motion(mut tracker.previous,mut samples[j],img,i,tr.bearing,center,tracker.fps) }
+            queue_appearance(mut tracker.pending,tracker.pack,img,samples[j].team,tracker.samples.len()+j,samples[j].views.len())
+            samples[j].views.push(HeadingView {main:main,camera:i,fit:fit,bearing:tr.bearing})
+        }
+    }
+    tracker.samples.append_move(move samples)
+}

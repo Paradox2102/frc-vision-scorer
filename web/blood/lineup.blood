@@ -3,6 +3,7 @@ namespace scorer
 // Indices at equally spaced positions, rounding halfway cases to even.
 // Used by digit sampling and by both kinds of event anchors.
 @export("px_spread")
+pub fn abi_spread(p:[f64],mut out:[f64]) -> u32 { spread(p,mut out) }
 pub fn spread(p:[f64], mut out:[f64]) -> u32 {
     if p.len() != 1 || !p[0].is_finite() || p[0] < 0.0 || p[0] > 4294967295.0 { return 0 }
     let n = p[0].to_u64()
@@ -23,6 +24,7 @@ pub fn spread(p:[f64], mut out:[f64]) -> u32 {
 // Ranked borrowed tiles: kind (1 digit, 2 elimination, 0 other), match id.
 // Keep a single match cap shared across the two passes.
 @export("px_borrow")
+pub fn abi_borrow(p:[f64],mut out:[f64]) -> u32 { borrow(p,mut out) }
 pub fn borrow(p:[f64], mut out:[f64]) -> u32 {
     if p.len() != 5+2*out.len() { return 0 }
     let used = Vec.filled<f64>(out.len(),0.0)
@@ -47,6 +49,7 @@ pub fn borrow(p:[f64], mut out:[f64]) -> u32 {
 
 // First maximum wins ties, including ties with non-team escape classes.
 @export("px_top_call")
+pub fn abi_top_call(p:[f64],mut out:[f64]) -> u32 { top_call(p,mut out) }
 pub fn top_call(p:[f64], mut out:[f64]) -> u32 {
     if p.len() < 2 || out.len() != 1 { return 0 }
     let top:u64 = 1
@@ -58,6 +61,7 @@ pub fn top_call(p:[f64], mut out:[f64]) -> u32 {
 // A chain with inadequate colour evidence is reported separately from a
 // chain excluded by scope. Ignore chains that have no unlabeled observations.
 @export("px_chain_gate")
+pub fn abi_chain_gate(p:[f64],mut out:[f64]) -> u32 { chain_gate(p,mut out) }
 pub fn chain_gate(p:[f64], mut out:[f64]) -> u32 {
     if p.len() != 3+5*out.len() { return 0 }
     for i in 0..out.len() {
@@ -75,6 +79,7 @@ pub fn chain_gate(p:[f64], mut out:[f64]) -> u32 {
 // previously labelled slot. Only direct reads can justify elimination.
 // Any label can veto it. Drop *both* candidates in a same-frame collision.
 @export("px_remaining_team")
+pub fn abi_remaining_team(p:[f64],mut out:[f64]) -> u32 { remaining_team(p,mut out) }
 pub fn remaining_team(p:[f64], mut out:[f64]) -> u32 {
     if p.len() < 1 { return 0 }
     let cursor:u64 = 1

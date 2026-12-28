@@ -1,0 +1,39 @@
+namespace identity
+
+priv fn test_sequence(n:u64) -> Vec<Frame> {
+    let frames:Vec<Frame> = []
+    for i in 0..n {
+        let robots:Vec<Robot> = []
+        for j in 0..3u64 {
+            robots.push(Robot {slot:"B${j+1}",alliance:"blue",position:.Some(vision.xy(4.0*j.to_f64(),i.to_f64()*0.1))})
+        }
+        frames.push(Frame {number:.Some(12*i.to_i64()),time:.Some(i.to_f64()/5.0),robots:move robots})
+    }
+    frames
+}
+
+test "windows split evenly and prioritize direct evidence over longer weaker decisions" {
+    let frames = test_sequence(41)
+    let ws = build_windows(frames,60.0)
+    assert ws.len() == 9 && ws[0].idx.len() == 14 && ws[2].idx.len() == 13
+    assert ws[0].samples == [0u64,4,9,13].to_vec()
+    let evidence = Map.new<u64,Decision>()
+    evidence.insert(0,Decision {team:"254",p:0.9,rank:1})
+    evidence.insert(3,Decision {team:"254",p:0.7,rank:2})
+    let lab = assemble_labels(frames.len(),ws,evidence)
+    assert lab.cleared == 14
+    assert lab.rows[0].get("B1")?.team.is_empty() && lab.rows[0].get("B2")?.team == "254"
+}
+
+test "bracketed fill blocks a team occupied by another slot and persists on a clean run" {
+    let frames = test_sequence(5)
+    frames[0].robots[0].team = "254"
+    frames[4].robots[0].team = "254"
+    frames[2].robots[1].team = "254"
+    let filled = apply_label_fill(mut frames,"bracketed")
+    assert filled.fills.len() == 2 && frames[2].robots[0].team.is_empty()
+    let more = test_sequence(5)
+    more[2].robots[0].team = "254"
+    let persisted = apply_label_fill(mut more,"persist")
+    assert persisted.fills.len() == 4 && more[0].robots[0].team == "254" && more[4].robots[0].team == "254"
+}

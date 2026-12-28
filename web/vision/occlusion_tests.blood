@@ -1,0 +1,57 @@
+namespace vision
+
+priv fn blind_test() -> bool needs {Media} fails {Error} {
+    let field = FieldModel{length_m:6.0,width_m:4.0,season:"2024",tag_size_m:0.16,
+                          tag_family:"36h11",tags:Map.new(),source_frame:"blue-corner"}
+    let h = Matrix.intrinsics(0.01,0.01,0.0,0.0)
+    let cal = CameraCalibration{mode:"homography",h:.Some(h.rows()),image_size:[600,400],robot_track_top_crop:0.25}
+    let crop = Rect{x:0,y:0,width:600,height:400}
+    let view = CameraView{name:"main",crop:crop,masks:[Rect{x:200,y:200,width:100,height:100}],calibration:.Some(cal.clone())}
+    let zone = compute_blind_zone([view],field,BlindOptions{})?
+    let summary = zone.summary()
+    assert summary.area_m2 == 7.0 && summary.components.len() == 2
+    assert summary.grid.nx == 24 && summary.grid.ny == 16
+    assert zone.contains(xy(2.5,2.5)) && zone.contains(xy(-3.0,-3.0))
+    assert !zone.contains(xy(3.125,2.5)) && zone.out_of_view("main",xy(3.125,2.5))
+    assert !zone.out_of_view("other",xy(2.5,2.5))
+    let restored = BlindZone.from_summary(summary)?
+    assert restored.distance_m(xy(3.125,2.5)) == 0.25
+    let cam = cal.prepare()?
+    let bounds = RectZone{x1:1.0,y1:0.0,x2:20.0,y2:20.0}
+    let people = [RectZone{x1:1.0,y1:14.0,x2:20.0,y2:20.0}]
+    let tracks = [OcclusionTrack{slot_id:"a",pos:xy(5.0,2.0),bounds:.Some(bounds)},
+                  OcclusionTrack{slot_id:"b",pos:xy(2.5,2.5),bounds:.None}]
+    let obs = resolve_occlusion(cam,tracks,people,[],.Some(zone),"main")
+    let a = obs.get("a") ?? return false
+    let b = obs.get("b") ?? return false
+    assert a.bumper_occluded && !a.view_occluded && a.cause == .Some("person")
+    assert b.view_occluded && !b.bumper_occluded && b.cause == .Some("blind")
+    let merged = merge_occlusion([obs])
+    let merged_b = merged.get("b") ?? return false
+    merged_b.blind == .Some(true)
+}
+
+test "blind zone clips, camera masks, margin dilation and bumper cause are independent" {
+    provide {Media} { assert blind_test() ?? false }
+}
+
+test "field occlusion probes reject near targets and extend rays behind visible contacts" {
+    let field = FieldModel{length_m:16.0,width_m:8.0,season:"2026",tag_size_m:0.16,
+                          tag_family:"36h11",tags:Map.new(),source_frame:"blue-corner"}
+    let shape = [xy(3.0,1.0),xy(4.0,1.0),xy(4.0,2.0),xy(3.0,2.0),xy(3.5,1.5)]
+    for i in 0..shape.len() {
+        let pos = xyz(shape[i].x,shape[i].y,1.5)
+        field.tags.insert(i.to_u32(),Tag{position:pos,rotation:Quaternion{w:1.0,x:0.0,y:0.0,z:0.0}})
+    }
+    let prisms = hub_prisms(field)
+    assert prisms.len() == 1 && prisms[0].footprint.len() == 4
+    let center = xyz(0.0,1.5,4.0)
+    assert !occluded_by_hub(center,prisms[0],xy(2.95,1.5))
+    assert occluded_by_hub(center,prisms[0],xy(5.0,1.5))
+    let zones = prism_bounding_zones(prisms,0.2)
+    assert point_in_zones(xy(2.8,1.5),zones)
+    assert !point_in_zones(xy(2.7,1.5),zones)
+    assert ray_enters_zones(xy(0.0,1.5),xy(2.5,1.5),zones,1.0)
+    let exit = predict_exit(xy(1.0,1.5),xy(1.0,0.0),prisms[0].footprint,0.35,6.0,0.3)
+    assert exit.is_some()
+}

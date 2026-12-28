@@ -1,0 +1,190 @@
+namespace scoring
+
+// The coarse density grid stays useful in piles. Individual detections
+// use either the model's boxes or peaks in the fine yellow response.
+pub struct Piece {
+    id:u64, x:f64,y:f64,vx:f64 = 0.0,vy:f64 = 0.0,confidence:f64
+    hits:u64 = 1,age:u64 = 1,missed:u64 = 0
+}
+
+pub struct Pieces {tracks:Vec<Piece> = [], next:u64 = 1, last:Option<f64> = .None}
+
+priv fn visible_pieces(p:Pieces,minimum:u64) -> Vec<Map<str,std.json.Value>> {
+    let out:Vec<Map<str,std.json.Value>> = []
+    for tr in p.tracks {
+        if tr.hits < minimum {continue}
+        let row:Map<str,std.json.Value> = Map.new()
+        put(mut row,"id",tr.id)
+        num(mut row,"x",tr.x,3); num(mut row,"y",tr.y,3)
+        num(mut row,"vx",tr.vx,2); num(mut row,"vy",tr.vy,2)
+        num(mut row,"conf",tr.confidence,3)
+        put(mut row,"state",if tr.missed > 0 {"occluded"} else {"visible"})
+        put(mut row,"age",tr.age)
+        out.push(row)
+    }
+    out
+}
+
+priv fn by_conf(a:Detection,b:Detection) -> std.Ordering {compare_float(b.confidence,a.confidence)}
+
+priv fn nms(move candidates:Vec<Detection>,radius:f64,yolo:bool) -> Vec<Detection> {
+    candidates.sort_by(by_conf)
+    let out:Vec<Detection> = []
+    let r2 = radius*radius
+    for d in candidates {
+        let duplicate = false
+        for p in out {
+            let dx = d.x-p.x
+            let dy = d.y-p.y
+            let dist = dx*dx+dy*dy
+            if dist < r2 || (yolo && dist == r2) {duplicate = true; break}
+        }
+        if !duplicate {out.push(Detection {x:d.x,y:d.y,confidence:std.num.min(1.0,d.confidence)})}
+    }
+    out
+}
+
+priv fn subpixel(a:f32,b:f32,c:f32) -> f64 {
+    let d = a.to_f64()-2.0*b.to_f64()+c.to_f64()
+    if d.abs() <= 1e-6 {return 0.0}
+    std.num.max(-0.5,std.num.min(0.5,0.5*(a.to_f64()-c.to_f64())/d))
+}
+
+priv fn peaks(sub:Vec<f32>,seen:Vec<bool>,f:Field,c:FloorConfig) -> Vec<Detection> needs {ImageOps} {
+    let sigma = std.num.max(0.6,c.piece_smooth_sigma_m/f.sub)
+    let score = gaussian(sub,f.sx,sigma)
+    for k in 0..score.len() {if !seen[k] {score[k] = 0.0}}
+    let out:Vec<Detection> = []
+    for k in 0..score.len() {
+        if score[k] < c.piece_peak_thresh.to_f32() {continue}
+        let i = k%f.sx
+        let j = k/f.sx
+        let x0 = if i > 0 {i-1} else {i}
+        let y0 = if j > 0 {j-1} else {j}
+        let best = score[k]
+        for y in y0..std.num.min(f.sy,j+2) {
+            for x in x0..std.num.min(f.sx,i+2) {best = std.num.max(best,score[y*f.sx+x])}
+        }
+        if score[k] < best-1e-6 {continue}
+        let x = i.to_f64()
+        let y = j.to_f64()
+        if i > 0 && i+1 < f.sx {x += subpixel(score[k-1],score[k],score[k+1])}
+        if j > 0 && j+1 < f.sy {y += subpixel(score[k-f.sx],score[k],score[k+f.sx])}
+        x = (x+0.5)*f.sub
+        y = (y+0.5)*f.sub
+        if x <= f.length && y <= f.width {out.push(Detection {x:x,y:y,confidence:score[k].to_f64()})}
+    }
+    out
+}
+
+priv fn predict(tr:Piece,f:Field,dt:f64) -> vision.XY {
+    vision.xy(std.num.min(f.length,std.num.max(0.0,tr.x+tr.vx*dt)),std.num.min(f.width,std.num.max(0.0,tr.y+tr.vy*dt)))
+}
+
+priv fn measured(mut tr:Piece,d:Detection,p:vision.XY,dt:f64) {
+    let vx = (d.x-tr.x)/dt
+    let vy = (d.y-tr.y)/dt
+    let speed = vx.hypot(vy)
+    if speed > 4.5 {vx *= 4.5/speed; vy *= 4.5/speed}
+    tr.vx = 0.65*tr.vx+0.35*vx
+    tr.vy = 0.65*tr.vy+0.35*vy
+    tr.x = (1.0-0.55)*p.x+0.55*d.x
+    tr.y = (1.0-0.55)*p.y+0.55*d.y
+    tr.confidence = 0.5*(tr.confidence+d.confidence)
+    tr.hits += 1
+    tr.missed = 0
+}
+
+priv fn update_pieces(mut pieces:Pieces,t:f64,dets:Vec<Detection>,seen:Vec<bool>,f:Field,c:FloorConfig) {
+    let dt = std.num.max(0.001,std.num.min(1.0,t-(pieces.last ?? t-0.1)))
+    pieces.last = .Some(t)
+    let cost:Vec<f64> = []
+    let predicted:Vec<vision.XY> = []
+    for tr in pieces.tracks {
+        let p = predict(tr,f,dt)
+        predicted.push(p)
+        for d in dets {
+            let dist = (p.x-d.x).hypot(p.y-d.y)
+            cost.push(if dist <= c.piece_match_gate_m {dist} else {1e6})
+        }
+    }
+    let n = dets.len()
+    let matches = assign(cost,pieces.tracks.len(),n)
+    let used = Vec.filled<bool>(n,false)
+    let kept:Vec<Piece> = []
+    for i in 0..pieces.tracks.len() {
+        let tr = pieces.tracks[i].clone()
+        let p = predicted[i]
+        let j = matches[i]
+        tr.age += 1
+        if j < n && cost[i*n+j] <= c.piece_match_gate_m {
+            measured(mut tr,dets[j],p,dt)
+            used[j] = true
+        } else {
+            tr.missed += 1
+            tr.vx *= 0.70; tr.vy *= 0.70
+            tr.x = p.x; tr.y = p.y
+            let ix = std.num.min((p.x/f.cell).to_u64(),f.nx-1)
+            let iy = std.num.min((p.y/f.cell).to_u64(),f.ny-1)
+            let limit = if seen[ix+iy*f.nx] {c.piece_max_missed_visible} else {c.piece_max_missed_occluded}
+            if tr.hits < c.piece_min_hits || tr.missed > limit {continue}
+        }
+        kept.push(tr)
+    }
+    for j in 0..n {
+        if used[j] {continue}
+        let d = dets[j]
+        kept.push(Piece {id:pieces.next,x:d.x,y:d.y,confidence:d.confidence})
+        pieces.next += 1
+    }
+    pieces.tracks = kept
+}
+
+priv fn piece_step(mut pieces:Pieces,t:f64,a:Fusion,f:Field,c:FloorConfig,robots:Vec<vision.XY>) needs {ImageOps} {
+    let sub = Vec.filled<f32>(a.sub.len(),0.0)
+    let visible = Vec.filled<bool>(a.sub.len(),false)
+    let count = Vec.filled<u64>(f.mask.len(),0)
+    let radius = (c.robot_footprint_m/f.sub).ceil()
+    let cover:Vec<vision.XY> = []
+    for r in robots {cover.push(vision.xy((r.x/f.sub).round_ties_even(),(r.y/f.sub).round_ties_even()))}
+    for i in 0..sub.len() {
+        if a.sub_weight[i] <= 1e-6 {continue}
+        let x = i%f.sx
+        let y = i/f.sx
+        if occupied(cover,x.to_f64(),y.to_f64(),radius) {continue}
+        let cell = x/f.div+y/f.div*f.nx
+        visible[i] = true
+        count[cell] += 1
+        sub[i] = a.sub[i]/a.sub_weight[i]
+    }
+    let seen:Vec<bool> = []
+    for n in count {seen.push(n.to_f64() >= 0.3*(f.div*f.div).to_f64())}
+    let proposals = if a.yolo {a.candidates.clone()} else {peaks(sub,visible,f,c)}
+    let filtered = nms(move proposals,c.piece_nms_radius_m,a.yolo)
+    let det:Vec<Detection> = []
+    for d in filtered {
+        if d.x < 0.0 || d.y < 0.0 || d.x > f.length || d.y > f.width {continue}
+        if a.yolo && occupied(robots,d.x,d.y,c.robot_footprint_m) {continue}
+        det.push(d.clone())
+    }
+    update_pieces(mut pieces,t,det,seen,f,c)
+}
+
+test "piece identity survives an occlusion but not a long clear gap" {
+    let p = Pieces {}
+    let c = FloorConfig {}
+    let cfg = Config {event_key:"e",match_key:"m",replay_id:"id",year:2026,fps:30.0,field_m:[1.0,1.0]}
+    let field = grid(cfg,c)
+    let hit:Vec<Detection> = [Detection {x:0.5,y:0.5,confidence:0.85}]
+    let visible = Vec.filled<bool>(16,true)
+    let hidden = Vec.filled<bool>(16,false)
+    update_pieces(mut p,0.0,hit,visible,field,c)
+    assert visible_pieces(p,2).is_empty()
+    update_pieces(mut p,0.1,hit,visible,field,c)
+    for i in 2..7u64 {update_pieces(mut p,i.to_f64()*0.1,[],hidden,field,c)}
+    assert visible_pieces(p,2).len() == 1
+    update_pieces(mut p,0.7,hit,visible,field,c)
+    assert p.tracks[0].id == 1 && p.tracks[0].hits == 3
+    for i in 8..11u64 {update_pieces(mut p,i.to_f64()*0.1,[],visible,field,c)}
+    assert p.tracks.is_empty()
+}

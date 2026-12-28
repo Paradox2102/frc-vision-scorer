@@ -1,0 +1,294 @@
+namespace scoring
+
+pub struct Robot {
+    id:str,side:str,x:f64,y:f64,boxes:Map<str,Rect> = Map.new()
+    hub:vision.XYZ,target:vision.XYZ,shooting:bool
+    shoot:f64 = 0.0,pass_score:f64 = 0.0
+}
+
+pub struct Buffered {
+    t:f64,main:vision.Frame,previous:Option<vision.Frame>
+    robots:Map<str,Rect>,real:Map<str,bool>,others:Vec<Rect>,rows:Vec<Robot>
+}
+
+pub struct LaunchState {
+    cfg:LaunchConfig, thresholds:Motion, at:i64 = -1
+    previous:Map<str,RawFrame> = Map.new()
+    masks:Map<str,Dynamic> = Map.new()
+    rows:Vec<Robot> = []
+    history:Map<str,Vec<f64>> = Map.new()
+    clips:Vec<Buffered> = []
+    lags:Map<str,f64> = Map.new(),suppressed:Vec<str> = []
+    states:std.json.Value = .Null
+}
+
+priv fn new_launch() -> LaunchState {
+    let c = LaunchConfig {}
+    let th = launch_motion(c)
+    LaunchState {cfg:c,thresholds:th}
+}
+
+priv fn hub_target(field:Field,side:str,z:f64) -> vision.XYZ {
+    for p in field.hubs {
+        if p.footprint.len() == 0 {continue}
+        let x:f64 = 0.0
+        let y:f64 = 0.0
+        for pt in p.footprint {x += pt.x; y += pt.y}
+        x /= p.footprint.len().to_f64()
+        y /= p.footprint.len().to_f64()
+        if (x < field.length*0.5) == (side == "blue") {return vision.xyz(x,y,z)}
+    }
+    vision.xyz(if side == "blue" {4.62} else {field.length-4.62},field.width*0.5,z)
+}
+
+priv fn robot_list(data:FrameData,f:Field,c:LaunchConfig,alliances:std.json.Value) -> Vec<Robot> {
+    let out:Vec<Robot> = []
+    let roster:Map<str,str> = Map.new()
+    for side in ["blue","red"] {
+        if alliances.get_view(side) is .Some(ids) {
+            for i in 0..ids.len() {roster.insert(text(ids.at(i) ?? .Null),side.clone())}
+        }
+    }
+    let ids:Vec<str> = []
+    for visible in [true,false] {
+        for i in 0..data.robots.len() {
+            let .Some(r) = data.robots.at_view(i) else {continue}
+            let state = fallback(jstr(r,"state"),"visible")
+            if state == "empty" {continue}
+            let b = box_values(r)
+            if (state == "visible" && b.len() >= 4) != visible {continue}
+            let .Some(pos) = r.get_view("field_pos") else {continue}
+            let x = index_number(pos,0)
+            let y = index_number(pos,1)
+            if !x.is_finite() || !y.is_finite() {continue}
+            let team = norm_team(r.get("team_number") ?? .Null)
+            let key = fallback(team,text(r.get("slot") ?? .Null))
+            if key.is_empty() {continue}
+            let side = roster.get(team) ?? fallback(jstr(r,"alliance"),"blue")
+            let blue = side == "blue"
+            let ax = if blue {x} else {f.length-x}
+            let hub = hub_target(f,side,c.hub_z_m)
+            let shoot = ax <= f.az+c.shoot_zone_margin_m
+            let tx = if blue {f.az*0.55} else {f.length-f.az*0.55}
+            let target = if shoot {hub} else {vision.xyz(tx,y,c.pass_target_z_m)}
+            let row = Robot {id:key.clone(),side:side,x:x,y:y,hub:hub,target:target,shooting:shoot}
+            if visible {row.boxes.insert("main",Rect {x0:b[0],y0:b[1],x1:b[2],y1:b[3]})}
+            let idx = add_id(mut ids,key)
+            if idx == out.len() {out.push(row)} else {out[idx] = row}
+        }
+    }
+    out
+}
+
+priv fn corner_robots(mut rows:Vec<Robot>,v:View,m:Dynamic,offset:f64) {
+    for b in m.robots {
+        let foot = v.cam.image_to_field(vision.xy((b.x0+b.x1)*0.5,b.y1),0.0) ?? continue
+        let origin = v.cam.push_from_camera(foot,offset)
+        let near = 0.85
+        let idx = rows.len()
+        for i in 0..rows.len() {
+            let dist = (origin.x-rows[i].x).hypot(origin.y-rows[i].y)
+            if dist <= near {near = dist; idx = i}
+        }
+        if idx < rows.len() {rows[idx].boxes.insert(v.id.clone(),b)}
+    }
+}
+
+priv fn fallback_box(cam:vision.Camera,x:f64,y:f64) -> Option<Rect> {
+    let n:u64 = 0
+    let x0 = cam.width.to_f64()
+    let y0 = cam.height.to_f64()
+    let x1:f64 = 0.0
+    let y1:f64 = 0.0
+    for dx in [-0.42f64,0.42] {
+        for dy in [-0.42f64,0.42] {
+            for z in [0.0f64,0.85] {
+                let p = cam.visible_point(vision.xyz(x+dx,y+dy,z),.Some(20.0)) ?? continue
+                x0 = std.num.min(x0,p.x); x1 = std.num.max(x1,p.x)
+                y0 = std.num.min(y0,p.y); y1 = std.num.max(y1,p.y)
+                n += 1
+            }
+        }
+    }
+    x0 = std.num.max(0.0,x0); x1 = std.num.min(cam.width.to_f64(),x1)
+    y0 = std.num.max(0.0,y0); y1 = std.num.min(cam.height.to_f64(),y1)
+    if n < 4 || x1-x0 < 12.0 || y1-y0 < 12.0 {return .None}
+    .Some(Rect {x0:x0,y0:y0,x1:x1,y1:y1})
+}
+
+priv fn target_dx(v:View,r:Robot,b:Rect) -> f64 {
+    if v.cam.visible_point(r.target,.Some(600.0)) is .Some(p) {return p.x-(b.x0+b.x1)*0.5}
+    if v.id != "main" {0.0} else if r.side == "blue" {-100.0} else {100.0}
+}
+
+priv fn stroke_cost(v:View,r:Robot,s:Stroke,c:LaunchConfig) -> f64 {
+    let b = r.boxes.get(v.id) ?? return 1e9
+    let w = std.num.max(8.0,b.x1-b.x0)
+    let h = std.num.max(8.0,b.y1-b.y0)
+    let dx = target_dx(v,r,b)
+    let x0 = b.x0-w*(if dx >= 0.0 {c.corridor_back_mult} else {c.corridor_fwd_mult})
+    let x1 = b.x1+w*(if dx >= 0.0 {c.corridor_fwd_mult} else {c.corridor_back_mult})
+    let y0 = std.num.max(0.0,b.y0-h*c.corridor_up_mult)
+    if v.cam.visible_point(vision.xyz(r.x,r.y,c.corridor_up_m),.Some(200.0)) is .Some(top) {
+        if top.y < b.y0-15.0 {y0 = std.num.max(top.y,y0)}
+    }
+    if s.u < x0 || s.u > x1 || s.v < y0 || s.v > b.y0+0.05*h {return 1e9}
+    let above = b.y0-s.v
+    if above < 0.35*h && s.dv > -c.min_upward_px {return 1e9}
+    if dx.abs() >= c.dir_align_min_dx_px {
+        let sign = if dx > 0.0 {1.0} else {-1.0}
+        if s.du*sign < -c.dir_align_tol_px {return 1e9}
+    }
+    let origin = s.u
+    if s.dv < -1.0 && s.v < b.y0 {origin -= s.du*std.num.min(18.0,above/(-s.dv))}
+    let d = (origin-(b.x0+b.x1)*0.5).abs()/std.num.max(20.0,w)
+    if d > 1.75 {return 1e9}
+    d+0.15*std.num.max(0.0,above)/std.num.max(h,20.0)-(if r.shooting {0.45} else {0.0})
+}
+
+priv fn attribute_strokes(mut rows:Vec<Robot>,v:View,scan:Scan,c:LaunchConfig) {
+    let scores = zeros(rows.len())
+    for s in scan.strokes {
+        let best = 1e9
+        let winner = rows.len()
+        for i in 0..rows.len() {
+            let d = stroke_cost(v,rows[i],s,c)
+            if d < best {best = d; winner = i}
+        }
+        if winner < rows.len() {scores[winner] += if s.dv <= -c.min_upward_px {1.0} else {0.55}}
+    }
+    for i in 0..rows.len() {
+        if rows[i].shooting {rows[i].shoot = std.num.max(rows[i].shoot,scores[i])}
+        else {rows[i].pass_score = std.num.max(rows[i].pass_score,scores[i])}
+    }
+}
+
+priv fn camera_frame(frame:vision.Frame,id:str,cfg:Config) -> Option<vision.Frame> {
+    let cal = cfg.calibrations.get(id) ?? return .None
+    let crop = cfg.crops.get(id) ?? (cal.crop_region.clone() ?? [])
+    if crop.len() == 4 {
+        let rect = vision.Rect.from_array(crop) ?? return .None
+        let out = frame.crop(rect) ?? return .None
+        return .Some(out)
+    }
+    if cal.image_size.len() == 2 && frame.width == cal.image_size[0] && frame.height == cal.image_size[1] {return .Some(frame.clone())}
+    .None
+}
+
+priv fn previous_view(recent:Vec<RawFrame>,frame:vision.Frame,cfg:Config,id:str,n:i64) -> Option<vision.Frame> {
+    let k = recent.len()
+    if k == 0 || recent[k-1].n != n-1 {return .None}
+    let prev = camera_frame(recent[k-1].frame,id,cfg) ?? return .None
+    if k >= 2 && recent[k-2].n == n-2 && repeated(prev,frame) {
+        if camera_frame(recent[k-2].frame,id,cfg) is .Some(older) && !repeated(older,frame) {return .Some(older.clone())}
+    }
+    .Some(prev)
+}
+
+priv fn buffer_main(mut l:LaunchState,v:View,m:Dynamic,t:f64,frame:vision.Frame,prev:Option<vision.Frame>) {
+    if !l.clips.is_empty() && t-l.clips[l.clips.len()-1].t < 0.16 {return}
+    let boxes:Map<str,Rect> = Map.new()
+    let real:Map<str,bool> = Map.new()
+    for r in l.rows {
+        let b = r.boxes.get("main") ?? (fallback_box(v.cam,r.x,r.y) ?? continue)
+        boxes.insert(r.id.clone(),b)
+        real.insert(r.id.clone(),true)
+    }
+    let others = m.robots.clone()
+    for p in m.persons {others.push(p)}
+    if l.clips.len() >= 5 {let _ = l.clips.remove(0) ?? return}
+    l.clips.push(Buffered {t:t,main:frame.clone(),previous:prev.clone(),robots:boxes,real:real,others:others,rows:l.rows.clone()})
+}
+
+priv fn scan_view(mut l:LaunchState,f:Floor,v:View,frame:vision.Frame,prev:Option<vision.Frame>,data:FrameData,cfg:Config,net:bool) needs {ImageOps} {
+    let t = data.frame_num.to_f64()/std.num.max(cfg.fps,1.0)
+    let persons = child(data.cameras,v.id,"persons")
+    if persons is .Null {persons = f.persons.get(v.id) ?? .Null}
+    let m = masks_for(v.id,data,persons,f.cfg)
+    if v.id != "main" {corner_robots(mut l.rows,v,m,otherwise(jnum(cfg.settings,"ground_center_offset_m"),0.0))}
+    let dt = 1.0/std.num.max(cfg.fps,1.0)
+    let prior = prev.clone()
+    if prior.is_none() && l.previous.get_view(v.id) is .Some(last) {
+        prior = .Some(last.frame.clone())
+        dt *= (data.frame_num-last.n).to_f64()
+    }
+    let scan = motion(frame,prior,dt,v,m,l.thresholds,l.cfg)
+    attribute_strokes(mut l.rows,v,scan,l.cfg)
+    if net && v.id == "main" {
+        let previous:Option<vision.Frame> = if scan.interlaced {.None} else {prev.clone()}
+        buffer_main(mut l,v,m,t,frame,previous)
+    }
+    l.previous.insert(v.id.clone(),RawFrame {n:data.frame_num,frame:frame.clone()})
+    l.masks.insert(v.id.clone(),m)
+}
+
+priv fn prepare(mut game:Game,frame:vision.Frame,data:FrameData,views:Map<str,vision.Frame>,net:bool) needs {ImageOps} {
+    if game.launch.at == data.frame_num || game.floor.views.is_empty() {return}
+    game.launch.at = data.frame_num
+    game.launch.rows = robot_list(data,game.floor.field,game.launch.cfg,game.cfg.alliances)
+    game.launch.masks.clear()
+    game.launch.lags.clear()
+    game.launch.suppressed.clear()
+    for v in game.floor.views {
+        if views.get_view(v.id) is .Some(img) {
+            if !img.valid() {continue}
+            let prev = previous_view(game.recent,img,game.cfg,v.id,data.frame_num)
+            scan_view(mut game.launch,game.floor,v,img,prev,data,game.cfg,net)
+        } else if views.len() == 0 && v.id == "main" && frame.valid() {
+            let prev = previous_view(game.recent,frame,game.cfg,v.id,data.frame_num)
+            scan_view(mut game.launch,game.floor,v,frame,prev,data,game.cfg,net)
+        }
+    }
+}
+
+priv fn resolve_launch(mut l:LaunchState,f:Field,t:f64,net:Option<Map<str,f64>>) -> std.json.Value {
+    let c = l.cfg
+    let active = !net.is_none()
+    let args:Vec<f64> = [t,if active {c.net_smooth_window_s} else {c.smooth_window_s},
+                  flag(active),f.length,f.az,if active {c.net_shoot_thresh} else {c.shoot_thresh},
+                  if active {c.net_pass_thresh} else {c.pass_thresh},c.defender_suppress_dist_m]
+    for r in l.rows {
+        let hist = l.history.get(r.id) ?? []
+        let p = if net is .Some(values) {values.get(r.id) ?? -1.0} else {-1.0}
+        if p >= 0.0 && l.suppressed.contains(r.id) {p *= 0.25}
+        let lag = l.lags.get(r.id) ?? 0.0
+        let corner = !r.boxes.contains("main") && r.boxes.len() > 0
+        for x in [r.x,r.y,flag(r.side == "blue"),flag(r.shooting),p,flag(corner),
+                  r.shoot,r.pass_score,lag,r.hub.x,r.hub.y,(hist.len()/3).to_f64()] {args.push(x)}
+        for x in hist {args.push(x)}
+    }
+    let result = zeros(l.rows.len()*8)
+    let _ = scorer.launch(args,mut result)
+    let states:Map<str,std.json.Value> = Map.new()
+    for i in 0..l.rows.len() {
+        let r = l.rows[i]
+        let k = i*8
+        let hist = l.history.get(r.id) ?? []
+        hist.push(t); hist.push(result[k]); hist.push(result[k+1])
+        hist = hist.slice(result[k+2].to_u64()*3,hist.len())
+        l.history.insert(r.id.clone(),hist)
+        let row:Map<str,std.json.Value> = Map.new()
+        put(mut row,"robot",r.id); put(mut row,"alliance",r.side)
+        num(mut row,"x",r.x,2); num(mut row,"y",r.y,2)
+        num(mut row,"shoot_score",result[k+3],3); num(mut row,"pass_score",result[k+4],3)
+        num(mut row,"t_lag_s",result[k+5],3); num(mut row,"dist_hub_m",result[k+6],2)
+        let names = ["idle","shooting","passing"]
+        put(mut row,"action",names[result[k+7].to_u64()])
+        put(mut row,"target",pair(r.target.x,r.target.y))
+        put(mut row,"has_box",r.boxes.len() > 0)
+        put(mut states,r.id,row)
+    }
+    l.states = json(states)
+    l.states.clone()
+}
+
+priv fn radar(states:std.json.Value) -> Vec<std.json.Value> {
+    let rows:Vec<std.json.Value> = []
+    if states is .Object {keys,values} {
+        for i in 0..keys.len() {
+            let action = jstr(values.get(i),"action")
+            if action == "shooting" || action == "passing" {rows.push(values.get(i).clone())}
+        }
+    }
+    rows
+}

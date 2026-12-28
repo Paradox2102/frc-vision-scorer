@@ -1,0 +1,224 @@
+namespace host
+
+priv fn layout_shape(cameras:[vision.CameraLayout],width:u32,height:u32) -> Map<str,std.json.Value> {
+    c_map(std.json.Value.parse(vision.cameras_to_json(cameras,width,height)) ?? .Null)
+}
+
+priv fn layout_dimensions(data:Map<str,std.json.Value>) -> Option<Vec<u32>> {
+    let dims = std.json.decode<Vec<u32>>(c_item(data,"frame_size").encode()) ?? return .None
+    if dims.len() != 2 || dims[0] == 0 || dims[1] == 0 || dims[0] > 32768 || dims[1] > 32768 { return .None }
+    .Some(move dims)
+}
+
+priv fn layout_payload(event:str,updated:bool) -> http.Response needs {std.sys.Fs} {
+    let prefix = layout_prefix(event)
+    let rec = c_read("$prefix.json")
+    let cameras = vision.load_layout(CAL_LAYOUT,CAL_UPLOADS,event) ?? return c_error("Cannot load camera layout")
+    let dims = layout_dimensions(rec) ?? [1920u32,1080u32]
+    let effective = layout_shape(cameras,dims[0],dims[1])
+    let _ = effective.remove("frame_size")
+    let out:Map<str,std.json.Value> = Map.new()
+    if updated { out.insert("status",.Str("ok")) }
+    cp_field(mut out,"event",event)
+    cp_field(mut out,"effective",effective)
+    cp_field(mut out,"has_preview",exists("$prefix.jpg"))
+    cp_field(mut out,"frame_size",dims)
+    let _ = rec.remove("diag")
+    if rec.is_empty() { out.insert("record",.Null) }
+    else { cp_field(mut out,"record",rec) }
+    http.Response.json(200,out)
+}
+
+priv fn layout_video(event:str) -> Option<str> needs {std.sys.Fs} {
+    let raw = c_read("${layout_prefix(event)}.json")
+    let video = text_field(c_map(c_item(raw,"diag")),"video")
+    if !video.is_empty() {
+        if (try events.resolve_calib_video_path(video)) is .Ok(path) { return .Some(move path) }
+    }
+    let .Some(local) = local_reference(event) else { return .None }
+    .Some(move local.path)
+}
+
+priv fn time_header(seconds:f64) -> str {
+    let n = (seconds*100.0).round_ties_even().to_u64()
+    let a = n/100
+    let b = n%100
+    if b < 10 { "$a.0$b" } else { "$a.$b" }
+}
+
+priv fn layout_video_frame(path:str,t:f64) -> Option<http.Response> needs {vision.Media} {
+    let info = vision.probe(path) ?? return .None
+    let fps = if info.fps > 0.0 { info.fps } else { 30.0 }
+    let duration = info.frames.to_f64()/fps
+    let time = std.num.max(0.0,t)
+    if duration > 0.0 { time = time.clamp(0.0,std.num.max(0.0,duration-1.0/fps)) }
+    let image = vision.read_frame_at(path,time) ?? return .None
+    let bytes = image.jpeg(92) ?? return .None
+    .Some(http.Response.bytes(200,move bytes).with_content_type("image/jpeg").with_header("Cache-Control","no-store")
+        .with_header("X-Video-Duration",time_header(duration)).with_header("X-Video-Time",time_header(time))
+        .with_header("X-Frame-Source","video"))
+}
+
+priv fn layout_frame(event:str,t:str,saved:str) -> http.Response needs {std.sys.Fs,vision.Media} {
+    if saved != "1" && std.text.lower(saved) != "true" {
+        let time = if t.is_empty() { 60.0 } else { std.num.parse_f64(t) ?? return http.Response.status_json(422) }
+        if layout_video(event) is .Some(path) {
+            if layout_video_frame(path,time) is .Some(response) { return move response }
+        }
+    }
+    let path = "${layout_prefix(event)}_frame.jpg"
+    if !exists(path) { return not_found("no footage or saved frame") }
+    c_preview(path,"no footage or saved frame").with_header("X-Video-Duration","0")
+        .with_header("X-Video-Time","0").with_header("X-Frame-Source","saved")
+}
+
+priv fn valid_layout_bounds(cameras:[vision.CameraLayout]) -> bool {
+    for c in cameras {
+        if c.name.len() > 128 { return false }
+        let r = c.crop
+        if r.x > 32768 || r.y > 32768 || r.width > 32768 || r.height > 32768 { return false }
+        for m in c.masks {
+            if m.x > 32768 || m.y > 32768 || m.width > 32768 || m.height > 32768 { return false }
+        }
+    }
+    true
+}
+
+priv fn layout_preview(mut image:vision.Frame,active:[vision.CameraLayout],other:[vision.CameraLayout]) needs {hud.Draw} {
+    if !valid_layout_bounds(active) || !valid_layout_bounds(other) { return }
+    for c in active {
+        let r = c.crop
+        let x = r.x.to_i32()
+        let y = r.y.to_i32()
+        let color:u32 = match c.name {
+            "main" => 0x00ff00
+            "corner_left" => 0x00c8ff
+            "corner_right" => 0xff00ff
+            _ => 0xffff00
+        }
+        for m in c.masks {
+            let mx = x+m.x.to_i32()
+            let my = y+m.y.to_i32()
+            hud.fill(mut image,hud.box(mx,my,mx+m.width.to_i32(),my+m.height.to_i32()),0xff0000,0.35)
+        }
+        hud.rect(mut image,hud.box(x,y,x+r.width.to_i32()-1,y+r.height.to_i32()-1),color,3)
+        let label = "${c.name} $x,$y ${r.width}x${r.height}"
+        hud.text(mut image,label,hud.pt(x+8,y+28),0.8,0,4,16)
+        hud.text(mut image,label,hud.pt(x+8,y+28),0.8,color,2,16)
+    }
+    for c in other {
+        let x = c.crop.x.to_i32()
+        let y = c.crop.y.to_i32()
+        let u = x+c.crop.width.to_i32()
+        let v = y+c.crop.height.to_i32()
+        let i = x
+        while i < u {
+            for j in [y,v-1] { hud.line(mut image,hud.pt(i,j),hud.pt(std.num.min(i+12,u),j),0xffa500,2,8) }
+            i += 24
+        }
+        i = y
+        while i < v {
+            for j in [x,u-1] { hud.line(mut image,hud.pt(j,i),hud.pt(j,std.num.min(i+12,v)),0xffa500,2,8) }
+            i += 24
+        }
+    }
+}
+
+priv fn refresh_layout(event:str,record:Map<str,std.json.Value>) needs {std.sys.Fs,vision.Media,hud.Draw} {
+    let prefix = layout_prefix(event)
+    let data = std.sys.Fs.read_regular_bounded_nofollow("${prefix}_frame.jpg",67108864) ?? return
+    let image = vision.Frame.decode(data.into_vec()) ?? return
+    let active = vision.layout_to_cameras(std.json.encode(record),false) ?? return
+    let other:Vec<vision.CameraLayout> = []
+    if text_field(record,"status") != "auto" && record.contains("detected") {
+        let extra:Map<str,std.json.Value> = Map.new()
+        extra.insert("cameras",c_item(record,"detected"))
+        other = vision.layout_to_cameras(std.json.encode(extra),false) ?? []
+    }
+    layout_preview(mut image,active,other)
+    let bytes = image.jpeg(85) ?? return
+    std.sys.Fs.write_atomic("$prefix.jpg",bytes) ?? ()
+}
+
+priv fn crop_map(cameras:[vision.CameraLayout]) -> Map<str,vision.Rect> {
+    let map:Map<str,vision.Rect> = Map.new()
+    for c in cameras { map.insert(c.name.clone(),c.crop) }
+    map
+}
+
+priv fn layout_conflicts(event:str,cameras:[vision.CameraLayout]) -> Vec<str> needs {std.sys.Fs} {
+    let proposed = crop_map(cameras)
+    let names = camera_list(event,true)
+    for c in cameras { if !names.contains(c.name) { names.push(c.name.clone()) } }
+    names.sort()
+    let messages:Vec<str> = []
+    for name in names {
+        let default = cal_layout("",name)
+        for v in c_versions(event,name) {
+            let source = c_map(v.source.clone() ?? .Null)
+            let original = c_rect(c_item(source,"crop"))
+            if original.is_none() { if default is .Some(camera) { original = .Some(camera.crop) } }
+            let .Some(prev) = original else { continue }
+            let msg = if (try proposed.get(name)) is .Ok(next) {
+                if !origin_moved(prev,next) { continue }
+                if (prev.y.to_i64()-next.y.to_i64()).abs() > 4 { "$name y ${prev.y} vs new ${next.y}" }
+                else { "$name x ${prev.x} vs new ${next.x}" }
+            } else { "$name has calibrations but the new layout has no $name view" }
+            if !messages.contains(msg) { messages.push(move msg) }
+        }
+    }
+    messages
+}
+
+priv fn invalidate_ready(event:str,before:[vision.CameraLayout],after:[vision.CameraLayout]) needs {std.sys.Fs} {
+    let old = crop_map(before)
+    let next = crop_map(after)
+    let names = old.keys()
+    for name in next.keys_view() { if !names.contains(name) { names.push(name.clone()) } }
+    for name in names {
+        if (try old.get(name)) is .Ok(a) {
+            if (try next.get(name)) is .Ok(b) { if !origin_moved(a,b) { continue } }
+        }
+        let file = auto_path(event,name)
+        let rec = c_read(file)
+        if text_field(rec,"status") != "ready" { continue }
+        rec.insert("status",.Str("failed"))
+        rec.insert("reason",.Str("Layout changed. Run calibration again."))
+        c_save(file,rec) ?? ()
+    }
+}
+
+priv fn layout_save(ctx:CalContext) -> http.Response needs {std.sys.Fs,std.sys.Clock,vision.Media,hud.Draw} {
+    if cal_job_active(ctx.event) { return c_conflict("Calibration is running for ${ctx.event}") }
+    let cams = vision.layout_to_cameras(std.json.encode(ctx.body),false) ?? return bad("Invalid layout or crop")
+    if cams.is_empty() || cams[0].name != "main" { return bad("A layout needs a main camera") }
+    if !valid_layout_bounds(cams) { return bad("Invalid camera bounds") }
+    let conflicts = layout_conflicts(ctx.event,cams)
+    let reason = "edited manually"
+    if !conflicts.is_empty() {
+        let detail = std.text.join(conflicts,", ")
+        if !c_flag(ctx.body,"force") {
+            let error:Map<str,std.json.Value> = Map.new()
+            error.insert("error",.Str("This would move an existing crop origin. $detail. Send force to override."))
+            cp_field(mut error,"conflicts",conflicts)
+            return http.Response.json(409,error)
+        }
+        reason = "$reason (forced over $detail)"
+    }
+    let file = "${layout_prefix(ctx.event)}.json"
+    let prior = c_read(file)
+    let dims = layout_dimensions(ctx.body) ?? layout_dimensions(prior) ?? [1920u32,1080u32]
+    let record = layout_shape(cams,dims[0],dims[1])
+    cp_field(mut record,"event_key",ctx.event)
+    record.insert("status",.Str("confirmed"))
+    record.insert("source",.Str("manual"))
+    record.insert("reason",.Str(move reason))
+    record.insert("saved_at",.Str(now()))
+    for key in ["diag","confidence"] { cp_field(mut record,key,c_map(c_item(prior,key))) }
+    if prior.contains("detected") { record.insert("detected",c_item(prior,"detected")) }
+    let before = vision.load_layout(CAL_LAYOUT,CAL_UPLOADS,ctx.event) ?? []
+    c_save(file,record) ?? return c_error("Could not store camera layout")
+    invalidate_ready(ctx.event,before,cams)
+    refresh_layout(ctx.event,record)
+    layout_payload(ctx.event,true)
+}

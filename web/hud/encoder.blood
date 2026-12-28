@@ -1,5 +1,6 @@
 namespace hud
 
+@derive(Copy)
 priv struct Deadline { start:u64,seconds:Option<f64> }
 
 priv fn elapsed_s(clock:Deadline) -> f64 needs {std.sys.Clock} {
@@ -60,6 +61,7 @@ priv fn make_frame(mut play:Playback,mut result:Encoding,img:vision.Frame,mf:std
     let rows = labels_for_frame(mf,corrections,play.roster)
     if play.lines.get_view(key) is .Some(line) && integer(line,"frame_num",target) == target {
         verify_thumb(mut result,img,play.ctx.overhead_height,line)?
+        observe(mut play.tracker,play.ctx,img,mf,line,index,rows,play.roster)
         return draw_frame(mut play.ctx,img,line,rows,target) ?? fail problem("cannot compose frame $target")
     }
     result.missing += 1

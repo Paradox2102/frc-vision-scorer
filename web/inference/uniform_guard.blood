@@ -1,0 +1,238 @@
+namespace inference
+
+priv struct UniformTrack {
+    oid:u64
+    color:str
+    born:u64
+    seed:Box
+    overlap:f64
+    culled:bool = false
+    visible:Option<u64> = .None
+    latest:Option<SelectiveMask> = .None
+    seen:Option<u64> = .None
+    raw:Box
+    recorded:u64
+    previous:Box
+    area:f64
+    history:Vec<bool> = []
+    positions:Vec<Option<vision.XY>> = []
+    probabilities:Vec<Option<f64>> = []
+    sum:f64 = 0.0
+    scored:u64 = 0
+    misses:u64 = 0
+    covered:u64 = 0
+    misaligned:u64 = 0
+    dark_count:u64 = 0
+    last_anchor:Option<u64> = .None
+    vote:str = ""
+    votes:u64 = 0
+}
+
+priv struct Anchor { frame:u64,oid:u64,box:Box,negative:Vec<vision.XY> = [] }
+
+@derive(std.Json)
+priv struct UniformStats {
+    chunks:u64 = 0
+    prompts:u64 = 0
+    refused:u64 = 0
+    new_tracks:u64 = 0
+    culls:u64 = 0
+    vetoes:u64 = 0
+    evictions:u64 = 0
+    reanchors:u64 = 0
+    rejected:u64 = 0
+    backfilled:u64 = 0
+    boundaries:u64 = 0
+}
+
+priv struct UniformState {
+    tracks:Vec<UniformTrack> = []
+    pending:Vec<Anchor> = []
+    retired:Vec<u64> = []
+    stats:UniformStats
+    backfill:Vec<Anchor> = []
+    output:TrackingOutput
+}
+
+priv fn unambiguous(color:str) -> bool { color == "red" || color == "blue" }
+
+priv fn uniform_compatible(a:str,b:str) -> bool {
+    !unambiguous(a) || !unambiguous(b) || a == b
+}
+
+priv fn active(t:UniformTrack,index:u64,cfg:UniformConfig) -> bool {
+    if t.culled { return false }
+    let .Some(last) = t.visible else { return false }
+    index >= last && index-last <= cfg.retirement
+}
+
+priv fn uniform_stationary(t:UniformTrack,cfg:UniformConfig) -> bool {
+    let left = std.f64.INFINITY
+    let right = -std.f64.INFINITY
+    let low = std.f64.INFINITY
+    let high = -std.f64.INFINITY
+    let n:u64 = 0
+    for p in t.positions {
+        let .Some(xy) = p else { continue }
+        n += 1
+        left = std.num.min(left,xy.x)
+        right = std.num.max(right,xy.x)
+        low = std.num.min(low,xy.y)
+        high = std.num.max(high,xy.y)
+    }
+    n >= 2 && (right-left).hypot(high-low) < cfg.stationary
+}
+
+priv fn absent(t:UniformTrack) -> u64 {
+    let count:u64 = 0
+    for b in t.history { if !b { count += 1 } }
+    count
+}
+
+priv fn recent_probability(t:UniformTrack) -> Option<f64> {
+    let sum = 0.0
+    let n:u64 = 0
+    for p in t.probabilities { if p is .Some(value) { sum += value; n += 1 } }
+    if n == 0 { .None } else { .Some(sum/n.to_f64()) }
+}
+
+// Evict an unsupported stationary track first. A long missing track may
+// release its slot even if its previous confidence was high.
+priv fn pick_evictable(tracks:[UniformTrack],index:u64,moving:bool,cfg:UniformConfig) -> Option<u64> {
+    let best:Option<u64> = .None
+    let tier:u64 = 4
+    let score:u64 = 0
+    for i in 0..tracks.len() {
+        let t = tracks[i]
+        if !active(t,index,cfg) || t.history.is_empty() || t.history[t.history.len()-1] { continue }
+        let missed = absent(t)
+        let immune = cfg.immune > 0.0 && (recent_probability(t) ?? -1.0) >= cfg.immune
+        let stationary = uniform_stationary(t,cfg)
+        let gap = index-(t.visible ?? index)
+        let priority:u64 = 4
+        let rank = missed
+        if !immune && stationary && missed >= cfg.absence { priority = 0 }
+        else if gap >= cfg.dark { priority = 1; rank = gap }
+        else if !immune && moving && stationary && t.history.len() >= 2 && !t.history[t.history.len()-2] { priority = 2 }
+        else if !immune && missed >= cfg.absences { priority = 3 }
+        if priority < tier || priority < 4 && priority == tier && rank > score {
+            tier = priority
+            score = rank
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+priv fn remember<T>(mut values:Vec<T>,move value:T,limit:u64) {
+    values.push(move value)
+    if values.len() > limit { let _ = try values.remove(0) }
+}
+
+priv fn update_votes(mut t:UniformTrack,red:bool,blue:bool,threshold:u64) {
+    if unambiguous(t.color) { return }
+    if red && blue { t.votes = 0; t.vote = ""; return }
+    if !red && !blue { return }
+    let color = if red { "red" } else { "blue" }
+    if color == t.vote { t.votes += 1 } else { t.votes = 1; t.vote = color.clone() }
+    if t.votes >= threshold { t.color = move color }
+}
+
+priv fn corroborate(mut t:UniformTrack,inputs:TrackingInputs,index:u64,cfg:UniformConfig) -> str {
+    let .Some(mask) = t.latest else { return "" }
+    let hit = false
+    let red = false
+    let blue = false
+    if index < inputs.seeds.len() {
+        for det in inputs.seeds[index] {
+            if !uniform_compatible(t.color,det.color) || !uniform_gate(inputs,det.box,cfg,true) { continue }
+            let b = clip_seed(det.box,inputs.width,inputs.height)
+            if mask.ios_box(b) < cfg.corrob_ios { continue }
+            hit = true
+            if det.color == "red" { red = true }
+            if det.color == "blue" { blue = true }
+        }
+    }
+    let box = mask.box()
+    let pos = uniform_project(inputs,box,cfg.ground_offset)
+    remember(mut t.history,hit,cfg.evidence)
+    remember(mut t.positions,pos,cfg.evidence)
+    let prob:Option<f64> = if t.scored > 0 { .Some(t.sum/t.scored.to_f64()) } else { .None }
+    remember(mut t.probabilities,prob,cfg.evidence)
+    t.scored = 0
+    t.sum = 0.0
+    update_votes(mut t,red,blue,cfg.color_votes)
+    let stationary = uniform_stationary(t,cfg)
+    let weak = cfg.cull_prob <= 0.0 || (recent_probability(t) ?? -1.0) < cfg.cull_prob
+    if cfg.cull && weak && stationary && absent(t) >= cfg.absence { return "hijack" }
+    if cfg.size_cull {
+        let violation = false
+        if pos is .Some(pt) {
+            if inputs.view.calibration is .Some(cam) {
+                if expected_robot_width(cam,pt) is .Some(size) {
+                    let ratio = box.width()/(size*inputs.scale)
+                    violation = ratio > cfg.size_high || ratio < cfg.size_low
+                }
+            }
+        }
+        t.misses = if violation { t.misses+1 } else { 0 }
+        if t.misses >= cfg.size_boundaries { return "size" }
+    }
+    if cfg.person {
+        let veto = false
+        if index < inputs.people.len() {
+            for person in inputs.people[index] {
+                if box.coverage(person) >= cfg.person_coverage { veto = true; break }
+            }
+        }
+        t.covered = if veto { t.covered+1 } else { 0 }
+        if stationary && t.covered >= cfg.person_boundaries { return "person" }
+    }
+    ""
+}
+
+priv fn retire_uniform(mut state:UniformState,i:u64,reason:str) {
+    let oid = state.tracks[i].oid
+    state.tracks[i].culled = true
+    state.tracks[i].latest = .None
+    state.retired.push(oid)
+    if reason == "evict" { state.stats.evictions += 1 }
+    else if reason == "person" { state.stats.vetoes += 1 }
+    else { state.stats.culls += 1 }
+}
+
+priv fn uniform_guard(mut state:UniformState,inputs:TrackingInputs,index:u64,cfg:UniformConfig) {
+    for i in 0..state.tracks.len() {
+        if !active(state.tracks[i],index,cfg) { state.tracks[i].misaligned = 0; continue }
+        let reason = corroborate(mut state.tracks[i],inputs,index,cfg)
+        if !reason.is_empty() { retire_uniform(mut state,i,reason) }
+    }
+}
+
+priv fn uniform_admissible(t:UniformTrack,b:Box,inputs:TrackingInputs,cfg:UniformConfig,boundary:u64) -> bool {
+    if boundary-t.recorded > cfg.anchor_gap || t.area < cfg.min_area*b.area() { return false }
+    let prev = uniform_project(inputs,t.previous,cfg.ground_offset)
+    let cur = uniform_project(inputs,b,cfg.ground_offset)
+    if prev is .Some(a) { if cur is .Some(p) { return a.distance(p) <= cfg.jump_m } }
+    tbd_center(t.previous).distance(tbd_center(b)) <= cfg.jump_px
+}
+
+priv fn best_claim(state:UniformState,index:u64,det:TbdDetection,b:Box,inputs:TrackingInputs,
+                   cfg:UniformConfig,mode:str) -> (Option<u64>,f64) {
+    let score = 0.0
+    let candidate:Option<u64> = .None
+    for i in 0..state.tracks.len() {
+        let t = state.tracks[i]
+        if !active(t,index,cfg) || !uniform_compatible(t.color,det.color) { continue }
+        let .Some(mask) = t.latest else { continue }
+        let small = mask.area().to_f64() < cfg.min_area*b.area()
+        if mode == "anchor" {
+            if !small || !uniform_admissible(t,b,inputs,cfg,state.stats.boundaries) { continue }
+        } else if small && mode != "birth" { continue }
+        let ios = mask.ios_box(b)
+        if mode == "partial" && (ios < cfg.misalign_min || ios >= 0.5) { continue }
+        if mode == "anchor" && ios < cfg.anchor_ios { continue }
+        if ios > score { score = ios; candidate = .Some(i) }
+    }
+    (candidate,score)
+}

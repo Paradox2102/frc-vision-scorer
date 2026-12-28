@@ -1,0 +1,148 @@
+namespace inference
+
+priv fn selective_box(x:f64,y:f64) -> Box { Box{x1:x,y1:y,x2:x+20.0,y2:y+20.0} }
+
+priv fn selective_blob(x:u32,y:u32,width:u32=20) -> SelectiveMask {
+    SelectiveMask{x:x,y:y,width:width,height:width,pixels:Vec.filled<u8>(width.to_u64()*width.to_u64(),1)}
+}
+
+priv fn selective_spec(oid:u64,seed:u64,entry:u64,trigger:str="margin") -> WindowSpec {
+    WindowSpec{oid:oid,seed_frame:seed,entry_frame:entry,trigger:trigger.clone()}
+}
+
+test "selective rectangular assignment handles transposition and ties" {
+    let cost:Vec<f64> = [4.0,1.0,3.0,2.0,0.0,5.0,3.0,2.0,2.0]
+    let matches = selective_assignment(cost,3,3)?
+    assert matches[0] == (0u64,1u64) && matches[1] == (1u64,0u64) && matches[2] == (2u64,2u64)
+    let tall = selective_assignment([4.0,1.0,0.0,2.0,3.0,4.0],3,2)?
+    assert tall.len() == 2 && tall[0] == (0u64,1u64) && tall[1] == (1u64,0u64)
+    let ties = selective_assignment(Vec.filled<f64>(180,1.0),10,18)?
+    for i in 0..ties.len() { assert ties[i] == (i,i) }
+}
+
+test "selective appearance preserves same-color identities through a crossing" {
+    let cfg = selective_config(Map.new(),10.0,0.5)
+    assert cfg.max_missed == 60 && cfg.gap_trigger == 14 && cfg.starve_max_frames == 0 && cfg.app_weight == 0.15
+    let a = selective_box(0.0,0.0)
+    let b = selective_box(24.0,0.0)
+    for weight in [0.0f64,1.0] {
+        let tr = TbdTracker.new(SelectiveConfig{app_weight:weight,gap_trigger:2,max_missed:2},5)
+        let first = TbdDetection{box:a,color:"blue",emb:[1.0,0.0],conf:.Some(0.6)}
+        let second = TbdDetection{box:b,color:"blue",emb:[0.0,1.0],conf:.Some(std.f64.INFINITY)}
+        for i in 0..3u64 { let _ = tr.step(i,[first.clone(),second.clone()])? }
+        let start = tr.history.get(0)?
+        assert start.get(5)?.conf == .Some(0.6) && start.get(6)?.conf.is_none()
+        first.box = b
+        second.box = a
+        let result = tr.step(3,[first.clone(),second.clone()])?
+        assert result.get(5)?.box.x1 == (if weight == 0.0 { 0.0 } else { 24.0 })
+        assert tr.emb_of(5).is_some() == (weight != 0.0)
+        let _ = tr.step(4,[])?
+        let _ = tr.step(5,[])?
+        let _ = tr.step(6,[first.clone(),second.clone()])?
+        assert tr.gap_reappearances.len() == 2 && tr.gap_reappearances[0].last_seen == 3
+        for i in 7..10u64 { let _ = tr.step(i,[])? }
+        let _ = tr.step(10,[move first])?
+        assert tr.next_oid == 8
+    }
+}
+
+priv fn selective_history() -> Map<u64,Map<u64,FrameObs>> {
+    let history:Map<u64,Map<u64,FrameObs>> = Map.new()
+    for f in 0..12u64 {
+        let row:Map<u64,FrameObs> = Map.new()
+        let x = if f == 4 { 52.0 } else { 90.0 }
+        row.insert(1,FrameObs{box:selective_box(40.0,40.0),margin:if f == 4 { 0.0 } else { 0.4 },conf:.Some(0.8)})
+        row.insert(2,FrameObs{box:selective_box(x,40.0),margin:1.0,conf:.Some(0.7)})
+        history.insert(f,move row)
+    }
+    history
+}
+
+test "selective seed walk clusters overlapping witnesses and isolates starved tracks" {
+    let cfg = SelectiveConfig{min_streak:3,starve_windows:true,starve_trigger:4,starve_min_obs:8}
+    let history = selective_history()
+    let windows = find_windows(history,[Gap{oid:1,last_seen:4,reappear:9}],18,cfg,150,120)
+    assert windows.len() == 4
+    assert windows[0].oid == 1 && windows[0].trigger == "margin" && windows[0].seed_frame == 1
+    assert windows[1].oid == 2 && windows[1].trigger == "witness"
+    assert windows[2].trigger == "starve" && effective_window_max(windows[2],cfg).is_none()
+    let groups = cluster_windows(windows,cfg)
+    assert groups.len() == 1 && groups[0].len() == 4
+    let separate = cluster_windows([selective_spec(1,11,15),selective_spec(2,1,4)],cfg)
+    assert separate.len() == 2 && separate[0][0].oid == 2
+}
+
+test "selective exit uses pixel masks, records swaps and propagates confidence" {
+    let history = selective_history()
+    let cfg = SelectiveConfig{min_streak:2}
+    let spec = selective_spec(1,2,4)
+    let sm = ExitMachine.new([move spec],Map.new(),160,100,cfg)
+    let masks:Map<u64,SelectiveMask> = Map.new()
+    let probs:Map<u64,f64> = Map.new()
+    probs.insert(1,0.99)
+    for f in 2..7u64 {
+        let x:u32 = if f <= 4 { 40 } else { 90 }
+        masks.insert(1,selective_blob(x,40))
+        let done = sm.step(f,history,masks,probs)
+        assert done == (f == 6)
+    }
+    assert sm.closed_oids().contains(1)
+    let outcomes = ExitMachine.outcomes(move sm)
+    assert outcomes[0].state == "swap" && outcomes[0].swap_to == .Some(2)
+    let (results,events) = merge_selective_results(history,outcomes,cfg)
+    assert events.len() == 1 && events[0].frame == 4
+    let a = results.get(5)?.get(1)?
+    assert a.evidence.kind == "selective_sam" && a.evidence.det_conf == .Some(0.7) && a.evidence.tracker_prob == .Some(0.99)
+    assert results.get(10)?.get(1)?.box.x1 == 90.0
+    let plane = selective_blob(24,13).plane(64,64)
+    let mask = SelectiveMask.from_plane(plane,64,64)
+    assert mask.is_some()
+    if mask is .Some(m) { assert m.area() == 400 && m.in_box(selective_box(25.0,14.0)) == 361 }
+}
+
+test "selective dark, stale, border, shrinking, starvation and budget exits" {
+    let history = selective_history()
+    let cfg = SelectiveConfig{min_streak:2,border_margin_px:45,window_max_frames:3}
+    for state in ["stale","edge","degraded","end"] {
+        let trigger = if state == "end" { "starve" } else { "margin" }
+        let sm = ExitMachine.new([selective_spec(1,2,4,trigger)],Map.new(),160,100,cfg)
+        for f in 2..6u64 {
+            let masks:Map<u64,SelectiveMask> = Map.new()
+            if f == 2 || f == 4 && state != "stale" { masks.insert(1,selective_blob(40,40)) }
+            if f == 5 && state != "edge" { masks.insert(1,selective_blob(40,40,2)) }
+            let _ = sm.step(f,history,masks,Map.new())
+        }
+        let out = ExitMachine.outcomes(move sm)
+        assert out[0].state == state
+        assert out[0].masks.is_empty() == (state != "end")
+    }
+}
+
+test "selective overlapping tracks retain the last pre-kill coast and abandon SAM masks" {
+    let history = selective_history()
+    let cfg = SelectiveConfig{min_streak:2,kill_coast:true}
+    let sm = ExitMachine.new([selective_spec(1,0,2),selective_spec(2,0,2)],Map.new(),160,100,cfg)
+    for f in 0..6u64 {
+        let masks:Map<u64,SelectiveMask> = Map.new()
+        masks.insert(1,selective_blob(if f < 4 { 38+f.to_u32() } else { 44 },40))
+        masks.insert(2,selective_blob(if f < 4 { 92-f.to_u32() } else { 44 },40))
+        if f >= 2 {
+            let row = history.get(f)?
+            for oid in [1u64,2u64] {
+                let obs = row.get(oid)?
+                obs.margin = 0.0
+                row.insert(oid,move obs)
+            }
+            history.insert(f,move row)
+        }
+        let _ = sm.step(f,history,masks,Map.new())
+    }
+    let out = ExitMachine.outcomes(move sm)
+    for item in out {
+        assert item.state == "killed" && item.coast_seed_frame == .Some(3) && item.masks.is_empty()
+    }
+    let (results,events,stats) = merge_with_coast_stats(history,out,cfg)
+    assert stats.kills == 2 && stats.no_seed == 0 && events.is_empty()
+    assert results.len() == 12
+}

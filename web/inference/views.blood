@@ -43,6 +43,7 @@ pub struct Piece { box:Vec<f64>, conf:f64 }
 pub struct Hub { box:Vec<f64>, alliance:str }
 @derive(std.Json)
 pub struct CameraData {
+    pieces:Option<Vec<Piece>>=.None
     balls:Vec<Piece>=[], hubs:Vec<Hub>=[], robot_xyxy:Vec<Vec<f64>>=[], persons:Vec<Vec<f64>>=[]
 }
 pub struct Scene {
@@ -122,7 +123,7 @@ pub fn Scene.add(mut scene:Scene,v:View,objects:Objects,length:f64,width:f64,con
 }
 
 pub fn observe(mut worker:Worker,frame:vision.Frame,index:u64,views:Vec<View>,length:f64,width:f64,
-               config:Map<str,std.json.Value>) -> Scene needs {std.sys.Fs} fails {Error} {
+               config:Map<str,std.json.Value>) -> Scene needs {std.sys.Fs,std.sys.Env} fails {Error} {
     let scene=Scene{}
     for v in views {
         if !v.view.active_at(index) {continue}
@@ -134,7 +135,13 @@ pub fn observe(mut worker:Worker,frame:vision.Frame,index:u64,views:Vec<View>,le
             let band=worker.detect(image,path,0.35,.None)?
             objects.bumpers=split_results(band).bumpers
         }
+        objects.people=people(mut worker,image)?
         scene.add(v,objects,length,width,config)
+        if v.calibration.is_some() && enabled(config,"floor_fuel_track",true) {
+            let cam=scene.cameras.remove(v.view.name) ?? continue
+            cam.pieces=pieces(mut worker,image,enabled(config,"floor_fuel_yolo_rect",false))?
+            scene.cameras.insert(v.view.name.clone(),move cam)
+        }
     }
     scene
 }

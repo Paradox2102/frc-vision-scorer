@@ -1,0 +1,98 @@
+namespace inference
+
+@derive(std.Json)
+pub struct SelectiveConfig {
+    margin_entry:f64 = 0.05
+    margin_exit:f64 = 0.1
+    min_streak:u64 = 5
+    gap_trigger:u64 = 7
+    window_max_frames:u64 = 120
+    seed_clean_iou:f64 = 0.1
+    ioma_exit:f64 = 0.8
+    mask_overlap_exit:f64 = 0.9
+    area_degradation:f64 = 0.25
+    border_margin_px:u64 = 20
+    max_missed:u64 = 30
+    velocity_deltas:u64 = 3
+    iou_expand:f64 = 0.25
+    sam_budget_frac:f64 = 1.0
+    kill_coast:bool = false
+    kill_coast_frames:u64 = 24
+    app_weight:f64 = 0.0
+    app_ema:f64 = 0.9
+    starve_windows:bool = false
+    starve_trigger:u64 = 7
+    starve_max_frames:u64 = 0
+    starve_min_obs:u64 = 30
+    retire_closed:bool = false
+    lazy_seed:bool = false
+}
+
+priv fn selective_frames(n:f64,rate:f64) -> u64 {
+    if n <= 0.0 { return 0 }
+    std.num.max(1.0,(n*rate/5.0).round_ties_even()).to_u64()
+}
+
+pub fn selective_config(settings:Map<str,std.json.Value>,fps:f64=5.0,app_scale:f64=1.0) -> SelectiveConfig {
+    let rate = if enabled(settings,"frame_knobs_fps_relative",true) && fps > 0.0 { fps } else { 5.0 }
+    SelectiveConfig{
+        margin_entry:number(settings,"selective_margin_entry",0.05),
+        margin_exit:number(settings,"selective_margin_exit",0.1),
+        gap_trigger:selective_frames(number(settings,"selective_gap_trigger",7.0),rate),
+        min_streak:selective_frames(number(settings,"selective_min_streak",5.0),rate),
+        window_max_frames:selective_frames(number(settings,"selective_window_max_frames",120.0),rate),
+        mask_overlap_exit:number(settings,"selective_mask_overlap_exit",0.9),
+        max_missed:selective_frames(30.0,rate),
+        velocity_deltas:selective_frames(3.0,rate),
+        sam_budget_frac:number(settings,"selective_sam_budget_frac",1.0),
+        kill_coast:enabled(settings,"selective_kill_coast",false),
+        kill_coast_frames:selective_frames(number(settings,"selective_kill_coast_frames",24.0),rate),
+        app_weight:number(settings,"selective_app_weight",0.3)*app_scale,
+        app_ema:number(settings,"selective_app_ema",0.9),
+        starve_windows:enabled(settings,"selective_starve_windows",false),
+        starve_trigger:selective_frames(number(settings,"selective_starve_trigger",7.0),rate),
+        starve_max_frames:selective_frames(number(settings,"selective_starve_max_frames",0.0),rate),
+        starve_min_obs:selective_frames(number(settings,"selective_starve_min_obs",30.0),rate),
+        retire_closed:enabled(settings,"selective_retire_closed",true),
+        lazy_seed:enabled(settings,"selective_lazy_seed",false)
+    }
+}
+
+@derive(std.Json)
+pub struct WindowSpec { oid:u64, seed_frame:u64, entry_frame:u64, trigger:str }
+
+pub fn effective_window_max(spec:WindowSpec,cfg:SelectiveConfig) -> Option<u64> {
+    if spec.trigger != "starve" { return .Some(cfg.window_max_frames) }
+    if cfg.starve_max_frames == 0 { return .None }
+    .Some(cfg.starve_max_frames)
+}
+
+pub struct TbdDetection { box:Box, corrob_only:bool = false, color:str = "", emb:Vec<f64> = [], conf:Option<f64> = .None }
+pub struct FrameObs { box:Box, margin:f64, color:str = "", conf:Option<f64> = .None }
+@derive(Copy,std.Json)
+pub struct Gap { oid:u64, last_seen:u64, reappear:u64 }
+
+pub struct WindowOutcome {
+    spec:WindowSpec
+    state:str
+    swap_to:Option<u64> = .None
+    close_frame:u64
+    masks:Map<u64,SelectiveMask>
+    probs:Map<u64,f64>
+    coast_seed_frame:Option<u64> = .None
+    coast_boxes:Vec<Box> = []
+}
+
+@derive(Copy,std.Json)
+pub struct RenameEvent { frame:u64, a:u64, b:u64 }
+
+@derive(std.Json)
+pub struct SelectiveEvidence {
+    @std.Json(rename:"type") kind:str
+    gap_len:u64 = 0
+    detector_overlap:f64 = 1.0
+    tracker_prob:Option<f64> = .None
+    det_conf:Option<f64> = .None
+}
+
+pub struct SelectiveResult { box:Box, mask:Option<SelectiveMask> = .None, evidence:SelectiveEvidence }

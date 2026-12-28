@@ -4,3 +4,129 @@ namespace inference
 pub struct Bumper {box:Vec<f64>,conf:f64,colour:Option<str>}
 @derive(std.Json)
 pub struct Read {team:Option<str>,probs:Map<str,f64>}
+
+@derive(std.Json)
+pub struct Rule {
+    mode:str, @std.Json(rename:"T") temperature:f64=1.0,
+    floor:f64= -1e9,t_p:f64,t_m:f64,colour_eps:Option<f64>=.None
+}
+@derive(std.Json)
+pub struct DigitSpec { rules:Map<str,Rule>,use_colour:bool,trim:f64,lam:f64 }
+
+pub fn student_detect(mut w:Worker,images:[vision.Frame]) -> Vec<Vec<Bumper>>
+    needs {std.sys.Fs,std.sys.Env,vision.Media} fails {Error} {
+    let path=std.path.join(model_root(),"runs/train/frc_bumpers_2026cur_v3/weights/best.pt")
+    let out:Vec<Vec<Bumper>>=[]
+    for frame in images {
+        let predict=w.detect(frame,path,0.40,.Some(640))?
+        let row:Vec<Bumper>=[]
+        for entry in predict.boxes {
+            if entry.len()<6 {continue}
+            let id=entry[5].to_i64()
+            let name=std.text.lower(predict.names.get("$id") ?? "")
+            let color:Option<str>=.None
+            if name.starts_with("red") {color=.Some("red")}
+            if name.starts_with("blue") {color=.Some("blue")}
+            row.push(Bumper{box:[entry[0],entry[1],entry[2],entry[3]],conf:entry[4],colour:move color})
+        }
+        out.push(move row)
+    }
+    out
+}
+
+priv fn digit_tile(frame:vision.Frame,trim:f64) -> vision.Frame needs {vision.Media} fails {Error} {
+    let dx=(frame.width.to_f64()*trim).to_u32()
+    let dy=(frame.height.to_f64()*trim).to_u32()
+    let img=if trim>0.0 && 2*dx+4<=frame.width && 2*dy+4<=frame.height {
+        frame.crop(vision.Rect{x:dx,y:dy,width:frame.width-2*dx,height:frame.height-2*dy}) ?? fail problem("Invalid digit crop")
+    } else {frame.clone()}
+    if img.width>128 && img.height>32 {
+        return img.resize_area(128,32) ?? fail problem("Cannot reduce digit crop")
+    }
+    img.resize_cubic(128,32) ?? fail problem("Cannot resize digit crop")
+}
+
+priv fn digit_decision(teams:Vec<str>,red:u64,colour:Option<str>,lp:[f64],bias:[f64],lam:f64,r:Rule) -> Read {
+    let mass=r.mode=="mass"
+    let eps=r.colour_eps ?? 1.0
+    let penalty=if eps<=0.0 {-1e9}else{eps.ln()}
+    let p:Vec<f64>=[]
+    let peak=std.f64.NEG_INFINITY
+    let evidence=std.f64.NEG_INFINITY
+    let remaining:f64=1.0
+    for j in 0..teams.len() {
+        let likelihood=lp[j]-lam*bias[j]
+        evidence=std.num.max(evidence,likelihood)
+        let z=likelihood/(if mass {1.0}else{r.temperature})
+        if (j<red && colour==.Some("blue")) || (j>=red && colour==.Some("red")) {z+=penalty}
+        if mass {remaining-=likelihood.exp()}
+        peak=std.num.max(peak,z)
+        p.push(z)
+    }
+    let sum:f64=0.0
+    for i in 0..p.len() {
+        p[i]=(p[i]-(if mass {0.0}else{peak})).exp()
+        sum+=p[i]
+    }
+    p.push(if mass {std.num.max(1e-12,remaining)}else{0.0})
+    sum+=p[teams.len()]
+    let best:f64= -1.0
+    let runner:f64= -1.0
+    let winner:u64=0
+    let probs:Map<str,f64>=Map.new()
+    for j in 0..p.len() {
+        let v=p[j]/sum
+        if v>best {runner=best;best=v;winner=j} else if v>runner {runner=v}
+        probs.insert(if j<teams.len(){teams[j].clone()}else{"other"},v)
+    }
+    let selected:Option<str>=.None
+    if winner<teams.len() && best>=r.t_p && best-runner>=r.t_m && evidence>=r.floor {
+        selected=.Some(teams[winner].clone())
+    }
+    Read{team:move selected,probs:move probs}
+}
+
+pub fn student_read(mut w:Worker,crops:[vision.Frame],red:Vec<str>,blue:Vec<str>,colours:[Option<str>]) -> Vec<Read>
+    needs {std.sys.Fs,std.sys.Env,vision.Media} fails {Error} {
+    if crops.len()==0 {return []}
+    if crops.len()!=colours.len() {fail problem("Bumper colors and crops differ in length")}
+    let teams=red.clone()
+    for team in blue {teams.push(team.clone())}
+    if teams.is_empty() {fail problem("Student digit reader needs a team roster")}
+    let path=std.path.join(model_root(),"data/teacher/models/s1_digits.pt")
+    if !(std.sys.Fs.exists(path) ?? false) {fail problem("Missing S1 digit checkpoint")}
+    let blank=vision.Frame.black(1,1) ?? fail problem("Invalid model request")
+    let info=w.request(blank,"digit_spec",path,Map.new())?
+    let spec=info.spec ?? fail problem("Missing PARSeq checkpoint parameters")
+    let rule=spec.rules.get(if spec.use_colour {"colour"}else{"plain"}) ?? fail problem("Missing PARSeq decision rule")
+    let out:Vec<Read>=[]
+    let begin:u64=0
+    while begin<crops.len() {
+        let end=std.num.min(crops.len(),begin+256)
+        let batch=vision.Frame{width:128,height:32*(end-begin).to_u32(),bgr:[]}
+        for index in begin..end {
+            let tile=digit_tile(crops[index],spec.trim)?
+            batch.bgr.append_copy(tile.bgr)
+        }
+        let opts:Map<str,std.json.Value>=Map.new()
+        opts.insert("teams",std.json.Value.parse(std.json.encode(teams)) ?? .Null)
+        let res=w.request(batch,"digit_scores",path,move opts)?
+        if res.logp.len()!=end-begin || res.bias.len()!=teams.len() {fail problem("Invalid PARSeq output")}
+        for i in 0..res.logp.len() {
+            if res.logp[i].len()!=teams.len() {fail problem("Invalid PARSeq roster dimensions")}
+            out.push(digit_decision(teams,red.len(),colours[begin+i].clone(),res.logp[i],res.bias,spec.lam,rule))
+        }
+        begin=end
+    }
+    out
+}
+
+test "digit likelihood uses the number prior, alliance evidence and abstention" {
+    let rule=Rule{mode:"softmax",t_p:0.3,t_m:0.5,temperature:4.0,colour_eps:.Some(0.05)}
+    let names:Vec<str>=["254","3128"]
+    let red=digit_decision(names,1,.Some("red"),[-4.0,-6.0],[-10.0,-14.0],0.5,rule)
+    assert red.team==.Some("254") && ((red.probs.get("254") ?? 0.0)-1.0/1.05).abs()<1e-10
+    assert digit_decision(names,1,.None,[-4.0,-6.0],[-10.0,-14.0],0.5,rule).team.is_none()
+    let mass=Rule{mode:"mass",t_p:0.3,t_m:0.0}
+    assert digit_decision(names,1,.None,[-4.0,-6.0],[0.0,0.0],0.0,mass).team.is_none()
+}

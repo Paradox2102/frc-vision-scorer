@@ -1,0 +1,180 @@
+namespace vision
+
+// The detector was trained on even scanlines resized to the input geometry.
+pub fn field_frame(img:Frame) -> Frame needs {Media} fails {Error} {
+    if !img.valid() { fail .InvalidImage }
+    let field = Frame.black(img.width,(img.height+1)/2)?
+    let n = img.width.to_u64()*3
+    for y in 0..field.height.to_u64() {
+        field.bgr.copy_from_slice(y*n,img.bgr,y*2*n,n)
+    }
+    field.resize(img.width,img.height)?
+}
+
+priv fn select_value(mut values:Vec<f32>,k:u64) -> f32 {
+    let lo:u64 = 0
+    let hi = values.len()
+    while lo+1 < hi {
+        let pivot = values[lo+(hi-lo)/2]
+        let first = lo
+        let last = hi
+        let i = lo
+        while i < last {
+            if values[i] < pivot { values.swap(first,i); first += 1; i += 1 }
+            else if values[i] > pivot { last -= 1; values.swap(i,last) }
+            else { i += 1 }
+        }
+        if k < first { hi = first } else if k >= last { lo = last } else { return pivot }
+    }
+    values[k]
+}
+
+pub fn comb_ratio(img:Frame) -> f64 needs {Media} {
+    if img.height < 4 || !img.valid() { return 0.0 }
+    let gray = img.gray() ?? return 0.0
+    let g = Vec.filled<f32>(gray.len(),0.0)
+    for i in 0..gray.len() { g[i] = gray[i].to_f32() }
+    Media.box_blur(mut g,img.width,img.height,5,1)
+    let w = img.width.to_u64()
+    let n = g.len()-2*w
+    let comb = Vec.filled<f32>(n,0.0)
+    let grad = Vec.filled<f32>(n,0.0)
+    for i in 0..n {
+        comb[i] = (g[i+w]-0.5f32*(g[i]+g[i+2*w])).abs()
+        grad[i] = 0.5f32*(g[i]-g[i+2*w]).abs()
+    }
+    Media.box_blur(mut comb,img.width,img.height-2,9,9)
+    Media.box_blur(mut grad,img.width,img.height-2,9,9)
+    for i in 0..n { comb[i] /= grad[i]+4.0 }
+    let x = (n-1).to_f64()*0.98
+    let k = x.to_u64()
+    let a = select_value(mut comb,k).to_f64()
+    if k+1 == n { return a }
+    let b = select_value(mut comb,k+1).to_f64()
+    a+(x-k.to_f64())*(b-a)
+}
+
+// Resample each field at its original row positions. The odd field is half
+// a field pixel later, so a plain resize would misregister the two images.
+priv fn scanlines(img:Frame,phase:u64) -> Frame {
+    let result = img.clone()
+    let stride = img.width.to_u64()*3
+    let height = img.height.to_u64()
+    for y in 0..height {
+        if y%2 == phase { continue }
+        let a = if y == 0 { 1u64 } else { y-1 }
+        let b = if y+1 >= height { a } else { y+1 }
+        for i in 0..stride {
+            let value = img.bgr[a*stride+i].to_u32()+img.bgr[b*stride+i].to_u32()
+            result.bgr[y*stride+i] = ((value+1)/2).to_u8()
+        }
+    }
+    result
+}
+
+priv fn field_transform(warp:[f32],w:f64,h:f64) -> bool {
+    for v in warp { if !v.is_finite() { return false } }
+    let a = warp[0].to_f64()
+    let b = warp[1].to_f64()
+    let c = warp[3].to_f64()
+    let d = warp[4].to_f64()
+    let det = a*d-b*c
+    if det <= 0.0 { return false }
+    let sx = a.hypot(c)
+    let sy = det/sx
+    let shear = (a*b+c*d)/det
+    if sx < 0.88 || sx > 1.12 || sy < 0.88 || sy > 1.12 || shear.abs() > 0.1 || c.atan2(a).abs() > 0.13962634015954636 { return false }
+    let x = (w-1.0)/2.0
+    let y = (h-1.0)/2.0
+    ((a-1.0)*x+b*y+warp[2].to_f64()).abs() <= w*0.3 && (c*x+(d-1.0)*y+warp[5].to_f64()).abs() <= h*0.3
+}
+
+priv fn correlation(a:[f32],b:[f32],mask:[u8]) -> f64 {
+    let x = 0.0
+    let y = 0.0
+    let xx = 0.0
+    let xy = 0.0
+    let yy = 0.0
+    let n:f64 = 0.0
+    for i in 0..mask.len() {
+        if mask[i] == 0 { continue }
+        let p = a[i*3].to_f64()*0.114+a[i*3+1].to_f64()*0.587+a[i*3+2].to_f64()*0.299
+        let q = b[i*3].to_f64()*0.114+b[i*3+1].to_f64()*0.587+b[i*3+2].to_f64()*0.299
+        x += p; y += q; xx += p*p; xy += p*q; yy += q*q; n += 1.0
+    }
+    if n < 4.0 || n < mask.len().to_f64()*0.85 { return 0.0 }
+    let den = ((xx-x*x/n)*(yy-y*y/n)).sqrt()
+    if den > 1e-12 { (xy-x*y/n)/den } else { 0.0 }
+}
+
+priv fn merge_fields(mut merged:Vec<f32>,anchor:Frame,other:Frame,weight:f64) needs {Media} {
+    let warp = Vec.filled<f32>(6,0.0)
+    let valid = Vec.filled<u8>(merged.len()/3,0)
+    let aligned = Vec.filled<f32>(merged.len(),0.0)
+    let w = anchor.width
+    let h = anchor.height
+    let scale = std.num.clamp(72.0/h.to_f64(),0.5,2.0)
+    let score = Media.align_fields(anchor.bgr,w,h,other.bgr,mut warp,mut aligned,mut valid,scale)
+    if score < 0.75 || !field_transform(warp,w.to_f64(),h.to_f64()) || correlation(merged,aligned,valid) < 0.70 { return }
+    for i in 0..valid.len() {
+        if valid[i] == 0 { for k in 0..3u64 { aligned[i*3+k] = merged[i*3+k] } }
+    }
+    let left = merged.clone()
+    let right = aligned.clone()
+    Media.blur_field(mut left,w,h,0.5)
+    Media.blur_field(mut right,w,h,0.5)
+    for i in 0..valid.len() {
+        if valid[i] == 0 { continue }
+        let error = 0.0f32
+        for k in 0..3u64 {
+            let d = right[i*3+k]-left[i*3+k]
+            error += d*d
+        }
+        let factor = (-error/600.0).exp()*weight.to_f32()
+        for k in 0..3u64 {
+            let j = i*3+k
+            merged[j] = (merged[j]+factor*aligned[j])/(1.0+factor)
+        }
+    }
+}
+
+pub fn deinterlace_if_combed(img:Frame) -> Option<Frame> needs {Media} {
+    if img.height < 8 || img.width < 4 || comb_ratio(img) <= 0.9 { return .None }
+    let a = scanlines(img,0)
+    let b = scanlines(img,1)
+    let one = Media.field_sharpness(a.bgr,a.width,a.height)
+    let two = Media.field_sharpness(b.bgr,b.width,b.height)
+    let anchor = if one >= two { a.clone() } else { b.clone() }
+    let merged = Vec.filled<f32>(anchor.bgr.len(),0.0)
+    for i in 0..merged.len() { merged[i] = anchor.bgr[i].to_f32() }
+    let ratio = if one+two == 0.0 {1.0} else {std.num.min(one,two)/std.num.max(one,two)}
+    if ratio >= 0.5 {
+        if one >= two { merge_fields(mut merged,anchor,b,ratio) }
+        else { merge_fields(mut merged,anchor,a,ratio) }
+    }
+    let soft = merged.clone()
+    Media.blur_field(mut soft,img.width,img.height,0.5)
+    for i in 0..merged.len() {
+        anchor.bgr[i] = std.num.clamp(1.6f32*merged[i]-0.6f32*soft[i]+0.5,0.0f32,255.0f32).to_u8()
+    }
+    .Some(move anchor)
+}
+
+pub fn deinterlace_crop(img:Frame) -> Frame needs {Media} { deinterlace_if_combed(img) ?? img.clone() }
+
+test "woven bumper crops choose the sharp field and progressive crops stay intact" {
+    provide {Media} {
+        let img = Frame.black(64,32)?
+        for y in 0..32u64 {
+            if y%2 == 0 { continue }
+            for x in 0..64u64 { img.bgr[(y*64+x)*3+1] = 220 }
+        }
+        assert comb_ratio(img) > 0.9
+        let single = field_frame(img)?
+        assert single.bgr == Vec.filled<u8>(64*32*3,0)
+        let result = deinterlace_crop(img)
+        assert comb_ratio(result) <= 0.9
+        assert deinterlace_if_combed(result).is_none()
+        assert deinterlace_crop(single).bgr == single.bgr
+    }
+}

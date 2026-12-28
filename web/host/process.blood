@@ -1,7 +1,7 @@
 namespace host
 
 priv struct Analysis {
-    tr:inference.Tracker, views:Vec<inference.View>, game:scoring.Game
+    capture:inference.CapturePlan, tr:inference.Tracker, views:Vec<inference.View>, game:scoring.Game
     ctx:hud.Context, layout:Layout, roi:inference.Regions, plan:inference.Windows
     backend:str, stride:u64, post:bool, event:str
     done:u64=0, stopped:bool=false, scores:ScorePair=ScorePair{}, points:Map<str,i64>=Map.new()
@@ -48,10 +48,15 @@ priv fn score_input(a:Analysis,index:i64,fps:f64,scene:inference.Scene,rows:Vec<
 
 priv fn analyze(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Analysis,mut source:vision.Reader,
                 mut worker:inference.Worker,mut rec:vision.Recorder,field:vision.FieldModel)
-    needs {std.sys.Clock,std.sys.Process,std.sys.Env,std.sys.Fs,vision.Media,hud.Draw} fails {inference.Error} {
+    needs {std.sys.Clock,std.sys.Process,std.sys.Env,std.sys.Fs,vision.Media,hud.Draw,scoring.ImageOps} fails {inference.Error} {
     let frames=schedule_for_video(a.plan,a.stride)?
     let info=source.info
     let roster=hud.roster_alliance_map(cj(job.roster.blue),cj(job.roster.red))
+    let launch=std.path.join(inference.model_root(),"models/fuel_launch_net.pt")
+    let has_launch=(std.sys.Fs.exists(launch) ?? false) && field.season.starts_with("2026")
+    let audit=if inference.enabled(job.input.config,"frame_knobs_fps_relative",true) {
+        std.num.max(1u64,(3.0*info.fps/a.stride.to_f64()).round_ties_even().to_u64())
+    }else{15u64}
     let previous:u64=0
     let detect_time:f64=0.0
     let draw_time:f64=0.0
@@ -60,6 +65,12 @@ priv fn analyze(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Analys
         let n=raw.to_u64()
         let index=n.to_i64()
         if !job_control(queue,job.id,index) {a.stopped=true;break}
+        if a.done>0 && n-previous<=2*a.stride && inference.enabled(job.input.config,"floor_fuel_track",true) {
+            for between in (previous+1)..n {
+                let image=source.at(between) ?? fail inference.Error{message:"Video decode failed at frame $between"}
+                scoring.observe(mut a.game,image,between.to_i64())
+            }
+        }
         let frame=source.at(n) ?? fail inference.Error{message:"Video decode failed at frame $index"}
         let tick=std.sys.Clock.now()
         let scene=inference.observe(mut worker,frame,n,a.views,field.length_m,field.width_m,job.input.config)?
@@ -68,14 +79,28 @@ priv fn analyze(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Analys
             let names=cj(scene.names)
             queue.with_mutex {mut jobs => jobs.classes=names.clone()}
         }
+        a.capture.apply(n,mut scene)
+        let hidden=a.capture.occlusion(a.views,a.tr,n,scene)
         let fused=inference.fuse(scene.observations,job.input.config)
         let delta=if a.done==0 {a.stride}else{n-previous}
         if delta>2*a.stride {a.tr=inference.tracker(field.length_m,job.input.config);a.trails=Map.new()}
-        a.tr.advance(fused,a.stride.to_f64()/info.fps,Map.new())
+        a.tr.advance(fused,a.stride.to_f64()/info.fps,hidden)
         previous=n
+        if a.done%audit==0 {diagnostic(queue,job,a,index)}
         let robots=robot_rows(a.tr)
         let input=score_input(a,index,info.fps,scene,robots,frame)
-        let update=scoring.step(mut a.game,frame,input)
+        let crops:Map<str,vision.Frame>=Map.new()
+        for v in a.views {
+            if v.calibration.is_some() && v.view.active_at(n) {
+                let crop=v.view.extract(frame) ?? continue
+                crops.insert(v.view.name.clone(),move crop)
+            }
+        }
+        if has_launch {
+            let inputs=scoring.launch_inputs(mut a.game,frame,input,crops)
+            input.launch_net=.Some(launch_model(mut worker,launch,inputs)?)
+        }
+        let update=scoring.step_views(mut a.game,frame,input,crops)
         a.scores=ScorePair{blue:update.blue_score,red:update.red_score}
         a.points=update.robot_scores.clone()
         for event in update.events {rec.add_event(c_map(event))}
@@ -91,7 +116,7 @@ priv fn analyze(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Analys
         let log:Option<Map<str,std.json.Value>>=if a.post {.Some(c_map(record))}else{.None}
         rec.add_frame(preview,move row,move log) ?? fail inference.Error{message:"Could not record frame $index"}
         draw_time+=elapsed_s(draw_start)
-        let progress=100.0*(a.done+1).to_f64()/frames.len().to_f64()
+        let progress=60.0+38.0*(a.done+1).to_f64()/frames.len().to_f64()
         let listening=queue.with_mutex {mut jobs =>
             let ok=false
             if locate(jobs,job.id) is .Some(i) {
@@ -116,7 +141,7 @@ priv fn analyze(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Analys
 }
 
 priv fn run_video(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,db_path:str)
-    needs {std.sys.Clock,std.sys.Process,std.sys.Env,std.sys.Fs,vision.Media,storage.SQLite,hud.Draw}
+    needs {std.sys.Clock,std.sys.Process,std.sys.Env,std.sys.Fs,vision.Media,storage.SQLite,hud.Draw,scoring.ImageOps}
     fails {inference.Error} {
     let start=std.sys.Clock.now()
     if !job_control(queue,job.id,0) {fail inference.Error{message:"Job stopped"}}
@@ -137,19 +162,20 @@ priv fn run_video(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,db_path:st
     let layout=hud_layout(event,views,roi,frame.height)
     let ctx=hud.new_context(field,cj(layout),frame.height) ?? fail inference.Error{message:"Cannot initialize replay HUD"}
     let flags=job.input.config.clone()
-    let cfg=scoring.Config{event_key:event.clone(),match_key:job.input.key.clone(),replay_id:job.id.clone(),year:season.year,
+    let capture=inference.camera_plan(views,field,flags)
+    let cfg=scoring.Config{prisms:.Some(capture.prisms.clone()),field_m:[field.length_m,field.width_m],event_key:event.clone(),match_key:job.input.key.clone(),replay_id:job.id.clone(),year:season.year,
         fps:info.fps,settings:cj(flags),periods:cj(plan.periods),alliances:cj(ScoreRoster{blue:job.roster.blue.clone(),red:job.roster.red.clone()})}
     for v in views {
-        if v.view.calibration is .Some(cal) {cfg.calibrations.insert(v.view.name.clone(),cal.clone())}
+        if v.view.calibration is .Some(cal) {cfg.calibrations.insert(v.view.name.clone(),cal.clone());cfg.crops.insert(v.view.name.clone(),v.view.crop.as_vec())}
     }
-    let a=Analysis{tr:inference.tracker(field.length_m,flags),views:move views,game:scoring.start(cfg),
-        layout:move layout,ctx:move ctx,roi:move roi,plan:move plan,backend:"detector",
+    let a=Analysis{capture:move capture,tr:inference.tracker(field.length_m,flags),views:move views,game:scoring.start(cfg),
+        layout:move layout,ctx:move ctx,roi:move roi,plan:move plan,backend:text_field(flags,"tracking_backend"),
         event:event.clone(),stride:inference.stride(info.fps,flags),
         post:inference.enabled(flags,"hud_post_render",true) || inference.enabled(flags,"robot_orientation",false)}
     if !cfg.calibrations.contains("main") {a.messages.push("No main camera calibration. Field positions require a calibrated camera.")}
-    a.messages.push("Detector tracking only. Mask propagation has not run.")
+    track_cameras(queue,job,mut source,mut a,field)?
     a.times.insert("clock_scan",scan_s)
-    update_progress(queue,job.id,"Tracking robots",0.0)
+    update_progress(queue,job.id,"Scoring tracked frames",60.0)
     let worker=inference.Worker.open()?
     defer inference.Worker.close(move worker)
     let dir=std.path.join("web/replays",job.id)

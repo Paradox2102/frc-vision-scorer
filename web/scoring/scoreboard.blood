@@ -2,6 +2,7 @@ namespace scoring
 
 /// Per-alliance scoreboard state. Unreadable frames neither break nor
 /// confirm a run. Only reachable sequences of large jumps can resync.
+@derive(Copy)
 pub struct ScoreFilter {
     last:i64 = 0, last_t:Option<f64> = .None
     pending:i64 = 0, run:u64 = 0

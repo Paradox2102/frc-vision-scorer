@@ -1,0 +1,164 @@
+namespace inference
+
+priv fn uniform_add(mut state:UniformState,index:u64,det:TbdDetection,overlap:f64,negative:Vec<vision.XY>,late:bool) {
+    let oid = state.tracks.len()+1
+    let anchor = Anchor{oid:oid,frame:index,box:det.box,negative:negative.clone()}
+    state.tracks.push(UniformTrack{oid:oid,color:det.color.clone(),born:index,seed:det.box,raw:det.box,previous:det.box,
+                                  recorded:state.stats.boundaries,area:det.box.area(),overlap:overlap})
+    if late { state.backfill.push(anchor.clone()) }
+    state.pending.push(move anchor)
+    state.stats.new_tracks += 1
+}
+
+priv fn uniform_bootstrap(mut state:UniformState,inputs:TrackingInputs,cfg:UniformConfig) -> Option<u64> {
+    for index in inputs.prompt..std.num.min(inputs.frames.len(),inputs.seeds.len()) {
+        for det in inputs.seeds[index] {
+            if det.corrob_only || !plausible_seed_box(det.box,cfg.max_aspect) || !uniform_gate(inputs,det.box,cfg,false) { continue }
+            uniform_add(mut state,index,det,0.0,[],false)
+            if state.tracks.len() >= cfg.max_objects { break }
+        }
+        if !state.tracks.is_empty() { return .Some(index) }
+    }
+    .None
+}
+
+priv fn uniform_negatives(dets:[TbdDetection],j:u64,cfg:UniformConfig) -> Vec<vision.XY> {
+    if !cfg.negative { return [] }
+    let others:Vec<Box> = []
+    for i in 0..dets.len() { if i != j && !dets[i].corrob_only { others.push(tbd_integer(dets[i].box)) } }
+    negative_points_for(dets[j].box,others,cfg.negative_count,cfg.negative_inflate)
+}
+
+priv fn uniform_reanchor(mut state:UniformState,index:u64,i:u64,b:Box,det:TbdDetection,negative:Vec<vision.XY>) {
+    let oid = state.tracks[i].oid
+    state.pending.push(Anchor{oid:oid,frame:index,box:det.box,negative:negative.clone()})
+    state.tracks[i].history = []
+    state.tracks[i].probabilities = []
+    state.tracks[i].sum = 0.0
+    state.tracks[i].scored = 0
+    state.tracks[i].misses = 0
+    state.tracks[i].latest = .Some(filled_seed(b))
+    state.tracks[i].recorded = state.stats.boundaries
+    state.tracks[i].previous = b
+    state.tracks[i].area = b.area()
+    state.stats.reanchors += 1
+}
+
+priv fn uniform_gray(inputs:TrackingInputs,index:u64) -> Vec<u8> needs {std.sys.Fs,vision.Media} {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(image_path(inputs.folder,index),134217728) ?? return []
+    let frame = vision.Frame.decode(data.into_vec()) ?? return []
+    if frame.width != inputs.width || frame.height != inputs.height { return [] }
+    frame.gray() ?? []
+}
+
+priv fn uniform_motion(inputs:TrackingInputs,index:u64,cfg:UniformConfig) -> Vec<bool> needs {std.sys.Fs,vision.Media} {
+    let moving = Vec.filled<bool>(inputs.seeds[index].len(),false)
+    if !cfg.motion || index == 0 || moving.is_empty() { return moving }
+    let prev = uniform_gray(inputs,index-1)
+    let cur = uniform_gray(inputs,index)
+    if prev.is_empty() || cur.is_empty() { return moving }
+    for j in 0..moving.len() {
+        let b = inputs.seeds[index][j].box
+        moving[j] = box_motion_energy(prev,cur,inputs.width,inputs.height,b) >= cfg.energy
+    }
+    moving
+}
+
+priv fn claimed_seeds(mut state:UniformState,inputs:TrackingInputs,index:u64,cfg:UniformConfig,moving:[bool]) -> Vec<u64> {
+    let detections = inputs.seeds[index]
+    let fresh:Vec<u64> = []
+    let claims:Vec<(u64,u64)> = []
+    for j in 0..detections.len() {
+        let det = detections[j]
+        if det.corrob_only { continue }
+        let b = clip_seed(det.box,inputs.width,inputs.height)
+        let (claim,score) = best_claim(state,index,det,b,inputs,cfg,"claim")
+        if score < 0.5 { fresh.push(j) }
+        else if claim is .Some(i) { claims.push((j,i)) }
+    }
+    let reanchored:Set<u64> = Set.new()
+    for item in claims {
+        let (j,i) = item
+        let last = state.tracks[i].visible ?? continue
+        if state.tracks[i].last_anchor.is_none() || last > (state.tracks[i].last_anchor ?? 0) { state.tracks[i].dark_count = 0 }
+        let dark = cfg.dark_anchor && index-last >= cfg.dark_frames
+        if dark && state.tracks[i].dark_count >= cfg.dark_attempts { fresh.push(j); continue }
+        if dark && reanchored.insert(i) {
+            let b = clip_seed(detections[j].box,inputs.width,inputs.height)
+            uniform_reanchor(mut state,index,i,b,detections[j],uniform_negatives(detections,j,cfg))
+            state.tracks[i].last_anchor = .Some(index)
+            state.tracks[i].dark_count += 1
+        } else if moving[j] && uniform_stationary(state.tracks[i],cfg) { fresh.push(j) }
+    }
+    fresh
+}
+
+priv fn uniform_capacity(mut state:UniformState,index:u64,moving:bool,cfg:UniformConfig) -> bool {
+    if state.tracks.len() >= cfg.lifetime { return false }
+    let count:u64 = 0
+    for t in state.tracks { if active(t,index,cfg) { count += 1 } }
+    if count < cfg.max_objects { return true }
+    if !cfg.evict || cfg.moving_only && cfg.motion && !moving { return false }
+    let .Some(i) = pick_evictable(state.tracks,index,moving,cfg) else { return false }
+    retire_uniform(mut state,i,"evict")
+    true
+}
+
+priv fn uniform_candidates(mut state:UniformState,inputs:TrackingInputs,index:u64,cfg:UniformConfig,moving:[bool]) {
+    let detections = inputs.seeds[index]
+    let fresh = claimed_seeds(mut state,inputs,index,cfg,moving)
+    let mis_hits:Set<u64> = Set.new()
+    for j in fresh {
+        let det = detections[j]
+        if !plausible_seed_box(det.box,cfg.max_aspect) { continue }
+        let b = clip_seed(det.box,inputs.width,inputs.height)
+        if b.area() <= 0.0 { continue }
+        if cfg.misalign {
+            let (claim,_) = best_claim(state,index,det,b,inputs,cfg,"partial")
+            if claim is .Some(i) {
+                let _ = mis_hits.insert(i)
+                state.tracks[i].misaligned += 1
+                if state.tracks[i].misaligned >= cfg.misalign_count {
+                    uniform_reanchor(mut state,index,i,b,det,uniform_negatives(detections,j,cfg))
+                    state.tracks[i].misaligned = 0
+                }
+                continue
+            }
+        }
+        if cfg.anchor {
+            let (claim,_) = best_claim(state,index,det,b,inputs,cfg,"anchor")
+            if claim is .Some(i) {
+                uniform_reanchor(mut state,index,i,b,det,uniform_negatives(detections,j,cfg))
+                continue
+            }
+        }
+        if !uniform_gate(inputs,det.box,cfg,false) || !uniform_capacity(mut state,index,moving[j],cfg) { continue }
+        let (_,overlap) = best_claim(state,index,det,b,inputs,cfg,"birth")
+        uniform_add(mut state,index,det,overlap,uniform_negatives(detections,j,cfg),cfg.backfill)
+    }
+    for i in 0..state.tracks.len() {
+        if !mis_hits.contains(i) { state.tracks[i].misaligned = 0 }
+    }
+}
+
+priv fn uniform_boundary(mut state:UniformState,inputs:TrackingInputs,index:u64,cfg:UniformConfig)
+        needs {std.sys.Fs,vision.Media} {
+    state.stats.boundaries += 1
+    if index < inputs.seeds.len() {
+        uniform_guard(mut state,inputs,index,cfg)
+        if !inputs.seeds[index].is_empty() {
+            let moving = uniform_motion(inputs,index,cfg)
+            uniform_candidates(mut state,inputs,index,cfg,moving)
+        }
+    }
+    for i in 0..state.tracks.len() {
+        let last = state.tracks[i].visible ?? continue
+        if index-last >= cfg.every || !active(state.tracks[i],index,cfg) { continue }
+        let .Some(mask) = state.tracks[i].latest else { continue }
+        let box = mask.box()
+        let area = mask.area().to_f64()
+        state.tracks[i].recorded = state.stats.boundaries
+        state.tracks[i].previous = box
+        state.tracks[i].area = area
+    }
+}

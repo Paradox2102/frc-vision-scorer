@@ -597,29 +597,181 @@ def test_native_publication_validation_offline(native_server):
 def test_native_job_decode_failure_and_terminal_reattach(native_server):
     from websockets.sync.client import connect
 
-    client,_=native_server
-    job=client.post("/api/infer",files={"video_file":("invalid.mp4",b"not a video")}).json()["job_id"]
-    socket_url=str(client.base_url).replace("http:","ws:").rstrip("/")+"/ws/infer/"+job
-    with connect(socket_url,open_timeout=3,close_timeout=1,proxy=None) as ws:
+    client, _ = native_server
+    job = client.post(
+        "/api/infer", files={"video_file": ("invalid.mp4", b"not a video")}
+    ).json()["job_id"]
+    socket_url = (
+        str(client.base_url).replace("http:", "ws:").rstrip("/") + "/ws/infer/" + job
+    )
+    with connect(socket_url, open_timeout=3, close_timeout=1, proxy=None) as ws:
         ws.send(['{"type":"robot_', 'identifications","red_teams":["10"]}'])
-        first=json.loads(ws.recv(timeout=3))
-        assert first["type"]=="status" and first["status"]=="processing"
-        error=json.loads(ws.recv(timeout=3))
-        assert error["type"]=="error" and "video" in error["error"].lower()
-    assert client.get("/api/job/active").json()=={"job_id":None}
-    with connect(socket_url,open_timeout=3,close_timeout=1,proxy=None) as ws:
-        result=json.loads(ws.recv(timeout=3))
-        assert result["status"]=="error" and result["error"]==error["error"]
-    assert client.post(f"/api/job/{job}/pause").status_code==400
+        first = json.loads(ws.recv(timeout=3))
+        assert first["type"] == "status" and first["status"] == "processing"
+        error = json.loads(ws.recv(timeout=3))
+        assert error["type"] == "error" and "video" in error["error"].lower()
+    assert client.get("/api/job/active").json() == {"job_id": None}
+    with connect(socket_url, open_timeout=3, close_timeout=1, proxy=None) as ws:
+        result = json.loads(ws.recv(timeout=3))
+        assert result["status"] == "error" and result["error"] == error["error"]
+    assert client.post(f"/api/job/{job}/pause").status_code == 400
 
 
-def test_native_models_and_event_state(native_server,tmp_path):
-    client,_=native_server
-    before=client.get("/api/status").json()
+def test_native_models_and_event_state(native_server, tmp_path):
+    client, _ = native_server
+    before = client.get("/api/status").json()
     assert not before["has_event"] and before["event_key"] is None
-    assert before["model_classes"]["fuel_hub_model"]["1"]=="robot"
+    assert before["model_classes"]["fuel_hub_model"]["1"] == "robot"
     assert before["model_path"]["corner_model"] is None
-    assert client.post("/api/detect-robots",json={}).status_code==400
-    load_fixture(client,tmp_path)
-    after=client.get("/api/status").json()
-    assert after["has_event"] and after["event_key"]=="2026sim"
+    assert client.post("/api/detect-robots", json={}).status_code == 400
+    load_fixture(client, tmp_path)
+    after = client.get("/api/status").json()
+    assert after["has_event"] and after["event_key"] == "2026sim"
+
+
+def test_native_task_and_diagnostic_stream(native_server, tmp_path):
+    client, _ = native_server
+    tasks = client.get("/api/debug/tasks").json()["tasks"]
+    assert any(t["name"] == "server" and not t["done"] for t in tasks)
+    folder = tmp_path / "web/uploads"
+    folder.mkdir(exist_ok=True)
+    assert client.get("/api/diagnostic/x").status_code == 404
+    assert client.get("/api/diagnostic/x.json").status_code == 400
+    saved = b'{"frame":14,"type":"snapshot"}\n' * 4200
+    (folder / "diagnostic_match_x.jsonl").write_bytes(saved)
+    assert client.get("/api/diagnostic/x").content == saved
+    (folder / "diagnostic_x.jsonl").write_bytes(b'{"frame":1}\n')
+    result = client.get("/api/diagnostic/x")
+    assert result.headers["content-type"].startswith("application/x-ndjson")
+    assert result.json() == {"frame": 1}
+    assert client.post("/api/replays/missing/render").status_code == 404
+
+
+def test_native_calibrated_job_records_and_renders(native_server, tmp_path):
+    """Run the real codecs, inference loop, tracker, scorer, WS and database.
+
+    Replace only the neural network transport. A calibrated static detection
+    makes the expected world position independent of GPU precision and weights.
+    """
+    from websockets.sync.client import connect
+
+    client, db = native_server
+    load_fixture(client, tmp_path)
+    (tmp_path / "data/field").symlink_to(ROOT / "data/field", target_is_directory=True)
+    folder = tmp_path / "web/uploads"
+    folder.mkdir(exist_ok=True)
+    (folder / "composite_layout_2026sim.json").write_text(
+        json.dumps(
+            {
+                "status": "confirmed",
+                "frame_size": [640, 480],
+                "cameras": {"main": {"crop": [0, 0, 640, 320], "masks": []}},
+            }
+        )
+    )
+    (folder / "calibration_2026sim_main.json").write_text(
+        json.dumps(
+            {
+                "image_size": [640, 320],
+                "mode": "homography",
+                "rms_error": 0.2,
+                "H": [[0.025, 0, 0], [0, 0.025, 0], [0, 0, 1]],
+            }
+        )
+    )
+    weights = tmp_path / "runs/train/det_v5_yolo26l_1280/weights"
+    weights.mkdir(parents=True)
+    (weights / "best.pt").touch()
+    (tmp_path / "web/model_worker.py").write_text("""
+import json,sys
+source=sys.stdin.buffer
+while line:=source.readline():
+    q=json.loads(line)
+    w,h=q['width'],q['height']
+    pixels=source.read(w*h*3)
+    assert len(pixels)==w*h*3
+    if q['op']=='detect':
+        s=w/640
+        print(json.dumps({'names':{'0':'robot','1':'blue_bumper','2':'red_bumper'},
+                          'boxes':[[80*s,80*s,160*s,160*s,.94,0],
+                                   [80*s,130*s,160*s,160*s,.95,1]]}),flush=True)
+    else:
+        assert q['op']=='sam_load', q
+        print('{}',flush=True)
+""")
+    clip = tmp_path / "fixture.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=navy:size=640x480:rate=6:duration=1",
+            "-pix_fmt",
+            "yuv420p",
+            str(clip),
+        ],
+        check=True,
+    )
+    config = {
+        "window_labels": False,
+        "selective_app_weight": 0.0,
+        "robot_orientation": False,
+        "floor_fuel_track": False,
+        "hud_post_render": True,
+        "team_reader": "local",
+    }
+    result = client.post(
+        "/api/infer",
+        files={"video_file": ("test.mp4", clip.read_bytes())},
+        data={"match_key": "2026sim_qm8", "config_json": json.dumps(config)},
+    )
+    assert result.status_code == 200, result.text
+    key = result.json()["job_id"]
+    url = str(client.base_url).replace("http:", "ws:").rstrip("/") + "/ws/infer/" + key
+    frames = []
+    with connect(url, proxy=None, open_timeout=4, close_timeout=1) as ws:
+        ws.send('{"type":"robot_identifications","blue_teams":["3128","6773"]}')
+        while True:
+            msg = json.loads(ws.recv(timeout=12))
+            assert msg["type"] != "error", msg
+            if msg["type"] == "frame":
+                assert msg["backend"] == "sam3" and msg["frame_data"]
+                frames.append(msg["frame_num"])
+            if msg["type"] == "complete":
+                assert len(msg["robots"]) == 6
+                break
+    # The preview queue sheds frames when inference outruns the socket.
+    assert frames and frames == sorted(set(frames))
+    assert set(frames).issubset(range(6))
+    meta = client.get(f"/api/replays/{key}/download/data").json()
+    assert [r["frame_num"] for r in meta["frames"]] == list(range(6))
+    assert meta["frames"][0]["robots"][0]["field_pos"] == pytest.approx([3.0, 4.0])
+    assert meta["summary"]["selective_stats"]["main"]["sam_frames"] == 0
+    assert meta["summary"]["timer_gate_fallback"]
+    assert not list(folder.glob("tracking-*"))
+    assert client.get("/api/diagnostic/" + key).json()["type"] == "snapshot"
+    assert (
+        client.get(f"/api/replays/{key}/video", headers={"Range": "bytes=4-7"}).content
+        == b"ftyp"
+    )
+    with sqlite3.connect(db) as con:
+        row = con.execute(
+            "select status,render_status,frame_count from replays where id=?", (key,)
+        ).fetchone()
+        assert row == ("complete", "rendered", 6)
+        done = client.post(f"/api/replays/{key}/render")
+        assert done.status_code == 200 and done.json() == {
+            "status": "queued",
+            "id": key,
+        }
+        for _ in range(100):
+            status = con.execute(
+                "select render_status from replays where id=?", (key,)
+            ).fetchone()[0]
+            if status == "rendered":
+                break
+            time.sleep(0.03)
+        assert status == "rendered"

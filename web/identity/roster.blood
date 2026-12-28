@@ -1,3 +1,136 @@
 namespace identity
 
-pub struct Roster { red:Vec<str>,blue:Vec<str> }
+@derive(std.Json)
+pub struct Roster { red:Vec<str> = [],blue:Vec<str> = [] }
+
+pub fn Roster.teams(r:Roster) -> Vec<str> {
+    let all = r.red.clone()
+    all.append_cloned(r.blue)
+    all
+}
+
+pub fn Roster.side(r:Roster,team:str) -> str {
+    for t in r.blue { if t == team { return "blue" } }
+    for t in r.red { if t == team { return "red" } }
+    ""
+}
+
+priv fn distinct(teams:[str]) -> Vec<str> {
+    let out:Vec<str> = []
+    let seen = Set.new<str>()
+    for t in teams { if !t.is_empty() && seen.insert(t.clone()) { out.push(t.clone()) } }
+    out.sort()
+    out
+}
+
+priv fn field(v:std.json.Value,k:str) -> std.json.Value { v.get(k) ?? .Null }
+priv fn string(v:std.json.Value,k:str) -> str { field(v,k).as_str() ?? "" }
+priv fn str_at(row:Map<str,std.json.Value>,k:str) -> str { (row.get(k) ?? .Null).as_str() ?? "" }
+priv fn num(n:u64) -> std.json.Value { std.json.Value.from_u64(n) }
+priv fn int(n:i64) -> std.json.Value { std.json.Value.from_i64(n) }
+priv fn real(n:f64) -> std.json.Value { std.json.Value.from_f64(n) }
+priv fn opt(s:str) -> std.json.Value { if s.is_empty() { .Null } else { .Str(s.clone()) } }
+priv fn json_map(record:Map<str,std.json.Value>) -> std.json.Value {
+    let out = std.json.object()
+    for key in record.keys_view() { out.push(key,record.get(key) ?? .Null) }
+    std.json.ObjectBuilder.finish(move out)
+}
+priv fn key_of(v:std.json.Value) -> str {
+    if v.is_null() { return "" }
+    let s = v.as_str() ?? v.encode()
+    if s == "AMBIGUOUS" { "" } else { s }
+}
+
+pub fn load_db_roster(db:storage.Database,key:str) -> Roster needs {storage.SQLite} {
+    if key.is_empty() { return Roster {} }
+    let row = storage.get_match_by_key(db,key) ?? return Roster {}
+    let .Some(match_row) = row else { return Roster {} }
+    let .Some(robots) = match_row.get_view("robots") else { return Roster {} }
+    let result = Roster {}
+    for i in 0..robots.len() {
+        let .Some(robot) = robots.at_view(i) else { continue }
+        let team = key_of(field(robot,"team_number"))
+        if team.is_empty() { continue }
+        if string(robot,"alliance") == "blue" { result.blue.push(move team) } else { result.red.push(move team) }
+    }
+    result
+}
+
+pub fn resolve_roster(db:storage.Database,key:str,client:Roster) -> Roster needs {storage.SQLite} {
+    if client.red.is_empty() && client.blue.is_empty() { return load_db_roster(db,key) }
+    client.clone()
+}
+
+priv fn slot_side(slot:str) -> str {
+    if slot.starts_with("B") { return "blue" }
+    if slot.starts_with("R") { return "red" }
+    ""
+}
+
+pub struct Robot {
+    slot:str,position:Option<vision.XY> = .None,
+    team:str = "",alliance:str = "",confirmed:bool = false,attrs:Map<str,std.json.Value> = Map.new()
+}
+
+pub struct Frame {
+    number:Option<i64>,time:Option<f64> = .None,robots:Vec<Robot> = []
+}
+
+priv fn position(v:std.json.Value) -> Option<vision.XY> {
+    if v.len() < 2 { return .None }
+    let x = (v.at(0) ?? .Null).as_f64() ?? return .None
+    let y = (v.at(1) ?? .Null).as_f64() ?? return .None
+    .Some(vision.xy(x,y))
+}
+
+pub fn read_frames(data:[Map<str,std.json.Value>]) -> Vec<Frame> {
+    let out:Vec<Frame> = []
+    for record in data {
+        let f = Frame {number:(record.get("frame_num") ?? .Null).as_i64(),time:(record.get("t") ?? .Null).as_f64()}
+        if record.get_view("robots") is .Some(robots) {
+            let rows = std.json.decode<Vec<Map<str,std.json.Value>>>(robots.encode()) ?? []
+            for r in rows {
+                f.robots.push(Robot {slot:str_at(r,"slot"),position:position(r.get("field_pos") ?? .Null),
+                                     team:key_of(r.get("team_number") ?? .Null),alliance:str_at(r,"alliance"),
+                                     confirmed:(r.get("confirmed") ?? .Null).as_bool() ?? false,attrs:r.clone()})
+            }
+        }
+        out.push(move f)
+    }
+    out
+}
+
+pub fn write_frames(mut data:Vec<Map<str,std.json.Value>>,frames:[Frame]) {
+    for i in 0..std.num.min(data.len(),frames.len()) {
+        if frames[i].robots.is_empty() { continue }
+        let rows = std.buf.new<std.json.Value>()
+        for robot in frames[i].robots {
+            let item = robot.attrs.clone()
+            item.insert("team_number",opt(robot.team))
+            item.insert("confirmed",.Bool(robot.confirmed))
+            if !robot.alliance.is_empty() { item.insert("alliance",.Str(robot.alliance.clone())) }
+            rows.push(json_map(item))
+        }
+        data[i].insert("robots",.List(move rows))
+    }
+}
+
+priv fn slot_xy(f:Frame,slot:str) -> Option<vision.XY> {
+    for r in f.robots { if r.slot == slot {return r.position} }
+    .None
+}
+
+pub fn restamp_events(mut events:Vec<Map<str,std.json.Value>>,frames:[Frame]) -> u64 {
+    let changed:u64 = 0
+    for i in 0..events.len() {
+        let index = (events[i].get("frame_num") ?? .Null).as_u64() ?? continue
+        if index >= frames.len() { continue }
+        let slot = str_at(events[i],"slot")
+        let team = ""
+        for r in frames[index].robots { if r.slot == slot { team = r.team.clone(); break } }
+        if (events[i].get("team_number") ?? .Null) != opt(team) { changed += 1 }
+        events[i].insert("team_number",opt(team))
+        events[i].insert("robot_label",if team.is_empty() {opt(slot)} else {opt(team)})
+    }
+    changed
+}

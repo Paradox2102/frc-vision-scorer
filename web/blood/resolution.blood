@@ -80,6 +80,7 @@ pub fn links(p: [f64], mut out: [f64]) -> u32 {
 // Rows are (slot, seconds, x, y). The caller dense-encodes slots, including
 // multiple robots carrying one slot in a frame. Run ids follow discovery order.
 @export("px_runs")
+pub fn abi_runs(p:[f64],mut out:[f64]) -> u32 { runs(p,mut out) }
 pub fn runs(p: [f64], mut out: [f64]) -> u32 {
     if p.len() != 3+4*out.len() { return 0 }
     let last = Vec.filled<u64>(out.len(),0)
@@ -108,6 +109,7 @@ pub fn runs(p: [f64], mut out: [f64]) -> u32 {
 // Rows grouped by run, then frame. Occupancy keys represent (frame, alliance).
 // Include known non-track labels as run zero, so they can block a duplicate.
 @export("px_bracket")
+pub fn abi_bracket(p:[f64],mut out:[f64]) -> u32 { bracket(p,mut out) }
 pub fn bracket(p: [f64], mut out: [f64]) -> u32 {
     if p.len()%3 != 0 || out.len() != p.len()/3+2 { return 0 }
     let n = p.len()/3
@@ -154,6 +156,7 @@ test "an unresolved alliance tie leaves both slots contested" {
 // extends to that frame. A disagreeing waypoint blocks both directions.
 // Hazards only stop extrapolation outside the first and last waypoints.
 @export("px_extend")
+pub fn abi_extend(p:[f64],mut out:[f64]) -> u32 { extend(p,mut out) }
 pub fn extend(p: [f64], mut out: [f64]) -> u32 {
     if p.len() != 2*out.len() { return 0 }
     let n = out.len()
@@ -187,6 +190,7 @@ pub fn extend(p: [f64], mut out: [f64]) -> u32 {
 // Unique nearest winner for each (frame, team). Endorsements already
 // held on another slot cannot be displaced. Tied challengers both lose.
 @export("px_nearest")
+pub fn abi_nearest(p:[f64],mut out:[f64]) -> u32 { nearest(p,mut out) }
 pub fn nearest(p: [f64], mut out: [f64]) -> u32 {
     if p.len() != 3*out.len() { return 0 }
     let n = out.len()
@@ -284,6 +288,7 @@ pub fn evidence_floor(p:[f64], mut out:[f64]) -> u32 {
 // Payload: EPS, labelled index (-1 if unknown), scores in lexical team
 // order for runner-up ties. A negative output means unavailable.
 @export("px_label_share")
+pub fn abi_label_share(p:[f64],mut out:[f64]) -> u32 { label_share(p,mut out) }
 pub fn label_share(p:[f64], mut out:[f64]) -> u32 {
     if p.len() < 2 || out.len() != 3 { return 0 }
     let total:f64 = 0.0

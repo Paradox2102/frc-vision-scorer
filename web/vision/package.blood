@@ -4,9 +4,9 @@ Package {
     ffi: Ffi {
         symbols: ["pxcv_*"]
         linux: Link {
-            c_sources: ["media.cpp","solve.cpp", "apriltag.cpp","decode.cpp"]
+            c_sources: ["media.cpp","solve.cpp", "apriltag.cpp","decode.cpp","deinterlace.cpp"]
             c_flags: ["-I/usr/include/opencv4"]
-            libs: ["opencv_core", "opencv_imgproc", "opencv_imgcodecs", "opencv_videoio", "opencv_calib3d", "stdc++", "dl","z","avformat","avcodec","avutil","swscale"]
+            libs: ["opencv_core", "opencv_imgproc", "opencv_imgcodecs", "opencv_videoio","opencv_video", "opencv_calib3d", "stdc++", "dl","z","avformat","avcodec","avutil","swscale"]
         }
     }
 }

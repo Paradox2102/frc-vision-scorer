@@ -1,0 +1,125 @@
+namespace hud
+
+@derive(std.Json)
+priv struct HeadingRow { slot:str,team_number:Option<str>,views:Vec<str>,axis_deg:f64,heading_deg:Option<f64> }
+
+@derive(std.Json)
+priv struct Headings { frame_num:i64,robots:Vec<HeadingRow> = [] }
+
+priv struct Layer {
+    camera:u64,top:Vec<vision.XY>,bottom:Vec<vision.XY>,depth:f64,red:bool,directed:bool
+}
+
+priv struct Layers {
+    data:Vec<Headings> = [],images:Vec<Vec<Layer>> = [],
+    observations:u64 = 0,directed:u64 = 0,frames:u64 = 0
+}
+
+priv fn degrees(yaw:f64,span:f64) -> f64 {
+    let angle = yaw*180.0/PI
+    let wrapped = angle-(angle/span).floor()*span
+    let rounded = (wrapped*100.0).round_ties_even()/100.0
+    if rounded >= span { 0.0 } else { rounded }
+}
+
+priv fn reliable(sample:Sample) -> bool {
+    for view in sample.views {
+        if magnitude(view.fit.axis) >= 0.16 || (view.appearance.len() >= 3 && magnitude(view.appearance[2]) >= 0.16) { return true }
+    }
+    false
+}
+
+priv fn layer(camera:LensView,index:u64,sample:Sample,angle:f64,shift:vision.XY,directed:bool) -> Option<Layer> {
+    let top = bumper_ring(camera.cam,sample.xy,angle,0.21) ?? return .None
+    let middle = bumper_ring(camera.cam,sample.xy,angle,0.13) ?? return .None
+    let bottom = bumper_ring(camera.cam,sample.xy,angle,0.05) ?? return .None
+    for i in 0..4u64 { top[i] = plus(top[i],shift); bottom[i] = plus(bottom[i],shift) }
+    .Some(Layer {camera:index,top:move top,bottom:move bottom,depth:centroid(middle).y+shift.y,
+                 red:sample.red,directed:directed})
+}
+
+priv fn segment(mut result:Layers,tracker:Tracker,samples:[Sample]) {
+    if samples.len() < 2 { return }
+    let (angles,directed) = decode_heading(samples,tracker.fps)
+    if angles.len() != samples.len() { return }
+    let reported:Vec<Vec<str>> = []
+    for _ in 0..samples.len() { reported.push([]) }
+    for k in 0..tracker.cameras.len() {
+        let ids:Vec<u64> = []
+        let xs:Vec<f64> = []
+        let ys:Vec<f64> = []
+        for j in 0..samples.len() {
+            for v in samples[j].views {
+                if v.camera != k { continue }
+                ids.push(j)
+                xs.push(v.fit.shift.x)
+                ys.push(v.fit.shift.y)
+            }
+        }
+        if ids.is_empty() { continue }
+        let dx = gaussian(xs,0.65)
+        let dy = gaussian(ys,0.65)
+        for j in 0..ids.len() {
+            let i = ids[j]
+            let s = samples[i]
+            if !directed[i] && !reliable(s) { continue }
+            let entry = layer(tracker.cameras[k],k,s,angles[i],vision.xy(dx[j],dy[j]),directed[i]) ?? continue
+            if result.images[s.index].is_empty() { result.frames += 1 }
+            result.images[s.index].push(move entry)
+            reported[i].push(tracker.cameras[k].name.clone())
+        }
+    }
+    for i in 0..samples.len() {
+        if reported[i].is_empty() { continue }
+        let sample = samples[i]
+        result.observations += 1
+        if directed[i] { result.directed += 1 }
+        result.data[sample.index].robots.push(HeadingRow {
+            slot:sample.slot.clone(),team_number:sample.team.clone(),views:reported[i].clone(),
+            axis_deg:degrees(angles[i],90.0),heading_deg:if directed[i] { .Some(degrees(angles[i],360.0)) } else { .None }
+        })
+    }
+}
+
+priv fn layers(mut tracker:Tracker,frames:std.json.Value,mut warnings:Vec<str>) -> Layers
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs} {
+    if !tracker.pending.is_empty() && tracker.pack is .Some(pack) {
+        if predict(pack,tracker.pending,mut tracker.samples) { tracker.sources = pack.sources.clone() }
+        else { warnings.push("Team orientation model unavailable") }
+    }
+    tracker.pending.clear()
+    let result = Layers {}
+    for i in 0..frames.len() {
+        let .Some(frame) = frames.at_view(i) else { continue }
+        result.data.push(Headings {frame_num:integer(frame,"frame_num",0)})
+        result.images.push([])
+    }
+    let tracks = Map.new<str,Vec<Sample>>()
+    for sample in tracker.samples {
+        let key = track_key(sample)
+        let track = tracks.take_or(key,[])
+        track.push(sample.clone())
+        tracks.insert(move key,move track)
+    }
+    for key in tracks.keys_view() {
+        let .Some(track) = tracks.get_view(key) else { continue }
+        let first = track.len()
+        let last:u64 = 0
+        for i in 0..track.len() {
+            let s = track[i]
+            if s.views.is_empty() { continue }
+            if first != track.len() {
+                let prev = track[last]
+                let dt = (s.frame-prev.frame).to_f64()/tracker.fps
+                if dt > 0.35 || s.index-prev.index != i-last || s.xy.distance(prev.xy) > 0.4+7.0*dt {
+                    segment(mut result,tracker,track[first..last+1])
+                    first = track.len()
+                }
+            }
+            if first == track.len() { first = i }
+            last = i
+        }
+        if first != track.len() { segment(mut result,tracker,track[first..last+1]) }
+    }
+    result
+}

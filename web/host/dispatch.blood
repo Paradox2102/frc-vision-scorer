@@ -78,8 +78,14 @@ priv fn job_control(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,id:str,frame:i64
 }
 
 priv fn dispatch(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,db_path:str)
-    needs {std.sys.Clock,std.sys.Process,std.sys.Env,std.sys.Fs,vision.Media,storage.SQLite,hud.Draw} {
+    needs {std.sys.Clock,std.sys.Process,std.sys.Env,std.sys.Fs,vision.Media,storage.SQLite,hud.Draw,scoring.ImageOps} {
     loop {
+        let render=queue.with_mutex {mut jobs => take_render(mut jobs)}
+        if render is .Some(id) {
+            let _=hud.run(id,db_path,.None)
+            queue.with_mutex {mut jobs => jobs.render_active=.None}
+            continue
+        }
         let now_ns = std.sys.Clock.now()
         let (closed,task) = queue.with_mutex { mut jobs => (jobs.closing,next_job(mut jobs,now_ns)) }
         if closed { return }

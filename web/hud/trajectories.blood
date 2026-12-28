@@ -1,0 +1,119 @@
+namespace hud
+
+priv fn dashed_path(mut img:vision.Frame,points:[Point],color:u32,width:i32) needs {Draw} {
+    let on = true
+    let left = 9.0
+    for i in 1..points.len() {
+        let a = points[i-1]
+        let b = points[i]
+        let dx = (b.x-a.x).to_f64()
+        let dy = (b.y-a.y).to_f64()
+        let length = (dx*dx+dy*dy).sqrt()
+        let p = 0.0
+        while p < length-1e-6 {
+            let step = std.num.min(left,length-p)
+            if on {
+                let start = point(a.x.to_f64()+dx*p/length,a.y.to_f64()+dy*p/length)
+                let end = point(a.x.to_f64()+dx*(p+step)/length,a.y.to_f64()+dy*(p+step)/length)
+                line(mut img,start,end,color,width,AA)
+            }
+            p += step
+            left -= step
+            if left <= 1e-6 { on = !on; left = if on {9.0} else {6.0} }
+        }
+    }
+}
+
+priv fn draw_hopper(mut img:vision.Frame,f:Floor,side:str,flash:bool) needs {Draw} {
+    let entrance = field(f.hoppers,side)
+    if entrance.len() < 4 { return }
+    let center = point((num(entrance,0)*f.sx).round_ties_even(),(num(entrance,1)*f.sy).round_ties_even())
+    let a = std.num.max(14i32,pixel((num(entrance,2)*f.sx).round_ties_even()))
+    let b = std.num.max(10i32,pixel((num(entrance,3)*f.sy).round_ties_even()))
+    let rgb = if flash { bgr(60,255,220) } else { if side == "blue" {bgr(255,165,50)} else {bgr(70,95,255)} }
+    Draw.oval(mut img.bgr,img.width,img.height,center.x,center.y,a,b,rgb,if flash {3} else {1})
+    text(mut img,"HOPPER",pt(center.x-24,std.num.max(14i32,center.y-b-4)),0.38,rgb,1,AA)
+}
+
+priv fn draw_flight(mut img:vision.Frame,f:Floor,ball:Timed,t:f64) needs {Draw} {
+    let .Some(raw) = ball.item.get_view("pts") else { return }
+    if raw.len() < 2 { return }
+    let bound = flag(ball.item,"hub_bound",false)
+    let ambiguous = flag(ball.item,"ambiguous",false)
+    let passing = string(ball.item,"kind") == "passing" && !bound
+    let key = robot_key(ball.item)
+    let colored = f.colors.len() > 0
+    let rgb = bgr(180,220,180)
+    if colored { rgb = if key.is_empty() {gray(150)} else { f.colors.get(key) ?? gray(230) } }
+    else if passing { rgb = bgr(255,235,70) }
+    else if bound { rgb = if ambiguous {bgr(0,145,255)} else {bgr(0,235,255)} }
+    let duration = std.num.max(0.05,real(ball.item,"t_end",ball.t+0.25)-ball.t)
+    let progress = std.num.clamp((t-ball.t)/duration,0.15,1.0)
+    let n = std.num.clamp((raw.len().to_f64()*progress).round_ties_even().to_u64(),2u64,raw.len())
+    let pts:Vec<Point> = []
+    for i in 0..n {
+        let p = raw.at(i) ?? return
+        pts.push(point((num(p,0)*f.sx).round_ties_even(),(num(p,1)*f.sy).round_ties_even()))
+    }
+    if colored && passing {
+        dashed_path(mut img,pts,gray(20),4)
+        dashed_path(mut img,pts,rgb,2)
+    } else {
+        if colored { polyline(mut img,pts,gray(20),4,AA,false) }
+        polyline(mut img,pts,rgb,2,AA,false)
+    }
+    circle(mut img,pts[n-1],5,rgb,-1,AA)
+    circle(mut img,pts[n-1],6,gray(20),1,AA)
+    if t-ball.t <= 0.30 {
+        let tag = key.clone()
+        if colored {
+            if key.is_empty() { tag = "?" } else if ambiguous { tag.push("?") }
+        } else if ambiguous { tag = "AMB" }
+        if !tag.is_empty() { text(mut img,tag,pt(pts[0].x+4,std.num.max(14i32,pts[0].y-4)),0.38,rgb,1,AA) }
+    }
+}
+
+priv fn draw_air_count(mut img:vision.Frame,f:Floor,t:f64,hz:str,active:bool) needs {Draw} {
+    let n = ceiling_time(f.air,t)
+    let blue:i32 = 0
+    let red:i32 = 0
+    if n > 0 && t-f.air[n-1].t <= 0.45 {
+        blue = pixel(num(f.air[n-1].item,1))
+        red = pixel(num(f.air[n-1].item,2))
+    }
+    if !active && blue <= 0 && red <= 0 { return }
+    let legend = if f.colors.len() != 0 { "COLOUR=ROBOT  DASHED=PASS  ?=AMBIG" } else { "GOLD=CLEAN  ORANGE=AMBIG  CYAN=PASS" }
+    let pill = "$hz TRACK ACTIVE  |  AIR B:$blue  R:$red  |  $legend"
+    let size = measure(pill,0.42,1)
+    let x = std.num.max(6i32,(img.width.to_i32()-size.x)/2-8)
+    let u = std.num.min(img.width.to_i32()-6,x+size.x+16)
+    let y = img.height.to_i32()-size.y-14
+    let v = img.height.to_i32()-4
+    fill(mut img,box(x,y,u-1,v-1),bgr(18,22,26),0.78)
+    rect(mut img,box(x,y,u,v),bgr(0,225,255),1)
+    text(mut img,pill,pt(x+8,v-5),0.42,bgr(235,248,255),1,AA)
+}
+
+pub fn draw_ball_tracking_overlay(mut img:vision.Frame,mut f:Floor,frame_num:i64,launches:std.json.Value) needs {Draw} {
+    if f.balls.len() == 0 && f.robots.len() == 0 { return }
+    let t = frame_num.to_f64()/f.fps
+    let hz = "${f.effective.round_ties_even().to_i64()}Hz"
+    cumulative(mut f.totals,f.awards,f.balls,t)
+    let start = ceiling_time(f.balls,t-0.85-1e-10)
+    let stop = ceiling_time(f.balls,t+0.04)
+    let active:Vec<u64> = []
+    let flashes = Set.new<str>()
+    for i in start..stop {
+        let e = f.balls[i]
+        let bound = flag(e.item,"hub_bound",false)
+        if !bound && string(e.item,"kind") == "airborne" { continue }
+        let end = real(e.item,"t_end",e.t+0.25)
+        if t > end+0.32 { continue }
+        if bound && t >= end-0.05 && t <= end+0.25 { let _ = flashes.insert(string(e.item,"alliance")) }
+        active.push(i)
+    }
+    for side in ["blue","red"] { draw_hopper(mut img,f,side,flashes.contains(side)) }
+    for i in active { draw_flight(mut img,f,f.balls[i],t) }
+    for side in ["blue","red"] { draw_card(mut img,f,side,t,hz,launches) }
+    draw_air_count(mut img,f,t,hz,!active.is_empty())
+}

@@ -1,0 +1,77 @@
+namespace inference
+
+pub struct Appearance {path:str,size:u32,vit:bool}
+
+pub fn appearance(mut worker:Worker,cfg:Map<str,std.json.Value>) -> Appearance needs {std.sys.Fs,std.sys.Env} fails {Error} {
+    let vit=(cfg.get("robot_embedder") ?? .Null).as_str()==.Some("dinov3")
+    let path=if vit {"timm/vit_small_patch16_dinov3.lvd1689m"} else {std.path.join(model_root(),"data/teacher/models/s4_embedder.pt")}
+    if !vit && !(std.sys.Fs.exists(path) ?? false) {fail problem("Missing S4 appearance checkpoint")}
+    let args:Map<str,std.json.Value>=Map.new()
+    args.insert("dinov3",.Bool(vit))
+    let spec=worker.request(vision.Frame{width:1,height:1,bgr:[0,0,0]},"embed_spec",path,move args)?
+    if spec.width<16 || spec.width>1024 {fail problem("Bad appearance network input dimensions")}
+    Appearance{path:move path,size:spec.width,vit:vit}
+}
+
+/// Match training's square mean-color canvas before downsampling the crop.
+pub fn letterbox(image:vision.Frame,size:u32) -> vision.Frame needs {vision.Media} fails {Error} {
+    let edge=std.num.max(image.height,image.width)
+    let square=vision.Frame.black(edge,edge) ?? fail problem("Cannot allocate appearance input")
+    for i in 0..(edge.to_u64()*edge.to_u64()) {
+        square.bgr[i*3]=104
+        square.bgr[i*3+1]=116
+        square.bgr[i*3+2]=124
+    }
+    square.paste(image,(edge-image.width)/2,(edge-image.height)/2) ?? fail problem("Invalid crop")
+    if edge<size {return square.resize_cubic(size,size) ?? fail problem("Cannot enlarge appearance tile")}
+    square.resize_area(size,size) ?? fail problem("Cannot reduce appearance tile")
+}
+
+pub fn embed_boxes(mut worker:Worker,model:Appearance,frame:vision.Frame,mut dets:Vec<TbdDetection>)
+        needs {vision.Media} fails {Error} {
+    if dets.is_empty(){return}
+    let slots:Vec<u64>=[]
+    let batch=vision.Frame{width:model.size,height:0,bgr:[]}
+    for i in 0..dets.len() {
+        let b=dets[i].box
+        let bounds=b.rect(frame) ?? continue
+        if bounds.width<10 || bounds.height<10 {continue}
+        let dx=0.1*b.width()
+        let dy=0.1*b.height()
+        let pad=Box{x1:(b.x1-dx).floor(),y1:(b.y1-dy).floor(),x2:(b.x2+dx).ceil(),y2:(b.y2+dy).ceil()}
+        let crop=frame.crop(pad.rect(frame) ?? continue) ?? continue
+        let field=if !model.vit && vision.comb_ratio(crop)>0.9 {
+            vision.field_frame(crop) ?? crop.clone()
+        }else{crop.clone()}
+        let tile=letterbox(field,model.size)?
+        batch.bgr.append_copy(tile.bgr)
+        batch.height+=model.size
+        slots.push(i)
+    }
+    if slots.is_empty() {return}
+    let vectors=worker.request(batch,"embed",model.path,Map.new())?
+    if vectors.vectors.len()!=slots.len() {fail problem("Incorrect appearance batch length")}
+    for i in 0..slots.len() {dets[slots[i]].emb=vectors.vectors[i].clone()}
+}
+
+pub fn people(mut worker:Worker,frame:vision.Frame) -> Vec<Box> needs {std.sys.Env,std.sys.Fs} fails {Error} {
+    let path=std.path.join(model_root(),"yolo26n.pt")
+    if !(std.sys.Fs.exists(path) ?? false) {return []}
+    let options=std.json.decode<Map<str,std.json.Value>>(r#"{"classes":[0],"conf":0.35,"verbose":false}"#) ?? Map.new()
+    let pred=worker.request(frame,"detect",path,move options)?
+    let boxes:Vec<Box>=[]
+    for b in pred.boxes { if b.len()>=4 {boxes.push(Box{x1:b[0],y1:b[1],x2:b[2],y2:b[3]})} }
+    boxes
+}
+
+pub fn pieces(mut worker:Worker,frame:vision.Frame,rect:bool) -> Option<Vec<Piece>>
+        needs {std.sys.Env,std.sys.Fs} fails {Error} {
+    let path=std.path.join(model_root(),"models/fuel_yolo26s.pt")
+    if !(std.sys.Fs.exists(path) ?? false) {return .None}
+    let options=std.json.decode<Map<str,std.json.Value>>(r#"{"conf":0.25,"iou":0.55,"imgsz":1280,"verbose":false}"#) ?? Map.new()
+    options.insert("rect",.Bool(rect))
+    let pred=worker.request(frame,"detect",path,move options)?
+    let found:Vec<Piece>=[]
+    for b in pred.boxes {if b.len()>=5 {found.push(Piece{box:[b[0],b[1],b[2],b[3]],conf:b[4]})}}
+    .Some(move found)
+}

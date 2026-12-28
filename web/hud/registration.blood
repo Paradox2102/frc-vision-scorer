@@ -1,0 +1,141 @@
+namespace hud
+
+priv const PI:f64 = 3.141592653589793
+
+@derive(Copy)
+pub struct Transform { u:vision.XY,v:vision.XY,origin:vision.XY,center:vision.XY,size:f64,bearing:f64 }
+
+priv fn plus(a:vision.XY,b:vision.XY) -> vision.XY { vision.xy(a.x+b.x,a.y+b.y) }
+priv fn minus(a:vision.XY,b:vision.XY) -> vision.XY { vision.xy(a.x-b.x,a.y-b.y) }
+priv fn times(a:vision.XY,k:f64) -> vision.XY { vision.xy(a.x*k,a.y*k) }
+priv fn magnitude(a:vision.XY) -> f64 { a.x.hypot(a.y) }
+priv fn polar(angle:f64) -> vision.XY { vision.xy(angle.cos(),angle.sin()) }
+priv fn zero() -> vision.XY { vision.xy(0.0,0.0) }
+priv fn square(n:f64) -> f64 { n*n }
+
+pub fn heading_transform(cam:vision.Camera,p:vision.XY,width:u32,height:u32) -> Option<Transform> {
+    let base = vision.xyz(p.x,p.y,0.37)
+    let ray = base.sub(cam.center ?? return .None)
+    let horizontal = ray.x.hypot(ray.y)
+    if horizontal < 1e-8 { return .None }
+    ray = ray.scale(1.0/ray.dot(ray).sqrt())
+    let right = ray.cross(vision.xyz(0.0,0.0,1.0))
+    right = right.scale(1.0/right.dot(right).sqrt())
+    let down = ray.cross(right)
+    let center = cam.visible_point(base,.None) ?? return .None
+    if center.x <= 8.0 || center.x >= width.to_f64()-8.0 || center.y <= 0.0 || center.y >= height.to_f64() { return .None }
+    let a = cam.visible_point(base.add(right.scale(0.04)),.None) ?? return .None
+    let b = cam.visible_point(base.add(down.scale(0.04)),.None) ?? return .None
+    let u = times(minus(a,center),1.8/96.0/0.04)
+    let v = times(minus(b,center),1.8/96.0/0.04)
+    let size = magnitude(u)*96.0/1.8
+    if size <= 46.0 || size >= 420.0 || (u.x*v.y-v.x*u.y).abs() < 1e-8 { return .None }
+    let origin = minus(minus(center,vision.xy(0.5,0.5)),times(plus(u,v),47.5))
+    .Some(Transform {center:center,u:u,v:v,origin:origin,size:size,bearing:right.y.atan2(right.x)})
+}
+
+priv fn tile(panel:vision.Frame,tr:Transform) -> Option<vision.Frame> needs {Draw} {
+    let mat = [tr.u.x,tr.v.x,tr.origin.x,tr.u.y,tr.v.y,tr.origin.y]
+    let out = vision.Frame.black(96,96) ?? return .None
+    if Draw.warp(panel.bgr,panel.width,panel.height,mat,mut out.bgr,96) == 0 { return .None }
+    .Some(move out)
+}
+
+priv fn to_tile(tr:Transform,p:vision.XY) -> vision.XY {
+    let delta = minus(p,tr.origin)
+    let d = tr.u.x*tr.v.y-tr.v.x*tr.u.y
+    vision.xy((tr.v.y*delta.x-tr.v.x*delta.y)/d,(tr.u.x*delta.y-tr.u.y*delta.x)/d)
+}
+
+pub fn bumper_ring(cam:vision.Camera,xy:vision.XY,angle:f64,z:f64) -> Option<Vec<vision.XY>> {
+    let forward = times(polar(angle),0.43)
+    let left = vision.xy(-forward.y,forward.x)
+    let pts:Vec<vision.XY> = []
+    for delta in [plus(forward,left),minus(forward,left),times(plus(forward,left),-1.0),minus(left,forward)] {
+        let p = plus(xy,delta)
+        pts.push(cam.visible_point(vision.xyz(p.x,p.y,z),.None) ?? return .None)
+    }
+    .Some(move pts)
+}
+
+priv fn fabric_response(crop:vision.Frame,red:bool) -> Option<Vec<f32>> needs {Draw} {
+    if crop.width != 96 || crop.height != 96 || !crop.valid() { return .None }
+    let band = Vec.filled<f32>(96*96,0.0)
+    let mass:u64 = 0
+    for i in 0..band.len() {
+        let b = crop.bgr[3*i].to_f64()
+        let g = crop.bgr[3*i+1].to_f64()
+        let r = crop.bgr[3*i+2].to_f64()
+        let ink = if red { (r-std.num.max(g,b)-10.0)/34.0*unit((b-0.38*g-3.0)/14.0) }
+                  else { (b-std.num.max(r,g)-9.0)/32.0 }
+        if i/96 >= 43 && i/96 < 77 && i%96 >= 18 && i%96 < 78 && ink > 0.32 { mass += 1 }
+        band[i] = unit(ink).to_f32()
+    }
+    let fraction = mass.to_f64()/2040.0
+    if fraction <= 0.022 || fraction >= 0.36 { return .None }
+    Draw.blur(mut band,96,96,7,1.45)
+    let response = Vec.filled<f32>(band.len(),0.0)
+    for i in 0..band.len() {
+        response[i] = band[i]-0.55f32*band[(i+9*96)%9216]-0.17f32*band[(i+86*96)%9216]
+    }
+    .Some(move response)
+}
+
+@derive(Copy)
+pub struct Registration { score:f64,axis:vision.XY,shift:vision.XY }
+
+// Evaluate a 90-degree interval with a 7 by 5 search for small translation
+// errors. Projected edges that face away from the camera have zero weight.
+pub fn fit_square(crop:vision.Frame,red:bool,cam:vision.Camera,p:vision.XY,tr:Transform) -> Option<Registration> needs {Draw} {
+    let response = fabric_response(crop,red) ?? return .None
+    let weights = Vec.filled<f64>(18*4,0.0)
+    let samples = Vec.filled<f32>(18*35*36*2,0.0)
+    let shifts:Vec<vision.XY> = []
+    for i in 0..7u64 { for j in 0..5u64 { shifts.push(vision.xy(i.to_f64()*4.0-12.0,j.to_f64()*4.0-8.0)) } }
+    for a in 0..18u64 {
+        let middle = bumper_ring(cam,p,a.to_f64()*PI/36.0,0.13) ?? return .None
+        let sum = 0.0
+        for j in 0..4u64 {
+            let x = to_tile(tr,middle[j])
+            let d = minus(to_tile(tr,middle[(j+1)%4]),x)
+            weights[a*4+j] = std.num.max(0.0,-d.x)
+            sum += weights[a*4+j]
+            for k in 0..9u64 {
+                let q = plus(x,times(d,0.06+0.11*k.to_f64()))
+                for i in 0..35u64 {
+                    let index = ((a*35+i)*36+j*9+k)*2
+                    samples[index] = (q.x+shifts[i].x).to_f32()
+                    samples[index+1] = (q.y+shifts[i].y).to_f32()
+                }
+            }
+        }
+        for j in 0..4u64 { weights[a*4+j] /= std.num.max(1.0,sum) }
+    }
+    let values = Vec.filled<f32>(18*35*36,0.0)
+    Draw.sample(response,96,96,samples,mut values)
+    let best = -1e20
+    let peaks = Vec.filled<f64>(18,-1e20)
+    let shift = zero()
+    for a in 0..18u64 {
+        for i in 0..35u64 {
+            let s = shifts[i]
+            let score = -0.13*(square(s.x/12.0)+square(s.y/8.0))
+            for j in 0..4u64 {
+                let total = 0.0
+                for k in 0..9u64 { total += values[(a*35+i)*36+j*9+k].to_f64() }
+                score += total*weights[4*a+j]/9.0
+            }
+            peaks[a] = std.num.max(peaks[a],score)
+            if score > best { best = score; shift = plus(times(tr.u,s.x),times(tr.v,s.y)) }
+        }
+    }
+    if best < 0.11 { return .None }
+    let sum = 0.0
+    let axis = zero()
+    for i in 0..18u64 {
+        let weight = ((peaks[i]-best)/0.04).exp()
+        axis = plus(axis,times(polar(i.to_f64()*PI/9.0),weight))
+        sum += weight
+    }
+    .Some(Registration {score:best,axis:times(axis,1.0/sum),shift:shift})
+}

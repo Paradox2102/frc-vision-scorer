@@ -1,0 +1,80 @@
+namespace scoring
+
+/// Minimum-cost one-to-one assignment for rectangular, row-major costs.
+/// Unassigned rows have the sentinel column 'cols'. A reversed queue and
+/// preference for free columns stabilize ties when many gates are closed.
+pub fn assign(cost:[f64],rows:u64,cols:u64) -> Vec<u64> {
+    let out = Vec.filled<u64>(rows,cols)
+    if rows == 0 || cols == 0 || cost.len()/cols != rows || cost.len()%cols != 0 {return out}
+    let transposed = rows > cols
+    let n = std.num.min(rows,cols)
+    let m = std.num.max(rows,cols)
+    let u = zeros(n)
+    let v = zeros(m)
+    let occupied = Vec.filled<u64>(m,n)
+    let chosen = Vec.filled<u64>(n,m)
+    let parent = Vec.filled<u64>(m,n)
+    let queue = Vec.filled<u64>(m,0)
+    let dist = zeros(m)
+    let active = Vec.filled<bool>(n,false)
+    let visited = Vec.filled<bool>(m,false)
+    for root in 0..n {
+        for k in 0..n {active[k] = false}
+        for k in 0..m {
+            visited[k] = false
+            queue[k] = m-1-k
+            dist[k] = 1e100
+        }
+        let available = m
+        let row = root
+        let path:f64 = 0.0
+        let end = m
+        while end == m {
+            active[row] = true
+            let best:f64 = 1e100
+            let selected = m
+            for k in 0..available {
+                let j = queue[k]
+                let index = if transposed {j*cols+row} else {row*cols+j}
+                let alt = path+cost[index]-u[row]-v[j]
+                if alt < dist[j] {dist[j] = alt; parent[j] = row}
+                if dist[j] < best || (dist[j] == best && occupied[j] == n) {
+                    best = dist[j]; selected = k
+                }
+            }
+            if best >= 1e100 || selected == m {return out}
+            let col = queue[selected]
+            path = best
+            visited[col] = true
+            if occupied[col] == n {end = col} else {row = occupied[col]}
+            available -= 1
+            queue[selected] = queue[available]
+        }
+        u[root] += path
+        for k in 0..root {if active[k] {u[k] += path-dist[chosen[k]]}}
+        for k in 0..m {if visited[k] {v[k] -= path-dist[k]}}
+        while end != m {
+            let r = parent[end]
+            occupied[end] = r
+            let old = chosen[r]
+            chosen[r] = end
+            end = old
+        }
+    }
+    for r in 0..n {
+        if transposed {out[chosen[r]] = r} else {out[r] = chosen[r]}
+    }
+    out
+}
+
+test "assignment finds the global best across hundreds of pieces with closed gates" {
+    let cost = Vec.filled<f64>(200*400,1e6)
+    for i in 0..200u64 {cost[i*400+2*i] = 0.02}
+    cost[0] = 0.08
+    cost[2] = 0.05
+    cost[400] = 0.01
+    let result = assign(cost,200,400)
+    assert result[0] == 2 && result[1] == 0 && result[199] == 398
+    let tr = assign([1.0,4.0,3.0,5.0,2.0,1.0],3,2)
+    assert tr[0] == 0 && tr[1] == 2 && tr[2] == 1
+}

@@ -18,6 +18,8 @@ priv layer Server(move initial:Settings, move db_path:str,move shared:std.sync.S
         calibration_routes(mut b)?
         report_routes(mut b)?
         b.add(.Get,"/api/gdrive/status",60)?
+        b.add(.Get,"/api/debug/tasks",77)?
+        b.add(.Post,"/api/replays/{replay_id}/render",78)?
         b.add(.Get,"/api/status",64)?
         b.add(.Post,"/api/detect-robots",65,http.RoutePolicy {max_body:.Some(67108864)})?
         b.add(.Post,"/api/grab-frame",61)?
@@ -86,6 +88,8 @@ priv layer Server(move initial:Settings, move db_path:str,move shared:std.sync.S
             70 => jobs.with_mutex { mut state => active_job(state) }
             71 | 72 | 73 => jobs.with_mutex { mut state => command(mut state,req.param(0) ?? "",req.route_id()-70) }
             74 => retry_job(jobs,session,path,req.param(0) ?? "")
+            77 => jobs.with_mutex {mut state => debug_tasks(state)}
+            78 => queue_render(jobs,path,req.param(0) ?? "") ?? http.Response.status_json(500)
             75 => submit(req,path,settings,session,jobs)
             34 => {
                 let backend = settings.with_mutex { mut s => selected(s,"robot_embedder") }
@@ -99,7 +103,7 @@ priv layer Server(move initial:Settings, move db_path:str,move shared:std.sync.S
 priv fn missing() -> http.Response { http.Response.status_json(404) }
 
 pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
-    provide { std.sys.Host, storage.SQLite, vision.Media, hud.Draw, vision.TagJudge.Disabled, vision.KeypointDetector.Disabled } {
+    provide { std.sys.Host, storage.SQLite, vision.Media, hud.Draw, scoring.ImageOps, vision.TagJudge.Disabled, vision.KeypointDetector.Disabled } {
         if std.sys.Env.var("PARALLAX_CALIBRATION_JOB") is .Some(file) { return calibration_worker(file) }
         let initial = read_settings()
         let addr = std.sys.Env.var("FRC_HOST") ?? "0.0.0.0"
@@ -115,7 +119,7 @@ pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
             return 1
         } }
         let data = db_path.clone()
-        let jobs = std.sync.Shared.new_mutex<Jobs>(Jobs {})
+        let jobs = std.sync.Shared.new_mutex<Jobs>(Jobs {renders:pending_renders(db_path) ?? []})
         defer jobs.release_mutex()
         let worker_db = db_path.clone()
         let api = jobs.share()

@@ -50,7 +50,7 @@ pub fn build_backfill_lines(frames:std.json.Value,cal:vision.Camera,gco:f64,w:u3
             if slot.is_empty() || pos.len() < 2 { continue }
             let p = vision.XY {x:num(pos,0),y:num(pos,1)}
             let trail = trails.get(slot) ?? []
-            if trail.len() == 16 { let _ = trail.remove(0) ?? p }
+            if trail.len() == 16 { trail.drop_front(1) }
             trail.push(p)
             let history = std.buf.new<std.json.Value>()
             for q in trail { history.push(numbers([q.x,q.y])) }
@@ -96,8 +96,7 @@ pub fn load_draw_list(path:str) -> Map<i64,std.json.Value> needs {vision.Media} 
     loop {
         let raw = reader.read_line(16777216) ?? break
         let .Some(data) = raw else { break }
-        let blank = true
-        for b in data { if b > 32 { blank = false; break } }
+        let blank = for b in data { if b > 32 { break false } } else { true }
         if blank { continue }
         let item = std.json.Value.parse_bytes(data) ?? break
         let index = opt_number(item,"i") ?? break

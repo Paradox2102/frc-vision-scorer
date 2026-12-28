@@ -1,0 +1,144 @@
+namespace inference
+
+priv struct UniformConfig {
+    sam2:bool
+    chunk:u64
+    reseed_age:u64
+    retirement:u64
+    every:u64
+    opening:u64
+    window:u64
+    max_objects:u64=6
+    lifetime:u64=36
+    max_aspect:f64
+    mask_aspect:f64
+    base_ratio:f64
+    base_band:f64
+    leak:bool
+    leak_frac:f64
+    leak_gap:f64
+    cull:bool
+    stationary:f64
+    absence:u64
+    evidence:u64
+    corrob_ios:f64
+    cull_prob:f64
+    person:bool
+    person_coverage:f64
+    person_boundaries:u64
+    size_cull:bool
+    size_high:f64
+    size_low:f64
+    size_boundaries:u64
+    evict:bool
+    immune:f64
+    dark:u64
+    absences:u64
+    moving_only:bool
+    motion:bool
+    energy:f64
+    dark_anchor:bool
+    dark_frames:u64
+    dark_attempts:u64
+    anchor:bool
+    anchor_ios:f64
+    anchor_gap:u64
+    jump_m:f64
+    jump_px:f64
+    misalign:bool
+    misalign_min:f64
+    misalign_count:u64
+    negative:bool
+    negative_count:u64
+    negative_inflate:f64
+    backfill:bool
+    backfill_span:u64
+    min_age:u64
+    dark_stop:u64
+    backfill_ios:f64
+    ground_offset:f64
+    corrob_gate:bool
+    color_votes:u64
+    min_area:f64
+}
+
+priv fn uniform_env(key:str,fallback:f64) -> f64 needs {std.sys.Env} {
+    let raw = std.sys.Env.var("SAM3_$key") ?? std.sys.Env.var("SAM2_$key") ?? ""
+    std.num.parse_f64(raw) ?? fallback
+}
+
+priv fn uniform_int(key:str,fallback:u64) -> u64 needs {std.sys.Env} {
+    uniform_env(key,fallback.to_f64()).clamp(0.0,100000000.0).to_u64()
+}
+
+priv fn uniform_rate(value:f64) -> u64 {
+    value.round_ties_even().clamp(1.0,100000000.0).to_u64()
+}
+
+priv fn uniform_config(inputs:TrackingInputs,s:Map<str,std.json.Value>) -> UniformConfig needs {std.sys.Env} {
+    let stride = std.num.max(inputs.stride,1.0)
+    let fps = if inputs.fps > 0.0 { inputs.fps } else { 10.0/stride }
+    let rate = if enabled(s,"frame_knobs_fps_relative",true) { fps*stride } else { 5.0 }
+    let seconds = number(s,"opening_reprompt_seconds",0.5)
+    let opening:u64 = if seconds > 0.0 { uniform_rate(fps*seconds) } else { 0 }
+    let every = if inputs.reprompt_every > 0 { inputs.reprompt_every } else { uniform_rate(fps*number(s,"reprompt_seconds",2.0)) }
+    let main = vision.is_main_camera(inputs.view.view.name)
+    let backend = (s.get("tracking_backend") ?? .Null).as_str() ?? "sam3"
+    let cap = number(s,"sam3_chunk_frames",200.0).clamp(16.0,10000000.0).to_u64()
+    let evict_dark = selective_frames(number(s,"evict_dark_frames",8.0),rate)
+    let backfill_min = selective_frames(uniform_env("BACKFILL_MIN_LIVED",8.0),rate)
+    UniformConfig{
+        sam2:backend == "sam2",chunk:if backend == "sam2" { inputs.frames.len() } else { cap },
+        reseed_age:uniform_int("RESEED_MAX_AGE",24),retirement:selective_frames(15.0,rate),
+        every:every,opening:opening,window:(fps*number(s,"opening_window_seconds",6.0)).round_ties_even().clamp(0.0,1e8).to_u64(),
+        max_aspect:number(s,"seed_box_max_aspect",3.0),mask_aspect:uniform_env("MASK_MAX_ASPECT",2.0),
+        base_ratio:uniform_env("MASK_MIN_BASE_RATIO",0.35),base_band:uniform_env("MASK_BASE_BAND_FRAC",0.2),
+        leak:enabled(s,"mask_leak_cleanup",false),leak_frac:uniform_env("MASK_LEAK_MAX_FRAC",0.15),leak_gap:uniform_env("MASK_LEAK_GAP_PX",10.0),
+        cull:enabled(s,"cull_hijack_enabled",false) && (main || !enabled(s,"cull_main_view_only",true)),
+        stationary:std.num.parse_f64(std.sys.Env.var("CULL_STATIONARY_M") ?? "") ?? 0.5,
+        absence:std.num.parse_u64(std.sys.Env.var("CULL_UNCORROBORATED_REPROMPTS") ?? "") ?? 3,
+        evidence:std.num.parse_u64(std.sys.Env.var("CULL_EVIDENCE_WINDOW") ?? "") ?? 5,
+        corrob_ios:std.num.parse_f64(std.sys.Env.var("CULL_CORROB_IOS") ?? "") ?? 0.3,
+        cull_prob:number(s,"cull_low_prob_max",0.0),person:enabled(s,"person_veto_enabled",false),
+        person_coverage:uniform_env("PERSON_VETO_COVERAGE",0.5),person_boundaries:uniform_int("PERSON_VETO_BOUNDARIES",2),
+        size_cull:enabled(s,"size_prior_cull",false),size_high:number(s,"size_prior_hi",3.0),size_low:number(s,"size_prior_lo",0.25),
+        size_boundaries:uniform_rate(number(s,"size_prior_boundaries",3.0)),
+        evict:enabled(s,"evict_when_capped",true),immune:number(s,"evict_prob_immune",0.0),
+        dark:uniform_rate(evict_dark.to_f64()/stride),absences:uniform_rate(number(s,"evict_min_absences",2.0)),
+        moving_only:enabled(s,"evict_requires_motion",true),motion:enabled(s,"motion_override",false),energy:number(s,"motion_energy_thresh",0.04),
+        dark_anchor:enabled(s,"dark_reanchor_enabled",true),dark_frames:selective_frames(uniform_env("DARK_REANCHOR_FRAMES",2.0),rate),
+        dark_attempts:uniform_int("DARK_REANCHOR_MAX_ATTEMPTS",3),anchor:enabled(s,"reanchor_enabled",false),
+        anchor_ios:uniform_env("REANCHOR_IOS",0.5),anchor_gap:uniform_int("REANCHOR_MAX_BOUNDARY_GAP",1),
+        jump_m:uniform_env("REANCHOR_MAX_JUMP_M",2.0),jump_px:uniform_env("REANCHOR_MAX_JUMP_PX",100.0),
+        misalign:enabled(s,"misalign_reanchor",true),misalign_min:number(s,"misalign_ios_min",0.2),
+        misalign_count:uniform_rate(number(s,"misalign_boundaries",2.0)),
+        negative:enabled(s,"neg_point_prompts",true),negative_count:uniform_int("NEG_POINT_MAX",4),negative_inflate:uniform_env("NEG_POINT_INFLATE",1.5),
+        backfill:enabled(s,"late_seed_backfill",true),backfill_span:uniform_rate(fps*number(s,"backfill_seconds",4.0)),
+        min_age:uniform_rate(backfill_min.to_f64()/stride),dark_stop:selective_frames(uniform_env("BACKFILL_DARK_STOP",4.0),rate),
+        backfill_ios:uniform_env("BACKFILL_OVERLAP_IOS",0.5),ground_offset:number(s,"ground_center_offset_m",0.0),
+        corrob_gate:enabled(s,"zone_blind_corroboration",false),color_votes:uniform_int("COLOR_BACKFILL_VOTES",2),min_area:uniform_env("SEED_MIN_MASK_AREA_FRAC",0.1)
+    }
+}
+
+priv fn uniform_interval(cfg:UniformConfig,elapsed:u64) -> u64 {
+    if elapsed < cfg.window && cfg.opening > 0 { std.num.min(cfg.opening,cfg.every) } else { cfg.every }
+}
+
+priv fn uniform_project(inputs:TrackingInputs,box:Box,offset:f64) -> Option<vision.XY> {
+    let .Some(cam) = inputs.view.calibration else { return .None }
+    let raw = box.source(inputs.scale,inputs.top)
+    let .Some(pt) = cam.image_to_field(vision.xy((raw.x1+raw.x2)*0.5,raw.y2),0.0) else { return .None }
+    .Some(cam.push_from_camera(pt,offset))
+}
+
+priv fn uniform_gate(inputs:TrackingInputs,box:Box,cfg:UniformConfig,corroborate:bool) -> bool {
+    if corroborate && (!cfg.corrob_gate || inputs.user_zones.is_empty()) { return true }
+    let .Some(pt) = uniform_project(inputs,box,cfg.ground_offset) else { return true }
+    if corroborate { return !vision.point_in_zones(pt,inputs.user_zones) }
+    if vision.point_in_zones(pt,inputs.static_zones) { return false }
+    if inputs.ray_zones.is_empty() { return true }
+    let .Some(cam) = inputs.view.calibration else { return true }
+    let .Some(c) = cam.center else { return true }
+    let .Some(contact) = uniform_project(inputs,box,0.0) else { return true }
+    !vision.ray_enters_zones(vision.xy(c.x,c.y),contact,inputs.ray_zones,3.0)
+}

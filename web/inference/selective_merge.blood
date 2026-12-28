@@ -1,0 +1,173 @@
+namespace inference
+
+pub struct CoastStats { kills:u64=0,no_seed:u64=0,entries:u64=0,per_kill:Vec<(u64,Option<u64>,u64,str)> = [] }
+
+priv fn rename_before(a:RenameEvent,b:RenameEvent) -> std.Ordering {
+    if a.frame != b.frame { return if a.frame < b.frame { .Less } else { .Greater } }
+    let low_a = std.num.min(a.a,a.b)
+    let low_b = std.num.min(b.a,b.b)
+    if low_a != low_b { return if low_a < low_b { .Less } else { .Greater } }
+    let high_a = std.num.max(a.a,a.b)
+    let high_b = std.num.max(b.a,b.b)
+    if high_a < high_b { .Less } else if high_a > high_b { .Greater } else { .Equal }
+}
+
+priv fn selective_renames(history:Map<u64,Map<u64,FrameObs>>,outcomes:[WindowOutcome]) -> Vec<RenameEvent> {
+    let events:Vec<RenameEvent> = []
+    let seen:Set<str> = Set.new()
+    let frames = history.keys()
+    frames.sort()
+    for outcome in outcomes {
+        if outcome.state != "swap" { continue }
+        let .Some(b) = outcome.swap_to else { continue }
+        let a = outcome.spec.oid
+        let frame = outcome.spec.entry_frame
+        if outcome.spec.trigger == "starve" {
+            for f in frames {
+                if f < frame { continue }
+                let items = history.get(f) ?? continue
+                if items.contains(b) { frame = f; break }
+            }
+        }
+        if seen.insert("$frame/${std.num.min(a,b)}/${std.num.max(a,b)}") {
+            events.push(RenameEvent{frame:frame,a:a,b:b})
+        }
+    }
+    events
+}
+
+priv fn relabel(mut results:Map<u64,Map<u64,SelectiveResult>>,events:Vec<RenameEvent>) {
+    if events.is_empty() { return }
+    let ordered = events.clone()
+    ordered.sort_by(rename_before)
+    let perm:Map<u64,u64> = Map.new()
+    let frames = results.keys()
+    frames.sort()
+    let i:u64 = 0
+    for f in frames {
+        while i < ordered.len() && ordered[i].frame <= f {
+            let a = ordered[i].a
+            let b = ordered[i].b
+            let x = perm.get(a) ?? a
+            let y = perm.get(b) ?? b
+            if a == y { let _ = perm.remove(a) } else { perm.insert(a,y) }
+            if b == x { let _ = perm.remove(b) } else { perm.insert(b,x) }
+            i += 1
+        }
+        if perm.is_empty() { continue }
+        let prev = results.get(f) ?? continue
+        let changed:Map<u64,SelectiveResult> = Map.new()
+        for oid in prev.keys_view() {
+            let row = prev.get(oid) ?? continue
+            changed.insert(perm.get(oid) ?? oid,move row)
+        }
+        results.insert(f,move changed)
+    }
+}
+
+priv fn coast_velocity(boxes:[Box]) -> vision.XY {
+    if boxes.len() < 2 { return vision.xy(0.0,0.0) }
+    let d = vision.xy(0.0,0.0)
+    for i in 1..boxes.len() {
+        let a = tbd_center(boxes[i-1])
+        let b = tbd_center(boxes[i])
+        d.x += b.x-a.x
+        d.y += b.y-a.y
+    }
+    let k = (boxes.len()-1).to_f64()
+    vision.xy(d.x/k,d.y/k)
+}
+
+priv fn has_reclaim(coasted:Box,frame:Map<u64,FrameObs>,cfg:SelectiveConfig) -> bool {
+    let best = std.f64.INFINITY
+    let next = std.f64.INFINITY
+    for id in frame.keys_view() {
+        let obs = frame.get(id) ?? continue
+        let overlap = expanded_iou(coasted,obs.box,cfg.iou_expand)
+        if overlap <= 0.0 { continue }
+        let cost = 1.0-overlap
+        if cost < best { next = best; best = cost }
+        else if cost < next { next = cost }
+    }
+    best.is_finite() && next-best >= cfg.margin_exit
+}
+
+priv fn apply_coast(mut results:Map<u64,Map<u64,SelectiveResult>>,history:Map<u64,Map<u64,FrameObs>>,
+                    outcomes:[WindowOutcome],cfg:SelectiveConfig) -> CoastStats {
+    let stats = CoastStats{}
+    for outcome in outcomes {
+        if outcome.state != "killed" { continue }
+        stats.kills += 1
+        let oid = outcome.spec.oid
+        if outcome.coast_seed_frame.is_none() || outcome.coast_boxes.is_empty() {
+            stats.no_seed += 1
+            stats.per_kill.push((oid,.None,0,"no_seed"))
+            continue
+        }
+        let seed = outcome.coast_seed_frame ?? 0
+        let box = outcome.coast_boxes[outcome.coast_boxes.len()-1]
+        let velocity = coast_velocity(outcome.coast_boxes)
+        let written:u64 = 0
+        let reason = "budget"
+        for step in 1..(cfg.kill_coast_frames+1) {
+            let f = seed+step
+            let frame = results.get(f) ?? { reason = "range"; break }
+            let pred = tbd_shift(box,velocity.x*step.to_f64(),velocity.y*step.to_f64())
+            if has_reclaim(pred,history.get(f) ?? Map.new(),cfg) { reason = "reclaim"; break }
+            frame.insert(oid,SelectiveResult{box:tbd_integer(pred),evidence:SelectiveEvidence{kind:"kill_coast"}})
+            results.insert(f,move frame)
+            written += 1
+        }
+        stats.entries += written
+        stats.per_kill.push((oid,.Some(seed),written,move reason))
+    }
+    stats
+}
+
+pub fn merge_with_coast_stats(history:Map<u64,Map<u64,FrameObs>>,outcomes:[WindowOutcome],cfg:SelectiveConfig)
+        -> (Map<u64,Map<u64,SelectiveResult>>,Vec<RenameEvent>,CoastStats) {
+    let results:Map<u64,Map<u64,SelectiveResult>> = Map.new()
+    let frames = history.keys()
+    frames.sort()
+    for f in frames {
+        let items = history.get(f) ?? continue
+        let ids = items.keys()
+        ids.sort()
+        let frame:Map<u64,SelectiveResult> = Map.new()
+        for oid in ids {
+            let obs = items.get(oid) ?? continue
+            let evidence = SelectiveEvidence{kind:"tbd",det_conf:obs.conf}
+            frame.insert(oid,SelectiveResult{box:tbd_integer(obs.box),evidence:move evidence})
+        }
+        results.insert(f,move frame)
+    }
+    let events = selective_renames(history,outcomes)
+    let stats = if cfg.kill_coast { apply_coast(mut results,history,outcomes,cfg) } else { CoastStats{} }
+    relabel(mut results,events)
+    for outcome in outcomes {
+        if !healthy_window(outcome.state) { continue }
+        let oid = outcome.spec.oid
+        let keys = outcome.masks.keys()
+        keys.sort()
+        for frame in keys {
+            if frame < outcome.spec.entry_frame || frame > outcome.close_frame { continue }
+            let mask = outcome.masks.get(frame) ?? continue
+            if mask.area() == 0 { continue }
+            let items = results.get(frame) ?? Map.new()
+            let evidence = SelectiveEvidence{kind:"selective_sam"}
+            if (try items.get(oid)) is .Ok(old) {
+                if old.evidence.kind == "tbd" { evidence.det_conf = old.evidence.det_conf }
+            }
+            if (try outcome.probs.get(frame)) is .Ok(p) { evidence.tracker_prob = .Some(p) }
+            items.insert(oid,SelectiveResult{box:mask.box(),mask:.Some(move mask),evidence:move evidence})
+            results.insert(frame,move items)
+        }
+    }
+    (move results,move events,move stats)
+}
+
+pub fn merge_selective_results(history:Map<u64,Map<u64,FrameObs>>,outcomes:[WindowOutcome],cfg:SelectiveConfig)
+        -> (Map<u64,Map<u64,SelectiveResult>>,Vec<RenameEvent>) {
+    let (results,events,_) = merge_with_coast_stats(history,outcomes,cfg)
+    (move results,move events)
+}

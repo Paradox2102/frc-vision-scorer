@@ -1,7 +1,8 @@
 namespace scoring
 
 pub struct Game {
-    cfg:Config
+    cfg:Config, floor:Floor, launch:LaunchState
+    recent:Vec<RawFrame> = []
     blue:ScoreFilter = ScoreFilter {}, red:ScoreFilter = ScoreFilter {}
     points:Map<str,i64> = Map.new()
     solo_points:Map<str,f64> = Map.new(), solo_s:Map<str,f64> = Map.new()
@@ -17,7 +18,7 @@ pub struct Game {
 pub fn start(cfg:Config) -> Game {
     let t = Timeline {tba_hub_scores:cfg.tba_hub_scores.clone(),match13_xp:cfg.match13.clone(),
                       alliances:cfg.alliances.clone()}
-    Game {cfg:cfg.clone(),timeline:t}
+    Game {cfg:cfg.clone(),timeline:t,floor:begin_floor(cfg),launch:new_launch()}
 }
 
 pub struct Hub {side:str,x:f64,y:f64,x0:f64,y0:f64,x1:f64,y1:f64}
@@ -84,6 +85,7 @@ priv fn nearest(hubs:Vec<Hub>,robots:Vec<Player>,side:str) -> u64 {
     0
 }
 
+@derive(Copy)
 priv struct Award {idx:u64,pts:i64,fraction:f64 = 0.0,from_goal:bool = false}
 
 priv fn award_order(a:Award,b:Award) -> std.Ordering {compare_float(b.fraction,a.fraction)}
@@ -184,6 +186,30 @@ priv fn award(mut game:Game,mut events:Vec<std.json.Value>,robots:Vec<Player>,in
     }
 }
 
+/// Feed skipped video frames to the adaptive high-frequency tracker.
+pub fn observe(mut game:Game,frame:vision.Frame,frame_num:i64) needs {ImageOps} {
+    if game.floor.views.is_empty() || !frame.valid() {return}
+    if game.recent.len() > 0 && game.recent[game.recent.len()-1].n >= frame_num {return}
+    let limit = std.num.max(3.0,(0.22*std.num.min(60.0,game.cfg.fps)).round_ties_even()).to_u64()
+    if game.recent.len() >= limit {let _ = game.recent.remove(0) ?? return}
+    game.recent.push(RawFrame {n:frame_num,frame:frame.clone()})
+}
+
+/// Source frame and calibrated BGR crops, keyed by camera identifier.
+pub fn step_views(mut game:Game,frame:vision.Frame,data:FrameData,views:Map<str,vision.Frame>) -> Update needs {ImageOps} {
+    let t = data.frame_num.to_f64()/std.num.max(1.0,game.cfg.fps)
+    let input = data.clone()
+    if input.launches is .Null && !game.floor.views.is_empty() {
+        prepare(mut game,frame,data,views,false)
+        input.launches = resolve_launch(mut game.launch,game.floor.field,t,data.launch_net)
+    }
+    let update = step(mut game,frame,input)
+    floor_step(mut game.floor,t,input,frame,views)
+    observe(mut game,frame,data.frame_num)
+    update
+}
+
+/// Score precomputed detection and launch rows without a camera feed.
 pub fn step(mut game:Game,frame:vision.Frame,data:FrameData) -> Update {
     let t = data.frame_num.to_f64()/std.num.max(1.0,game.cfg.fps)
     let n = data.processed_frame_num ?? game.seen
@@ -216,6 +242,7 @@ pub fn finish(mut game:Game,replay:std.json.Value) -> std.json.Value {
     game.complete = fallback(jstr(replay,"status"),"complete") == "complete"
     game.frames = replay.get("frames") ?? .Null
     let summary:Map<str,std.json.Value> = Map.new()
+    if game.floor.snapshots.len() > 0 {put(mut summary,"floor_fuel_snapshots",game.floor.snapshots.len())}
     if !game.timeline.launches.is_empty() {
         if game.frames.len() > 0 && enabled(game.cfg.settings,"fuel_final_labels",true) {
             let labels = final_labels(game.frames,game.cfg)
@@ -231,6 +258,7 @@ pub fn finish(mut game:Game,replay:std.json.Value) -> std.json.Value {
 }
 
 pub fn write_sidecars(game:Game,dir:str) needs {std.sys.Fs} {
+    save_fuel(game,dir)
     if !game.complete {return}
     let cfg = game.cfg
     if cfg.settings.get_view("robot_height_sidecar") is .Some(_) && !jbool(cfg.settings,"robot_height_sidecar") {return}
@@ -242,6 +270,7 @@ pub fn write_sidecars(game:Game,dir:str) needs {std.sys.Fs} {
 }
 
 test "OCR credit uses launch evidence before proximity, then honors a correction" {
+    provide {ImageOps} {
     let game = start(Config {event_key:"event",match_key:"match",replay_id:"id",fps:30.0,year:2026})
     let robots = std.json.Value.parse(r#"[{"slot":"B1","alliance":"blue"},{"slot":"B2","alliance":"blue","robot_id":7,"team_number":"3128"}]"#) ?? .Null
     let l = std.json.Value.parse(r#"{"3128":{"action":"shooting","alliance":"blue"}}"#) ?? .Null
@@ -252,4 +281,5 @@ test "OCR credit uses launch evidence before proximity, then honors a correction
     assert (update.robot_scores.get("7") ?? 0) == 3
     let correction = step(mut game,frame,FrameData {frame_num:60,robots:robots,blue_score:.Some(2)})
     assert correction.blue_score == 2 && (correction.robot_scores.get("7") ?? 0) == 2
+    }
 }

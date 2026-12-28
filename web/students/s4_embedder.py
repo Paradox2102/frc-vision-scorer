@@ -20,23 +20,26 @@ moving this code does not affect loading.
 from __future__ import annotations
 
 import hashlib
-import math
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
 
+from web.student_models import (
+    BACKBONE as BACKBONE,
+    EMB_DIM as EMB_DIM,
+    POOLS as POOLS,
+    HEADS as HEADS,
+    build_net as build_net,
+    load_net as load_net,
+)
 from web.students.paths import MODELS
 
-BACKBONE = "timm/vit_small_patch16_dinov3.lvd1689m"
 DEFAULT_CKPT = MODELS / "s4_embedder.pt"
-EMB_DIM = 128
 ROBOT_PAD = 0.10
 SIZE = 224
 NATIVE_SIZE = 256
-POOLS = ("cls", "cls_attn", "cls_parts")
-HEADS = ("mlp", "bnneck", "linear")
 MEAN = np.array([0.485, 0.456, 0.406], np.float32)
 STD = np.array([0.229, 0.224, 0.225], np.float32)
 MIN_CROP_PX = 10          # same floor as web.embedder: smaller boxes yield no embedding
@@ -98,124 +101,6 @@ def robot_crop(frame_bgr: np.ndarray, box, pad: float = ROBOT_PAD,
 
 
 # ----------------------------------------------------------------------------- model
-def build_net(pretrained: bool = True, train_blocks: int = 4, dim: int = EMB_DIM,
-              hidden: int = 512, pool: str = "cls", head: str = "mlp",
-              head_dropout: float = 0.0, drop_path_rate: float = 0.0):
-    """Build the S4 embedder network.
-
-    Backward-compatible defaults (``pool='cls', head='mlp', drop_path_rate=0.0``) match v1
-    checkpoints bit-for-bit. v2 options:
-      * ``pool``: ``cls`` | ``cls_attn`` (CLS + attention-pooled spatial patches) |
-        ``cls_parts`` (CLS + attention-pooled upper 60% superstructure + lower 40% chassis)
-      * ``head``: ``mlp`` (Linear-GELU-Linear) | ``bnneck`` (Linear-BN1d) | ``linear``
-      * ``drop_path_rate``: stochastic depth on the DINOv3 transformer blocks
-    """
-    if pool not in POOLS:
-        raise ValueError(f"unknown pool {pool!r}, expected one of {POOLS}")
-    if head not in HEADS:
-        raise ValueError(f"unknown head {head!r}, expected one of {HEADS}")
-    import timm
-    import torch
-    import torch.nn as nn
-    import torch.nn.functional as tF
-
-    class _AttnPool(nn.Module):
-        def __init__(self, d: int):
-            super().__init__()
-            self.score = nn.Linear(d, 1)
-
-        def forward(self, tokens: torch.Tensor) -> torch.Tensor:
-            # Compute softmax weights in fp32 for stability under fp16/bf16.
-            w = torch.softmax(self.score(tokens).float(), dim=1).to(tokens.dtype)
-            return (tokens * w).sum(dim=1)
-
-    class S4Net(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.pool_mode = pool
-            self.head_mode = head
-            self.backbone = timm.create_model(
-                BACKBONE, pretrained=pretrained, num_classes=0,
-                drop_path_rate=float(drop_path_rate),
-            )
-            self.num_prefix_tokens = int(getattr(self.backbone, "num_prefix_tokens", 1))
-            for p in self.backbone.parameters():
-                p.requires_grad = False
-            n = len(self.backbone.blocks)
-            for b in self.backbone.blocks[max(0, n - train_blocks):]:
-                for p in b.parameters():
-                    p.requires_grad = True
-            if train_blocks > 0:
-                for p in self.backbone.norm.parameters():
-                    p.requires_grad = True
-            d = self.backbone.num_features
-            if pool == "cls":
-                in_d = d
-            elif pool == "cls_attn":
-                self.patch_pool = _AttnPool(d)
-                in_d = 2 * d
-            else:  # cls_parts: upper 60% superstructure + lower 40% chassis/bumper
-                self.upper_pool = _AttnPool(d)
-                self.lower_pool = _AttnPool(d)
-                in_d = 3 * d
-            self.head_drop = nn.Dropout(float(head_dropout)) if head_dropout > 0.0 else nn.Identity()
-            if head == "mlp":
-                self.proj = nn.Sequential(nn.Linear(in_d, hidden), nn.GELU(), nn.Linear(hidden, dim))
-            elif head == "bnneck":
-                self.proj = nn.Sequential(nn.Linear(in_d, dim, bias=False), nn.BatchNorm1d(dim))
-            else:  # linear
-                self.proj = nn.Linear(in_d, dim)
-
-        def cls(self, x):
-            return self.backbone.forward_features(x)[:, 0]  # explicit CLS
-
-        def pooled(self, x):
-            tokens = self.backbone.forward_features(x)
-            cls_tok = tokens[:, 0]
-            if self.pool_mode == "cls":
-                return cls_tok
-            patches = tokens[:, self.num_prefix_tokens:]
-            if self.pool_mode == "cls_attn":
-                return torch.cat([cls_tok, self.patch_pool(patches)], dim=1)
-            # cls_parts: split square patch grid into upper ~60% and lower ~40%
-            b, n_p, d = patches.shape
-            g = int(round(math.sqrt(n_p)))
-            if g * g == n_p and g >= 2:
-                grid = patches.reshape(b, g, g, d)
-                split = max(1, min(g - 1, int(round(g * 0.6))))
-                up = grid[:, :split, :, :].reshape(b, -1, d)
-                lo = grid[:, split:, :, :].reshape(b, -1, d)
-            else:
-                split = max(1, min(n_p - 1, int(round(n_p * 0.6))))
-                up, lo = patches[:, :split], patches[:, split:]
-            return torch.cat([cls_tok, self.upper_pool(up), self.lower_pool(lo)], dim=1)
-
-        def forward(self, x):
-            feat = self.head_drop(self.pooled(x))
-            proj_dtype = next(self.proj.parameters()).dtype
-            return tF.normalize(self.proj(feat.to(proj_dtype)).float(), dim=1)
-
-    return S4Net()
-
-
-def load_net(path: Path, device: str = "cuda"):
-    import torch
-    ck = torch.load(path, map_location="cpu", weights_only=True)
-    cfg = ck.get("cfg") or {}
-    net = build_net(
-        pretrained=False,
-        train_blocks=int(cfg.get("train_blocks", 4)),
-        dim=int(cfg.get("dim", ck.get("dim", EMB_DIM))),
-        hidden=int(cfg.get("hidden", 512)),
-        pool=str(cfg.get("pool", "cls")),
-        head=str(cfg.get("head", "mlp")),
-        head_dropout=0.0,
-        drop_path_rate=0.0,
-    )
-    net.load_state_dict({k: v.float() if v.is_floating_point() else v for k, v in ck["state_dict"].items()})
-    return net.to(device).eval(), ck
-
-
 def model_tag(ckpt: Path = DEFAULT_CKPT) -> str:
     """Stable ``embed_model`` tag for vectors from ``ckpt``: ``s4:<file stem>:<sha256[:10]>``.
     The content hash makes a retrained checkpoint under the same file name a different vector

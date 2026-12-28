@@ -1,0 +1,173 @@
+namespace inference
+
+@derive(Copy)
+priv struct Island {x1:u64,y1:u64,x2:u64,y2:u64,count:u64}
+
+priv fn island_gap(a:Island,b:Island) -> u64 {
+    let dx = std.num.max(a.x1,b.x1)
+    let dy = std.num.max(a.y1,b.y1)
+    let x = std.num.min(a.x2,b.x2)
+    let y = std.num.min(a.y2,b.y2)
+    std.num.max(std.num.max(dx,x)-x,std.num.max(dy,y)-y)
+}
+
+// Flood-fill in the retained rectangle, with diagonal neighbours. A tiny
+// component touching the bumper must survive the leak filter.
+pub fn clean_disconnected_leaks(move mask:SelectiveMask,min_fraction:f64=0.15,gap_px:f64=10.0) -> SelectiveMask {
+    let w = mask.width.to_u64()
+    let h = mask.height.to_u64()
+    if w*h != mask.pixels.len() || w*h == 0 { return mask }
+    let labels = Vec.filled<u64>(w*h,0)
+    let islands:Vec<Island> = []
+    let largest:u64 = 0
+    let queue:Vec<u64> = []
+    for i in 0..(w*h) {
+        if labels[i] != 0 || mask.pixels[i] == 0 { continue }
+        let id = islands.len()+1
+        let bounds = Island{x1:w,y1:h,x2:0,y2:0,count:0}
+        queue.push(i)
+        labels[i] = id
+        while !queue.is_empty() {
+            let idx = queue.pop() ?? break
+            let x = idx%w
+            let y = idx/w
+            bounds.count += 1
+            bounds.x1 = std.num.min(bounds.x1,x)
+            bounds.x2 = std.num.max(bounds.x2,x)
+            bounds.y1 = std.num.min(bounds.y1,y)
+            bounds.y2 = std.num.max(bounds.y2,y)
+            for j in (std.num.max(y,1u64)-1)..std.num.min(y+2,h) {
+                for k in (std.num.max(x,1u64)-1)..std.num.min(x+2,w) {
+                    let key = j*w+k
+                    if labels[key] == 0 && mask.pixels[key] != 0 { labels[key] = id; queue.push(key) }
+                }
+            }
+        }
+        if !islands.is_empty() && bounds.count > islands[largest].count { largest = islands.len() }
+        islands.push(bounds)
+    }
+    if islands.len() <= 1 { return mask }
+    let main = islands[largest]
+    let filter:Vec<bool> = [false]
+    for p in islands {
+        filter.push(p.count.to_f64() < min_fraction*main.count.to_f64() && island_gap(p,main).to_f64() > gap_px)
+    }
+    for i in 0..labels.len() { if filter[labels[i]] { mask.pixels[i] = 0 } }
+    let .Some(clipped) = SelectiveMask.from_plane(mask.pixels,mask.width,mask.height) else { return mask }
+    clipped.x += mask.x
+    clipped.y += mask.y
+    clipped
+}
+
+pub fn plausible_robot_mask(mask:SelectiveMask,max_aspect:f64=2.0,min_base_ratio:f64=0.35,base_band:f64=0.2) -> bool {
+    let w = mask.width.to_u64()
+    let h = mask.height.to_u64()
+    if w*h == 0 || w*h != mask.pixels.len() { return false }
+    if h.to_f64()/w.to_f64() <= max_aspect { return true }
+    let band = (h.to_f64()*base_band).round_ties_even().clamp(1.0,h.to_f64()).to_u64()
+    let widest:u64 = 0
+    let base:u64 = 0
+    for y in 0..h {
+        let row:u64 = 0
+        for x in 0..w { if mask.pixels[y*w+x] != 0 { row += 1 } }
+        widest = std.num.max(widest,row)
+        if y >= h-band { base = std.num.max(base,row) }
+    }
+    widest > 0 && base.to_f64()/widest.to_f64() >= min_base_ratio
+}
+
+pub fn plausible_seed_box(box:Box,max_aspect:f64) -> bool {
+    box.width() > 0.0 && box.height() > 0.0 && (max_aspect <= 0.0 || box.height()/box.width() <= max_aspect)
+}
+
+pub fn SelectiveMask.bottom_center(m:SelectiveMask,rows:u32=3) -> Option<vision.XY> {
+    let w = m.width.to_u64()
+    let h = m.height.to_u64()
+    if w*h == 0 || w*h != m.pixels.len() { return .None }
+    let start = h-std.num.min(rows.to_u64(),h)
+    let sum:u64 = 0
+    let n:u64 = 0
+    for i in (w*start)..(w*h) { if m.pixels[i] != 0 { sum += i%w; n += 1 } }
+    if n == 0 { return .None }
+    .Some(vision.xy(m.x.to_f64()+sum.to_f64()/n.to_f64(),m.y.to_f64()+h.to_f64()-1.0))
+}
+
+priv fn clip_seed(box:Box,width:u32,height:u32) -> Box {
+    let b = tbd_integer(box)
+    Box{x1:b.x1.clamp(0.0,width.to_f64()),x2:b.x2.clamp(0.0,width.to_f64()),
+        y1:b.y1.clamp(0.0,height.to_f64()),y2:b.y2.clamp(0.0,height.to_f64())}
+}
+
+priv fn filled_seed(box:Box) -> SelectiveMask {
+    let w = box.width().to_u32()
+    let h = box.height().to_u32()
+    SelectiveMask{x:box.x1.to_u32(),y:box.y1.to_u32(),width:w,height:h,pixels:Vec.filled<u8>(w.to_u64()*h.to_u64(),1)}
+}
+
+pub fn SelectiveMask.ios_box(mask:SelectiveMask,b:Box) -> f64 {
+    let smaller = std.num.min(mask.area().to_f64(),b.area())
+    if smaller <= 0.0 { return 0.0 }
+    mask.in_box(b).to_f64()/smaller
+}
+
+pub fn SelectiveMask.ios(mask:SelectiveMask,other:SelectiveMask) -> f64 {
+    if mask.box().intersection(other.box()) <= 0.0 { return 0.0 }
+    let count = mask.area()
+    let also = other.area()
+    let min = std.num.min(count,also)
+    if min == 0 { return 0.0 }
+    let ratio = mask.pixel_iou(other)
+    ((count+also).to_f64()*ratio/(1.0+ratio)).round_ties_even()/min.to_f64()
+}
+
+pub fn negative_points_for(box:Box,others:[Box],max_points:u64=4,inflate:f64=1.5) -> Vec<vision.XY> {
+    let c = tbd_center(box)
+    let out:Vec<vision.XY> = []
+    for other in others {
+        let p = tbd_center(other)
+        let dx = (c.x-p.x).abs()
+        let dy = (c.y-p.y).abs()
+        if dx > box.width()*inflate || dy > box.height()*inflate { continue }
+        let distance = dx*dx+dy*dy
+        let i = out.len()
+        out.push(p)
+        while i > 0 {
+            let a = out[i-1]
+            if (a.x-c.x)*(a.x-c.x)+(a.y-c.y)*(a.y-c.y) <= distance { break }
+            out[i] = a
+            i -= 1
+        }
+        out[i] = p
+        if out.len() > max_points { let _ = try out.pop() }
+    }
+    out
+}
+
+pub fn box_motion_energy(prev:[u8],cur:[u8],width:u32,height:u32,box:Box) -> f64 {
+    let w = width.to_u64()
+    if w*height.to_u64() != cur.len() || prev.len() != cur.len() { return 0.0 }
+    let b = clip_seed(box,width,height)
+    if b.area() <= 0.0 { return 0.0 }
+    let diff:u64 = 0
+    for y in b.y1.to_u64()..b.y2.to_u64() {
+        for x in b.x1.to_u64()..b.x2.to_u64() {
+            let i = y*w+x
+            diff += (cur[i].to_i32()-prev[i].to_i32()).abs().to_u64()
+        }
+    }
+    diff.to_f64()/b.area()/255.0
+}
+
+pub fn expected_robot_width(cam:vision.Camera,pos:vision.XY,robot_width:f64=1.1) -> Option<f64> {
+    let .Some(c) = cam.center else { return .None }
+    let dx = pos.x-c.x
+    let dy = pos.y-c.y
+    let norm = dx.hypot(dy)
+    if norm < 1e-6 { return .None }
+    let x = -dy/norm*robot_width*0.5
+    let y = dx/norm*robot_width*0.5
+    let a = cam.field_to_image(vision.xyz(pos.x-x,pos.y-y,0.0))
+    let b = cam.field_to_image(vision.xyz(pos.x+x,pos.y+y,0.0))
+    let size = a.distance(b)
+    if size.is_finite() && size > 0.0 { .Some(size) } else { .None }
+}

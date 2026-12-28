@@ -1,0 +1,129 @@
+namespace hud
+
+@derive(std.Json)
+priv struct Manifest { teams:Vec<str>,sources:Vec<str> }
+
+priv struct Pack { directory:str,teams:Vec<str>,sources:Vec<str> }
+priv struct Pending { sample:u64,view:u64,head:u64,bgr:Vec<u8> }
+
+priv fn match_event(key:str) -> Option<str> {
+    let parts = key.split("_")
+    if parts.len() != 2 || parts[0].len() < 5 || parts[1].len() < 3 { return .None }
+    let event = parts[0]
+    for i in 0..event.len() {
+        let c = event.byte(i)
+        if c >= '0' && c <= '9' { continue }
+        if i < 4 || c < 'a' || c > 'z' { return .None }
+    }
+    let rank = domain.rank(key)
+    if rank[0] == 99 || rank[2] <= 0 { return .None }
+    let level = ["qm","ef","qf","sf","f"][rank[0].to_u64()]
+    let suffix = if rank[0] == 0 { "qm${rank[2]}" } else { "$level${rank[1]}m${rank[2]}" }
+    if suffix != parts[1] || (rank[0] != 0 && rank[1] <= 0) { return .None }
+    .Some(event.clone())
+}
+
+priv fn earlier(a:str,b:str) -> bool {
+    let x = domain.rank(a)
+    let y = domain.rank(b)
+    for i in 0..3u64 {
+        if x[i] < y[i] { return true }
+        if x[i] > y[i] { return false }
+    }
+    false
+}
+
+// The shared encoder must have seen only earlier matches from this event,
+// even when a particular team's output head would otherwise qualify.
+pub fn eligible(match_key:str,sources:[str]) -> bool {
+    let event = match_event(match_key) ?? return false
+    if sources.is_empty() { return false }
+    for s in sources {
+        if (match_event(s) ?? "") != event || !earlier(s,match_key) { return false }
+    }
+    true
+}
+
+priv fn select_pack(key:str,event_key:str) -> Option<Pack> needs {std.sys.Fs} {
+    let event = match_event(key) ?? return .None
+    if !event_key.is_empty() && event != event_key { return .None }
+    let root = "data/orientation/$event"
+    let choices = std.sys.Fs.list(root) ?? return .None
+    let names:Vec<str> = []
+    for c in choices { if c.kind == .Dir && valid_name(c.name) { names.push(c.name.clone()) } }
+    names.sort()
+    let choice:Option<Pack> = .None
+    let latest = ""
+    for name in names {
+        let path = "$root/$name"
+        let data = std.sys.Fs.read("$path/manifest.json") ?? continue
+        let info = std.json.decode_bytes<Manifest>(data) ?? continue
+        if info.teams.is_empty() || !eligible(key,info.sources) { continue }
+        let unique = Set.new<str>()
+        for t in info.teams { let _ = unique.insert(t.clone()) }
+        if unique.len() != info.teams.len() { continue }
+        let ok = true
+        for i in 1..4 {
+            let st = std.sys.Fs.lstat("$path/curie-$i.npz") ?? { ok = false; break }
+            if st.kind != .File { ok = false }
+        }
+        if !ok { continue }
+        let recent = info.sources[0].clone()
+        for s in info.sources { if earlier(recent,s) { recent = s.clone() } }
+        if latest.is_empty() || earlier(latest,recent) {
+            latest = move recent
+            choice = .Some(Pack {directory:"$event/$name",teams:info.teams.clone(),sources:info.sources.clone()})
+        }
+    }
+    choice
+}
+
+priv fn predict_batch(mut worker:std.sys.IoChild,batch:[Pending],mut samples:Vec<Sample>) -> bool {
+    let heads:Vec<u64> = []
+    for item in batch { heads.push(item.head) }
+    let header = std.json.encode(heads)
+    header.push("\n")
+    worker.write_all(std.bytes.of_str(header)) ?? return false
+    for item in batch { worker.write_all(item.bgr) ?? return false }
+    let data = std.bytes.Bytes.new()
+    loop {
+        let n = worker.read_stdout_within(mut data,180000000000) ?? return false
+        if n == 0 || data.len() > 1048576 { return false }
+        if data.byte(data.len()-1) == 10 { break }
+    }
+    let output = std.json.decode_bytes<Vec<Vec<f64>>>(data.view_of()) ?? return false
+    if output.len() != batch.len() { return false }
+    for i in 0..batch.len() {
+        let row = output[i]
+        if row.len() != 7 { return false }
+        let item = batch[i]
+        let bearing = samples[item.sample].views[item.view].bearing
+        let moments:Vec<vision.XY> = []
+        let orders = [1.0f64,2.0,4.0]
+        for k in 0..3u64 {
+            let z = polar(bearing*orders[k])
+            let x = row[2*k]
+            let y = row[2*k+1]
+            moments.push(times(vision.xy(x*z.x-y*z.y,x*z.y+y*z.x),row[6]))
+        }
+        samples[item.sample].views[item.view].appearance = move moments
+    }
+    true
+}
+
+priv fn predict(pack:Pack,pending:[Pending],mut samples:Vec<Sample>) -> bool needs {std.sys.Process,std.sys.Env,std.sys.Fs} {
+    let interpreter = std.sys.Env.var("PARALLAX_MODEL_PYTHON") ??
+        if std.sys.Fs.exists(".venv/bin/python") ?? false { ".venv/bin/python" } else { "python3" }
+    let cmd = std.sys.argv_command([interpreter.clone(),"-u","-B","web/hud/appearance_worker.py",pack.directory.clone(),"${pack.teams.len()}"])
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Inherit
+    let child = std.sys.spawn_io(cmd,options) ?? return false
+    defer std.sys.IoChild.abort(move child)
+    let start:u64 = 0
+    while start < pending.len() {
+        let stop = std.num.min(start+128,pending.len())
+        if !predict_batch(mut child,pending[start..stop],mut samples) { return false }
+        start = stop
+    }
+    true
+}

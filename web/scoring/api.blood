@@ -6,6 +6,9 @@ namespace scoring
 pub struct Config {
     event_key:str, match_key:str, replay_id:str, year:i64, fps:f64
     settings:std.json.Value = .Null
+    field_m:Vec<f64> = []
+    crops:Map<str,Vec<u32>> = Map.new()
+    prisms:Option<Vec<vision.Prism>> = .None
     periods:std.json.Value = .Null
     calibrations:Map<str,vision.CameraCalibration> = Map.new()
     calibration_version:Option<str> = .None
@@ -27,6 +30,7 @@ pub struct FrameData {
     robots:std.json.Value = .Null
     cameras:std.json.Value = .Null
     launches:std.json.Value = .Null
+    launch_net:Option<Map<str,f64>> = .None
     red_score:Option<i64> = .None
     blue_score:Option<i64> = .None
 }

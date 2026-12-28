@@ -1,0 +1,53 @@
+namespace hud
+
+test "HUD composes main and corner entries and records phantom counts with immutable source and radar" {
+    provide {Draw,vision.Media,std.sys.MemFs} {
+        let info = std.json.Value.parse(r#"{"overhead_height":240,"main_crop":[10,0,300,240],"views":[{"name":"cam","crop":[0,240,320,120]}],"camera_gaps":{"main":[[2,3]]}}"#)?
+        let ctx = new_context(demo_field(),info,360) ?? fail std.NotFound {}
+        let input = vision.Frame.black(640,360) ?? fail std.NotFound {}
+        let line = std.json.Value.parse(r#"{"main":[{"slot":"B1","box":[10,32,150,158]}],"corners":{"cam":[{"slot":"R1","box":[1,30,80,100]}]},"radar":[{"slot":"B1","pos":[2,4]}]}"#)?
+        let clone = ctx.radar.base.clone()
+        let img = draw_frame(mut ctx,input,line,Map.new(),2) ?? fail std.NotFound {}
+        assert img.width == 640 && img.height == 540 && ctx.phantoms == 2
+        assert in_gap(ctx,"main",3) && !in_gap(ctx,"main",4)
+        assert clone.bgr == ctx.radar.base.bgr
+        assert input.bgr == Vec.filled<u8>(640*360*3,0)
+    }
+}
+
+test "sparse fuel snapshots and active tracking respect event times and backwards seeks" {
+    provide {Draw,vision.Media,std.sys.MemFs} {
+        let payload = r#"{"grid":{"nx":10,"ny":6},"frames":[{"frame_num":12,"cells":[]},{"frame_num":0,"cells":[[1,2,255,120],[2,2,255,120]]}],
+        "ball_tracking":{"events":[{"robot":"35","alliance":"blue","hub_bound":true,"t_launch":0.2,"kind":"shooting","mult":2,"pts":[[1,12],[50,25]]}]},
+        "point_attribution":{"robots":{"35":{"alliance":"blue"}},"events":[{"t":0.24,"splits":{"35":2},"method":"solo","alliance":"blue"}]}}"#
+        let fuel = parse_floor_fuel(std.bytes.of_str(payload),60.0,1.0,1.0)
+        assert fuel.frames.len() == 2 && fuel.frames[0].t == 0.0 && fuel.colors.get("35")? == bgr(255,170,30)
+        let radar = new_radar(demo_field(),16.0) ?? fail std.NotFound {}
+        let first = fuel_image(mut fuel,radar,0)
+        assert first.bgr != radar.base.bgr
+        let last = fuel_image(mut fuel,radar,1)
+        assert last.bgr == radar.base.bgr
+        let input = vision.Frame.black(640,360) ?? fail std.NotFound {}
+        draw_ball_tracking_overlay(mut input,mut fuel,15,.Null)
+        assert fuel.totals.points.get("35")? == 2.0 && fuel.totals.shots.get("35")? == 2
+        draw_ball_tracking_overlay(mut input,mut fuel,0,.Null)
+        assert fuel.totals.points.len() == 0 && fuel.totals.shots.len() == 0
+    }
+}
+
+test "render lock excludes a second worker without trusting stale PID files" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        std.sys.Fs.make_dir_all("out")?
+        let lock = acquire_lock("out") ?? fail std.NotFound {}
+        let .Some(first) = move lock else { fail std.NotFound {} }
+        defer release_lock(move first)
+        let second = acquire_lock("out") ?? fail std.NotFound {}
+        if move second is .Some(unexpected) { release_lock(move unexpected); fail std.NotFound {} }
+    }
+}
+
+test "mirrored camera crops protect graphics and overlapping adjacent strips" {
+    let data = std.json.Value.parse(r#"{"main":{"status":"mirrored","crop":[50,0,240,100],"masks":[[1,1,30,10]]},"cam":{"status":"normal","crop":[0,0,55,100]}}"#)?
+    let views = mirrored_layouts(data)
+    assert views.len() == 1 && views[0].masks.len() == 2 && views[0].masks[1].width == 5
+}

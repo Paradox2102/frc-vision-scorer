@@ -1,0 +1,177 @@
+namespace hud
+
+priv struct HeadingView {
+    camera:u64,main:bool,fit:Registration,bearing:f64,appearance:Vec<vision.XY> = []
+}
+
+priv struct Sample {
+    index:u64,frame:i64,slot:str,team:Option<str>,red:bool,xy:vision.XY,
+    views:Vec<HeadingView> = [],rate:f64 = 0.0,trust:f64 = 0.0
+}
+
+@derive(Copy)
+pub struct Tick {
+    first:vision.XY = zero(),second:vision.XY = zero(),fourth:vision.XY = zero(),
+    rate:f64 = 0.0,trust:f64 = 0.0
+}
+
+priv fn reflected(i:i64,n:u64) -> u64 {
+    if n <= 1 { return 0 }
+    let period = 2*n.to_i64()
+    let j = ((i%period)+period)%period
+    if j < n.to_i64() { j.to_u64() } else { (period-j-1).to_u64() }
+}
+
+priv fn gaussian(values:[f64],sigma:f64) -> Vec<f64> {
+    let width = (4.0*sigma+0.5).to_u64()
+    let weights:Vec<f64> = []
+    let total = 0.0
+    for i in 0..2*width+1 {
+        let weight = (-0.5*square((i.to_f64()-width.to_f64())/sigma)).exp()
+        weights.push(weight)
+        total += weight
+    }
+    let result:Vec<f64> = []
+    for i in 0..values.len() {
+        let sum = 0.0
+        for k in 0..weights.len() {
+            let index = reflected((i+k).to_i64()-width.to_i64(),values.len())
+            sum += values[index]*weights[k]
+        }
+        result.push(sum/total)
+    }
+    result
+}
+
+priv fn component(a:vision.XY,b:vision.XY) -> f64 { a.x*b.x+a.y*b.y }
+priv fn confined(a:vision.XY) -> vision.XY { times(a,1.0/std.num.max(1.0,magnitude(a))) }
+
+// Viterbi lattice over 120 headings and 13 angular velocities. The separate
+// velocity state lets a turn continue through a momentary loss of fabric.
+pub fn turn_path(ticks:[Tick]) -> Vec<f64> {
+    if ticks.is_empty() || ticks.len() > 216000 { return [] }
+    let transitions = Vec.filled<f32>(13*13,0.0)
+    for v in 0..13u64 {
+        for k in 0..13u64 {
+            transitions[v*13+k] = (0.5*square(3.0*(v.to_f64()-k.to_f64())/2.3)).to_f32()
+        }
+    }
+    let back = Vec.filled<u8>(ticks.len()*1560,0)
+    let before = Vec.filled<f32>(1560,0.0)
+    let next = Vec.filled<f32>(1560,0.0)
+    let basis:Vec<vision.XY> = []
+    for j in 0..120u64 { basis.push(polar(j.to_f64()*PI/60.0)) }
+    let evidence = Vec.filled<f32>(120,0.0)
+    for i in 0..ticks.len() {
+        let tick = ticks[i]
+        let z1 = times(confined(tick.first),3.0)
+        let z2 = times(confined(tick.second),1.5)
+        let z4 = times(confined(tick.fourth),1.8)
+        for j in 0..120u64 {
+            evidence[j] = (component(z1,basis[j])+component(z2,basis[(2*j)%120])+component(z4,basis[(4*j)%120])).to_f32()
+        }
+        for v in 0..13u64 {
+            let speed = 3.0*(v.to_f64()-6.0)
+            let motion = speed-1.75*tick.rate*180.0/PI
+            let prior = (0.5*square(speed/12.0)+0.5*tick.trust*square(motion/6.0)).to_f32()
+            for j in 0..120u64 {
+                let a = (j+126-v)%120
+                let score = 0.0f32
+                if i > 0 {
+                    score = -1e30f32
+                    let which:u8 = 0
+                    for k in 0..13u64 {
+                        let value = before[k*120+a]-transitions[v*13+k]
+                        if value > score { score = value; which = k.to_u8() }
+                    }
+                    back[i*1560+v*120+j] = which
+                }
+                next[v*120+j] = score+evidence[j]-prior
+            }
+        }
+        let old = std.mem.replace(mut before,move next)
+        next = move old
+    }
+    let best:u64 = 0
+    for i in 1..1560u64 { if before[i] > before[best] { best = i } }
+    let yaw = Vec.filled<f64>(ticks.len(),0.0)
+    let i = ticks.len()
+    while i > 0 {
+        i -= 1
+        let a = best%120
+        let v = best/120
+        yaw[i] = a.to_f64()*PI/60.0
+        best = back[i*1560+best].to_u64()*120+(a+126-v)%120
+    }
+    for k in 1..yaw.len() {
+        let d = yaw[k]-yaw[k-1]
+        yaw[k] = yaw[k-1]+d.sin().atan2(d.cos())
+    }
+    gaussian(yaw,1.15)
+}
+
+priv fn directions(samples:[Sample],aligned:[f64]) -> Vec<bool> {
+    let avg = gaussian(aligned,4.0)
+    let out = Vec.filled<bool>(samples.len(),false)
+    let strong:u64 = 0
+    let first:u64 = 0
+    for i in 0..samples.len()+1 {
+        let near = false
+        if i < samples.len() && !samples[i].views.is_empty() {
+            let main = false
+            for v in samples[i].views { if v.main { main = true } }
+            let peak = -1e30
+            for j in 0..13u64 { peak = std.num.max(peak,aligned[reflected((i+j).to_i64()-6,samples.len())]) }
+            near = avg[i] > (if main {0.075} else {0.13}) && peak > 0.2
+            if avg[i] > (if main {0.16} else {0.23}) && peak > (if main {0.27} else {0.33}) { strong += 1 }
+        }
+        if !near {
+            if i-first >= 4 && strong >= 3 { for j in first..i { out[j] = true } }
+            strong = 0
+            first = i+1
+        }
+    }
+    out
+}
+
+priv fn weighted(sample:Sample) -> Tick {
+    let moments = [zero(),zero(),zero()]
+    let axis = zero()
+    let sum = 0.0
+    for v in sample.views {
+        let w = v.fit.score*if v.main {1.0} else {0.66}
+        sum += w
+        axis = plus(axis,times(v.fit.axis,w))
+        if v.appearance.len() == 3 {
+            for k in 0..3u64 { moments[k] = plus(moments[k],times(v.appearance[k],w)) }
+        }
+    }
+    if sum == 0.0 { return Tick {} }
+    for k in 0..3u64 { moments[k] = times(moments[k],1.0/sum) }
+    let weight = if magnitude(moments[0]) > 0.2 {0.55} else {1.5}
+    Tick {first:moments[0],second:moments[1],fourth:plus(moments[2],times(axis,weight/sum))}
+}
+
+priv fn decode_heading(samples:[Sample],fps:f64) -> (Vec<f64>,Vec<bool>) {
+    let clock:Vec<u64> = []
+    for sample in samples {
+        let t = ((sample.frame-samples[0].frame).to_f64()*30.0/fps).round_ties_even()
+        if !(t >= 0.0 && t < 216000.0) { return ([],[]) }
+        clock.push(t.to_u64())
+    }
+    let ticks = Vec.filled<Tick>(clock[clock.len()-1]+1,Tick {})
+    for i in 0..samples.len() {
+        if samples[i].views.is_empty() { continue }
+        let t = clock[i]
+        ticks[t] = weighted(samples[i])
+        if i > 0 {
+            let dt = std.num.max(1u64,t-clock[i-1])
+            for k in t+1-dt..t+1 { ticks[k].rate = samples[i].rate/dt.to_f64(); ticks[k].trust = samples[i].trust }
+        }
+    }
+    let path = turn_path(ticks)
+    let angles:Vec<f64> = []
+    let front:Vec<f64> = []
+    for t in clock { angles.push(path[t]); front.push(component(ticks[t].first,polar(path[t]))) }
+    (move angles,directions(samples,front))
+}

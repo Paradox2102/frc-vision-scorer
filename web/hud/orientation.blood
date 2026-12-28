@@ -1,0 +1,149 @@
+namespace hud
+
+@derive(Copy)
+pub struct Screen { x:f64,y:f64,w:f64,h:f64 }
+
+pub fn camera_viewports(width:u32,ctx:Context) -> (i32,Map<str,Screen>) {
+    let sizes:Vec<Point> = []
+    for v in ctx.views {
+        let p = panel_size(v.crop.width,v.crop.height,ctx.panel_max_width)
+        sizes.push(pt(p.x,p.y+PANEL_HEADER.to_i32()))
+    }
+    let map = pt(ctx.radar.base.width.to_i32(),ctx.radar.base.height.to_i32())
+    let layout = dashboard_layout(width,ctx.overhead_height,map,sizes)
+    let views = Map.new<str,Screen>()
+    for i in 0..ctx.views.len() {
+        let .Some(rect) = layout.panels[i].image else { continue }
+        let top = PANEL_HEADER.to_f64()*rect.height.to_f64()/sizes[i].y.to_f64()
+        views.insert(ctx.views[i].name.clone(),Screen {
+            x:rect.x.to_f64(),y:ctx.overhead_height.to_f64()+rect.y.to_f64()+top,
+            w:rect.width.to_f64(),h:rect.height.to_f64()-top
+        })
+    }
+    let main = ctx.main_crop.unwrap_or(vision.Rect {x:0,y:0,width:width,height:ctx.overhead_height})
+    views.insert("main",Screen {x:main.x.to_f64(),y:main.y.to_f64(),w:main.width.to_f64(),h:main.height.to_f64()})
+    (layout.height,move views)
+}
+
+priv fn wall(mut img:vision.Frame,pts:[vision.XY],rgb:u32,weight:i32,looped:bool) needs {Draw} {
+    let coords:Vec<i32> = []
+    for p in pts {
+        coords.push(pixel((p.x*16.0).round_ties_even()))
+        coords.push(pixel((p.y*16.0).round_ties_even()))
+    }
+    let closed = if looped {1i32} else {0i32}
+    if weight > 0 { Draw.path(mut img.bgr,img.width,img.height,coords,bgr(27,19,12),weight+2,closed,1.0) }
+    Draw.path(mut img.bgr,img.width,img.height,coords,rgb,weight,closed,0.22)
+}
+
+priv fn burn_layer(mut img:vision.Frame,camera:LensView,layer:Layer,screen:Screen,rx:f64,ry:f64) needs {Draw} {
+    let x = screen.x*rx
+    let y = screen.y*ry
+    let w = screen.w*rx
+    let h = screen.h*ry
+    let sx = w/camera.crop.width.to_f64()
+    let sy = h/camera.crop.height.to_f64()
+    let left = x+w
+    let right = x
+    let low = y+h
+    let high = y
+    let top:Vec<vision.XY> = []
+    let bottom:Vec<vision.XY> = []
+    for upper in [true,false] {
+        for i in 0..4u64 {
+            let src = if upper { layer.top[i] } else { layer.bottom[i] }
+            let p = vision.xy(x+src.x*sx,y+src.y*sy)
+            left = std.num.min(left,p.x-6.0)
+            low = std.num.min(low,p.y-6.0)
+            right = std.num.max(right,p.x+6.0)
+            high = std.num.max(high,p.y+6.0)
+            if upper { top.push(p) } else { bottom.push(p) }
+        }
+    }
+    let x0 = std.num.max(x,left).round_ties_even()
+    let y0 = std.num.max(y,low).round_ties_even()
+    let x1 = std.num.min(x+w,right).round_ties_even()
+    let y1 = std.num.min(y+h,high).round_ties_even()
+    if x0 >= x1 || y0 >= y1 || x0 < 0.0 || y0 < 0.0 { return }
+    let roi = vision.Rect {x:x0.to_u32(),y:y0.to_u32(),width:(x1-x0).to_u32(),height:(y1-y0).to_u32()}
+    let patch = img.crop(roi) ?? return
+    for i in 0..4u64 {
+        top[i] = minus(top[i],vision.xy(x0,y0))
+        bottom[i] = minus(bottom[i],vision.xy(x0,y0))
+    }
+    let accent = if layer.red { bgr(121,107,255) } else { bgr(255,182,89) }
+    for j in 0..4u64 {
+        let k = (j+1)%4
+        if top[k].x > top[j].x { continue }
+        wall(mut patch,[top[j],top[k],bottom[k],bottom[j]],accent,0,true)
+        wall(mut patch,[top[k],bottom[k],bottom[j],top[j]],accent,1,false)
+    }
+    wall(mut patch,top,bgr(248,249,246),2,true)
+    if layer.directed { wall(mut patch,top[0..2],bgr(53,228,255),4,false) }
+    paste(mut img,patch,roi.x,roi.y)
+}
+
+priv fn orientation_frames(mut reader:vision.Reader,mut rec:vision.Recorder,mut data:Layers,
+                           tracker:Tracker,ctx:Context,width:u32,clock:Deadline)
+    needs {Draw,vision.Media,std.sys.Process,std.sys.Clock} fails {RenderError} {
+    let (dash,views) = camera_viewports(width,ctx)
+    for i in 0..data.images.len() {
+        check_deadline(clock)?
+        let next = reader.read() ?? fail problem("could not decode the base HUD")
+        let .Some(img) = move next else { fail problem("could not decode the base HUD") }
+        let rx = img.width.to_f64()/width.to_f64()
+        let ry = img.height.to_f64()/(ctx.overhead_height.to_f64()+dash.to_f64())
+        data.images[i].sort_by {a,b => if a.depth < b.depth {.Less} else if a.depth > b.depth {.Greater} else {.Equal}}
+        for item in data.images[i] {
+            let cam = tracker.cameras[item.camera]
+            let screen = views.get(cam.name) ?? continue
+            burn_layer(mut img,cam,item,screen,rx,ry)
+        }
+        rec.add_frame(img,Map.new<str,std.json.Value>(),.None) ?? fail problem("incomplete orientation video")
+    }
+}
+
+priv fn unavailable(reason:str) -> std.json.Value {
+    let status = std.json.object()
+    status.push("status",.Str("unavailable"))
+    status.push("reason",.Str(reason.clone()))
+    std.json.ObjectBuilder.finish(move status)
+}
+
+priv fn orientation_video(dir:str,mut play:Playback,frames:std.json.Value,result:std.json.Value,width:u32,clock:Deadline) -> std.json.Value
+    needs {Draw,vision.Media,std.sys.Process,std.sys.Clock,std.sys.Env,std.sys.Fs} fails {RenderError} {
+    if !play.tracker.requested { return .Null }
+    if play.tracker.cameras.is_empty() { return unavailable("Orientation needs a calibrated camera and draw list.") }
+    let data = layers(mut play.tracker,frames,mut play.warnings)
+    if data.frames == 0 { return unavailable("No reliable bumper angles in this replay.") }
+    let reader = vision.Reader.open(std.path.join(dir,"hud.mp4")) ?? fail problem("could not decode the base HUD")
+    defer vision.Reader.close(move reader)
+    let base = vision.Frame.black(reader.info.width,reader.info.height) ?? fail problem("invalid frame size")
+    let temp = "hud.orientation.render.mp4"
+    let rec = vision.Recorder.open(dir,temp,base,play.fps,true) ?? fail problem("cannot open orientation encoder")
+    orientation_frames(mut reader,mut rec,mut data,play.tracker,play.ctx,width,clock) catch {
+        RenderError {message} => { vision.Recorder.abort(move rec); fail problem(message) }
+    }
+    let finished = vision.Recorder.close_video(move rec) ?? fail problem("incomplete orientation video")
+    if (finished.encoder_returncode ?? 0) != 0 { fail problem("incomplete orientation video") }
+    check_video(std.path.join(dir,temp),frames.len())?
+    let refs = std.json.Value.parse(std.json.encode(play.tracker.sources)) ?? .Null
+    let doc = std.json.object()
+    doc.push("match_key",.Str(play.tracker.key.clone()))
+    doc.push("result",result)
+    doc.push("fps",std.json.Value.from_f64(play.fps))
+    doc.push("source_fps",std.json.Value.from_f64(play.tracker.fps))
+    doc.push("references",refs)
+    doc.push("angles",.Str("Degrees CCW from field +X. Axis modulo 90. Null heading means unknown intake."))
+    doc.push("frames",std.json.Value.parse(std.json.encode(data.data)) ?? fail problem("invalid orientation records"))
+    let json = std.json.ObjectBuilder.finish(move doc).encode()
+    std.sys.Fs.write_atomic(std.path.join(dir,"orientation.json"),std.bytes.of_str(json)) ?? fail problem("cannot save orientation.json")
+    std.sys.Fs.rename(std.path.join(dir,temp),std.path.join(dir,"hud.orientation.mp4")) ?? fail problem("cannot save orientation video")
+    let status = std.json.object()
+    status.push("status",.Str("available"))
+    status.push("references",refs)
+    status.push("frames",std.json.Value.from_u64(data.frames))
+    status.push("directed",std.json.Value.from_u64(data.directed))
+    status.push("observations",std.json.Value.from_u64(data.observations))
+    std.json.ObjectBuilder.finish(move status)
+}

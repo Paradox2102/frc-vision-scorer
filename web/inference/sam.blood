@@ -1,0 +1,119 @@
+namespace inference
+
+@derive(std.Json)
+pub struct Plane {id:u64,bits:str,prob:Option<f64>=.None}
+pub struct MaskFrame {
+    index:u64,masks:Map<u64,SelectiveMask>=Map.new(),probs:Map<u64,f64>=Map.new()
+}
+@derive(std.Json)
+priv struct ModelOptions {
+    backend:str,config:str,multiplex:bool,compile:bool,skip_heads:bool,workers:u64,capacity:u64
+}
+@derive(std.Json)
+priv struct OpenOptions {path:str,offload_video:bool=true,offload_state:bool=true}
+@derive(std.Json)
+priv struct Prompt {index:u64,id:u64,points:Vec<Vec<f64>>,labels:Vec<u32>}
+@derive(std.Json)
+priv struct Stream {start:u64,span:u64,reverse:bool}
+
+priv fn sam_op<T:std.Json>(mut worker:Worker,op:str,model:str,value:T) -> Prediction fails {Error} {
+    let opts=std.json.decode<Map<str,std.json.Value>>(std.json.encode(value)) ?? fail problem("Bad mask request")
+    let blank=vision.Frame{width:1,height:1,bgr:[0,0,0]}
+    worker.request(blank,op,model,move opts)?
+}
+
+pub fn sam_load(mut w:Worker,config:Map<str,std.json.Value>) needs {std.sys.Env,std.sys.Fs} fails {Error} {
+    let backend=(config.get("tracking_backend") ?? .Null).as_str() ?? "sam3"
+    let multiplex=enabled(config,"sam3_multiplex",false)
+    let path=""
+    let yaml=""
+    if backend=="sam2" {
+        let size=(config.get("sam2_model_size") ?? .Null).as_str() ?? "large"
+        let key=match size {
+            "large"=>"l"
+            "base_plus"=>"b+"
+            "small"=>"s"
+            "tiny"=>"t"
+            _=>fail problem("Unknown SAM 2 model size")
+        }
+        yaml="configs/sam2.1/sam2.1_hiera_$key.yaml"
+        path=std.path.join(model_root(),"checkpoints/sam2.1_hiera_$size.pt")
+        if !(std.sys.Fs.exists(path) ?? false) {fail problem("Missing SAM 2 checkpoint: $path")}
+    } else {
+        path=configured("SAM3_CHECKPOINT")
+    }
+    let settings=ModelOptions{backend:backend.clone(),multiplex:multiplex,config:move yaml,
+        compile:enabled(config,"sam3_compile",false),capacity:if multiplex{64}else{20},
+        skip_heads:enabled(config,"sam3_skip_detector_heads",true),
+        workers:number(config,"sam3_frame_load_workers",0.0).to_u64()}
+    let _=sam_op(mut w,"sam_load",path,settings)?
+}
+
+pub fn sam_open(mut w:Worker,folder:str) fails {Error} {
+    let _=sam_op(mut w,"sam_open","",OpenOptions{path:folder.clone()})?
+}
+
+pub fn sam_prompt(mut w:Worker,frame:u64,oid:u64,b:Box,width:u32,height:u32,sam2:bool,negative:[vision.XY]) -> bool fails {Error} {
+    let x=if sam2{1.0}else{width.to_f64()}
+    let y=if sam2{1.0}else{height.to_f64()}
+    let msg=Prompt{index:frame,id:oid,points:[[b.x1/x,b.y1/y],[b.x2/x,b.y2/y]],labels:[2,3]}
+    for p in negative {msg.points.push([p.x/x,p.y/y]);msg.labels.push(0)}
+    let result=sam_op(mut w,"sam_prompt","",msg)?
+    !result.refused
+}
+
+pub fn sam_propagate(mut w:Worker,start:u64,span:u64,reverse:bool) fails {Error} {
+    let _=sam_op(mut w,"sam_stream","",Stream{start:start,span:span,reverse:reverse})?
+}
+
+pub fn sam_retire(mut w:Worker,oid:u64) fails {Error} {
+    let data:Map<str,u64>=Map.new()
+    data.insert("id",oid)
+    let _=sam_op(mut w,"sam_retire","",data)?
+}
+
+pub fn sam_close(mut w:Worker) fails {Error} {
+    let _=sam_op(mut w,"sam_close","",Map.new<str,u64>())?
+}
+
+priv fn unpack_plane(text:str,size:u64) -> Vec<u8> fails {Error} {
+    let packed=std.enc.base64_decode_vec(std.bytes.of_str(text),.Standard) ?? fail problem("Invalid mask encoding")
+    if packed.len()!=(size+7)/8 || size>33554432 {fail problem("Invalid mask dimensions")}
+    let bits=Vec.filled<u8>(size,0)
+    for i in 0..packed.len() {
+        let v=packed[i]
+        if v==0 {continue}
+        let base=8*i
+        for k in 0..std.num.min(8u64,size-base) {
+            if v & (128u8 >> k.to_u8()) != 0 {bits[base+k]=1}
+        }
+    }
+    bits
+}
+
+pub fn sam_next(mut w:Worker) -> Option<MaskFrame> fails {Error} {
+    let result=sam_op(mut w,"sam_next","",Map.new<str,u64>())?
+    if result.eof {return .None}
+    let frame=MaskFrame{index:result.index}
+    for m in result.masks {
+        let bits=unpack_plane(m.bits,result.width.to_u64()*result.height.to_u64())?
+        let mask=SelectiveMask.from_plane(bits,result.width,result.height) ?? continue
+        frame.masks.insert(m.id,move mask)
+        if m.prob is .Some(prob) {frame.probs.insert(m.id,prob)}
+    }
+    .Some(move frame)
+}
+
+pub fn export_image(image:vision.Frame,scale:f64,path:str) needs {vision.Media,std.sys.Fs} fails {Error} {
+    let width=(image.width.to_f64()*scale).to_u32()
+    let height=(image.height.to_f64()*scale).to_u32()
+    let small=image.resize_area(width,height) ?? fail problem("Mask frame resize failed")
+    let bytes=small.jpeg(95) ?? fail problem("Cannot encode mask input")
+    std.sys.Fs.write(path,bytes) ?? fail problem("Cannot write mask input")
+}
+
+test "unpadded SAM tensor extents and packed bit order" {
+    let bits=unpack_plane("gYA=",9)?
+    assert bits.len()==9 && bits[0]==1 && bits[1]==0 && bits[7]==1 && bits[8]==1
+    assert (try unpack_plane("AA==",9)).is_err()
+}

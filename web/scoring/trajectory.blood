@@ -45,8 +45,8 @@ priv fn assigned_hub(x:f64,width:u32,cfg:Config) -> str {
     let fallback_side = if x < width.to_f64()*0.5 {"red"} else {"blue"}
     let cal = cfg.calibrations.get("main") ?? return fallback_side
     let cam = cal.prepare() ?? return fallback_side
-    let b = cam.visible_point(vision.xyz(4.625,8.069*0.5,2.03),.None) ?? return fallback_side
-    let r = cam.visible_point(vision.xyz(16.541-4.625,8.069*0.5,2.03),.None) ?? return fallback_side
+    let b = cam.visible_point(vision.xyz(4.6255178,4.0346376,1.32395),.None) ?? return fallback_side
+    let r = cam.visible_point(vision.xyz(11.915521,4.0346376,1.32395),.None) ?? return fallback_side
     if (x-b.x).abs() <= (x-r.x).abs() {"blue"} else {"red"}
 }
 
@@ -185,6 +185,7 @@ priv fn take_goal(mut tracks:Tracks,side:str,n:i64,robots:Vec<Player>) -> Option
 }
 
 test "a goal follows its shooter and consumes only one matching OCR point" {
+    provide {ImageOps} {
     let game = start(Config {event_key:"e",match_key:"m",replay_id:"test",year:2026,fps:30.0})
     let frame = vision.Frame {width:300,height:100,bgr:[]}
     let robots = std.json.Value.parse(r#"[{"slot":"B1","alliance":"blue","box":[98,40,104,60]},{"slot":"B2","alliance":"blue","box":[40,30,60,70]}]"#) ?? .Null
@@ -194,4 +195,5 @@ test "a goal follows its shooter and consumes only one matching OCR point" {
     let result = step(mut game,frame,FrameData {frame_num:6,cameras:b,robots:robots,blue_score:.Some(2)})
     assert jstr(result.events[0],"slot") == "B2" && jstr(result.events[0],"confidence") == "high"
     assert jstr(result.events[1],"slot") == "B1" && jstr(result.events[1],"confidence") == "low"
+    }
 }

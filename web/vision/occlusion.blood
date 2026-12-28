@@ -1,0 +1,316 @@
+namespace vision
+
+@derive(std.Json)
+pub struct Prism {
+    footprint:Vec<XY>
+    z_top:f64
+    z_bottom:f64 = 0.0
+    kind:str = "hub"
+}
+
+@derive(Copy,std.Json)
+pub struct RectZone { x1:f64, y1:f64, x2:f64, y2:f64 }
+
+pub fn RectZone.from_vec(a:[f64]) -> RectZone fails {Error} {
+    if a.len() != 4 { fail .Dimensions }
+    RectZone{x1:a[0],y1:a[1],x2:a[2],y2:a[3]}
+}
+
+pub fn RectZone.as_vec(z:RectZone) -> Vec<f64> { [z.x1,z.y1,z.x2,z.y2] }
+
+pub fn RectZone.inflate(z:RectZone,m:f64) -> RectZone {
+    RectZone{x1:std.num.min(z.x1,z.x2)-m,y1:std.num.min(z.y1,z.y2)-m,
+             x2:std.num.max(z.x1,z.x2)+m,y2:std.num.max(z.y1,z.y2)+m}
+}
+
+pub fn point_in_zones(point:XY,zones:[RectZone]) -> bool {
+    for z in zones {
+        let rect = z.inflate(0.0)
+        if point.x >= rect.x1 && point.x <= rect.x2 && point.y >= rect.y1 && point.y <= rect.y2 { return true }
+    }
+    false
+}
+
+pub fn ray_enters_zones_step(camera:XY,contact:XY,zones:[RectZone],distance_m:f64,step_m:f64) -> bool {
+    let norm = contact.distance(camera)
+    if zones.is_empty() || norm < 1e-6 || !distance_m.is_finite() || step_m <= 0.0 { return false }
+    let dx = (contact.x-camera.x)/norm
+    let dy = (contact.y-camera.y)/norm
+    let t = step_m
+    while t <= distance_m {
+        if point_in_zones(xy(contact.x+t*dx,contact.y+t*dy),zones) { return true }
+        if t+step_m <= t { break }
+        t += step_m
+    }
+    false
+}
+
+pub fn ray_enters_zones(camera:XY,contact:XY,zones:[RectZone],distance_m:f64) -> bool {
+    ray_enters_zones_step(camera,contact,zones,distance_m,0.25)
+}
+
+pub fn start_zones(length_m:f64,width_m:f64,depth_m:f64) -> Vec<RectZone> {
+    [RectZone{x1:0.0,y1:0.0,x2:depth_m,y2:width_m},RectZone{x1:length_m-depth_m,y1:0.0,x2:length_m,y2:width_m}]
+}
+
+pub fn inflate_zones(zones:[RectZone],margin:f64) -> Vec<RectZone> {
+    let out:Vec<RectZone> = []
+    for zone in zones { out.push(zone.inflate(margin)) }
+    out
+}
+
+pub fn prism_bounding_zones(prisms:[Prism],margin:f64) -> Vec<RectZone> {
+    let out:Vec<RectZone> = []
+    for p in prisms {
+        if p.footprint.is_empty() { continue }
+        let a = p.footprint[0]
+        let z = RectZone{x1:a.x,y1:a.y,x2:a.x,y2:a.y}
+        for b in p.footprint {
+            z.x1 = std.num.min(z.x1,b.x)
+            z.y1 = std.num.min(z.y1,b.y)
+            z.x2 = std.num.max(z.x2,b.x)
+            z.y2 = std.num.max(z.y2,b.y)
+        }
+        out.push(if p.kind == "reef" { z } else { z.inflate(margin) })
+    }
+    out
+}
+
+pub fn load_zones(uploads:str,event:str) -> Vec<RectZone> needs {std.sys.Fs} {
+    if !usable_key(event) { return [] }
+    let raw = std.sys.Fs.read_text(std.path.join(uploads,"zones_$event.json")) ?? return []
+    let data = std.json.decode<Map<str,Vec<Vec<f64>>>>(raw) ?? return []
+    let rows = data.get("zones") ?? return []
+    let out:Vec<RectZone> = []
+    for row in rows { out.push(RectZone.from_vec(row) ?? continue) }
+    out
+}
+
+priv fn centroid(points:[XY]) -> XY {
+    let c = xy(0.0,0.0)
+    if points.is_empty() { return c }
+    for p in points { c.x += p.x; c.y += p.y }
+    xy(c.x/points.len().to_f64(),c.y/points.len().to_f64())
+}
+
+priv fn turn(o:XY,a:XY,b:XY) -> f64 { (a.x-o.x)*(b.y-o.y)-(a.y-o.y)*(b.x-o.x) }
+
+pub fn convex_hull(points:[XY]) -> Vec<XY> {
+    let pts:Vec<XY> = []
+    for p in points { pts.push(p) }
+    pts.sort_by { a,b =>
+        if a.x < b.x || a.x == b.x && a.y < b.y { .Less }
+        else if a.x > b.x || a.x == b.x && a.y > b.y { .Greater }
+        else { .Equal }
+    }
+    let n = pts.len()
+    if n <= 2 { return pts }
+    let hull:Vec<XY> = []
+    for reverse in [false,true] {
+        let lower = hull.len()
+        for i in 0..n {
+            let p = pts[if reverse { n-1-i } else { i }]
+            while hull.len() >= lower+2 {
+                let k = hull.len()
+                if turn(hull[k-2],hull[k-1],p) > 0.0 { break }
+                let _ = try hull.pop()
+            }
+            hull.push(p)
+        }
+        let _ = try hull.pop()
+    }
+    hull
+}
+
+pub fn reef_prisms(field:FieldModel) -> Vec<Prism> {
+    let prisms:Vec<Prism> = []
+    for first in [17u32,6u32] {
+        let pts:Vec<XY> = []
+        for i in first..(first+6) {
+            let tag = field.tags.get(i) ?? continue
+            pts.push(xy(tag.position.x,tag.position.y))
+        }
+        if pts.len() != 6 { continue }
+        let c = centroid(pts)
+        let sum = 0.0
+        let angles:Vec<f64> = []
+        for pt in pts {
+            sum += pt.distance(c)
+            angles.push((pt.y-c.y).atan2(pt.x-c.x))
+        }
+        angles.sort_by { a,b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        let offset = HALF_PI/3.0
+        let radius = sum/6.0/offset.cos()
+        let polygon:Vec<XY> = []
+        for a in angles { polygon.push(xy(c.x+radius*(a+offset).cos(),c.y+radius*(a+offset).sin())) }
+        prisms.push(Prism{footprint:move polygon,z_top:72.0*0.0254,kind:"reef"})
+    }
+    prisms
+}
+
+pub fn hub_prisms(field:FieldModel) -> Vec<Prism> {
+    if field.season.starts_with("2025") { return reef_prisms(field) }
+    if !field.season.is_empty() && !field.season.starts_with("2026") { return [] }
+    let top = -std.f64.INFINITY
+    let heights:Vec<f64> = []
+    let points:Vec<XYZ> = []
+    for id in field.tags.keys_view() {
+        let tag = field.tags.get(id) ?? continue
+        top = std.num.max(top,tag.position.z)
+        heights.push((tag.position.z*1000.0).round_ties_even()/1000.0)
+        points.push(tag.position)
+    }
+    heights.sort_by { a,b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+    let lower = (top*1000.0).round_ties_even()/1000.0
+    for z in heights {
+        if lower-z > 0.05 { break }
+        lower = z
+    }
+    let prisms:Vec<Prism> = []
+    for left in [true,false] {
+        let pts:Vec<XY> = []
+        for p in points {
+            if (p.x < field.length_m*0.5) == left && (p.z*1000.0).round_ties_even()/1000.0 >= lower { pts.push(xy(p.x,p.y)) }
+        }
+        if pts.len() >= 3 { prisms.push(Prism{footprint:convex_hull(pts),z_top:top+0.2}) }
+    }
+    prisms
+}
+
+pub fn point_in_polygon(point:XY,polygon:[XY]) -> bool {
+    let inside = false
+    if polygon.is_empty() { return false }
+    let b = polygon[polygon.len()-1]
+    for a in polygon {
+        if (a.y > point.y) != (b.y > point.y) && point.x < (b.x-a.x)*(point.y-a.y)/(b.y-a.y+1e-12)+a.x {
+            inside = !inside
+        }
+        b = a
+    }
+    inside
+}
+
+pub fn expand_polygon(points:[XY],margin_m:f64) -> Vec<XY> {
+    let c = centroid(points)
+    let out:Vec<XY> = []
+    for p in points {
+        let scale = margin_m/(p.distance(c)+1e-9)
+        out.push(xy(p.x+(p.x-c.x)*scale,p.y+(p.y-c.y)*scale))
+    }
+    out
+}
+
+pub fn path_crosses_footprint(a:XY,b:XY,footprint:[XY],margin_m:f64,n:u64) -> bool {
+    if n == 0 { return false }
+    let poly = expand_polygon(footprint,margin_m)
+    for i in 0..n {
+        let t = i.to_f64()/std.num.max(n-1,1u64).to_f64()
+        if point_in_polygon(xy(a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t),poly) { return true }
+    }
+    false
+}
+
+pub fn predict_exit(pos:XY,vel:XY,footprint:[XY],margin_m:f64,max_eta_s:f64,min_speed:f64) -> Option<(XY,f64)> {
+    if vel.x.hypot(vel.y) < min_speed || max_eta_s < 0.0 || !max_eta_s.is_finite() { return .None }
+    let poly = expand_polygon(footprint,margin_m)
+    let inside = false
+    let t = 0.0
+    while t <= max_eta_s+1e-9 {
+        let q = xy(pos.x+vel.x*t,pos.y+vel.y*t)
+        if point_in_polygon(q,poly) { inside = true }
+        else if inside { return .Some((q,t)) }
+        t += 0.05
+    }
+    .None
+}
+
+pub fn occluded_by_hub(center:XYZ,prism:Prism,track:XY) -> bool {
+    let a = xy(center.x,center.y)
+    if a.distance(centroid(prism.footprint)) >= a.distance(track) { return false }
+    path_crosses_footprint(a,track,prism.footprint,0.35,100)
+}
+
+pub fn main_shadow(cam:Camera,prisms:[Prism],point:XY) -> bool {
+    let .Some(center) = cam.center else { return false }
+    for p in prisms { if occluded_by_hub(center,p,point) { return true } }
+    false
+}
+
+pub fn camera_distance(center:XYZ,ground:XY) -> f64 { (center.x-ground.x).hypot(center.y-ground.y).hypot(center.z) }
+
+pub fn box_overlap(a:RectZone,b:RectZone) -> f64 {
+    let w = std.num.min(a.x2,b.x2)-std.num.max(a.x1,b.x1)
+    let h = std.num.min(a.y2,b.y2)-std.num.max(a.y1,b.y1)
+    std.num.max(w,0.0)*std.num.max(h,0.0)
+}
+
+pub struct OcclusionTrack { slot_id:str, pos:XY, bounds:Option<RectZone> }
+
+@derive(std.Json)
+pub struct Occlusion {
+    view_occluded:bool = false
+    bumper_occluded:bool = false
+    cause:Option<str> = .None
+    out_of_view:Option<bool> = .None
+    blind:Option<bool> = .None
+}
+
+priv fn test_occluder(mut state:Occlusion,bounds:RectZone,other:RectZone,source:str,threshold:f64) {
+    let bumper = bounds
+    bumper.y1 += 0.6*(bounds.y2-bounds.y1)
+    if box_overlap(bounds,other)/std.num.max(1.0,box_overlap(bounds,bounds)) > threshold { state.view_occluded = true }
+    if box_overlap(bumper,other)/std.num.max(1.0,box_overlap(bumper,bumper)) > 0.3 { state.bumper_occluded = true }
+    if state.cause.is_none() && (state.view_occluded || state.bumper_occluded) { state.cause = .Some(source.clone()) }
+}
+
+pub fn resolve_occlusion(cam:Camera,tracks:[OcclusionTrack],people:[RectZone],prisms:[Prism],
+                         blind:Option<BlindZone>,name:str) -> Map<str,Occlusion> {
+    let out:Map<str,Occlusion> = Map.new()
+    for track in tracks {
+        let state = Occlusion{}
+        if track.bounds is .Some(bounds) {
+            if main_shadow(cam,prisms,track.pos) { state.view_occluded = true; state.cause = .Some("hub") }
+            for person in people { test_occluder(mut state,bounds,person,"person",0.5) }
+            if cam.center is .Some(center) {
+                let dist = camera_distance(center,track.pos)
+                for other in tracks {
+                    if other.slot_id == track.slot_id || camera_distance(center,other.pos) >= dist { continue }
+                    if other.bounds is .Some(b) { test_occluder(mut state,bounds,b,"robot",0.6) }
+                }
+            }
+            if state.view_occluded { state.bumper_occluded = true }
+        }
+        if blind is .Some(grid) {
+            let oov = grid.out_of_view(name,track.pos)
+            state.out_of_view = .Some(oov)
+            if oov {
+                state.view_occluded = true
+                if state.cause.is_none() { state.cause = .Some("blind") }
+            }
+        }
+        out.insert(track.slot_id.clone(),move state)
+    }
+    out
+}
+
+pub fn merge_occlusion(cameras:[Map<str,Occlusion>]) -> Map<str,Occlusion> {
+    let out:Map<str,Occlusion> = Map.new()
+    let slots:Set<str> = Set.new()
+    for camera in cameras { for id in camera.keys_view() { let _ = slots.insert(id.clone()) } }
+    for id in slots.items_view() {
+        let state = Occlusion{view_occluded:true,bumper_occluded:true}
+        let any = false
+        let all = true
+        for camera in cameras {
+            let entry = camera.get(id) ?? continue
+            state.view_occluded = state.view_occluded && entry.view_occluded
+            state.bumper_occluded = state.bumper_occluded && entry.bumper_occluded
+            any = any || entry.out_of_view.is_some()
+            all = all && (entry.out_of_view ?? false)
+            if entry.cause.is_some() && (state.cause.is_none() || state.cause == .Some("blind")) { state.cause = entry.cause.clone() }
+        }
+        if any { state.blind = .Some(all) }
+        out.insert(id.clone(),move state)
+    }
+    out
+}

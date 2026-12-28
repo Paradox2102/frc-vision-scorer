@@ -84,6 +84,15 @@ struct Decoder {
         info[1] = rotation%2 ? codec->width : codec->height;
         info[2] = av_q2d(rate);
         info[3] = double(stream->nb_frames);
+        // A stream-copy trim keeps keyframe pre-roll in the sample table.
+        // The MP4 edit list hides these packets from the decoder. Schedule
+        // only the presentation interval, using the video stream's own clock.
+        if (stream->duration > 0 && rate.num > 0) {
+            const int64_t visible = av_rescale_q(stream->duration, stream->time_base,
+                                                av_inv_q(rate));
+            if (visible > 0 && (info[3] <= 0 || info[3] > visible + 1))
+                info[3] = double(visible);
+        }
         if (info[3] <= 0 && format->duration > 0)
             info[3] = std::round(format->duration*info[2]/AV_TIME_BASE);
         return true;

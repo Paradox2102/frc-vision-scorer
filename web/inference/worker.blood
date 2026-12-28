@@ -32,11 +32,14 @@ pub struct Reading { text:str, confidence:f64, points:Vec<Vec<f64>> }
 
 @derive(std.Json)
 pub struct Prediction {
+    vectors:Vec<Vec<f64>>=[], probabilities:Vec<f64>=[]
+    eof:bool=false, index:u64=0, width:u32=0, height:u32=0, masks:Vec<Plane>=[],refused:bool=false
     names:Map<str,str> = Map.new(), boxes:Vec<Vec<f64>> = [],
+    logp:Vec<Vec<f64>>=[], bias:Vec<f64>=[], spec:Option<DigitSpec>=.None
     readings:Vec<Reading> = [], error:Option<str> = .None
 }
 
-priv fn Worker.request(mut w:Worker,frame:vision.Frame,op:str,weights:str,move options:Map<str,std.json.Value>)
+pub fn Worker.request(mut w:Worker,frame:vision.Frame,op:str,weights:str,move options:Map<str,std.json.Value>)
     -> Prediction fails { Error } {
     if !frame.valid() { fail problem("Invalid input frame") }
     let header = Header {

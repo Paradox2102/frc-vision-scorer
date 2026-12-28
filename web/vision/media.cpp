@@ -182,3 +182,40 @@ extern "C" int pxcv_unsharp(uint8_t *p,size_t n,uint32_t w,uint32_t h,
         return image.data == p;
     } catch (...) { return 0; }
 }
+
+extern "C" int pxcv_distance(const uint8_t *src,size_t n,uint32_t w,uint32_t h,float *dst,size_t m) noexcept {
+    if (!w || !h || w>8192 || h>8192 || n != size_t(w)*h || n != m) return 0;
+    try {
+        cv::Mat img(int(h),int(w),CV_8UC1,const_cast<uint8_t *>(src));
+        cv::Mat out(int(h),int(w),CV_32FC1,dst);
+        cv::distanceTransform(img,out,cv::DIST_L2,5);
+        return out.data == reinterpret_cast<uint8_t *>(dst);
+    } catch (...) { return 0; }
+}
+
+// Packed rows are x, y, width, height, pixel count, contour length, then xy pairs.
+// A negative return signals malformed input. Never expose partial output.
+extern "C" int pxcv_components(const uint8_t *src,size_t n,uint32_t w,uint32_t h,
+                                int32_t *dst,size_t m) noexcept {
+    if (!w || !h || w>8192 || h>8192 || n != size_t(w)*h) return -1;
+    try {
+        cv::Mat img(int(h),int(w),CV_8UC1,const_cast<uint8_t *>(src)),labels,stats,centers;
+        int count = cv::connectedComponentsWithStats(img,labels,stats,centers,8);
+        size_t used = 0;
+        for (int i=1;i<count;++i) {
+            const int *s = stats.ptr<int>(i);
+            cv::Rect box(s[0],s[1],s[2],s[3]);
+            std::vector<std::vector<cv::Point>> contours;
+            cv::findContours(labels(box)==i,contours,cv::RETR_EXTERNAL,cv::CHAIN_APPROX_SIMPLE,box.tl());
+            auto best = std::max_element(contours.begin(),contours.end(),[](auto &a,auto &b) {
+                return cv::contourArea(a) < cv::contourArea(b);
+            });
+            size_t len = best==contours.end() ? 0 : best->size();
+            if (used+6+len*2>m) return -1;
+            for (int j=0;j<5;++j) dst[used++] = s[j];
+            dst[used++] = int32_t(len);
+            if (len) for (auto p:*best) { dst[used++] = p.x; dst[used++] = p.y; }
+        }
+        return int(used);
+    } catch (...) { return -1; }
+}

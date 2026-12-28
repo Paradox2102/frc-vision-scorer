@@ -1,6 +1,13 @@
 namespace hud
 
 pub shareable extern service Draw {
+    fn path(mut image:[u8],w:u32,h:u32,xy:[i32],rgb:u32,weight:i32,closed:i32,alpha:f64) = "pxhud_path"
+    fn warp(data:[u8],w:u32,h:u32,m:[f64],mut out:[u8],side:u32) -> i32 = "pxhud_warp"
+    fn blur(mut values:[f32],w:u32,h:u32,k:i32,sigma:f64) = "pxhud_blur"
+    fn sample(values:[f32],w:u32,h:u32,xy:[f32],mut out:[f32]) = "pxhud_sample"
+    fn expand(mut data:[u8],w:u32,h:u32,a:i32,b:i32) = "pxhud_expand"
+    fn components(data:[u8],w:u32,h:u32,mut labels:[i32],mut stats:[f64]) -> u64 = "pxhud_components"
+    fn flow(first:[u8],last:[u8],mask:[u8],side:u32,options:[f64],mut out:[f64]) -> u64 = "pxhud_flow"
     fn line(mut image:[u8],w:u32,h:u32,x:i32,y:i32,u:i32,v:i32,rgb:u32,weight:i32,style:i32,tip:f64) = "pxhud_line"
     fn rect(mut image:[u8],w:u32,h:u32,x:i32,y:i32,u:i32,v:i32,rgb:u32,weight:i32,alpha:f64) = "pxhud_rect"
     fn circle(mut image:[u8],w:u32,h:u32,x:i32,y:i32,radius:i32,rgb:u32,weight:i32,style:i32) = "pxhud_circle"

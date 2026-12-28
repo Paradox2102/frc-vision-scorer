@@ -1,0 +1,219 @@
+namespace inference
+
+pub fn Box.enclose(a:Box,b:Box) -> Box {
+    Box{x1:std.num.min(a.x1,b.x1),y1:std.num.min(a.y1,b.y1),x2:std.num.max(a.x2,b.x2),y2:std.num.max(a.y2,b.y2)}
+}
+pub fn Box.source(b:Box,scale:f64,top:f64) -> Box {
+    Box{x1:b.x1/scale,y1:b.y1/scale+top,x2:b.x2/scale,y2:b.y2/scale+top}
+}
+priv fn ordered(dets:Vec<Detection>,area:bool=false) -> Vec<Detection> {
+    let sorted=dets.clone()
+    for j in 1..sorted.len() {
+        let i=j
+        while i>0 {
+            let before=if area {sorted[i].box.area()>sorted[i-1].box.area()} else {sorted[i].confidence>sorted[i-1].confidence}
+            if !before {break}
+            let prev=sorted[i-1].clone()
+            sorted[i-1]=sorted[i].clone()
+            sorted[i]=move prev
+            i-=1
+        }
+    }
+    sorted
+}
+
+priv fn coalesce(bumpers:Vec<Detection>) -> Vec<Detection> {
+    if bumpers.len()<3 {return ordered(bumpers)}
+    let by_area=ordered(bumpers,true)
+    let used=Vec.filled<bool>(by_area.len(),false)
+    let out:Vec<Detection>=[]
+    for i in 0..by_area.len() {
+        if used[i] {continue}
+        let candidate=by_area[i].clone()
+        let inside:Vec<u64>=[]
+        for j in (i+1)..by_area.len() {
+            if used[j] || by_area[j].color!=candidate.color {continue}
+            if by_area[j].box.coverage(candidate.box)>=0.7 {inside.push(j)}
+        }
+        if inside.len()>=2 {
+            for j in inside {
+                used[j]=true
+                candidate.confidence=std.num.max(candidate.confidence,by_area[j].confidence)
+            }
+        }
+        out.push(move candidate)
+    }
+    ordered(out)
+}
+
+priv fn fuel_like(frame:vision.Frame,b:Box,balls:Vec<Box>,bands:Vec<Detection>) -> bool {
+    for band in bands {if band.box.coverage(b)>=0.35 {return false}}
+    for ball in balls {
+        let inter=b.intersection(ball)
+        if inter>0.0 && inter>=0.45*(b.area()+ball.area()-inter) {return true}
+    }
+    let rect=b.rect(frame) ?? return false
+    let yellow:u64=0
+    for y in rect.y..(rect.y+rect.height) {
+        for x in rect.x..(rect.x+rect.width) {
+            let i=(y*frame.width+x).to_u64()*3
+            let blue=frame.bgr[i].to_i64()
+            let green=frame.bgr[i+1].to_i64()
+            let red=frame.bgr[i+2].to_i64()
+            if blue>=green || blue>=red {continue}
+            let mx=std.num.max(red,green)
+            let gap=mx-blue
+            if mx<=90 || gap*255<=90*mx {continue}
+            let h=if red==mx {30*(green-blue)} else {30*(2*gap+blue-red)}
+            if h*2>=29*gap && h*2<77*gap {yellow+=1}
+        }
+    }
+    yellow*4>=(rect.width*rect.height).to_u64()
+}
+
+priv fn motion_delta(prev:[u8],current:[u8],frame:vision.Frame,obj:Objects) -> Vec<u8> {
+    if current.is_empty() || current.len()!=prev.len() {return []}
+    let diff=Vec.filled<u8>(prev.len(),0)
+    for i in 0..prev.len() {
+        diff[i]=if current[i]>=prev[i] {current[i]-prev[i]} else {prev[i]-current[i]}
+    }
+    let boxes=obj.balls.clone()
+    boxes.append_copy(obj.people)
+    for b in boxes {
+        let r=b.rect(frame) ?? continue
+        for y in r.y..(r.y+r.height) {
+            for x in r.x..(r.x+r.width) {diff[(y*frame.width+x).to_u64()]=0}
+        }
+    }
+    diff
+}
+
+priv fn moving(diff:[u8],frame:vision.Frame,b:Box,min:f64) -> bool {
+    if diff.is_empty() {return false}
+    let r=b.rect(frame) ?? return false
+    let total:u64=0
+    for y in r.y..(r.y+r.height) {
+        for x in r.x..(r.x+r.width) {total+=diff[(y*frame.width+x).to_u64()].to_u64()}
+    }
+    total.to_f64()>=min*255.0*r.width.to_f64()*r.height.to_f64()
+}
+
+priv fn admissible(box:Box,wholes:Vec<Detection>) -> bool {
+    if box.height()>0.0 && box.width()>=0.5*box.height() {return true}
+    for w in wholes {if box.ios(w.box)>=0.5 {return true}}
+    false
+}
+
+priv fn matching_bands(bands:Vec<Detection>,wholes:Vec<Detection>,expand:f64,union:bool) -> Vec<Detection> {
+    let used=Vec.filled<bool>(bands.len(),false)
+    let rest:Vec<Detection>=[]
+    let group:Vec<Detection>=[]
+    for w in ordered(wholes) {
+        let item=w.clone()
+        if w.box.height()>0.0 && w.box.width()<=2.2*w.box.height() {
+            for j in 0..bands.len() {
+                if used[j] || bands[j].box.coverage(w.box)<0.65 {continue}
+                if item.color.is_empty() {item.color=bands[j].color.clone()}
+                if item.color!=bands[j].color {continue}
+                item.box=item.box.enclose(bands[j].box)
+                item.confidence=std.num.max(item.confidence,bands[j].confidence)
+                used[j]=true
+            }
+        }
+        if item.color.is_empty() {rest.push(move item)}else{group.push(move item)}
+    }
+    for i in 0..bands.len() {
+        if used[i] || !admissible(bands[i].box,wholes) {continue}
+        let d=bands[i].clone()
+        d.box=d.box.expand_up(expand)
+        group.push(move d)
+    }
+    let result:Vec<Detection>=[]
+    let consumed=Vec.filled<bool>(rest.len(),false)
+    for item in ordered(group) {
+        let overlap=for prev in result {if prev.box.ios(item.box)>0.5 {break true}}else{false}
+        if overlap {continue}
+        let d=item.clone()
+        if union {
+            let best=0.5f64
+            let idx=rest.len()
+            for j in 0..rest.len() {
+                if consumed[j] {continue}
+                let score=d.box.ios(rest[j].box)
+                if score>best {best=score;idx=j}
+            }
+            if idx<rest.len() {d.box=d.box.enclose(rest[idx].box);consumed[idx]=true}
+        }
+        result.push(move d)
+    }
+    for i in 0..rest.len() {
+        if consumed[i] {continue}
+        let duplicate=for prev in result {if prev.box.ios(rest[i].box)>0.5 {break true}}else{false}
+        if !duplicate {result.push(rest[i].clone())}
+    }
+    result
+}
+
+pub fn seed_detections(v:View,frame:vision.Frame,objects:Objects,prev:[u8],current:[u8],scale:f64,top:f64,
+                       length:f64,width:f64,s:Map<str,std.json.Value>) -> Vec<TbdDetection> {
+    let max_frac=if (s.get("det_frac_backstop") ?? .Null).as_str()==.Some("uncalibrated") {0.9f64}else{0.5f64}
+    let use_motion=enabled(s,"motion_gated_conf",true) && !prev.is_empty()
+    let diff=if use_motion {motion_delta(prev,current,frame,objects)}else{Vec.new<u8>()}
+    let bands:Vec<Detection>=[]
+    let weak:Vec<Detection>=[]
+    let wholes:Vec<Detection>=[]
+    let energy=number(s,"motion_energy_thresh",0.04)
+    let floor=number(s,"det_conf_floor",0.12)
+    for d in coalesce(objects.bumpers) {
+        if d.confidence>=0.4 {bands.push(d.clone())}
+        else if d.confidence>=floor && moving(diff,frame,d.box,energy) {weak.push(d.clone())}
+    }
+    for d in objects.robots {
+        if d.box.width()>max_frac*frame.width.to_f64() || d.box.height()>max_frac*frame.height.to_f64() {continue}
+        if fuel_like(frame,d.box,objects.balls,objects.bumpers) {continue}
+        if d.confidence>=0.35 {wholes.push(d.clone())}
+        else if d.confidence>=floor && moving(diff,frame,d.box,energy) {weak.push(d.clone())}
+    }
+    let strong=matching_bands(bands,wholes,3.0,enabled(s,"seed_union_extent",false))
+    let list=strong.clone()
+    for d in weak {
+        let item=d.clone()
+        if !item.color.is_empty() {
+            if !admissible(d.box,wholes) {continue}
+            item.box=d.box.expand_up(3.0)
+        }
+        let dup=for j in 0..list.len() {
+            let b=list[j].box
+            if j<strong.len() {
+                let x=b.width()*0.25
+                let y=b.height()*0.25
+                if item.box.ios(Box{x1:b.x1-x,x2:b.x2+x,y1:b.y1-y,y2:b.y2+y})>0.1 {break true}
+            } else if item.box.ios(b)>0.5 {break true}
+        }else{false}
+        if !dup {list.push(move item)}
+    }
+    let out:Vec<TbdDetection>=[]
+    let count:Vec<u64>=[0,0]
+    for i in 0..list.len() {
+        let item=list[i].clone()
+        let veto=for p in objects.people {if item.box.coverage(p)>=0.6 {break true}}else{false}
+        if veto {continue}
+        let contact=point(v,item.box.source(scale,top),length,width,number(s,"ground_center_offset_m",0.0),max_frac>0.5) ?? continue
+        let side:u64=if contact.x<length*0.5 {0}else{1}
+        if i>=strong.len() && (if enabled(s,"alliance_by_territory",true){count[side]>=3}else{count[0]+count[1]>=6}) {continue}
+        count[side]+=1
+        out.push(TbdDetection{box:item.box,color:item.color.clone(),conf:.Some(item.confidence)})
+    }
+    out
+}
+
+test "coalesce and anchor a split bumper without absorbing a rival color" {
+    let a=Detection{box:Box{x1:1.0,y1:3.0,x2:7.0,y2:6.0},color:"red",confidence:0.7}
+    let b=Detection{box:Box{x1:7.0,y1:3.0,x2:12.0,y2:6.0},color:"red",confidence:0.9}
+    let span=Detection{box:a.box.enclose(b.box),color:"red",confidence:0.5}
+    let bands=coalesce([span,a,b])
+    assert bands.len()==1 && bands[0].confidence==0.9
+    let w=Detection{box:Box{x1:0.0,y1:0.0,x2:11.0,y2:6.0},confidence:0.75}
+    let result=matching_bands(bands,[w],3.0,false)
+    assert result.len()==1 && result[0].color=="red" && result[0].box.x2==12.0
+}

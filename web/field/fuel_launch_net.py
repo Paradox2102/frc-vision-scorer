@@ -31,6 +31,7 @@ from typing import Optional, Sequence
 import cv2
 import numpy as np
 
+from web.student_models import make_launch_net as make_launch_net
 from web.field.fuel_launch import FuelLaunchConfig, _air_fuel_cfg
 from web.field.floor_fuel import score_yellow_fuel
 
@@ -205,66 +206,3 @@ def build_launch_clip(
     out[3 * CLIP_T + 1] = other_mask
     out[3 * CLIP_T + 2] = np.clip(static_y_mid * 255.0, 0, 255).astype(np.uint8)
     return out
-
-
-def make_launch_net(in_ch: int = CLIP_CHANNELS, scalar_dim: int = SCALAR_DIM, base: int = 32):
-    """Build compact residual CNN + scalar fusion (~1.2M params, <1 ms/clip on GPU)."""
-    import torch
-    import torch.nn as nn
-
-    class ResBlock(nn.Module):
-        def __init__(self, c_in: int, c_out: int, stride: int = 1):
-            super().__init__()
-            self.conv1 = nn.Conv2d(c_in, c_out, 3, stride=stride, padding=1, bias=False)
-            self.bn1 = nn.BatchNorm2d(c_out)
-            self.conv2 = nn.Conv2d(c_out, c_out, 3, stride=1, padding=1, bias=False)
-            self.bn2 = nn.BatchNorm2d(c_out)
-            self.act = nn.SiLU(inplace=True)
-            self.short = (
-                nn.Sequential(nn.Conv2d(c_in, c_out, 1, stride=stride, bias=False), nn.BatchNorm2d(c_out))
-                if (stride != 1 or c_in != c_out) else nn.Identity()
-            )
-
-        def forward(self, x):
-            h = self.act(self.bn1(self.conv1(x)))
-            h = self.bn2(self.conv2(h))
-            return self.act(h + self.short(x))
-
-    class LaunchNet(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.stem = nn.Sequential(
-                nn.Conv2d(in_ch, base, 3, stride=2, padding=1, bias=False),  # 96 -> 48
-                nn.BatchNorm2d(base),
-                nn.SiLU(inplace=True),
-            )
-            self.stage1 = nn.Sequential(ResBlock(base, base), ResBlock(base, base))                  # 48
-            self.stage2 = nn.Sequential(ResBlock(base, base * 2, stride=2), ResBlock(base * 2, base * 2))  # 24
-            self.stage3 = nn.Sequential(ResBlock(base * 2, base * 4, stride=2), ResBlock(base * 4, base * 4))  # 12
-            self.stage4 = nn.Sequential(ResBlock(base * 4, base * 6, stride=2), ResBlock(base * 6, base * 6))  # 6
-            feat_dim = base * 6 * 2  # avg + max pooling
-            self.scalar_mlp = nn.Sequential(
-                nn.Linear(scalar_dim, 32),
-                nn.LayerNorm(32),
-                nn.SiLU(inplace=True),
-            )
-            self.head = nn.Sequential(
-                nn.Dropout(0.30),
-                nn.Linear(feat_dim + 32, 96),
-                nn.SiLU(inplace=True),
-                nn.Dropout(0.20),
-                nn.Linear(96, 1),
-            )
-
-        def forward(self, img: torch.Tensor, scalars: torch.Tensor) -> torch.Tensor:
-            x = self.stem(img)
-            x = self.stage1(x)
-            x = self.stage2(x)
-            x = self.stage3(x)
-            x = self.stage4(x)
-            f_avg = x.mean(dim=(2, 3))
-            f_max = x.amax(dim=(2, 3))
-            s = self.scalar_mlp(scalars)
-            return self.head(torch.cat([f_avg, f_max, s], dim=1)).squeeze(-1)
-
-    return LaunchNet()

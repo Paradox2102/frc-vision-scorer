@@ -1,0 +1,183 @@
+namespace identity
+
+pub struct Fill { frame:u64,slot:str,team:str }
+pub struct Filled { fills:Vec<Fill> = [],stats:Map<str,std.json.Value> = Map.new() }
+
+priv fn named(team:str) -> str {
+    let name = team.trim()
+    let lower = std.text.lower(name)
+    if lower == "none" || lower == "unknown" || lower == "?" || lower == "ambiguous" { return "" }
+    name
+}
+
+priv struct Runs { ids:Vec<Vec<u64>> = [],count:u64 = 0,unnamed:u64 = 0 }
+
+priv fn dense_id(mut table:Map<str,u64>,key:str) -> u64 {
+    if table.lookup(key) is .Some(id) { return id }
+    let id = table.len()
+    table.insert(key.clone(),id)
+    id
+}
+
+// Duplicate slot rows in one frame belong to different track runs.
+priv fn build_runs(frames:[Frame]) -> Runs {
+    let runs = Runs {}
+    let slots = Map.new<str,u64>()
+    let values:Vec<f64> = [1.0,1.0,8.0]
+    let locations:Vec<(u64,u64)> = []
+    for i in 0..frames.len() {
+        runs.ids.push(Vec.filled<u64>(frames[i].robots.len(),0))
+        let .Some(t) = frames[i].time else { continue }
+        let seen = Map.new<str,u64>()
+        for j in 0..frames[i].robots.len() {
+            let row = frames[i].robots[j]
+            let .Some(p) = row.position else { continue }
+            let count = (seen.get(row.slot) ?? 0)+1
+            seen.insert(row.slot.clone(),count)
+            let key = if count == 1 { row.slot.clone() } else { "${row.slot}#$count" }
+            values.push(dense_id(mut slots,key).to_f64())
+            values.push(t); values.push(p.x); values.push(p.y)
+            locations.push((i,j))
+            if named(row.team).is_empty() { runs.unnamed += 1 }
+        }
+    }
+    let ids = Vec.filled<f64>(locations.len(),0.0)
+    if scorer.runs(values,mut ids) != 1 { return runs }
+    for k in 0..locations.len() {
+        let (i,j) = locations[k]
+        let id = ids[k].to_u64()+1
+        runs.count = std.num.max(runs.count,id)
+        runs.ids[i][j] = id
+    }
+    runs
+}
+
+@derive(Copy)
+priv struct Mark { run:u64,frame:u64,row:u64,key:u64,team:u64 }
+
+priv fn order_mark(a:Mark,b:Mark) -> Ordering {
+    for pair in [(a.run,b.run),(a.frame,b.frame),(a.row,b.row)] {
+        let (x,y) = pair
+        if x < y { return .Less }
+        if x > y { return .Greater }
+    }
+    .Equal
+}
+
+priv fn fill_row(mut frames:Vec<Frame>,mut out:Filled,i:u64,j:u64,team:str) {
+    let slot = frames[i].robots[j].slot.clone()
+    frames[i].robots[j].team = team.clone()
+    frames[i].robots[j].confirmed = false
+    out.fills.push(Fill {frame:i,slot:move slot,team:team.clone()})
+}
+
+priv fn bracketed(mut frames:Vec<Frame>,runs:Runs,mut out:Filled) {
+    let names:Vec<str> = []
+    let teams = Map.new<str,u64>()
+    let keys = Map.new<str,u64>()
+    let marks:Vec<Mark> = []
+    for i in 0..frames.len() {
+        for j in 0..frames[i].robots.len() {
+            let r = frames[i].robots[j]
+            let name = named(r.team)
+            let tid:u64 = 0
+            if !name.is_empty() {
+                tid = dense_id(mut teams,name)+1
+                if tid > names.len() { names.push(move name) }
+            }
+            marks.push(Mark {run:runs.ids[i][j],frame:i,row:j,key:dense_id(mut keys,"$i/${r.alliance}"),team:tid})
+        }
+    }
+    marks.sort_by(order_mark)
+    let v:Vec<f64> = []
+    for m in marks { v.push(m.run.to_f64()); v.push(m.key.to_f64()); v.push(m.team.to_f64()) }
+    let result = Vec.filled<f64>(marks.len()+2,0.0)
+    if scorer.bracket(v,mut result) != 1 { return }
+    for i in 0..marks.len() {
+        let m = marks[i]
+        if result[i] > 0.0 && m.team == 0 { fill_row(mut frames,mut out,m.frame,m.row,names[result[i].to_u64()-1]) }
+    }
+    out.stats.insert("stretches",num(result[marks.len()].to_u64()))
+    out.stats.insert("blocked_by_alliance",num(result[marks.len()+1].to_u64()))
+}
+
+priv struct Tally { counts:Map<str,u64> = Map.new(),total:u64 = 0,order:Vec<str> = [] }
+priv struct Pick { count:u64,row:u64,team:str,side:str }
+
+priv fn persist(mut frames:Vec<Frame>,runs:Runs,mut out:Filled,reverse:bool) {
+    let votes = Map.new<u64,Tally>()
+    let start = out.fills.len()
+    for k in 0..frames.len() {
+        let i = if reverse {frames.len()-k-1} else {k}
+        let taken = Set.new<str>()
+        let offers:Vec<Pick> = []
+        for j in 0..frames[i].robots.len() {
+            let run = runs.ids[i][j]
+            if run == 0 { continue }
+            let robot = frames[i].robots[j]
+            let original = named(robot.team)
+            if !original.is_empty() {
+                let _ = taken.insert("${robot.alliance}/$original")
+                let t = votes.take_or(run,Tally {})
+                let n = (t.counts.get(original) ?? 0)+1
+                if n == 1 { t.order.push(original.clone()) }
+                t.counts.insert(move original,n)
+                t.total += 1
+                votes.insert(run,move t)
+                continue
+            }
+            let .Some(t) = votes.get_view(run) else { continue }
+            for name in t.order {
+                let n = t.counts.get(name) ?? 0
+                if n*5 >= t.total*4 {
+                    offers.push(Pick {count:n,row:j,side:robot.alliance.clone(),team:name.clone()})
+                    break
+                }
+            }
+        }
+        offers.sort_by {a,b =>
+            if a.count > b.count || (a.count == b.count && a.row > b.row) { .Less }
+            else if a.count == b.count && a.row == b.row {.Equal} else {.Greater}
+        }
+        let winners = Map.new<u64,str>()
+        for offer in offers {
+            if taken.insert("${offer.side}/${offer.team}") { winners.insert(offer.row,offer.team.clone()) }
+        }
+        for j in 0..frames[i].robots.len() {
+            if winners.lookup(j) is .Some(team) { fill_row(mut frames,mut out,i,j,team) }
+        }
+    }
+    out.stats.insert(if reverse {"filled_backward"} else {"filled_forward"},num(out.fills.len()-start))
+}
+
+pub fn apply_label_fill(mut frames:Vec<Frame>,mode:str) -> Filled {
+    let out = Filled {}
+    out.stats.insert("mode",.Str(mode.clone()))
+    if mode == "off" { return out }
+    if mode != "bracketed" && mode != "persist" { out.stats.insert("error",.Str("unsupported label_fill mode")); return out }
+    let runs = build_runs(frames)
+    if mode == "bracketed" { bracketed(mut frames,runs,mut out) }
+    else { persist(mut frames,runs,mut out,false); persist(mut frames,runs,mut out,true) }
+    let touched = Set.new<u64>()
+    for f in out.fills { let _ = touched.insert(f.frame) }
+    out.stats.insert("runs",num(runs.count))
+    out.stats.insert("unnamed_robot_frames",num(runs.unnamed))
+    out.stats.insert("filled_robot_frames",num(out.fills.len()))
+    out.stats.insert("filled_frames",num(touched.len()))
+    out
+}
+
+pub fn restamp_filled_events(mut events:Vec<Map<str,std.json.Value>>,frames:[Frame],fills:[Fill]) -> u64 {
+    let keys = Set.new<str>()
+    for f in fills { let _ = keys.insert("${f.frame}/${f.slot}") }
+    let changed:u64 = 0
+    for i in 0..events.len() {
+        let n = (events[i].get("frame_num") ?? .Null).as_u64() ?? continue
+        let slot = str_at(events[i],"slot")
+        if !keys.contains("$n/$slot") { continue }
+        let row:Vec<Map<str,std.json.Value>> = [events[i].clone()]
+        changed += restamp_events(mut row,frames)
+        events[i] = row[0].clone()
+    }
+    changed
+}

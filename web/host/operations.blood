@@ -1,0 +1,114 @@
+namespace host
+
+@derive(std.Json)
+priv struct PublicTask {name:str,done:bool=false,stack:Vec<str>}
+@derive(std.Json)
+priv struct DebugTasks {tasks:Vec<PublicTask>=[]}
+
+priv fn debug_tasks(jobs:Jobs) -> http.Response {
+    let data=DebugTasks{}
+    data.tasks.push(PublicTask{name:"server",stack:["host.main","http.BoundServer.run_on_signals"]})
+    for j in jobs.items {
+        if !j.claimed || terminal(j) {continue}
+        let stack:Vec<str>=["host.dispatch"]
+        if j.running {
+            stack.push("host.run_video")
+            stack.push(j.message.clone() ?? j.status.clone())
+            stack.push("Frame ${j.frame}")
+        } else {stack.push("queued")}
+        data.tasks.push(PublicTask{name:j.id.clone(),stack:move stack})
+    }
+    if jobs.render_active is .Some(id) {data.tasks.push(PublicTask{name:id.clone(),stack:["host.dispatch","hud.run"]})}
+    http.Response.json(200,data)
+}
+
+priv fn diagnostic_stream(req:http.Request,id:u64,mut open:Map<u64,Transfer>) -> http.Outcome
+    needs {std.sys.Fs} fails {http.InvalidHeader} {
+    let key=req.param(0) ?? ""
+    if key.is_empty() || !valid_match(key) {return .Reply(bad("invalid key"))}
+    for path in ["web/uploads/diagnostic_$key.jsonl","web/uploads/diagnostic_match_$key.jsonl"] {
+        let st=std.sys.Fs.lstat(path) ?? continue
+        if st.kind!=.File {continue}
+        let head=http.ResponseHead.ok().with_content_type("application/x-ndjson")?
+        open.insert(id,Transfer{path:path.clone(),offset:0,stop:st.len,file:st})
+        return .Pull{head:move head,flight:http.FlightId.new(id)}
+    }
+    .Reply(not_found("no diagnostic data"))
+}
+
+@derive(std.Json)
+priv struct RenderReply {status:str="queued",id:str}
+
+priv fn queue_render(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,db_path:str,id:str) -> http.Response
+    needs {std.sys.Fs,storage.SQLite} fails {storage.Error} {
+    let db=storage.open(db_path)?
+    defer storage.close(move db)
+    let data=storage.get_replay(db,id)? ?? return not_found("not found")
+    let dir=std.path.parent(text_field(data,"meta_path")) ?? ""
+    let conflict=http.Response.json(409,BadRequest{error:"a render is running — re-render again when it finishes"})
+    if !dir.is_empty() && hud.lock_holder(dir).is_some() {return conflict}
+    let accepted=queue.with_mutex {mut jobs =>
+        let busy=jobs.render_active==.Some(id.clone()) || jobs.renders.contains(id)
+        if locate(jobs,id) is .Some(i) {busy=busy || jobs.items[i].running}
+        if !busy {jobs.renders.push(id.clone())}
+        !busy
+    }
+    if !accepted {return conflict}
+    storage.set_render_status(db,id,"queued",.None,Map.new())?
+    http.Response.json(200,RenderReply{id:id.clone()})
+}
+
+priv fn pending_renders(db_path:str) -> Vec<str> needs {storage.SQLite} fails {storage.Error} {
+    let db=storage.open(db_path)?
+    defer storage.close(move db)
+    let rows=storage.list_replays_by_render_status(db,["queued","rendering"])?
+    let pending:Vec<str>=[]
+    for row in rows {
+        let id=text_field(row,"id")
+        if text_field(row,"render_status")=="queued" {pending.push(id.clone())}
+        else {storage.set_render_status(db,id,"render_failed",.Some("server restarted"),Map.new())?}
+    }
+    pending
+}
+
+priv fn take_render(mut jobs:Jobs) -> Option<str> {
+    if jobs.closing || jobs.renders.is_empty() {return .None}
+    let id=jobs.renders.remove(0) ?? return .None
+    jobs.render_active=.Some(id.clone())
+    .Some(move id)
+}
+
+priv fn diagnostic(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,a:Analysis,index:i64)
+    needs {std.sys.Fs,std.sys.Clock} {
+    let data:Map<str,std.json.Value>=Map.new()
+    cp_field(mut data,"frame",index)
+    cp_field(mut data,"t_ms",(std.sys.Clock.wall().ns.to_f64()/1e6-job.started_at*1000.0).to_i64())
+    data.insert("type",.Str("snapshot"))
+    let rows:Vec<Map<str,std.json.Value>>=[]
+    for t in a.tr.slots {
+        if t.vector.is_empty(){continue}
+        let row:Map<str,std.json.Value>=Map.new()
+        cp_field(mut row,"robot_id",t.id)
+        cp_field(mut row,"alliance",t.alliance)
+        cp_field(mut row,"last_seen_frame",index-(a.stride*t.missed).to_i64())
+        row.insert("confirmed",.Bool(false))
+        row.insert("team",.Null)
+        cp_field(mut row,"votes",Map.new<str,f64>())
+        cp_field(mut row,"red_votes",if t.alliance=="red"{t.hits}else{0})
+        cp_field(mut row,"blue_votes",if t.alliance=="blue"{t.hits}else{0})
+        cp_field(mut row,"embedding",Map.new<str,f64>())
+        rows.push(move row)
+    }
+    cp_field(mut data,"robots",rows)
+    cp_field(mut data,"roster",ScoreRoster{red:job.roster.red.clone(),blue:job.roster.blue.clone()})
+    cp_field(mut data,"identified",ScoreRoster{red:[],blue:[]})
+    let record=std.json.encode(data)
+    let path="web/uploads/diagnostic_${job.id}.jsonl"
+    let fd=std.sys.Fs.open(path,.Append) ?? return
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,std.bytes.of_str("$record\n")) ?? return
+    let packet:Map<str,std.json.Value>=Map.new()
+    packet.insert("type",.Str("diagnostic_snapshot"))
+    cp_field(mut packet,"record",data)
+    send_job(queue,job.id,std.json.encode(packet))
+}

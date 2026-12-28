@@ -1,0 +1,104 @@
+namespace hud
+
+priv struct Prism { center:vision.XY,outline:Vec<vision.XY> }
+
+priv fn centroid(points:[vision.XY]) -> vision.XY {
+    let sum = zero()
+    for p in points { sum = plus(sum,p) }
+    times(sum,1.0/points.len().to_f64())
+}
+
+priv fn shadow_prism(points:[vision.XY]) -> Prism {
+    let center = centroid(points)
+    let outline:Vec<vision.XY> = []
+    for p in points {
+        let d = minus(p,center)
+        outline.push(plus(p,times(d,0.35/(magnitude(d)+1e-9))))
+    }
+    Prism {center:center,outline:move outline}
+}
+
+priv fn cross2(a:vision.XY,b:vision.XY) -> f64 { a.x*b.y-a.y*b.x }
+
+priv fn hull(points:[vision.XY]) -> Vec<vision.XY> {
+    let ordered:Vec<vision.XY> = []
+    for p in points { ordered.push(p) }
+    ordered.sort_by { a,b =>
+        if a.x < b.x || (a.x == b.x && a.y < b.y) { .Less }
+        else if a.x > b.x || (a.x == b.x && a.y > b.y) { .Greater } else { .Equal }
+    }
+    let out:Vec<vision.XY> = []
+    for reverse in [false,true] {
+        let half:Vec<vision.XY> = []
+        for i in 0..ordered.len() {
+            let p = if reverse { ordered[ordered.len()-1-i] } else { ordered[i] }
+            while half.len() >= 2 {
+                let k = half.len()-2
+                if cross2(minus(half[k+1],half[k]),minus(p,half[k])) > 0.0 { break }
+                half.truncate(k+1)
+            }
+            half.push(p)
+        }
+        if !half.is_empty() { half.truncate(half.len()-1) }
+        out.append_move(move half)
+    }
+    out
+}
+
+priv fn obstacles(model:vision.FieldModel) -> Vec<Prism> {
+    let out:Vec<Prism> = []
+    if model.season.starts_with("2026") {
+        let heights:Vec<f64> = []
+        for id in model.tags.keys_view() { heights.push(((model.tags.get(id) ?? continue).position.z*1000.0).round()) }
+        if heights.is_empty() { return [] }
+        heights.sort_by { a,b => if a < b {.Less} else if a > b {.Greater} else {.Equal} }
+        let limit = heights[0]
+        for i in 1..heights.len() { if heights[i]-heights[i-1] > 50.0 { limit = heights[i] } }
+        for blue in [true,false] {
+            let points:Vec<vision.XY> = []
+            for id in model.tags.keys_view() {
+                let p = (model.tags.get(id) ?? continue).position
+                if (p.z*1000.0).round() >= limit && (p.x < model.length_m/2.0) == blue { points.push(vision.xy(p.x,p.y)) }
+            }
+            if points.len() >= 3 { out.push(shadow_prism(hull(points))) }
+        }
+    } else if model.season.starts_with("2025") {
+        for start in [17u32,6u32] {
+            let points:Vec<vision.XY> = []
+            for i in 0..6u64 {
+                let p = (model.tags.get(start+i.to_u32()) ?? continue).position
+                points.push(vision.xy(p.x,p.y))
+            }
+            if points.len() != 6 { continue }
+            let center = centroid(points)
+            let radius = 0.0
+            for p in points { radius += p.distance(center)/(6.0*(PI/6.0).cos()) }
+            let corners:Vec<vision.XY> = []
+            for p in points {
+                let d = minus(p,center)
+                corners.push(plus(center,times(polar(d.y.atan2(d.x)+PI/6.0),radius)))
+            }
+            out.push(shadow_prism(hull(corners)))
+        }
+    }
+    out
+}
+
+priv fn blocked(camera:vision.XYZ,p:vision.XY,prisms:[Prism]) -> bool {
+    let origin = vision.xy(camera.x,camera.y)
+    for obstacle in prisms {
+        if origin.distance(obstacle.center) >= origin.distance(p) { continue }
+        for i in 0..100u64 {
+            let q = plus(origin,times(minus(p,origin),i.to_f64()/99.0))
+            let inside = false
+            let n = obstacle.outline.len()
+            for k in 0..n {
+                let a = obstacle.outline[k]
+                let b = obstacle.outline[(k+n-1)%n]
+                if (a.y > q.y) != (b.y > q.y) && q.x < (b.x-a.x)*(q.y-a.y)/(b.y-a.y+1e-12)+a.x { inside = !inside }
+            }
+            if inside { return true }
+        }
+    }
+    false
+}

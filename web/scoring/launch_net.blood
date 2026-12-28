@@ -1,0 +1,165 @@
+namespace scoring
+
+/// Channel-first u8 tensor for a single robot. LaunchNet divides by 255
+/// and uses these eight f32 features without further normalization.
+pub struct LaunchInput {id:str,clip:Vec<u8>,scalars:Vec<f32>}
+
+priv fn canonical(b:Rect,flip:bool) -> Rect {
+    let w = std.num.max(16.0,b.x1-b.x0)
+    let h = std.num.max(16.0,b.y1-b.y0)
+    Rect {x0:b.x0-w*(if flip {2.25} else {0.65}),x1:b.x1+w*(if flip {0.65} else {2.25}),
+          y0:b.y0-2.6*h,y1:b.y1+0.2*h}
+}
+
+priv fn padded(frame:vision.Frame,b:Rect) -> Option<vision.Frame> {
+    let x0 = b.x0.floor().to_i64()
+    let x1 = b.x1.ceil().to_i64()
+    let y0 = b.y0.floor().to_i64()
+    let y1 = b.y1.ceil().to_i64()
+    if y0%2 != 0 {y0 -= 1}
+    if (y1-y0)%2 != 0 {y1 += 1}
+    let w = std.num.max(8i64,x1-x0)
+    let h = std.num.max(8i64,y1-y0)
+    if w > 8192 || h > 8192 || !frame.valid() {return .None}
+    let dst = vision.Frame.black(w.to_u32(),h.to_u32()) ?? return .None
+    let left = std.num.max(0i64,x0)
+    let right = std.num.min(frame.width.to_i64(),x1)
+    let top = std.num.max(0i64,y0)
+    let bottom = std.num.min(frame.height.to_i64(),y1)
+    if right > left && bottom > top {
+        for y in top.to_u64()..bottom.to_u64() {
+            let src = (y*frame.width.to_u64()+left.to_u64())*3
+            let target = ((y.to_i64()-y0)*w+(left-x0)).to_u64()*3
+            dst.bgr.copy_from_slice(target,frame.bgr,src,(right-left).to_u64()*3)
+        }
+    }
+    .Some(dst)
+}
+
+priv fn mask_edge(f:f64) -> u64 {std.num.max(0.0,std.num.min(96.0,(f*96.0).round_ties_even())).to_u64()}
+
+priv fn paint(mut pixels:Vec<u8>,channel:u64,b:Rect,crop:Rect,flip:bool,color:u8) {
+    let w = std.num.max(1.0,crop.x1-crop.x0)
+    let h = std.num.max(1.0,crop.y1-crop.y0)
+    let x0 = (b.x0-crop.x0)/w
+    let x1 = (b.x1-crop.x0)/w
+    let left = mask_edge(if flip {1.0-x1} else {x0})
+    let right = mask_edge(if flip {1.0-x0} else {x1})
+    let top = mask_edge((b.y0-crop.y0)/h)
+    let bottom = mask_edge((b.y1-crop.y0)/h)
+    if right <= left || bottom <= top {return}
+    for j in top..bottom {for i in left..right {pixels[(channel*96+j)*96+i] = color}}
+}
+
+priv fn model_pair(item:Buffered,b:Rect,flip:bool) -> Option<Fields> needs {vision.Media} {
+    let raw = padded(item.main,b) ?? return .None
+    let pair = if item.previous is .Some(prev) {
+        let last = padded(prev,b) ?? return .None
+        Fields {even:last,odd:raw}
+    } else {fields(raw)}
+    let a = pair.even.resize_area(96,96) ?? return .None
+    let c = pair.odd.resize_area(96,96) ?? return .None
+    if flip {
+        a.mirror() ?? return .None
+        c.mirror() ?? return .None
+    }
+    .Some(Fields {even:a,odd:c})
+}
+
+priv fn byte_score(x:f32) -> u8 {std.num.min(255.0f32,std.num.max(0.0f32,x*255.0)).to_u8()}
+
+priv fn channels(mut clip:Vec<u8>,slot:u64,p:Fields,lut:Chroma,allow:Vec<u8>) needs {ImageOps,vision.Media} {
+    let a = yellow(p.even.bgr,lut)
+    let b = yellow(p.odd.bgr,lut)
+    let ga = p.even.gray() ?? return
+    let gb = p.odd.gray() ?? return
+    for k in 0..9216u64 {
+        if allow[k] == 0 {continue}
+        if change(p.even.bgr,p.odd.bgr,3*k,3*k) >= 20 {
+            clip[9216*slot+k] = byte_score(a[k]*(1.0f32-b[k])*1.4)
+            clip[9216*(slot+5)+k] = byte_score(b[k]*(1.0f32-a[k])*1.4)
+        }
+        let d = (ga[k].to_f32()-gb[k].to_f32()).abs()/75.0
+        clip[9216*(slot+10)+k] = byte_score(d)
+        if slot == 2 {clip[9216*17+k] = byte_score(std.num.min(a[k],b[k]))}
+    }
+}
+
+priv fn same_box(a:Rect,b:Rect) -> bool {a.x0 == b.x0 && a.x1 == b.x1 && a.y0 == b.y0 && a.y1 == b.y1}
+
+// Center the crop on the middle sampled box, align the target to the
+// right, and put the robot, neighboring masks and static yellow last.
+priv fn clip_bytes(l:LaunchState,v:View,id:str,indices:Vec<u64>,flip:bool) -> Option<Vec<u8>> needs {ImageOps,vision.Media} {
+    let sample:Vec<u64> = []
+    for i in 0..5u64 {
+        let idx = (i.to_f64()*(indices.len()-1).to_f64()/4.0).round_ties_even().to_u64()
+        sample.push(indices[idx])
+    }
+    let mid = l.clips[sample[2]]
+    let box = mid.robots.get(id) ?? return .None
+    let rect = canonical(box,flip)
+    let allow = Vec.filled<u8>(9216,255)
+    for m in v.masks {paint(mut allow,0,m,rect,flip,0)}
+    let clip = Vec.filled<u8>(18*9216,0)
+    paint(mut clip,15,box,rect,flip,255)
+    for m in mid.others {if !same_box(m,box) {paint(mut clip,16,m,rect,flip,255)}}
+    for i in 0..5u64 {
+        let pair = model_pair(l.clips[sample[i]],rect,flip) ?? return .None
+        channels(mut clip,i,pair,l.thresholds.chroma,allow)
+    }
+    .Some(clip)
+}
+
+priv fn rim_motion(clip:Vec<u8>) -> bool {
+    let near:u64 = 0
+    let far:u64 = 0
+    for ch in 0..10u64 {
+        for y in 0..68u64 {
+            for x in 0..96u64 {
+                let n = clip[(ch*96+y)*96+x].to_u64()
+                if y < 42 || x >= 49 {far += n} else if x >= 12 {near += n}
+            }
+        }
+    }
+    far >= 150*255 && near.to_f64()/(near+far).to_f64() < 0.22
+}
+
+priv fn net_batch(mut l:LaunchState,v:View,t:f64) -> Vec<LaunchInput> needs {ImageOps,vision.Media} {
+    let out:Vec<LaunchInput> = []
+    if l.clips.len() < 2 {return out}
+    for robot in l.rows {
+        let id = robot.id
+        if !robot.boxes.contains("main") && fallback_box(v.cam,robot.x,robot.y).is_none() {continue}
+        let indices:Vec<u64> = []
+        let times:Vec<f64> = []
+        for i in 0..l.clips.len() {
+            if l.clips[i].robots.contains(id) {indices.push(i); times.push(l.clips[i].t)}
+        }
+        if indices.len() < 2 {continue}
+        let mid = l.clips[indices[indices.len()/2]]
+        let box = mid.robots.get(id) ?? continue
+        let r = for row in mid.rows {if row.id == id {break row.clone()}} else {continue}
+        let flip = target_dx(v,r,box) < 0.0
+        let height = std.num.max(16.0,box.y1-box.y0)
+        let clip = clip_bytes(l,v,id,indices,flip) ?? continue
+        if r.shooting && (r.x-r.hub.x).hypot(r.y-r.hub.y) <= 2.2 && rim_motion(clip) {
+            l.suppressed.push(id.clone())
+        }
+        let real = flag(mid.real.get(id) ?? false)
+        let strength = std.num.min(3.0,std.num.max(robot.shoot,robot.pass_score))/3.0
+        let scalars:Vec<f32> = [0.0,0.0,0.0,0.0,std.num.min(height/300.0,1.0).to_f32(),
+                                real.to_f32(),strength.to_f32(),0.0]
+        l.lags.insert(id.clone(),std.num.max(0.0,t-mean(times)))
+        out.push(LaunchInput {id:id.clone(),clip:clip,scalars:scalars})
+    }
+    out
+}
+
+/// Optional pre-pass when the LaunchNet checkpoint is available. Call
+/// step_views once on this same frame with the returned model scores.
+pub fn launch_inputs(mut game:Game,frame:vision.Frame,data:FrameData,views:Map<str,vision.Frame>) -> Vec<LaunchInput> needs {ImageOps,vision.Media} {
+    prepare(mut game,frame,data,views,true)
+    let t = data.frame_num.to_f64()/std.num.max(1.0,game.cfg.fps)
+    for v in game.floor.views {if v.id == "main" {return net_batch(mut game.launch,v,t)}}
+    []
+}

@@ -1,0 +1,155 @@
+namespace inference
+
+pub struct CapturePlan {
+    samples:Map<u64,Vec<Observation>>=Map.new()
+    stats:Map<str,std.json.Value>=Map.new()
+    tracked:Set<str>=Set.new()
+    prisms:Vec<vision.Prism>=[]
+    blind:Option<vision.BlindZone>=.None
+}
+
+pub fn camera_plan(views:Vec<View>,field:vision.FieldModel,settings:Map<str,std.json.Value>) -> CapturePlan needs {vision.Media} {
+    let info=CapturePlan{}
+    if field.season.starts_with("2026") {info.prisms=vision.hub_prisms(field)}
+    if field.season.starts_with("2025") {info.prisms=vision.reef_prisms(field)}
+    let cameras:Vec<vision.CameraView>=[]
+    for v in views {if v.calibration.is_some() {cameras.push(v.view.clone())}}
+    if !cameras.is_empty() && enabled(settings,"blind_zone_coast",true) {
+        let cfg=vision.BlindOptions{margin_px:number(settings,"blind_zone_margin_px",0.0),
+            margin_m:number(settings,"blind_zone_margin_m",0.3),top_probe_m:number(settings,"blind_zone_top_probe_m",0.0)}
+        let grid=vision.compute_blind_zone(cameras,field,cfg) ?? return info
+        info.blind=.Some(move grid)
+    }
+    info
+}
+
+pub fn track_inputs(v:View,field:vision.FieldModel,event:str,s:Map<str,std.json.Value>,frames:[f64],
+                    rate:f64,folder:str,prisms:[vision.Prism]) -> Option<TrackingInputs> needs {std.sys.Fs,std.sys.Env} {
+    let cal=v.view.calibration ?? return .None
+    let panel= !vision.is_main_camera(v.view.name)
+    let stride=if panel {number(s,"corner_track_stride",2.0)}else{1.0}
+    let dense=if panel {(rate*number(s,"corner_dense_seconds",25.0)).round_ties_even()}else{0.0}
+    let r=v.view.crop
+    let scale=number(s,"sam3_export_scale",0.5)
+    let trim=std.sys.Env.var("ROBOT_TRACK_TOP_CROP_ENABLED") ?? "1"
+    let top=if trim=="0" || trim=="false" {0.0f64}else{(r.height.to_f64()*cal.robot_track_top_crop).floor()}
+    if top<0.0 || top>=r.height.to_f64() || frames.is_empty() {return .None}
+    let initial=std.num.min((frames.len()-1).to_f64(),(number(s,"sam3_prompt_offset_seconds",0.0)*rate).round_ties_even())
+    let lo=v.view.active_from_frame
+    let hi=v.view.active_until_frame
+    let args:Vec<f64>=[initial,stride,dense,if lo.is_some(){1.0}else{0.0},(lo ?? 0).to_f64(),
+                        if hi.is_some(){1.0}else{0.0},(hi ?? 0).to_f64()]
+    for f in frames {args.push(f)}
+    let result=Vec.filled<f64>(frames.len()+2,0.0)
+    if scorer.view(args,mut result)!=1 || result[0]<=0.0 {return .None}
+    let local:Vec<u64>=[]
+    for i in 0..result[0].to_u64() {local.push(result[i+2].to_u64())}
+    let zones=vision.load_zones("web/uploads",event)
+    let fixed=vision.prism_bounding_zones(prisms,0.0)
+    .Some(TrackingInputs{folder:folder.clone(),width:(r.width.to_f64()*scale).to_u32(),
+        height:((r.height.to_f64()-top)*scale).to_u32(),view:v.clone(),frames:move local,
+        prompt:result[1].to_u64(),fps:rate/stride,scale:scale,top:top,length:field.length_m,field_width:field.width_m,
+        static_zones:fixed.clone(),ray_zones:move fixed,user_zones:move zones,stride:stride,
+        reprompt_every:std.num.max(1u64,(number(s,"reprompt_seconds",2.0)*rate/stride).round_ties_even().to_u64())})
+}
+
+pub fn export_view(inputs:TrackingInputs,frame:vision.Frame,i:u64) needs {std.sys.Fs,vision.Media} fails {Error} {
+    let image=inputs.view.view.extract(frame) ?? fail problem("Invalid mask camera")
+    if inputs.top>0.0 {
+        let cut=inputs.top.to_u32()
+        let rest=image.crop(vision.Rect{x:0,y:cut,width:image.width,height:image.height-cut}) ?? fail problem("Bad tracking crop")
+        image=move rest
+    }
+    export_image(image,inputs.scale,image_path(inputs.folder,i))?
+}
+
+pub fn seed_frame(mut worker:Worker,mut inputs:TrackingInputs,s:Map<str,std.json.Value>,i:u64,
+                  mut prev:Vec<u8>,model:Option<Appearance>)
+        needs {std.sys.Env,std.sys.Fs,vision.Media} fails {Error} {
+    let path=image_path(inputs.folder,i)
+    let raw=std.sys.Fs.read(path) ?? fail problem("Missing mask frame $i")
+    let image=vision.Frame.decode(raw) ?? fail problem("Cannot decode mask frame $i")
+    let v=inputs.view.clone()
+    let conf=if enabled(s,"motion_gated_conf",true) && !prev.is_empty() {number(s,"det_conf_floor",0.12)}else{0.35}
+    let prediction=worker.detect(image,v.weights,conf,v.size)?
+    let obj=split_results(prediction)
+    if v.separate is .Some(weights) {
+        let separate=worker.detect(image,weights,conf,.None)?
+        obj.bumpers=split_results(separate).bumpers
+    }
+    obj.people=people(mut worker,image)?
+    let gray=image.gray() ?? fail problem("Cannot convert camera frame")
+    let dets=seed_detections(v,image,obj,prev,gray,inputs.scale,inputs.top,inputs.length,inputs.field_width,s)
+    if model is .Some(net) {embed_boxes(mut worker,net,image,mut dets)?}
+    inputs.people.push(obj.people.clone())
+    inputs.seeds.push(move dets)
+    prev=move gray
+}
+
+pub fn CapturePlan.record(mut plan:CapturePlan,inputs:TrackingInputs,output:TrackingOutput,s:Map<str,std.json.Value>) {
+    let v=inputs.view.clone()
+    let name=v.view.name.clone()
+    let cam=v.calibration ?? return
+    let offset=number(s,"ground_center_offset_m",0.0)
+    let close=(s.get("det_frac_backstop") ?? .Null).as_str()==.Some("uncalibrated")
+    let _=plan.tracked.insert(name.clone())
+    plan.stats.insert(name.clone(),std.json.Value.parse(std.json.encode(output.stats)) ?? .Null)
+    for i in 0..inputs.frames.len() {
+        let index=inputs.frames[i]
+        let row=output.history.get_view(i) ?? continue
+        let obs=plan.samples.remove(index) ?? Vec.new<Observation>()
+        for id in row.keys_view() {
+            let hit=row.get_view(id) ?? continue
+            let b=hit.box.source(inputs.scale,inputs.top)
+            let p=point(v,b,inputs.length,inputs.field_width,offset,close) ?? continue
+            let weight=corner_weight(v.view.physical_camera(),p,inputs.length,cam.center)
+            if weight<=0.0 {continue}
+            let col=output.colors.get(id) ?? ""
+            let color=if col.is_empty(){"unknown"}else{col.clone()}
+            obs.push(Observation{point:p,camera:name.clone(),box:.Some(b),color:move color,
+                confidence:hit.evidence.det_conf ?? 1.0,tracking:hit.evidence.tracker_prob,
+                weight:weight,center:cam.center,object:.Some(id.to_i64()),
+                occluded:vision.main_shadow(cam,plan.prisms,p)})
+        }
+        plan.samples.insert(index,move obs)
+    }
+}
+
+pub fn CapturePlan.apply(plan:CapturePlan,index:u64,mut scene:Scene) {
+    let chosen=plan.samples.get(index) ?? Vec.new<Observation>()
+    for d in scene.observations {
+        if !plan.tracked.contains(d.camera) {chosen.push(d.clone())}
+    }
+    scene.observations=move chosen
+}
+
+pub fn CapturePlan.occlusion(plan:CapturePlan,views:Vec<View>,tr:Tracker,index:u64,scene:Scene) -> Map<u64,Occlusion> {
+    let states:Vec<Map<str,vision.Occlusion>>=[]
+    for v in views {
+        if !v.view.active_at(index) {continue}
+        let cam=v.calibration ?? continue
+        let tracks:Vec<vision.OcclusionTrack>=[]
+        let people:Vec<vision.RectZone>=[]
+        let name=v.view.name.clone()
+        if scene.cameras.get_view(name) is .Some(data) {
+            for box in data.persons {people.push(vision.RectZone.from_vec(box) ?? continue)}
+        }
+        for t in tr.slots {
+            if t.vector.is_empty() {continue}
+            let pos=vision.xy(t.vector[0],t.vector[1])
+            let bounds:Option<vision.RectZone>=.None
+            if vision.is_main_camera(name) && t.box is .Some(b) {
+                bounds=.Some(vision.RectZone{x1:b.x1,y1:b.y1,x2:b.x2,y2:b.y2})
+            }
+            tracks.push(vision.OcclusionTrack{slot_id:"${t.id}",pos:pos,bounds:bounds})
+        }
+        states.push(vision.resolve_occlusion(cam,tracks,people,plan.prisms,plan.blind,name))
+    }
+    let combined=vision.merge_occlusion(states)
+    let out:Map<u64,Occlusion>=Map.new()
+    for t in tr.slots {
+        let item=combined.get("${t.id}") ?? continue
+        out.insert(t.id,Occlusion{blocked:item.view_occluded,blind:item.blind ?? false})
+    }
+    out
+}

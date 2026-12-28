@@ -16,7 +16,7 @@ priv fn describe_corrections(frames:std.json.Value,corrections:Map<str,Correctio
         item.push("old",optional_text(change.old))
         item.push("new",optional_text(change.new_team))
         item.push("frames_relabelled",std.json.Value.from_u64(counts.get(key) ?? 0))
-        out.push(key.clone(),std.json.ObjectBuilder.finish(move item))
+        out.push(key,std.json.ObjectBuilder.finish(move item))
     }
     std.json.ObjectBuilder.finish(move out)
 }
@@ -28,7 +28,7 @@ priv fn describe_render(id:str,dir:str,clock:Deadline,play:Playback,result:Encod
     let date = stamp.split(".")
     let legacy = result.legacy > result.current
     out.push("replay_id",.Str(id.clone()))
-    if !orientation.is_null() { out.push("orientation",orientation.clone()) }
+    if !orientation.is_null() { out.push("orientation",orientation) }
     out.push("rendered_at",.Str(date[0].replace("Z","")))
     out.push("seconds",std.json.Value.from_f64((elapsed_s(clock)*100.0).round_ties_even()/100.0))
     out.push("frames",std.json.Value.from_u64(count))
@@ -38,7 +38,7 @@ priv fn describe_render(id:str,dir:str,clock:Deadline,play:Playback,result:Encod
     out.push("decode_colour",.Str(if legacy { COLOUR_BT601 } else { COLOUR_CURRENT }))
     out.push("draw_lines_missing",std.json.Value.from_u64(if play.ctx.approx { 0 } else { result.missing }))
     out.push("phantom_boxes",std.json.Value.from_u64(play.ctx.phantoms))
-    out.push("corrections",changes.clone())
+    out.push("corrections",changes)
     out.push("corrections_note",if has_history { .Null } else { .Str("no recorded corrections") })
     out.push("kept_live_video",.Bool(kept))
     out.push("width",std.json.Value.from_u64(result.width.to_u64()))
@@ -72,12 +72,11 @@ priv fn render_replay(db:storage.Database,row:Map<str,std.json.Value>,id:str,dir
     let play = prepare_replay(row,dir,summary,frames,reader.info)?
     let result = encode(mut reader,mut play,dir,frames,corrections,clock)?
     let kept = publish_video(dir,result.thumb)?
-    let orientation = std.json.Value.Null
-    if flag(field(summary,"hud_static"),"robot_orientation",false) {
-        let status = std.json.object()
-        status.push("status",.Str("unavailable"))
-        status.push("reason",.Str("Orientation needs a calibrated camera and draw list."))
-        orientation = std.json.ObjectBuilder.finish(move status)
+    let orientation = orientation_video(dir,mut play,frames,field(meta,"result"),reader.info.width,clock) catch {
+        RenderError {message} => {
+            play.warnings.push("Orientation render failed: $message")
+            unavailable("Orientation render failed. Standard replay available.")
+        }
     }
     let stats = describe_render(id,dir,clock,play,result,kept,describe_corrections(frames,corrections),!history.is_empty(),frames.len(),orientation)
     let encoded = stats.encode()

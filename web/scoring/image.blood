@@ -1,0 +1,54 @@
+namespace scoring
+
+pub shareable extern service ImageOps {
+    fn colors(src:[u8],mut hsv:[u8],mut lab:[u8]) -> i32 = "pximage_colors"
+    fn blur(src:[f32],w:u32,h:u32,sigma:f64,mut dst:[f32]) -> i32 = "pximage_blur"
+    fn labels(src:[u8],w:u32,h:u32,mut labels:[i32]) -> i32 = "pximage_labels"
+    fn contour(src:[u8],w:u32,h:u32,epsilon:f64,mut dst:[i32]) -> i32 = "pximage_contour"
+}
+
+priv fn gaussian(src:Vec<f32>,width:u64,sigma:f64) -> Vec<f32> needs {ImageOps} {
+    if width == 0 || sigma <= 0.0 {return src.clone()}
+    let out = Vec.filled<f32>(src.len(),0.0)
+    let _ = ImageOps.blur(src,width.to_u32(),(src.len()/width).to_u32(),sigma,mut out)
+    out
+}
+
+pub struct Chroma {
+    h:Vec<f32> = [],s:Vec<f32> = [],v:Vec<f32> = [],a:Vec<f32> = [],b:Vec<f32> = []
+}
+
+priv fn ramp(x:f64,lo:f64,hi:f64) -> f32 {
+    std.num.max(0.0,std.num.min(1.0,(x-lo)/(hi-lo))).to_f32()
+}
+
+priv fn chroma(c:FloorConfig) -> Chroma {
+    let lut = Chroma {}
+    for i in 0..256u64 {
+        let x = i.to_f64()
+        lut.h.push(ramp(x,c.hue_lo_0,c.hue_lo_1)*ramp(x,c.hue_hi_0,c.hue_hi_1))
+        lut.s.push(ramp(x,c.sat_lo,c.sat_hi)); lut.v.push(ramp(x,c.val_lo,c.val_hi))
+        lut.a.push(ramp(x,c.lab_a_hi_0,c.lab_a_hi_1)); lut.b.push(ramp(x,c.lab_b_lo,c.lab_b_hi))
+    }
+    lut
+}
+
+priv fn yellow(bgr:Vec<u8>,lut:Chroma) -> Vec<f32> needs {ImageOps} {
+    let hsv = Vec.filled<u8>(bgr.len(),0)
+    let lab = Vec.filled<u8>(bgr.len(),0)
+    let out = Vec.filled<f32>(bgr.len()/3,0.0)
+    if ImageOps.colors(bgr,mut hsv,mut lab) == 0 {return out}
+    for i in 0..out.len() {
+        let k = 3*i
+        out[i] = lut.h[hsv[k].to_u64()]*lut.s[hsv[k+1].to_u64()]*lut.v[hsv[k+2].to_u64()]*
+                 lut.b[lab[k+2].to_u64()]*lut.a[lab[k+1].to_u64()]
+    }
+    out
+}
+
+test "color conversion and soft chroma ramps separate fuel from red bumpers and carpet" {
+    provide {ImageOps} {
+        let p = yellow([0,255,255,0,0,255,120,120,120],chroma(FloorConfig {}))
+        assert p[0] > 0.99 && p[1] == 0.0 && p[2] == 0.0
+    }
+}

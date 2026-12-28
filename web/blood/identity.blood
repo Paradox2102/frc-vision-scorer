@@ -43,6 +43,7 @@ pub fn census(p: [f64], mut out: [f64]) -> u32 {
 // A track breaks after a long gap or an impossible jump. A one-sample run
 // deliberately gets no window. Keep the first samples when splitting unevenly.
 @export("px_windows")
+pub fn abi_windows(p:[f64],mut out:[f64]) -> u32 { windows(p,mut out) }
 pub fn windows(p: [f64], mut out: [f64]) -> u32 {
     if p.len() < 7 || (p.len()-4)%3 != 0 || out.len()%3 != 0 { return 0 }
     let n = (p.len()-4)/3
@@ -82,6 +83,7 @@ pub fn windows(p: [f64], mut out: [f64]) -> u32 {
 // Columns are sorted by team number. A call includes the winner over the
 // entire vocabulary, which may be an out-of-roster token (-1).
 @export("px_digits")
+pub fn abi_digits(p:[f64],mut out:[f64]) -> u32 { digits(p,mut out) }
 pub fn digits(p: [f64], mut out: [f64]) -> u32 {
     if p.len() < 4 || out.len() != 2 { return 0 }
     let n = p[0].to_u64()
@@ -109,6 +111,7 @@ pub fn digits(p: [f64], mut out: [f64]) -> u32 {
 // Each row holds group, rank, probability, window length and negative slot ID.
 // Group is a dense (frame, team) index supplied by the replay adapter.
 @export("px_unique")
+pub fn abi_unique(p:[f64],mut out:[f64]) -> u32 { unique(p,mut out) }
 pub fn unique(p: [f64], mut out: [f64]) -> u32 {
     if p.len() != out.len()*5 { return 0 }
     let winners = Vec.filled<u64>(out.len(),0)

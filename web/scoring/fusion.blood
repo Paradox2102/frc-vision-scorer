@@ -1,0 +1,150 @@
+namespace scoring
+
+@derive(Copy)
+pub struct Detection {x:f64,y:f64,confidence:f64}
+pub struct Dynamic {robots:Vec<Rect> = [],persons:Vec<Rect> = [],padded:Vec<Rect> = []}
+
+priv fn append_box(mut d:Dynamic,box:Vec<f64>,person:bool,c:FloorConfig) {
+    if box.len() < 4 {return}
+    let r = Rect {x0:box[0],y0:box[1],x1:box[2],y1:box[3]}
+    if person {d.persons.push(r)} else {d.robots.push(r)}
+    let w = r.x1-r.x0
+    let h = r.y1-r.y0
+    if w < 2.0 || h < 2.0 {return}
+    let side = if person {c.person_pad_frac} else {c.robot_pad_side_frac}
+    let up = if person {c.person_pad_frac} else {c.robot_pad_up_frac}
+    let down = if person {c.person_pad_frac} else {c.robot_pad_down_frac}
+    d.padded.push(Rect {x0:(r.x0-side*w).floor(),y0:(r.y0-up*h).floor(),
+                        x1:(r.x1+side*w).ceil(),y1:(r.y1+down*h).ceil()})
+}
+
+priv fn masks_for(id:str,data:FrameData,persons:std.json.Value,c:FloorConfig) -> Dynamic {
+    let out = Dynamic {}
+    let boxes = child(data.cameras,id,"robot_xyxy")
+    if id == "main" && boxes.len() == 0 {
+        for i in 0..data.robots.len() {
+            let .Some(r) = data.robots.at_view(i) else {continue}
+            if fallback(jstr(r,"state"),"visible") == "visible" {append_box(mut out,box_values(r),false,c)}
+        }
+    }
+    for i in 0..boxes.len() {
+        if boxes.at_view(i) is .Some(b) {append_box(mut out,box_values(b),false,c)}
+    }
+    for i in 0..persons.len() {
+        if persons.at_view(i) is .Some(b) {append_box(mut out,box_values(b),true,c)}
+    }
+    out
+}
+
+priv fn floor_robots(robots:std.json.Value) -> Vec<vision.XY> {
+    let out:Vec<vision.XY> = []
+    for i in 0..robots.len() {
+        let .Some(r) = robots.at_view(i) else {continue}
+        if fallback(jstr(r,"state"),"visible") != "visible" {continue}
+        let .Some(pos) = r.get_view("field_pos") else {continue}
+        let x = index_number(pos,0)
+        let y = index_number(pos,1)
+        if x.is_finite() && y.is_finite() {out.push(vision.xy(x,y))}
+    }
+    out
+}
+
+priv fn occupied(robots:Vec<vision.XY>,x:f64,y:f64,r:f64) -> bool {
+    for p in robots {
+        let dx = x-p.x
+        let dy = y-p.y
+        if dx*dx+dy*dy <= r*r {return true}
+    }
+    false
+}
+
+priv fn covers(masks:Vec<Rect>,u:f64,v:f64) -> bool {
+    for b in masks {if b.x0 <= u && b.x1 >= u && b.y0 <= v && b.y1 >= v {return true}}
+    false
+}
+
+priv fn piece_detections(mut out:Vec<Detection>,rows:std.json.Value,v:View,m:Dynamic,f:Field) {
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else {continue}
+        let box = box_values(row)
+        if box.len() < 4 {continue}
+        let x = (box[0]+box[2]).to_f32().to_f64()*0.5
+        let y = (box[1]+box[3]).to_f32().to_f64()*0.5
+        if covers(v.masks,x,y) || covers(m.robots,x,y) || covers(m.persons,x,y) {continue}
+        let p = v.cam.image_to_field(vision.xy(x,y),0.075) ?? continue
+        if p.x < -0.15 || p.y < -0.15 || p.x > f.length+0.15 || p.y > f.width+0.15 {continue}
+        let score = otherwise(jnum(row,"conf"),0.8)*(if v.id == "main" {1.05} else {0.95})
+        out.push(Detection {x:p.x,y:p.y,confidence:score})
+    }
+}
+
+priv struct Fusion {
+    sum:Vec<f32>,weight:Vec<f32>,sub:Vec<f32>,sub_weight:Vec<f32>
+    yolo:bool = false, candidates:Vec<Detection> = []
+}
+
+priv fn fusion(f:Field) -> Fusion {
+    Fusion {sum:Vec.filled<f32>(f.mask.len(),0.0),weight:Vec.filled<f32>(f.mask.len(),0.0),
+        sub:Vec.filled<f32>(f.sx*f.sy,0.0),sub_weight:Vec.filled<f32>(f.sx*f.sy,0.0)}
+}
+
+priv fn score_pixels(v:View,frame:vision.Frame,lut:Chroma) -> Vec<f32> needs {ImageOps} {
+    let pixels = Vec.filled<u8>((v.pixels.len()+1)*3,0)
+    let width = frame.width.to_u64()
+    let height = frame.height.to_u64()
+    let mismatch = frame.width != v.cam.width || frame.height != v.cam.height
+    for i in 0..v.pixels.len() {
+        let a = v.pixels[i]
+        if mismatch {
+            let w = v.cam.width.to_u64()
+            let h = v.cam.height.to_u64()
+            let x = (a/3%w)*width/w
+            let y = (a/3/w)*height/h
+            a = 3*(y*width+x)
+        }
+        let b = (i+1)*3
+        pixels[b] = frame.bgr[a]
+        pixels[b+1] = frame.bgr[a+1]
+        pixels[b+2] = frame.bgr[a+2]
+    }
+    yellow(pixels,lut)
+}
+
+priv fn project(mut out:Fusion,v:View,frame:vision.Frame,m:Dynamic,lut:Chroma,c:FloorConfig) needs {ImageOps} {
+    let p = score_pixels(v,frame,lut)
+    let sums = Vec.filled<f32>(v.scale.len(),0.0)
+    let count = Vec.filled<f32>(v.scale.len(),0.0)
+    for t in v.taps {
+        if t.u >= v.cam.width.to_f32() || t.v >= v.cam.height.to_f32() || masked(m.padded,t.u.to_f64(),t.v.to_f64()) {continue}
+        let a = 1.0f32-t.fx
+        let b = 1.0f32-t.fy
+        let val = p[t.a.to_u64()]*(a*b)+p[t.b.to_u64()]*(t.fx*b)+
+                  p[t.c.to_u64()]*(a*t.fy)+p[t.d.to_u64()]*(t.fx*t.fy)
+        sums[t.cell] += val
+        count[t.cell] += 1.0
+        out.sub[t.sub] += val*t.weight
+        out.sub_weight[t.sub] += t.weight
+    }
+    let divisor = (c.sub_div*c.sub_div).to_f32()
+    for i in 0..sums.len() {
+        let fraction = count[i]/divisor
+        if fraction < c.cell_min_vis_frac.to_f32() {continue}
+        let w = fraction*v.weight[i]
+        out.sum[i] += (sums[i]/count[i])*v.scale[i]*w
+        out.weight[i] += w
+    }
+}
+
+pub struct GridSample {density:Vec<f32>,observed:Vec<bool>}
+
+priv fn extract_grid(a:Fusion,f:Field,robots:Vec<vision.XY>,radius:f64) -> GridSample {
+    let grid = GridSample {density:Vec.filled<f32>(f.mask.len(),0.0),observed:Vec.filled<bool>(f.mask.len(),false)}
+    for i in 0..f.mask.len() {
+        if a.weight[i] <= 1e-6 || !f.mask[i] {continue}
+        let x = ((i%f.nx).to_f64()+0.5)*f.cell
+        let y = ((i/f.nx).to_f64()+0.5)*f.cell
+        grid.density[i] = a.sum[i]/a.weight[i]
+        grid.observed[i] = !occupied(robots,x,y,radius)
+    }
+    grid
+}

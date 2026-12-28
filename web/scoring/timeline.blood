@@ -13,7 +13,7 @@ pub struct Reading {
     period:str = "", remaining:Option<f64> = .None
 }
 
-@derive(std.Json)
+@derive(Copy,std.Json)
 pub struct InAir {
     t:f64, blue:i64 = 0, red:i64 = 0
 }

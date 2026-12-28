@@ -1,0 +1,178 @@
+namespace scoring
+
+@derive(std.Json)
+pub struct Cluster {
+    id:u64 = 0,tier:str,cx:f64,cy:f64,area_m2:f64,mass:f64
+    mean_density:f64,peak_density:f64,zone:str,contour_m:Vec<Vec<f64>>
+}
+
+priv fn zone(x:f64,f:Field) -> str {
+    if x <= f.az {"blue_alliance"} else if x >= f.length-f.az {"red_alliance"} else {"neutral"}
+}
+
+priv fn contour(mask:Vec<u8>,field:Field,cfg:FloorConfig) -> Vec<Vec<f64>> needs {ImageOps} {
+    let out:Vec<Vec<f64>> = []
+    let approx = Vec.filled<i32>(mask.len()*2,0)
+    let eps = std.num.max(0.5,cfg.cluster_contour_eps_m/field.cell)
+    let n = ImageOps.contour(mask,field.nx.to_u32(),field.ny.to_u32(),eps,mut approx)
+    if n <= 0 {return out}
+    for i in 0..n.to_u64() {
+        out.push(pair((approx[2*i].to_f64()+0.5)*field.cell,(approx[2*i+1].to_f64()+0.5)*field.cell))
+    }
+    out
+}
+
+priv fn cluster_order(a:Cluster,b:Cluster) -> std.Ordering {
+    if a.tier != b.tier {return if a.tier == "dense" {.Less} else {.Greater}}
+    compare_float(b.mass,a.mass)
+}
+
+priv fn regions(f:Floor,binary:Vec<u8>,dense:bool,mut out:Vec<Cluster>) -> Vec<bool> needs {ImageOps} {
+    let labels = Vec.filled<i32>(binary.len(),0)
+    let n = ImageOps.labels(binary,f.field.nx.to_u32(),f.field.ny.to_u32(),mut labels)
+    let kept = Vec.filled<bool>(binary.len(),false)
+    if n < 2 {return kept}
+    let area_min = if dense {f.cfg.cluster_min_area_m2} else {f.cfg.sparse_cluster_min_area_m2}
+    let mass_min = if dense {f.cfg.cluster_min_mass} else {f.cfg.sparse_cluster_min_mass}
+    let scale = f.field.cell*f.field.cell
+    for label in 1..n.to_u64() {
+        let count:u64 = 0
+        let sum:f32 = 0.0
+        let sum_x:f32 = 0.0
+        let sum_y:f32 = 0.0
+        let weight:f32 = 0.0
+        let peak:f32 = 0.0
+        for i in 0..binary.len() {
+            if labels[i].to_u64() != label {continue}
+            count += 1
+            let v = f.density[i]
+            sum += v
+            let w = std.num.max(v,0.0001)
+            weight += w
+            sum_x += ((i%f.field.nx).to_f32()+0.5)*f.field.cell.to_f32()*w
+            sum_y += ((i/f.field.nx).to_f32()+0.5)*f.field.cell.to_f32()*w
+            peak = std.num.max(v,peak)
+        }
+        let area = count.to_f64()*scale
+        let mass = sum.to_f64()*scale
+        if area < area_min || mass < mass_min || count == 0 {continue}
+        let mask = Vec.filled<u8>(binary.len(),0)
+        for i in 0..binary.len() {
+            if labels[i].to_u64() == label {kept[i] = true; mask[i] = 1}
+        }
+        let x = (sum_x/weight).to_f64()
+        let y = (sum_y/weight).to_f64()
+        out.push(Cluster {tier:if dense {"dense"} else {"sparse"},cx:rounded(x,2),cy:rounded(y,2),
+            area_m2:rounded(area,3),mass:rounded(mass,3),mean_density:rounded((sum/count.to_f32()).to_f64(),3),
+            peak_density:rounded(peak.to_f64(),3),zone:zone(x,f.field),contour_m:contour(mask,f.field,f.cfg)})
+    }
+    kept
+}
+
+// OpenCV's elliptical structuring element includes all pixels within
+// each row's rounded chord. Exclude this halo from the sparse pass.
+priv fn dilated(dense:Vec<bool>,width:u64,radius:u64) -> Vec<bool> {
+    let out = dense.clone()
+    let r = radius.to_i64()
+    let w = width.to_i64()
+    let h = (dense.len()/width).to_i64()
+    for i in 0..dense.len() {
+        if !dense[i] {continue}
+        let x = (i%width).to_i64()
+        let y = (i/width).to_i64()
+        for k in 0..(2*radius+1) {
+            let dy = k.to_i64()-r
+            if y+dy < 0 || y+dy >= h {continue}
+            let span = (r*r-dy*dy).to_f64().sqrt().round_ties_even().to_i64()
+            for j in 0..(2*span+1).to_u64() {
+                let xx = x-span+j.to_i64()
+                if xx >= 0 && xx < w {out[((y+dy)*w+xx).to_u64()] = true}
+            }
+        }
+    }
+    out
+}
+
+priv fn clusters(mut f:Floor,sparse:Vec<f32>,dense:Vec<f32>) needs {ImageOps} {
+    let current:Vec<Cluster> = []
+    let mask = Vec.filled<u8>(dense.len(),0)
+    for i in 0..mask.len() {
+        if f.field.mask[i] && dense[i] >= f.cfg.cluster_thresh.to_f32() {mask[i] = 1}
+    }
+    let kept = regions(f,mask,true,mut current)
+    if f.cfg.sparse_cluster_thresh > 0.0 {
+        let r = std.num.max(1.0,(f.cfg.sparse_dense_dilate_m/f.field.cell).round_ties_even())
+        let halo = dilated(kept,f.field.nx,r.to_u64())
+        for i in 0..mask.len() {
+            mask[i] = if f.field.mask[i] && !halo[i] && sparse[i] >= f.cfg.sparse_cluster_thresh.to_f32() {1u8} else {0u8}
+        }
+        let _ = regions(f,mask,false,mut current)
+    }
+    current.sort_by(cluster_order)
+    let used = Vec.filled<bool>(f.clusters.len(),false)
+    for i in 0..current.len() {
+        let best = f.cfg.cluster_match_dist_m
+        let idx = f.clusters.len()
+        for j in 0..f.clusters.len() {
+            if used[j] || f.clusters[j].tier != current[i].tier {continue}
+            let distance = (current[i].cx-f.clusters[j].cx).hypot(current[i].cy-f.clusters[j].cy)
+            if distance <= best {best = distance; idx = j}
+        }
+        if idx < f.clusters.len() {
+            current[i].id = f.clusters[idx].id
+            used[idx] = true
+        } else {
+            current[i].id = f.next_cluster
+            f.next_cluster += 1
+        }
+    }
+    f.clusters = current
+}
+
+priv fn zones(f:Floor,sparse:Vec<f32>,dense:Vec<f32>) -> Map<str,std.json.Value> {
+    let out:Map<str,std.json.Value> = Map.new()
+    for name in ["blue_alliance","neutral","red_alliance"] {
+        let count:f64 = 0.0
+        let observed:f64 = 0.0
+        let occupied:f64 = 0.0
+        let clear:f64 = 0.0
+        let high:f64 = 0.0
+        let sum:f32 = 0.0
+        for i in 0..dense.len() {
+            if !f.field.mask[i] || zone(((i%f.field.nx).to_f64()+0.5)*f.field.cell,f.field) != name {continue}
+            count += 1.0
+            sum += f.density[i]
+            observed += flag(f.observed[i])
+            occupied += flag(f.density[i] >= f.cfg.cell_occupied_thresh.to_f32())
+            if dense[i] >= f.cfg.tier_dense_min.to_f32() {high += 1.0}
+            else if sparse[i] < f.cfg.tier_clear_max.to_f32() {clear += 1.0}
+        }
+        let pieces:u64 = 0
+        for tr in f.pieces.tracks {
+            if tr.hits >= f.cfg.piece_min_hits && zone(rounded(tr.x,3),f.field) == name {pieces += 1}
+        }
+        let row:Map<str,std.json.Value> = Map.new()
+        let n = std.num.max(count,1.0)
+        if count == 0.0 {clear = 1.0}
+        num(mut row,"mass",sum.to_f64()*f.field.cell*f.field.cell,3)
+        num(mut row,"mean_density",(sum/n.to_f32()).to_f64(),4)
+        num(mut row,"obs_frac",observed/n,3)
+        num(mut row,"occupied_frac",occupied/n,3)
+        num(mut row,"clear_frac",clear/n,3)
+        num(mut row,"sparse_frac",std.num.max(0.0,1.0-clear/n-high/n),3)
+        num(mut row,"dense_frac",high/n,3)
+        put(mut row,"piece_count",pieces)
+        put(mut out,name,row)
+    }
+    out
+}
+
+priv fn analyze_floor(mut f:Floor,mut row:Map<str,std.json.Value>) needs {ImageOps} {
+    let capped = f.density.clone()
+    for i in 0..capped.len() {capped[i] = std.num.min(capped[i],0.25)}
+    let sparse = gaussian(capped,f.field.nx,f.cfg.local_density_sigma_m/f.field.cell)
+    let dense = gaussian(f.density,f.field.nx,f.cfg.cluster_smooth_sigma_m/f.field.cell)
+    clusters(mut f,sparse,dense)
+    put(mut row,"zones",zones(f,sparse,dense))
+    put(mut row,"clusters",f.clusters)
+}

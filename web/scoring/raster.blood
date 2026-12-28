@@ -1,0 +1,225 @@
+namespace scoring
+
+
+// Convex hulls of the high tag groups on the 2026 welded field. The
+// host can override both prisms for surveyed fields and other layouts.
+priv fn welded() -> Vec<vision.Prism> {
+    let b = [vision.xy(4.0218614,4.0346376),vision.xy(4.2700194,3.4312352),
+             vision.xy(4.6256194,3.4312352),vision.xy(5.2291742,3.6790376),
+             vision.xy(5.2291742,4.0346376),vision.xy(4.6256194,4.63804),
+             vision.xy(4.2700194,4.63804),vision.xy(4.0218614,4.3902376)]
+    let r = [vision.xy(11.3118646,4.0346376),vision.xy(11.9154194,3.4312352),
+             vision.xy(12.2710194,3.4312352),vision.xy(12.5191774,3.6790376),
+             vision.xy(12.5191774,4.0346376),vision.xy(12.2710194,4.63804),
+             vision.xy(11.9154194,4.63804),vision.xy(11.3118646,4.3902376)]
+    let blue:Vec<vision.XY> = []
+    let red:Vec<vision.XY> = []
+    for p in b {blue.push(p)}
+    for p in r {red.push(p)}
+    [vision.Prism {footprint:blue,z_top:1.32395},vision.Prism {footprint:red,z_top:1.32395}]
+}
+
+priv fn inside(prism:vision.Prism,x:f64,y:f64) -> bool {
+    let v = prism.footprint
+    if v.len() < 3 {return false}
+    for i in 0..v.len() {
+        let a = v[i]
+        let b = v[(i+1)%v.len()]
+        if (b.x-a.x)*(y-a.y)-(b.y-a.y)*(x-a.x) < -1e-9 {return false}
+    }
+    true
+}
+
+priv fn expand(shape:vision.Prism,margin:f64,extra:f64) -> vision.Prism {
+    let p = shape.clone()
+    p.z_top += extra
+    let n = p.footprint.len()
+    if n < 3 {return p}
+    let x:f64 = 0.0
+    let y:f64 = 0.0
+    for pt in p.footprint {x += pt.x; y += pt.y}
+    x /= n.to_f64(); y /= n.to_f64()
+    for i in 0..n {
+        let dx = p.footprint[i].x-x
+        let dy = p.footprint[i].y-y
+        let d = std.num.max(1e-9,dx.hypot(dy))
+        p.footprint[i].x += dx/d*margin
+        p.footprint[i].y += dy/d*margin
+    }
+    p
+}
+
+@derive(Copy)
+priv struct Interval {entry:f64 = 0.0,exit:f64 = 1.0}
+
+priv fn clip(mut t:Interval,num:f64,den:f64) {
+    if den > 1e-12 {t.exit = std.num.min(t.exit,num/den)}
+    else if den < -1e-12 {t.entry = std.num.max(t.entry,num/den)}
+    else if num < -1e-12 {t.exit = -1.0}
+}
+
+// Clip the finite ray between the optical center and the ball against
+// all vertical planes of the prism, then the two horizontal caps.
+priv fn blocked(p:vision.Prism,cam:vision.XYZ,target:vision.XYZ) -> bool {
+    let t = Interval {}
+    let d = target.sub(cam)
+    let v = p.footprint
+    if v.len() < 3 {return false}
+    for i in 0..v.len() {
+        let a = v[i]
+        let b = v[(i+1)%v.len()]
+        let nx = b.y-a.y
+        let ny = a.x-b.x
+        clip(mut t,nx*(a.x-cam.x)+ny*(a.y-cam.y),nx*d.x+ny*d.y)
+        if t.exit <= t.entry {return false}
+    }
+    clip(mut t,cam.z-p.z_bottom,-d.z)
+    clip(mut t,p.z_top-cam.z,d.z)
+    t.exit > t.entry+1e-4 && t.entry < 0.995 && t.exit > 0.005
+}
+
+pub struct Field {
+    length:f64,width:f64,az:f64,nx:u64,ny:u64,sx:u64,sy:u64
+    cell:f64,sub:f64,div:u64,mask:Vec<bool> = []
+    hubs:Vec<vision.Prism>,expanded:Vec<vision.Prism> = []
+}
+
+priv fn grid(cfg:Config,c:FloorConfig) -> Field {
+    let l = if cfg.field_m.len() >= 2 {cfg.field_m[0]} else {16.541}
+    let w = if cfg.field_m.len() >= 2 {cfg.field_m[1]} else {8.069}
+    if !(l > 0.0 && l <= 25.0) {l = 16.541}
+    if !(w > 0.0 && w <= 15.0) {w = 8.069}
+    let nx = (l/c.cell_m).ceil().to_u64()
+    let ny = (w/c.cell_m).ceil().to_u64()
+    let hubs = cfg.prisms.clone() ?? welded()
+    let f = Field {length:l,width:w,az:4.0286,nx:nx,ny:ny,sx:nx*c.sub_div,sy:ny*c.sub_div,
+                   div:c.sub_div,cell:c.cell_m,sub:c.cell_m/c.sub_div.to_f64(),hubs:hubs}
+    for h in f.hubs {f.expanded.push(expand(h,c.hub_margin_m,c.hub_z_extra_m))}
+    for j in 0..ny {
+        let y = (j.to_f64()+0.5)*c.cell_m
+        for i in 0..nx {
+            let x = (i.to_f64()+0.5)*c.cell_m
+            let ok = x <= l && y <= w
+            for h in f.hubs {if inside(h,x,y) {ok = false}}
+            f.mask.push(ok)
+        }
+    }
+    f
+}
+
+@derive(Copy)
+pub struct Rect {x0:f64,y0:f64,x1:f64,y1:f64}
+
+priv fn masked(v:Vec<Rect>,x:f64,y:f64) -> bool {
+    for m in v {
+        if x >= m.x0 && x < m.x1 && y >= m.y0 && y < m.y1 {return true}
+    }
+    false
+}
+
+priv fn static_masks(cal:vision.CameraCalibration,main:bool) -> Vec<Rect> {
+    let masks:Vec<Rect> = []
+    for m in cal.masks {
+        if m.len() < 4 {continue}
+        masks.push(Rect {x0:m[0].to_f64(),y0:m[1].to_f64(),x1:m[0].to_f64()+m[2].to_f64(),y1:m[1].to_f64()+m[3].to_f64()})
+    }
+    if main {
+        let w = cal.image_size[0].to_f64()
+        let h = cal.image_size[1].to_f64()
+        let left = (0.35*w).round_ties_even()
+        masks.push(Rect {x0:left,y0:0.0,x1:left+(0.3*w).round_ties_even(),y1:(0.18*h).round_ties_even()})
+        for x in [0.0f64,(0.86*w).round_ties_even()] {
+            masks.push(Rect {x0:x,y0:0.0,x1:x+(0.14*w).round_ties_even(),y1:(0.14*h).round_ties_even()})
+        }
+    }
+    masks
+}
+
+// Prepack the four source pixels touched by each valid projection.
+// Preserve OpenCV 5's full f32 fractional position in bilinear remap.
+// Nearest-neighbor lookup of the occluder mask rounds independently.
+@derive(Copy)
+pub struct Tap {
+    sub:u64, cell:u64, u:f32, v:f32, a:u32,b:u32,c:u32,d:u32, fx:f32,fy:f32,weight:f32
+}
+
+pub struct View {
+    id:str,cam:vision.Camera,masks:Vec<Rect>
+    taps:Vec<Tap> = [],pixels:Vec<u64> = []
+    scale:Vec<f32>,weight:Vec<f32>
+}
+
+priv fn pixel(mut view:View,mut lookup:Vec<u32>,x:u64,y:u64) -> u32 {
+    if x >= view.cam.width.to_u64() || y >= view.cam.height.to_u64() {return 0}
+    let i = y*view.cam.width.to_u64()+x
+    if lookup[i] == 0 {
+        view.pixels.push(3*i)
+        lookup[i] = view.pixels.len().to_u32()
+    }
+    lookup[i]
+}
+
+priv fn elevation(cam:vision.Camera,point:vision.XYZ,main:bool,f:Field,c:FloorConfig) -> f64 {
+    let center = cam.center ?? return c.ref_sin_elev
+    let d = point.sub(center)
+    let depth = d.dot(d).sqrt()
+    if depth <= 1e-6 || -d.z/depth < c.min_sin_elev {return 0.0}
+    if !main && d.x.hypot(d.y) < c.corner_min_range_m {return 0.0}
+    for h in f.expanded {if blocked(h,center,point) {return 0.0}}
+    -d.z/depth
+}
+
+priv fn view_map(id:str,cal:vision.CameraCalibration,f:Field,c:FloorConfig) -> Option<View> {
+    let cam = cal.prepare() ?? return .None
+    let main = id == "main"
+    let area = cam.width.to_u64()*cam.height.to_u64()
+    if area == 0 || area > 67108864 {return .None}
+    let lookup = Vec.filled<u32>(area,0)
+    let top = cal.robot_track_top_crop*cam.height.to_f64()
+    let v = View {id:id.clone(),cam:cam,masks:static_masks(cal,main),
+                  scale:Vec.filled<f32>(f.mask.len(),0.0),weight:Vec.filled<f32>(f.mask.len(),0.0)}
+    let sums = Vec.filled<f32>(f.mask.len(),0.0)
+    let counts = Vec.filled<f32>(f.mask.len(),0.0)
+    for j in 0..f.sy {
+        let y = (j.to_f64()+0.5)*f.sub
+        if y > f.width {continue}
+        for i in 0..f.sx {
+            let x = (i.to_f64()+0.5)*f.sub
+            let cell = (j/f.div)*f.nx+i/f.div
+            if x > f.length || !f.mask[cell] {continue}
+            let p = vision.xyz(x,y,c.ball_z_m)
+            let uv = v.cam.visible_point(p,.Some(0.0)) ?? continue
+            if uv.y < top || masked(v.masks,uv.x,uv.y) {continue}
+            let sin = elevation(v.cam,p,main,f,c)
+            if sin <= 0.0 {continue}
+            let u = uv.x.to_f32()
+            let w = uv.y.to_f32()
+            let ix = u.floor().to_u64()
+            let iy = w.floor().to_u64()
+            let a = pixel(mut v,mut lookup,ix,iy)
+            let b = pixel(mut v,mut lookup,ix+1,iy)
+            let d = pixel(mut v,mut lookup,ix,iy+1)
+            let e = pixel(mut v,mut lookup,ix+1,iy+1)
+            let weight = if sin >= c.piece_min_sin_elev {sin.pow(c.view_weight_exp).to_f32()} else {0.0f32}
+            v.taps.push(Tap {sub:j*f.sx+i,cell:cell,u:u.round_ties_even(),v:w.round_ties_even(),
+                 a:a,b:b,c:d,d:e,fx:u-ix.to_f32(),fy:w-iy.to_f32(),weight:weight})
+            sums[cell] += sin.to_f32()
+            counts[cell] += 1.0
+        }
+    }
+    for i in 0..f.mask.len() {
+        if counts[i] == 0.0 {continue}
+        let sin = (sums[i]/counts[i]).to_f64()
+        let ratio = std.num.max(0.0001,std.num.min(1.0,sin/c.ref_sin_elev))
+        v.scale[i] = ratio.pow(c.grazing_exp).to_f32()
+        v.weight[i] = sin.pow(c.view_weight_exp).to_f32()
+    }
+    .Some(v)
+}
+
+test "welded hub prism clips rays passing through the cabinet, not those above its roof" {
+    let hub = welded()[0]
+    assert inside(hub,4.6,4.0)
+    assert blocked(hub,vision.xyz(3.0,4.0,1.0),vision.xyz(6.0,4.0,0.075))
+    assert !blocked(hub,vision.xyz(3.0,4.0,4.0),vision.xyz(6.0,4.0,3.5))
+}

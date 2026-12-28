@@ -5,6 +5,7 @@ pub const PANEL_HEADER:u32 = 26
 
 @derive(Copy,std.Json)
 pub struct Viewport { x:i32, y:i32, width:i32, height:i32 }
+@derive(Copy)
 pub struct Panel { cell:Viewport, image:Option<Viewport> }
 pub struct Layout { height:i32, radar:Option<Viewport>, panels:Vec<Panel> }
 

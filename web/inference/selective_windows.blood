@@ -1,0 +1,120 @@
+namespace inference
+
+priv fn near_border(b:Box,w:u32,h:u32,margin:u64) -> bool {
+    let d = margin.to_f64()
+    b.x1 < d || b.y1 < d || w.to_f64()-b.x2 < d || h.to_f64()-b.y2 < d
+}
+
+priv fn clean_frame(frame:Map<u64,FrameObs>,oid:u64,cfg:SelectiveConfig) -> bool {
+    let target = frame.get(oid) ?? return false
+    if target.margin < cfg.margin_exit { return false }
+    for other in frame.keys_view() {
+        if other == oid { continue }
+        let obs = frame.get(other) ?? continue
+        if expanded_iou(target.box,obs.box,0.0) > cfg.seed_clean_iou { return false }
+    }
+    true
+}
+
+priv fn seed_walk(history:Map<u64,Map<u64,FrameObs>>,oid:u64,entry:u64,cfg:SelectiveConfig) -> Option<u64> {
+    let streak:u64 = 0
+    let f = entry
+    while f > 0 {
+        f -= 1
+        if (try history.get(f)) is .Ok(frame) {
+            if clean_frame(frame,oid,cfg) {
+                streak += 1
+                if streak >= cfg.min_streak { return .Some(f) }
+                continue
+            }
+        }
+        streak = 0
+    }
+    .None
+}
+
+priv fn add_spec(mut specs:Vec<WindowSpec>,mut seen:Set<str>,oid:u64,frame:u64,trigger:str) {
+    if seen.insert("$oid/$frame") { specs.push(WindowSpec{oid:oid,seed_frame:0,entry_frame:frame,trigger:trigger.clone()}) }
+}
+
+priv fn window_order(a:WindowSpec,b:WindowSpec) -> std.Ordering {
+    if a.seed_frame != b.seed_frame { return if a.seed_frame < b.seed_frame { .Less } else { .Greater } }
+    if a.entry_frame != b.entry_frame { return if a.entry_frame < b.entry_frame { .Less } else { .Greater } }
+    if a.oid < b.oid { .Less } else if a.oid > b.oid { .Greater } else { .Equal }
+}
+
+pub fn find_windows(history:Map<u64,Map<u64,FrameObs>>,gap_reappearances:[Gap],n_frames:u64,
+                    cfg:SelectiveConfig,width:u32=0,height:u32=0) -> Vec<WindowSpec> {
+    let seen:Set<str> = Set.new()
+    let specs:Vec<WindowSpec> = []
+    let last:Map<u64,u64> = Map.new()
+    let counts:Map<u64,u64> = Map.new()
+    let frames = history.keys()
+    frames.sort()
+    let starve = cfg.starve_windows && width > 0 && height > 0
+    for f in frames {
+        let frame = history.get(f) ?? continue
+        for oid in frame.keys_view() {
+            let obs = frame.get(oid) ?? continue
+            if obs.margin < cfg.margin_entry { add_spec(mut specs,mut seen,oid,f,"margin") }
+            if starve {
+                last.insert(oid,f)
+                let count = counts.get(oid) ?? 0
+                counts.insert(oid,count+1)
+            }
+        }
+    }
+    for gap in gap_reappearances { add_spec(mut specs,mut seen,gap.oid,gap.last_seen,"gap") }
+    if starve {
+        for oid in last.keys_view() {
+            let f = last.get(oid) ?? continue
+            if f >= n_frames || n_frames-1-f < cfg.starve_trigger { continue }
+            let count = counts.get(oid) ?? 0
+            if count < cfg.starve_min_obs { continue }
+            let frame = history.get(f) ?? continue
+            let obs = frame.get(oid) ?? continue
+            if near_border(obs.box,width,height,cfg.border_margin_px) { continue }
+            add_spec(mut specs,mut seen,oid,f,"starve")
+        }
+    }
+    let original = specs.len()
+    for i in 0..original {
+        if specs[i].trigger != "margin" && specs[i].trigger != "gap" { continue }
+        let f = specs[i].entry_frame
+        let oid = specs[i].oid
+        let frame = history.get(f) ?? continue
+        let target = frame.get(oid) ?? continue
+        for other in frame.keys_view() {
+            if other == oid { continue }
+            let obs = frame.get(other) ?? continue
+            if expanded_iou(target.box,obs.box,0.0) > 0.0 { add_spec(mut specs,mut seen,other,f,"witness") }
+        }
+    }
+    let out:Vec<WindowSpec> = []
+    for spec in specs {
+        let .Some(seed) = seed_walk(history,spec.oid,spec.entry_frame,cfg) else { continue }
+        out.push(WindowSpec{oid:spec.oid,entry_frame:spec.entry_frame,seed_frame:seed,trigger:spec.trigger.clone()})
+    }
+    out.sort_by(window_order)
+    out
+}
+
+pub fn cluster_windows(specs:[WindowSpec],cfg:SelectiveConfig) -> Vec<Vec<WindowSpec>> {
+    let sorted:Vec<WindowSpec> = []
+    for spec in specs { sorted.push(spec.clone()) }
+    sorted.sort_by(window_order)
+    let groups:Vec<Vec<WindowSpec>> = []
+    let end:u64 = 0
+    let k = cfg.min_streak
+    for spec in sorted {
+        let n = groups.len()
+        if n > 0 && spec.seed_frame <= end+k {
+            groups[n-1].push(spec.clone())
+            end = std.num.max(end,spec.entry_frame+k)
+        } else {
+            groups.push([spec.clone()])
+            end = spec.entry_frame+k
+        }
+    }
+    groups
+}

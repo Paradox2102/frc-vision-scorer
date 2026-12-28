@@ -5,6 +5,12 @@ namespace vision
 priv struct Capture { priv raw: u64 }
 
 pub shareable extern service Media {
+    fn align_fields(image:[u8],w:u32,h:u32,other:[u8],mut warp:[f32],mut output:[f32],mut valid:[u8],scale:f64) -> f64 = "pxcv_align_fields"
+    fn box_blur(mut data:[f32],w:u32,h:u32,a:i32,b:i32) = "pxcv_box_blur"
+    fn blur_field(mut data:[f32],w:u32,h:u32,sigma:f64) = "pxcv_blur_field"
+    fn field_sharpness(image:[u8],w:u32,h:u32) -> f64 = "pxcv_field_sharpness"
+    fn distance(src:[u8],w:u32,h:u32,mut dst:[f32]) -> i32 = "pxcv_distance"
+    fn components(src:[u8],w:u32,h:u32,mut dst:[i32]) -> i32 = "pxcv_components"
     fn flip(mut pixels:[u8],w:u32,h:u32) -> i32 = "pxcv_flip"
     fn unsharp(mut pixels:[u8],w:u32,h:u32,size:u32,sigma:f64,weight:f64) -> i32 = "pxcv_unsharp"
     fn gray(src:[u8], w:u32, h:u32, mut dst:[u8]) -> i32 = "pxcv_gray"

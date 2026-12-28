@@ -1,0 +1,118 @@
+namespace identity
+
+pub struct Segment {
+    slot:i64,start_frame:i64,end_frame:i64,team_number:str = "",confirmed:bool = false,
+    score:Option<f64> = .None,source:str = "window_none"
+}
+
+priv fn provenance(rank:i64) -> str {
+    if rank == 2 { return "window_digits" }
+    if rank == 1 { return "window_lineup" }
+    if rank == 0 { return "window_fill" }
+    "window_elim"
+}
+
+priv fn extend_segment(mut rows:Vec<Segment>,id:i64,start:i64,end:i64,entry:Option<Decision>) {
+    let next = Segment {slot:id,start_frame:start,end_frame:end}
+    if entry is .Some(e) && !e.team.is_empty() {
+        next.team_number = e.team.clone()
+        next.source = provenance(e.rank)
+        next.score = .Some((e.p*10000.0).round_ties_even()/10000.0)
+        next.confirmed = e.rank == 2
+    }
+    let n = rows.len()
+    if n > 0 && rows[n-1].slot == id && rows[n-1].team_number == next.team_number && rows[n-1].source == next.source {
+        rows[n-1].end_frame = end
+        if next.score is .Some(p) { rows[n-1].score = .Some(std.num.max(rows[n-1].score ?? 0.0,p)) }
+    } else { rows.push(move next) }
+}
+
+pub fn window_segments(frames:[Frame],lab:Labels) -> Vec<Segment> {
+    let out:Vec<Segment> = []
+    for sid in 0..6u64 {
+        let slot = hud.slot_label(sid.to_i64())
+        let seen = false
+        let gap:Option<i64> = .None
+        let end:i64 = 0
+        for i in 0..frames.len() {
+            let n = frames[i].number ?? continue
+            let present = for r in frames[i].robots { if r.slot == slot { break true } } else {false}
+            if !present {
+                if seen && gap.is_none() { gap = .Some(n) }
+                end = n
+                continue
+            }
+            if gap is .Some(first) { extend_segment(mut out,sid.to_i64(),first,end,.None); gap = .None }
+            extend_segment(mut out,sid.to_i64(),n,n,lab.rows[i].lookup(slot))
+            seen = true
+        }
+    }
+    out
+}
+
+priv fn split_row(row:Segment,start:i64,end:i64,team:str,source:str) -> Segment {
+    let piece = row.clone()
+    piece.start_frame = start
+    piece.end_frame = end
+    if !team.is_empty() {
+        piece.team_number = team.clone()
+        piece.confirmed = false
+        piece.score = .None
+        piece.source = source.clone()
+    }
+    piece
+}
+
+pub fn patch_segments(rows:[Segment],frames:[Frame],fills:[Fill],source:str) -> Vec<Segment> {
+    let by_key = Map.new<str,str>()
+    for f in fills {
+        if f.frame >= frames.len() { continue }
+        let n = frames[f.frame].number ?? continue
+        let key = "${f.slot}/$n"
+        let prev = by_key.get(key) ?? f.team.clone()
+        by_key.insert(move key,if f.team == prev {f.team.clone()} else {""})
+    }
+    let out:Vec<Segment> = []
+    for row in rows {
+        if !named(row.team_number).is_empty() { out.push(row.clone()); continue }
+        let slot = hud.slot_label(row.slot)
+        let start = row.start_frame
+        let last = start
+        let current = by_key.get("$slot/$start") ?? ""
+        for f in frames {
+            let n = f.number ?? continue
+            if n <= last || n > row.end_frame { continue }
+            let team = by_key.get("$slot/$n") ?? ""
+            if team != current {
+                out.push(split_row(row,start,last,current,source))
+                start = n
+                current = team.clone()
+            }
+            last = n
+        }
+        if last < row.end_frame && !current.is_empty() {
+            out.push(split_row(row,start,last,current,source))
+            start = row.end_frame
+            current = ""
+        }
+        out.push(split_row(row,start,row.end_frame,current,source))
+    }
+    out
+}
+
+pub fn write_segments(db:storage.Database,id:str,rows:[Segment]) needs {storage.SQLite} fails {storage.Error} {
+    let records:Vec<Map<str,std.json.Value>> = []
+    for row in rows {
+        let item = Map.new<str,std.json.Value>()
+        item.insert("slot",int(row.slot))
+        item.insert("slot_label",.Str(hud.slot_label(row.slot)))
+        item.insert("start_frame",int(row.start_frame))
+        item.insert("end_frame",int(row.end_frame))
+        item.insert("team_number",opt(row.team_number))
+        item.insert("confirmed",.Bool(row.confirmed))
+        item.insert("score",if row.score is .Some(p) {real(p)} else {.Null})
+        item.insert("source",opt(row.source))
+        records.push(move item)
+    }
+    storage.replace_match_identity_segments(db,id,records)?
+}

@@ -17,9 +17,144 @@ class Models:
     def __init__(self):
         self.detectors = {}
         self.ocr = None
+        self.digit_path = None
+        self.sam = None
+        self.embedders = {}
+        self.launch_net = None
+
+    def digits(self, header, frame):
+        import torch
+        from web.device import best_device
+        from web.students.parseq import PARSeq
+
+        path = header["weights"]
+        if self.digit_path != path:
+            ck = torch.load(path, map_location="cpu", weights_only=True)
+            net = PARSeq(**ck["config"])
+            net.load_state_dict({k: v.float() for k, v in ck["state_dict"].items()})
+            net.to(best_device()).eval()
+            if next(net.parameters()).is_cuda:
+                net.half()
+            prior = ck.get("prior")
+            self.bank = None
+            self.bias = {}
+            if prior is not None:
+                bank = (
+                    torch.as_tensor(prior["bank"]).float().div_(255).sub_(0.5).div_(0.5)
+                )
+                with torch.no_grad():
+                    x = bank.permute(0, 3, 1, 2).to(next(net.parameters()))
+                    self.bank = net.encode(x)
+            self.spec = {
+                "rules": (prior or ck)["rules"],
+                "use_colour": ck.get("use_colour", True),
+                "trim": float(ck.get("trim", 0)),
+                "lam": float((prior or {}).get("lam", 0)),
+            }
+            self.digit_path = path
+            self.digit_model = net
+        if header["op"] == "digit_spec":
+            return {"spec": self.spec}
+        net = self.digit_model
+        teams = header["options"]["teams"]
+        with torch.no_grad():
+            # The input is a stack of 32x128 BGR tiles. Only tensor layout,
+            # normalization, and the network forward passes happen here.
+            x = torch.from_numpy(frame.reshape(-1, 32, 128, 3)).flip(-1)
+            x = x.float().div_(255).sub_(0.5).div_(0.5)
+            x = x.permute(0, 3, 1, 2).to(next(net.parameters()))
+            lp = net.score_strings(net.encode(x), [teams] * len(x))
+            if self.bank is not None:
+                missing = sorted(set(teams).difference(self.bias))
+                for i in range(0, len(missing), 8):
+                    chunk = missing[i : i + 8]
+                    logits = net.score_strings(self.bank, [chunk] * len(self.bank))
+                    self.bias.update(zip(chunk, logits.float().mean(0).cpu().tolist()))
+        return {
+            "logp": lp.cpu().tolist(),
+            "bias": [self.bias.get(k, 0.0) for k in teams],
+        }
+
+    def embeddings(self, header, frame):
+        import torch
+        from pathlib import Path
+        from web.device import best_device
+        from web.student_models import load_net
+
+        path = header["weights"]
+        if path not in self.embedders:
+            device = best_device()
+            if header["options"].get("dinov3"):
+                import timm
+
+                net = (
+                    timm.create_model(path, pretrained=True, num_classes=0)
+                    .to(device)
+                    .eval()
+                )
+                size = net.pretrained_cfg.get("input_size", (3, 224, 224))[1]
+            else:
+                net, ck = load_net(Path(path), device)
+                size = int((ck.get("input") or {}).get("size", 224))
+                if device.startswith("cuda"):
+                    net.half()
+                    if getattr(net, "head_mode", "mlp") == "bnneck":
+                        net.proj.float()
+            self.embedders[path] = (net, size)
+        net, size = self.embedders[path]
+        if header["op"] == "embed_spec":
+            return {"width": size}
+        x = (
+            torch.from_numpy(frame.reshape(-1, size, size, 3))
+            .flip(-1)
+            .float()
+            .div_(255)
+        )
+        x = (x - torch.tensor([0.485, 0.456, 0.406])) / torch.tensor(
+            [0.229, 0.224, 0.225]
+        )
+        x = x.permute(0, 3, 1, 2).contiguous().to(next(net.parameters()))
+        with torch.inference_mode():
+            return {"vectors": net(x).float().cpu().tolist()}
+
+    def launch(self, header, frame):
+        import torch
+
+        if self.launch_net is None:
+            from web.student_models import make_launch_net
+            from web.device import best_device
+
+            state = torch.load(header["weights"], weights_only=True, map_location="cpu")
+            net = make_launch_net()
+            net.load_state_dict(state["state_dict"])
+            self.launch_net = net.eval().to(best_device())
+        p = next(self.launch_net.parameters())
+        x = torch.from_numpy(frame.reshape(-1, 18, 96, 96)).to(p).div_(255)
+        scalars = torch.tensor(
+            header["options"]["scalars"], device=p.device, dtype=p.dtype
+        )
+        with torch.inference_mode():
+            return {
+                "probabilities": self.launch_net(x, scalars).sigmoid().cpu().tolist()
+            }
 
     def predict(self, header, frame):
         op = header["op"]
+        if op in {"embed_spec", "embed"}:
+            return self.embeddings(header, frame)
+        if op == "launch":
+            return self.launch(header, frame)
+        if op == "sam_load":
+            from web.mask_model import MaskModel
+
+            self.sam = MaskModel(header["weights"], header["options"])
+            return {}
+        if op.startswith("sam_"):
+            if self.sam is None:
+                raise RuntimeError("missing SAM predictor")
+            return self.sam.dispatch(op, header["options"])
+        if op in {"digit_spec", "digit_scores"}:
+            return self.digits(header, frame)
         if op == "detect":
             from ultralytics import YOLO
 

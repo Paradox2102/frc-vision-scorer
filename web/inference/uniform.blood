@@ -1,0 +1,233 @@
+namespace inference
+
+priv fn accepted_mask(move mask:SelectiveMask,cfg:UniformConfig) -> Option<SelectiveMask> {
+    if cfg.leak { mask = clean_disconnected_leaks(move mask,cfg.leak_frac,cfg.leak_gap) }
+    if !plausible_robot_mask(mask,cfg.mask_aspect,cfg.base_ratio,cfg.base_band) { return .None }
+    .Some(move mask)
+}
+
+priv fn uniform_record(mut state:UniformState,index:u64,frame:MaskFrame,cfg:UniformConfig,prompt:u64,reverse:bool) {
+    let row:Map<u64,SelectiveResult> = Map.new()
+    for oid in frame.masks.keys_view() {
+        if oid == 0 || oid > state.tracks.len() || state.tracks[oid-1].culled { continue }
+        let i = oid-1
+        let raw = frame.masks.get(oid) ?? continue
+        state.tracks[i].seen = .Some(index)
+        state.tracks[i].raw = raw.box()
+        let .Some(mask) = accepted_mask(move raw,cfg) else { state.stats.rejected += 1; continue }
+        let evidence = SelectiveEvidence{kind:"propagated",detector_overlap:state.tracks[i].overlap}
+        if (try frame.probs.get(oid)) is .Ok(prob) { evidence.tracker_prob = .Some(prob) }
+        if !reverse {
+            if state.tracks[i].visible is .Some(last) {
+                if index > last+1 {
+                    evidence.kind = "reappeared_same_id"
+                    evidence.gap_len = index-last-1
+                }
+            } else {
+                evidence.kind = if state.tracks[i].born == prompt { "initial" } else { "reprompted_new_id" }
+            }
+            if evidence.tracker_prob is .Some(p) {
+                state.tracks[i].sum += p
+                state.tracks[i].scored += 1
+            }
+            state.tracks[i].latest = .Some(mask.clone())
+            state.tracks[i].visible = .Some(index)
+        }
+        row.insert(oid,SelectiveResult{box:mask.box(),mask:.Some(move mask),evidence:move evidence})
+    }
+    state.output.history.insert(index,move row)
+}
+
+priv fn backfill_record(mut state:UniformState,index:u64,frame:MaskFrame,cfg:UniformConfig,targets:Set<u64>) -> bool {
+    let row = state.output.history.get(index) ?? Map.new()
+    let count:u64 = 0
+    for oid in frame.masks.keys_view() {
+        if !targets.contains(oid) || oid == 0 || oid > state.tracks.len() { continue }
+        let raw = frame.masks.get(oid) ?? continue
+        state.tracks[oid-1].raw = raw.box()
+        state.tracks[oid-1].seen = .Some(index)
+        if row.contains(oid) { continue }
+        let .Some(mask) = accepted_mask(move raw,cfg) else { continue }
+        let overlap = false
+        for other in row.keys_view() {
+            let entry = row.get_view(other) ?? continue
+            if entry.mask is .Some(m) {
+                if mask.ios(m) > cfg.backfill_ios { overlap = true; break }
+            }
+        }
+        if overlap { continue }
+        let evidence = SelectiveEvidence{kind:"backfilled",detector_overlap:state.tracks[oid-1].overlap}
+        if (try frame.probs.get(oid)) is .Ok(prob) { evidence.tracker_prob = .Some(prob) }
+        row.insert(oid,SelectiveResult{box:mask.box(),mask:.Some(move mask),evidence:move evidence})
+        count += 1
+    }
+    if count > 0 {
+        state.output.history.insert(index,move row)
+        state.stats.backfilled += count
+    }
+    count != 0
+}
+
+priv struct UniformChunk {
+    lo:u64
+    hi:u64
+    live:Set<u64>
+    fresh:bool = true
+}
+
+priv fn uniform_prompt(mut w:Worker,mut state:UniformState,mut chunk:UniformChunk,
+                       p:Anchor,inputs:TrackingInputs,cfg:UniformConfig) -> bool fails {Error} {
+    let at = std.num.max(chunk.lo,p.frame)-chunk.lo
+    if at >= chunk.hi-chunk.lo { fail problem("SAM prompt outside its chunk") }
+    let success = sam_prompt(mut w,at,p.oid,p.box,inputs.width,inputs.height,cfg.sam2,p.negative)?
+    state.stats.prompts += 1
+    if !success { state.stats.refused += 1 }
+    else { let _ = chunk.live.insert(p.oid) }
+    success
+}
+
+priv fn uniform_prompts(mut w:Worker,mut state:UniformState,mut chunk:UniformChunk,
+                        inputs:TrackingInputs,cfg:UniformConfig,start:u64,targets:Set<u64>) -> bool fails {Error} {
+    if !chunk.fresh && !cfg.sam2 {
+        for oid in state.retired {
+            if chunk.live.contains(oid) {
+                sam_retire(mut w,oid)?
+                let _ = chunk.live.remove(oid)
+            }
+        }
+    }
+    state.retired = []
+    let prompted:Set<u64> = Set.new()
+    let pending = move state.pending
+    state.pending = []
+    for p in pending {
+        if p.oid == 0 || p.oid > state.tracks.len() || state.tracks[p.oid-1].culled { continue }
+        if !targets.is_empty() && !targets.contains(p.oid) { continue }
+        if uniform_prompt(mut w,mut state,mut chunk,p,inputs,cfg)? { let _ = prompted.insert(p.oid) }
+    }
+    if chunk.fresh || !cfg.sam2 {
+        for i in 0..state.tracks.len() {
+            let oid = state.tracks[i].oid
+            if prompted.contains(oid) || state.tracks[i].culled || !targets.is_empty() && !targets.contains(oid) { continue }
+            let .Some(seen) = state.tracks[i].seen else { continue }
+            if std.num.max(start,seen)-std.num.min(start,seen) > cfg.reseed_age { continue }
+            if !chunk.fresh && (seen < chunk.lo || seen >= chunk.hi) { continue }
+            let frame = if chunk.fresh { start } else { seen }
+            let p = Anchor{oid:oid,frame:frame,box:state.tracks[i].raw}
+            let _ = uniform_prompt(mut w,mut state,mut chunk,p,inputs,cfg)?
+        }
+    }
+    chunk.fresh = false
+    !chunk.live.is_empty()
+}
+
+priv fn uniform_backward(mut w:Worker,mut state:UniformState,inputs:TrackingInputs,cfg:UniformConfig,
+                         start:u64,stop:u64,targets:Set<u64>) needs {std.sys.Fs} fails {Error} {
+    let folder = std.path.join(inputs.folder,"chunk")
+    let end = start+1
+    let dark:u64 = 0
+    while end > stop {
+        let lo = std.num.max(stop,std.num.max(end,cfg.chunk)-cfg.chunk)
+        let chunk = UniformChunk{lo:lo,hi:end,live:Set.new()}
+        defer { std.sys.Fs.remove_tree(folder) ?? () }
+        open_chunk(mut w,inputs,lo,end,folder)?
+        defer { sam_close(mut w) ?? () }
+        state.stats.chunks += 1
+        if !uniform_prompts(mut w,mut state,mut chunk,inputs,cfg,end-1,targets)? { return }
+        sam_propagate(mut w,end-1-lo,end-1-lo,true)?
+        loop {
+            let .Some(frame) = sam_next(mut w)? else { break }
+            if frame.index >= end-lo { continue }
+            let index = lo+frame.index
+            if targets.is_empty() { uniform_record(mut state,index,frame,cfg,inputs.prompt,true) }
+            else if backfill_record(mut state,index,frame,cfg,targets) { dark = 0 }
+            else {
+                dark += 1
+                if dark >= cfg.dark_stop { return }
+            }
+        }
+        end = lo
+    }
+}
+
+priv fn uniform_backfill(mut w:Worker,mut state:UniformState,inputs:TrackingInputs,cfg:UniformConfig)
+        needs {std.sys.Fs} fails {Error} {
+    let requests = move state.backfill
+    state.backfill = []
+    let cursor = requests.len()
+    while cursor > 0 {
+        let frame = requests[cursor-1].frame
+        let targets:Set<u64> = Set.new()
+        let prompts:Vec<Anchor> = []
+        while cursor > 0 && requests[cursor-1].frame == frame {
+            cursor -= 1
+            let item = requests[cursor]
+            let t = state.tracks[item.oid-1]
+            if t.culled || (t.visible ?? frame) < frame+cfg.min_age { continue }
+            prompts.push(item.clone())
+            let _ = targets.insert(item.oid)
+        }
+        if targets.is_empty() || frame == 0 { continue }
+        prompts.reverse()
+        state.pending = move prompts
+        let stop = frame-std.num.min(frame,cfg.backfill_span)
+        uniform_backward(mut w,mut state,inputs,cfg,frame,stop,targets)?
+    }
+}
+
+priv fn uniform_forward(mut w:Worker,mut state:UniformState,inputs:TrackingInputs,cfg:UniformConfig,start:u64)
+        needs {std.sys.Fs,vision.Media} fails {Error} {
+    let folder = std.path.join(inputs.folder,"chunk")
+    let total = inputs.frames.len()
+    let cursor = start
+    let boundary = std.num.min(total-1,start+uniform_interval(cfg,0))
+    while cursor < total {
+        let lo = cursor
+        let hi = std.num.min(total,lo+cfg.chunk)
+        let chunk = UniformChunk{lo:lo,hi:hi,live:Set.new()}
+        defer { std.sys.Fs.remove_tree(folder) ?? () }
+        open_chunk(mut w,inputs,lo,hi,folder)?
+        defer { sam_close(mut w) ?? () }
+        state.stats.chunks += 1
+        while cursor < hi {
+            let last = std.num.min(hi-1,boundary)
+            if uniform_prompts(mut w,mut state,mut chunk,inputs,cfg,cursor,Set.new())? {
+                sam_propagate(mut w,cursor-lo,last-cursor,false)?
+                loop {
+                    let .Some(frame) = sam_next(mut w)? else { break }
+                    if frame.index >= hi-lo { continue }
+                    let index = lo+frame.index
+                    if index >= cursor && index <= last { uniform_record(mut state,index,frame,cfg,inputs.prompt,false) }
+                }
+            }
+            cursor = last+1
+            if last == boundary {
+                uniform_boundary(mut state,inputs,boundary,cfg)
+                if cursor < total { boundary = std.num.min(total-1,cursor+uniform_interval(cfg,cursor-start)) }
+            }
+        }
+    }
+}
+
+pub fn uniform(mut w:Worker,inputs:TrackingInputs,settings:Map<str,std.json.Value>) -> TrackingOutput
+        needs {std.sys.Fs,std.sys.Env,vision.Media} fails {Error} {
+    let state = UniformState{stats:UniformStats{},output:TrackingOutput{}}
+    if inputs.frames.is_empty() { return move state.output }
+    if inputs.scale <= 0.0 || inputs.width == 0 || inputs.height == 0 || inputs.prompt >= inputs.frames.len() {
+        fail problem("Invalid SAM camera or prompt")
+    }
+    let folder = std.path.join(inputs.folder,"chunk")
+    if std.sys.Fs.exists(folder) ?? true { fail problem("SAM chunk path already exists") }
+    let cfg = uniform_config(inputs,settings)
+    let .Some(start) = uniform_bootstrap(mut state,inputs,cfg) else { return move state.output }
+    if start > 0 {
+        let initial = state.pending.clone()
+        uniform_backward(mut w,mut state,inputs,cfg,start,0,Set.new())?
+        state.pending = move initial
+    }
+    uniform_forward(mut w,mut state,inputs,cfg,start)?
+    if cfg.backfill { uniform_backfill(mut w,mut state,inputs,cfg)? }
+    for t in state.tracks { state.output.colors.insert(t.oid,t.color.clone()) }
+    state.output.stats = std.json.decode<Map<str,std.json.Value>>(std.json.encode(state.stats)) ?? Map.new()
+    move state.output
+}

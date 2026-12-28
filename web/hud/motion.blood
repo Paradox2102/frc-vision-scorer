@@ -1,0 +1,114 @@
+namespace hud
+
+priv struct Motion {
+    gray:Vec<u8>,ink:Vec<u8>,body:Vec<u8>,quality:f64,
+    index:u64,frame:i64,xy:vision.XY,camera:u64,bearing:f64
+}
+
+priv fn regions(crop:vision.Frame,red:bool) -> (Vec<u8>,Vec<u8>,f64) needs {Draw} {
+    let ink = Vec.filled<u8>(9216,0)
+    let body = Vec.filled<u8>(9216,0)
+    for i in 0..ink.len() {
+        let b = crop.bgr[3*i].to_f64()
+        let g = crop.bgr[3*i+1].to_f64()
+        let r = crop.bgr[3*i+2].to_f64()
+        let color = if red {r-std.num.max(g,b)} else {b-std.num.max(g,r)}
+        if red && b <= 0.4*g { continue }
+        if color > (if red {23.0} else {15.0}) && i/96 >= 47 && i/96 < 84 { ink[i] = 1 }
+        if color > (if red {21.0} else {16.0}) { body[i] = 1 }
+    }
+    Draw.expand(mut ink,96,96,7,5)
+    Draw.expand(mut body,96,96,7,7)
+    let ids = Vec.filled<i32>(9216,0)
+    let stats = Vec.filled<f64>(9216,0.0)
+    let n = Draw.components(ink,96,96,mut ids,mut stats)
+    let best = -1.0
+    let quality = 0.0
+    let selected = -1i32
+    if n > 1 {
+        for i in 1..n {
+            let width = stats[7*i+2]
+            let area = stats[7*i+4]
+            let distance = square((stats[7*i+5]-48.0)/24.0)+square((stats[7*i+6]-65.0)/10.0)
+            let score = area*(-distance).exp()
+            if score > best {
+                best = score
+                selected = i.to_i32()
+                quality = square(unit(width/45.0)*unit(62.0/width)*unit(area/460.0))
+            }
+        }
+    }
+    for i in 0..ink.len() {
+        if ids[i] != selected { ink[i] = 0 }
+        let x = i%96
+        let y = i/96
+        if y < 48 {
+            body[i] = if square((y.to_f64()-48.0)/31.0)+square((x.to_f64()-48.0)/24.0) < 1.0 {1} else {0}
+        } else if y < 52 || y >= 82 || x < 23 || x >= 73 { body[i] = 0 }
+    }
+    (move ink,move body,quality)
+}
+
+priv fn middle(mut values:Vec<f64>) -> f64 {
+    values.sort_by { a,b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let n = values.len()
+    (values[(n-1)/2]+values[n/2])/2.0
+}
+
+priv fn shear(prev:Motion,next:Motion,sine:f64,fabric:bool) -> (f64,f64) needs {Draw} {
+    let options:Vec<f64> = if fabric { [60.0,0.015,2.0,11.0,2.0] } else { [75.0,0.016,3.0,13.0,1.0] }
+    let out = Vec.filled<f64>(75*9,0.0)
+    let n = if fabric { Draw.flow(prev.gray,next.gray,prev.ink,96,options,mut out) }
+            else { Draw.flow(prev.gray,next.gray,prev.body,96,options,mut out) }
+    let points:Vec<vision.XYZ> = []
+    for j in 0..n {
+        let i = j*9
+        if out[i+6] <= 0.0 || out[i+7] <= 0.0 || out[i+8] >= (if fabric {20.0} else {21.0}) { continue }
+        if (out[i+4]-out[i]).hypot(out[i+5]-out[i+1]) >= (if fabric {0.85} else {0.8}) { continue }
+        if fabric {
+            let x = std.num.clamp(out[i+2].round_ties_even(),0.0,95.0).to_u64()
+            let y = std.num.clamp(out[i+3].round_ties_even(),0.0,95.0).to_u64()
+            if next.ink[y*96+x] == 0 { continue }
+        }
+        points.push(vision.xyz((out[i]+out[i+2])/2.0,(out[i+1]+out[i+3])/2.0,out[i+3]-out[i+1]))
+    }
+    if points.len() < (if fabric {4u64} else {6u64}) { return (0.0,0.0) }
+    let steps:Vec<f64> = []
+    for a in points {
+        for b in points {
+            if a.x-b.x > (if fabric {16.0} else {13.0}) && (a.y-b.y).abs() < (if fabric {13.0} else {21.0}) {
+                steps.push((b.z-a.z)/(a.x-b.x)/sine)
+            }
+        }
+    }
+    if steps.len() < (if fabric {4u64} else {5u64}) { return (0.0,0.0) }
+    let rate = middle(mut steps)
+    for i in 0..steps.len() { steps[i] = (steps[i]-rate).abs() }
+    let noise = middle(mut steps)
+    let weight = unit(steps.len().to_f64()/(if fabric {25.0} else {36.0}))/(1.0+square(noise/(if fabric {0.10} else {0.11})))
+    (rate,weight)
+}
+
+priv fn estimate_turn(prev:Motion,next:Motion,center:vision.XYZ,fps:f64) -> (f64,f64) needs {Draw} {
+    if prev.index+1 != next.index || prev.camera != next.camera || (next.frame-prev.frame).to_f64() > fps*0.22 { return (0.0,0.0) }
+    let d = prev.xy.distance(vision.xy(center.x,center.y))
+    let a = center.z-0.13
+    let b = center.z-0.39
+    let lo = a/d.hypot(a)
+    let hi = b/d.hypot(b)
+    if lo < 0.09 || hi < 0.09 { return (0.0,0.0) }
+    let rate = 0.0
+    let trust = 0.0
+    if prev.quality >= 0.05 && next.quality >= 0.05 {
+        let (x,w) = shear(prev,next,lo,true)
+        rate = x
+        trust = w
+    }
+    if trust < 0.15 {
+        let (x,w) = shear(prev,next,hi,false)
+        rate = x
+        trust = w*0.65
+    }
+    let angle = next.bearing-prev.bearing
+    (rate+angle.sin().atan2(angle.cos()),trust)
+}

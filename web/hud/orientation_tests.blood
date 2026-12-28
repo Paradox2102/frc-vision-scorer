@@ -1,0 +1,56 @@
+namespace hud
+
+test "orientation reference eligibility rejects the target, other events and future data" {
+    assert eligible("2026cur_sf13m1",["2026cur_qm99","2026cur_sf11m1"])
+    assert !eligible("2026cur_qm8",["2026cur_qm6","2026cur_qm8"])
+    assert !eligible("2026cur_sf9m1",["2026cur_sf11m1"])
+    assert !eligible("2026cur_qm8",["2026hop_qm1"])
+    assert !eligible("2026cur_qm8",["2026cur_qm01"])
+    assert !eligible("2026cur_qm8",[])
+}
+
+test "turn decoder crosses zero and cannot infer the intake direction from a square" {
+    let samples:Vec<Sample> = []
+    for i in 0..20u64 {
+        let a = (310.0+16.0*i.to_f64())*PI/180.0
+        let fit = Registration {score:1.0,axis:polar(4.0*a),shift:zero()}
+        let v = HeadingView {camera:0,main:true,fit:fit,bearing:0.0}
+        samples.push(Sample {index:i,frame:6*i.to_i64(),slot:"B1",team:.Some("3197"),red:false,xy:zero(),views:[move v]})
+    }
+    let (_,known) = decode_heading(samples,60.0)
+    for b in known { assert !b }
+    for i in 0..samples.len() {
+        let a = (310.0+16.0*i.to_f64())*PI/180.0
+        samples[i].views[0].appearance = [polar(a),polar(2.0*a),polar(4.0*a)]
+    }
+    let (yaw,directed) = decode_heading(samples,60.0)
+    for i in 0..samples.len() {
+        let d = (310.0+16.0*i.to_f64())*PI/180.0-yaw[i]
+        assert directed[i] && d.sin().atan2(d.cos()).abs() < 12.0*PI/180.0
+    }
+}
+
+test "bumper registration and legacy boxes use the camera lens in crop coordinates" {
+    provide {Draw} {
+        let cam = vision.Camera.from_json(r#"{"K":[[550,0,160],[0,550,80],[0,0,1]],"D":[0,0,0,0,0],"rvec":[2.24,0,0],"tvec":[0,0,5],"mode":"pinhole","image_size":[320,160]}"#) ?? fail std.NotFound {}
+        let p = zero()
+        let angle = 25.0*PI/180.0
+        let top = bumper_ring(cam,p,angle,0.21) ?? fail std.NotFound {}
+        let bottom = bumper_ring(cam,p,angle,0.05) ?? fail std.NotFound {}
+        let img = vision.Frame.black(320,160) ?? fail std.NotFound {}
+        for j in 0..4u64 {
+            let k = (j+1)%4
+            if top[j].x <= top[k].x { continue }
+            polygon(mut img,[project(top[j]),project(top[k]),project(bottom[k]),project(bottom[j])],bgr(180,40,40),1.0)
+        }
+        let tr = heading_transform(cam,p,320,160) ?? fail std.NotFound {}
+        let crop = tile(img,tr) ?? fail std.NotFound {}
+        let fit = fit_square(crop,false,cam,p,tr) ?? fail std.NotFound {}
+        let recovered = degrees(fit.axis.y.atan2(fit.axis.x)/4.0,90.0)
+        assert (recovered-25.0).abs() <= 5.0 && magnitude(fit.axis) >= 0.16
+        let frames = std.json.Value.parse(r#"[{"robots":[{"slot":"B1","field_pos":[0,0]}]},{"robots":[]},{"robots":[{"slot":"B1","field_pos":[0,0]}]}]"#)?
+        let lines = build_backfill_lines(frames,cam,0.475,320,160)
+        assert lines.get(0)?.get("main")?.len() == 1
+        assert lines.get(2)?.get("radar")?.at(0)?.get("trail")?.len() == 1
+    }
+}

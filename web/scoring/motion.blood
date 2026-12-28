@@ -1,0 +1,252 @@
+namespace scoring
+
+@derive(Copy)
+pub struct Blob {u:f64,v:f64,area:f64}
+
+@derive(Copy)
+pub struct Stroke {u:f64,v:f64,du:f64,dv:f64}
+
+pub struct Motion {
+    chroma:Chroma, threshold:i64,on:f32,off:f32,delta:f32
+    min_area:f64,max_area:f64,aspect:f64,air:bool
+}
+
+priv fn motion_config(c:FloorConfig,air:bool) -> Motion {
+    if air {
+        let a = AirConfig {}
+        return Motion {chroma:chroma(c),threshold:a.motion_diff_min.to_i64(),on:a.yellow_on_thresh.to_f32(),
+            off:a.yellow_off_max.to_f32(),delta:a.yellow_delta_min.to_f32(),
+            min_area:a.blob_area_min_px,max_area:a.blob_area_max_px,aspect:a.blob_max_aspect,air:true}
+    }
+    let l = LaunchConfig {}
+    Motion {chroma:chroma(c),threshold:l.motion_diff_min.to_i64(),on:l.yellow_on_thresh.to_f32(),
+        off:l.yellow_off_max.to_f32(),delta:0.0,min_area:l.blob_area_min_px,max_area:l.blob_area_max_px,
+        aspect:l.blob_max_aspect,air:false}
+}
+
+priv fn launch_motion(c:LaunchConfig) -> Motion {
+    motion_config(FloorConfig {hue_lo_0:c.hue_lo_0,hue_lo_1:c.hue_lo_1,hue_hi_0:c.hue_hi_0,hue_hi_1:c.hue_hi_1,
+        sat_lo:c.sat_lo,sat_hi:c.sat_hi,val_lo:c.val_lo,val_hi:c.val_hi,lab_b_lo:c.lab_b_lo,lab_b_hi:c.lab_b_hi,
+        lab_a_hi_0:c.lab_a_hi_0,lab_a_hi_1:c.lab_a_hi_1},false)
+}
+
+priv fn air_motion(c:AirConfig) -> Motion {
+    motion_config(FloorConfig {hue_lo_0:c.hue_lo_0,hue_lo_1:c.hue_lo_1,hue_hi_0:c.hue_hi_0,hue_hi_1:c.hue_hi_1,
+        sat_lo:c.sat_lo,sat_hi:c.sat_hi,val_lo:c.val_lo,val_hi:c.val_hi,lab_b_lo:c.lab_b_lo,lab_b_hi:c.lab_b_hi,
+        lab_a_hi_0:c.lab_a_hi_0,lab_a_hi_1:c.lab_a_hi_1},true)
+}
+
+priv fn change(a:[u8],b:[u8],i:u64,j:u64) -> i64 {
+    let x = (a[i].to_i64()-b[j].to_i64()).abs()
+    let y = (a[i+1].to_i64()-b[j+1].to_i64()).abs()
+    let z = (a[i+2].to_i64()-b[j+2].to_i64()).abs()
+    std.num.max(x,std.num.max(y,z))
+}
+
+priv fn repeated(a:vision.Frame,b:vision.Frame) -> bool {
+    if a.width != b.width || a.height != b.height || !a.valid() || !b.valid() {return false}
+    let changed:u64 = 0
+    let n:u64 = 0
+    let w = a.width.to_u64()
+    for j in 0..((a.height.to_u64()+7)/8) {
+        for i in 0..((w+7)/8) {
+            let k = 24*(j*w+i)
+            if change(a.bgr,b.bgr,k,k) > 12 {changed += 1}
+            n += 1
+        }
+    }
+    changed*100 < n
+}
+
+priv fn possible(v:[u8],k:u64) -> bool {
+    let b = v[k].to_u64()
+    let g = v[k+1].to_u64()
+    let r = v[k+2].to_u64()
+    r >= 55 && g >= 50 && r >= b+10 && g >= b+8
+}
+
+// Average the two adjacent even lines onto the odd scanline grid.
+// Integer ties round to even, as in OpenCV's addWeighted.
+priv fn blend(a:u8,b:u8) -> u8 {
+    let n = a.to_u32()+b.to_u32()
+    ((n/2)+(if n%4 == 3 {1u32} else {0u32})).to_u8()
+}
+
+priv struct Fields {even:vision.Frame,odd:vision.Frame}
+
+priv fn fields(frame:vision.Frame) -> Fields {
+    let w = frame.width.to_u64()
+    let h = (frame.height.to_u64()-1)/2
+    let a = Vec.filled<u8>(3*w*h,0)
+    let b = Vec.filled<u8>(3*w*h,0)
+    for j in 0..h {
+        let offset = 6*j*w
+        b.copy_from_slice(3*j*w,frame.bgr,offset+3*w,3*w)
+        for i in 0..(3*w) {a[3*j*w+i] = blend(frame.bgr[offset+i],frame.bgr[offset+i+6*w])}
+    }
+    Fields {even:vision.Frame {width:frame.width,height:h.to_u32(),bgr:a},
+            odd:vision.Frame {width:frame.width,height:h.to_u32(),bgr:b}}
+}
+
+// Require motion in the line pair and combing stronger than the static
+// edge. Erode with a 2-by-3 rectangular kernel before counting votes.
+priv fn combing(frame:vision.Frame,prev:vision.Frame,inter:Fields,threshold:i64) -> bool {
+    if frame.width != prev.width || frame.height != prev.height {return false}
+    let w = frame.width.to_u64()
+    let h = inter.even.height.to_u64()
+    let mask = Vec.filled<bool>(w*h,false)
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y*w+x)*3
+            let contrast = change(inter.even.bgr,inter.odd.bgr,i,i)
+            if contrast < threshold {continue}
+            let a = (2*y*w+x)*3
+            if contrast <= change(frame.bgr,frame.bgr,a,a+6*w)+14 {continue}
+            let b = a+3*w
+            mask[y*w+x] = change(frame.bgr,prev.bgr,a,a) >= 12 || change(frame.bgr,prev.bgr,b,b) >= 12
+        }
+    }
+    let count:u64 = 0
+    let needed = (w*h).to_f64()*0.00015
+    for i in 0..mask.len() {
+        if !mask[i] {continue}
+        let x = i%w
+        if (x > 0 && !mask[i-1]) || (x+1 < w && !mask[i+1]) {continue}
+        if i >= w && (!mask[i-w] || (x > 0 && !mask[i-w-1]) || (x+1 < w && !mask[i-w+1])) {continue}
+        count += 1
+        if count.to_f64() >= needed {return true}
+    }
+    false
+}
+
+priv struct Region {
+    x:u64 = 0,y:u64 = 0,scale:f64 = 1.0,offset:f64 = 0.0
+    masks:Vec<Rect> = []
+}
+
+priv fn exclusions(mut roi:Region,boxes:Vec<Rect>,lip:bool) {
+    for b in boxes {
+        let top = b.y0+(if lip {0.15*std.num.max(1.0,b.y1-b.y0)} else {0.0})
+        let y0 = ((top-roi.y.to_f64()-roi.offset)/roi.scale).to_i64()
+        let y1 = ((b.y1-roi.y.to_f64())/roi.scale).to_i64()+1
+        roi.masks.push(Rect {x0:b.x0.to_i64().to_f64()-roi.x.to_f64(),x1:b.x1.to_i64().to_f64()-roi.x.to_f64(),
+                             y0:y0.to_f64(),y1:y1.to_f64()})
+    }
+}
+
+priv struct Shape {
+    area:u64 = 0,x:u64 = 0,y:u64 = 0,x0:u64,y0:u64,x1:u64 = 0,y1:u64 = 0
+}
+
+priv fn components(indices:Vec<u64>,w:u64,h:u64,r:Region,c:Motion) -> Vec<Blob> needs {ImageOps} {
+    let out:Vec<Blob> = []
+    if indices.is_empty() {return out}
+    let mask = Vec.filled<u8>(w*h,0)
+    for i in indices {mask[i] = 1}
+    let labels = Vec.filled<i32>(w*h,0)
+    let n = ImageOps.labels(mask,w.to_u32(),h.to_u32(),mut labels)
+    if n < 2 {return out}
+    let groups = Vec.filled<Shape>(n.to_u64(),Shape {x0:w,y0:h})
+    for i in indices {
+        let k = labels[i].to_u64()
+        let x = i%w
+        let y = i/w
+        groups[k].area += 1
+        groups[k].x += x; groups[k].y += y
+        groups[k].x0 = std.num.min(groups[k].x0,x); groups[k].x1 = std.num.max(groups[k].x1,x)
+        groups[k].y0 = std.num.min(groups[k].y0,y); groups[k].y1 = std.num.max(groups[k].y1,y)
+    }
+    for g in groups {
+        let area = g.area.to_f64()*r.scale
+        if area < c.min_area || area > c.max_area {continue}
+        let bw = (g.x1-g.x0+1).to_f64()
+        let bh = (g.y1-g.y0+1).to_f64()*r.scale
+        if std.num.max(bw,bh)/std.num.min(bw,bh) > c.aspect {continue}
+        out.push(Blob {u:g.x.to_f64()/g.area.to_f64()+r.x.to_f64(),
+                       v:g.y.to_f64()/g.area.to_f64()*r.scale+r.offset+r.y.to_f64(),area:area})
+    }
+    out
+}
+
+priv struct Blobs {old:Vec<Blob> = [],fresh:Vec<Blob> = []}
+
+priv fn moving(a:vision.Frame,b:vision.Frame,r:Region,c:Motion) -> Blobs needs {ImageOps} {
+    if !a.valid() || !b.valid() || a.width != b.width || a.height != b.height {return Blobs {}}
+    let w = a.width.to_u64()
+    let h = a.height.to_u64()
+    let pixels:Vec<u64> = []
+    let prev:Vec<u8> = []
+    let curr:Vec<u8> = []
+    for i in 0..(w*h) {
+        let k = 3*i
+        if !possible(b.bgr,k) && (c.air || !possible(a.bgr,k)) {continue}
+        if change(a.bgr,b.bgr,k,k) < c.threshold || masked(r.masks,(i%w).to_f64(),(i/w).to_f64()) {continue}
+        pixels.push(i)
+        for j in k..(k+3) {prev.push(a.bgr[j]); curr.push(b.bgr[j])}
+    }
+    if pixels.is_empty() {return Blobs {}}
+    let pa = yellow(prev,c.chroma)
+    let pb = yellow(curr,c.chroma)
+    let old:Vec<u64> = []
+    let fresh:Vec<u64> = []
+    for i in 0..pixels.len() {
+        if !c.air && pa[i] >= c.on && pb[i] <= c.off {old.push(pixels[i])}
+        if (pb[i] >= c.on && pa[i] <= c.off) || (c.air && pb[i] >= c.on+0.04 && pb[i]-pa[i] >= c.delta) {
+            fresh.push(pixels[i])
+        }
+    }
+    Blobs {old:components(old,w,h,r,c),fresh:components(fresh,w,h,r,c)}
+}
+
+@derive(Copy)
+priv struct Link {cost:f64,i:u64,j:u64}
+priv fn closest(a:Link,b:Link) -> std.Ordering {compare_float(a.cost,b.cost)}
+
+priv fn link(blobs:Blobs,dt:f64,c:LaunchConfig) -> Vec<Stroke> {
+    let pairs:Vec<Link> = []
+    let scale = dt*60.0
+    for i in 0..blobs.old.len() {
+        let a = blobs.old[i]
+        for j in 0..blobs.fresh.len() {
+            let b = blobs.fresh[j]
+            let d = (b.u-a.u).hypot(b.v-a.v)
+            if d < c.link_min_px*scale || d > c.link_max_px*scale {continue}
+            if std.num.max(a.area,b.area)/std.num.max(1.0,std.num.min(a.area,b.area)) <= 4.5 {
+                pairs.push(Link {cost:d,i:i,j:j})
+            }
+        }
+    }
+    pairs.sort_by(closest)
+    let used_a = Vec.filled<bool>(blobs.old.len(),false)
+    let used_b = Vec.filled<bool>(blobs.fresh.len(),false)
+    let out:Vec<Stroke> = []
+    for row in pairs {
+        if used_a[row.i] || used_b[row.j] {continue}
+        used_a[row.i] = true; used_b[row.j] = true
+        let a = blobs.old[row.i]
+        let b = blobs.fresh[row.j]
+        let dv = (b.v-a.v)/scale
+        if dv <= -c.min_upward_px {out.push(Stroke {u:a.u,v:a.v,du:(b.u-a.u)/scale,dv:dv})}
+    }
+    out
+}
+
+priv struct Scan {strokes:Vec<Stroke>,interlaced:bool}
+
+priv fn motion(frame:vision.Frame,previous:Option<vision.Frame>,dt:f64,v:View,m:Dynamic,c:Motion,l:LaunchConfig) -> Scan needs {ImageOps} {
+    let r = Region {}
+    if frame.height >= 9 {
+        let inter = fields(frame)
+        let use_fields = if previous is .Some(prev) {combing(frame,prev,inter,c.threshold)} else {true}
+        if use_fields {
+            r.scale = 2.0; r.offset = 1.0
+            exclusions(mut r,v.masks,false); exclusions(mut r,m.robots,false); exclusions(mut r,m.persons,false)
+            let b = moving(inter.even,inter.odd,r,c)
+            return Scan {strokes:link(b,1.0/60.0,l),interlaced:true}
+        }
+    }
+    exclusions(mut r,v.masks,false); exclusions(mut r,m.robots,false); exclusions(mut r,m.persons,false)
+    let prev = previous ?? return Scan {strokes:[],interlaced:false}
+    let b = moving(prev,frame,r,c)
+    Scan {strokes:link(b,std.num.max(1.0/60.0,std.num.min(0.15,dt)),l),interlaced:false}
+}

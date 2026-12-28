@@ -1,0 +1,197 @@
+namespace inference
+
+priv struct WinState {
+    outcome:WindowOutcome
+    seed_area:u64 = 0
+    dark_streak:u64 = 0
+    settle_oid:Option<u64> = .None
+    settle_streak:u64 = 0
+    last_near_border:bool = false
+}
+
+pub struct ExitMachine {
+    cfg:SelectiveConfig
+    width:u32
+    height:u32
+    seed_boxes:Map<u64,Box>
+    priv wins:Vec<WinState>
+    priv pairs:Map<str,u64>
+    priv last:Option<u64> = .None
+}
+
+pub fn ExitMachine.new(group:[WindowSpec],seed_boxes:Map<u64,Box>,width:u32,height:u32,cfg:SelectiveConfig) -> ExitMachine {
+    let wins:Vec<WinState> = []
+    for spec in group {
+        let outcome = WindowOutcome{spec:spec.clone(),state:"",close_frame:spec.seed_frame,masks:Map.new(),probs:Map.new()}
+        wins.push(WinState{outcome:move outcome})
+    }
+    ExitMachine{cfg:cfg.clone(),width:width,height:height,seed_boxes:seed_boxes.clone(),wins:move wins,pairs:Map.new()}
+}
+
+priv fn settled_at(obs:Map<u64,FrameObs>,mask:SelectiveMask,area:u64,cfg:SelectiveConfig) -> Option<u64> {
+    if area == 0 { return .None }
+    let candidate:Option<u64> = .None
+    for id in obs.keys_view() {
+        let item = obs.get(id) ?? continue
+        if mask.in_box(item.box).to_f64()/area.to_f64() < cfg.ioma_exit { continue }
+        if candidate.is_some() || item.margin < cfg.margin_exit { return .None }
+        candidate = .Some(id)
+    }
+    let .Some(oid) = candidate else { return .None }
+    let item = obs.get(oid) ?? return .None
+    for id in obs.keys_view() {
+        if id == oid { continue }
+        let other = obs.get(id) ?? continue
+        if expanded_iou(item.box,other.box,0.0) > 0.0 { return .None }
+    }
+    candidate
+}
+
+priv fn healthy_window(state:str) -> bool { state == "clean" || state == "swap" || state == "end" }
+
+priv fn close_window(mut w:WinState,state:str,frame:u64,swap_to:Option<u64>) {
+    w.outcome.state = state.clone()
+    w.outcome.close_frame = frame
+    w.outcome.swap_to = swap_to
+    if !healthy_window(state) {
+        w.outcome.masks = Map.new()
+        w.outcome.probs = Map.new()
+    }
+}
+
+priv fn evaluate_window(mut w:WinState,frame:u64,obs:Map<u64,FrameObs>,masks:Map<u64,SelectiveMask>,
+                        probs:Map<u64,f64>,width:u32,height:u32,cfg:SelectiveConfig) {
+    if !w.outcome.state.is_empty() { return }
+    let spec = w.outcome.spec.clone()
+    if frame < spec.seed_frame || frame > spec.seed_frame && frame < spec.entry_frame { return }
+    let mask = masks.get(spec.oid) ?? SelectiveMask{x:0,y:0,width:0,height:0,pixels:[]}
+    let area = mask.area()
+    if frame == spec.seed_frame { w.seed_area = area }
+    if frame < spec.entry_frame { return }
+    if frame == spec.entry_frame {
+        let valid = if (try obs.get(spec.oid)) is .Ok(item) { mask.in_box(item.box) > 0 } else { false }
+        if !valid { close_window(mut w,"stale",frame,.None); return }
+    }
+    if area == 0 {
+        if w.last_near_border { close_window(mut w,"edge",frame,.None); return }
+        w.dark_streak += 1
+        w.settle_oid = .None
+        w.settle_streak = 0
+        if w.dark_streak >= cfg.min_streak { close_window(mut w,"degraded",frame,.None) }
+        return
+    }
+    w.dark_streak = 0
+    if spec.trigger != "starve" && w.seed_area > 0 && area.to_f64() < cfg.area_degradation*w.seed_area.to_f64() {
+        close_window(mut w,"degraded",frame,.None)
+        return
+    }
+    w.last_near_border = near_border(mask.box(),width,height,cfg.border_margin_px)
+    let candidate = settled_at(obs,mask,area,cfg)
+    w.outcome.masks.insert(frame,move mask)
+    if (try probs.get(spec.oid)) is .Ok(p) { w.outcome.probs.insert(frame,p) }
+    let .Some(id) = candidate else {
+        w.settle_oid = .None
+        w.settle_streak = 0
+        return
+    }
+    if w.settle_oid == candidate { w.settle_streak += 1 }
+    else { w.settle_oid = candidate; w.settle_streak = 1 }
+    if w.settle_streak >= cfg.min_streak {
+        if id == spec.oid { close_window(mut w,"clean",frame,.None) }
+        else { close_window(mut w,"swap",frame,candidate) }
+    }
+}
+
+priv fn capture_coast(mut w:WinState,frame:u64,cfg:SelectiveConfig) {
+    if !cfg.kill_coast || w.outcome.coast_seed_frame.is_some() || frame < cfg.min_streak { return }
+    let cutoff = frame-cfg.min_streak
+    let frames = w.outcome.masks.keys()
+    frames.retain { f => f <= cutoff }
+    frames.sort()
+    let n = std.num.min(frames.len(),std.num.max(cfg.velocity_deltas,1u64)+1)
+    for i in (frames.len()-n)..frames.len() {
+        let mask = w.outcome.masks.get(frames[i]) ?? continue
+        w.outcome.coast_boxes.push(mask.box())
+        w.outcome.coast_seed_frame = .Some(frames[i])
+    }
+}
+
+@derive(Copy)
+priv struct ActiveWindow { oid:u64,index:u64 }
+
+priv fn check_killed(mut machine:ExitMachine,frame:u64,masks:Map<u64,SelectiveMask>) {
+    let active:Vec<ActiveWindow> = []
+    let cfg = machine.cfg
+    for i in 0..machine.wins.len() {
+        let out = machine.wins[i].outcome
+        if out.state.is_empty() && frame >= out.spec.seed_frame && frame >= out.spec.entry_frame {
+            active.push(ActiveWindow{oid:out.spec.oid,index:i})
+        }
+    }
+    active.sort_by_key { w => w.oid }
+    for i in 0..active.len() {
+        let a = active[i]
+        for j in (i+1)..active.len() {
+            let b = active[j]
+            let key = "${a.oid}/${b.oid}"
+            let overlap = if (try masks.get(a.oid)) is .Ok(left) {
+                if (try masks.get(b.oid)) is .Ok(right) {
+                    left.area() > 0 && right.area() > 0 && left.pixel_iou(right) >= cfg.mask_overlap_exit
+                } else { false }
+            } else { false }
+            if !overlap { machine.pairs.insert(move key,0); continue }
+            let streak = (machine.pairs.get(key) ?? 0)+1
+            machine.pairs.insert(move key,streak)
+            if streak >= cfg.min_streak {
+                for index in [a.index,b.index] {
+                    capture_coast(mut machine.wins[index],frame,cfg)
+                    close_window(mut machine.wins[index],"killed",frame,.None)
+                }
+            }
+        }
+    }
+}
+
+pub fn ExitMachine.step(mut machine:ExitMachine,frame_idx:u64,history:Map<u64,Map<u64,FrameObs>>,
+                        masks:Map<u64,SelectiveMask>,probs:Map<u64,f64>) -> bool {
+    let obs = history.get(frame_idx) ?? Map.new()
+    machine.last = .Some(frame_idx)
+    for i in 0..machine.wins.len() {
+        evaluate_window(mut machine.wins[i],frame_idx,obs,masks,probs,machine.width,machine.height,machine.cfg)
+    }
+    check_killed(mut machine,frame_idx,masks)
+    let all = true
+    for i in 0..machine.wins.len() {
+        if !machine.wins[i].outcome.state.is_empty() { continue }
+        let spec = machine.wins[i].outcome.spec.clone()
+        if effective_window_max(spec,machine.cfg) is .Some(cap) {
+            if frame_idx >= spec.seed_frame+cap { close_window(mut machine.wins[i],"end",frame_idx,.None); continue }
+        }
+        all = false
+    }
+    all
+}
+
+pub fn ExitMachine.closed_oids(machine:ExitMachine) -> Set<u64> {
+    let open:Set<u64> = Set.new()
+    let closed:Set<u64> = Set.new()
+    for w in machine.wins { if w.outcome.state.is_empty() { let _ = open.insert(w.outcome.spec.oid) } }
+    for w in machine.wins {
+        if !open.contains(w.outcome.spec.oid) { let _ = closed.insert(w.outcome.spec.oid) }
+    }
+    closed
+}
+
+pub fn ExitMachine.outcomes(move machine:ExitMachine) -> Vec<WindowOutcome> {
+    let out:Vec<WindowOutcome> = []
+    while !machine.wins.is_empty() {
+        let w = machine.wins.pop() ?? break
+        if w.outcome.state.is_empty() {
+            let frame = machine.last ?? w.outcome.spec.seed_frame
+            close_window(mut w,"end",frame,.None)
+        }
+        out.push(move w.outcome)
+    }
+    out.reverse()
+    out
+}

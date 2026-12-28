@@ -178,3 +178,96 @@ extern "C" void pxhud_oval(IMAGE,int32_t x,int32_t y,int32_t a,int32_t b,uint32_
     cv::ellipse(target,{x,y},{a,b},0,0,360,color(rgb),weight,cv::LINE_AA);
     END
 }
+
+#include <opencv2/video/tracking.hpp>
+
+extern "C" int32_t pxhud_warp(const uint8_t* pixels,size_t n,uint32_t w,uint32_t h,const double* m,
+                               size_t count,uint8_t* output,size_t size,uint32_t side) noexcept {
+    if (!valid(n,w,h) || count != 6 || !valid(size,side,side)) return 0;
+    try {
+        cv::Mat src(h,w,CV_8UC3,const_cast<uint8_t*>(pixels)), dst(side,side,CV_8UC3,output);
+        cv::Mat transform(2,3,CV_64F,const_cast<double*>(m));
+        cv::warpAffine(src,dst,transform,dst.size(),cv::INTER_LINEAR | cv::WARP_INVERSE_MAP);
+        return 1;
+    } catch (...) {return 0;}
+}
+
+extern "C" void pxhud_blur(float* data,size_t count,uint32_t w,uint32_t h,int32_t k,double sigma) noexcept {
+    if (!valid(count,w,h,1) || k <= 0 || k > 65) return;
+    try {
+        cv::Mat v(h,w,CV_32F,data);
+        cv::GaussianBlur(v,v,{k,k},sigma);
+    } catch (...) {}
+}
+
+extern "C" void pxhud_sample(const float* data,size_t count,uint32_t w,uint32_t h,const float* xy,
+                             size_t n,float* out,size_t size) noexcept {
+    if (!valid(count,w,h,1) || size*2 != n || size >= 32767) return;
+    try {
+        cv::Mat src(h,w,CV_32F,const_cast<float*>(data)), dst(1,int(size),CV_32F,out);
+        cv::Mat points(1,int(size),CV_32FC2,const_cast<float*>(xy));
+        cv::remap(src,dst,points,cv::Mat(),cv::INTER_LINEAR);
+    } catch (...) {}
+}
+
+extern "C" void pxhud_expand(IMAGE,int32_t a,int32_t b) noexcept {
+    if (!valid(len,w,h,1) || a <= 0 || b <= 0 || a > 65 || b > 65) return;
+    try {
+        cv::Mat m(h,w,CV_8U,data);
+        cv::dilate(m,m,cv::getStructuringElement(cv::MORPH_RECT,{a,b}));
+    } catch (...) {}
+}
+
+extern "C" uint64_t pxhud_components(const uint8_t* data,size_t n,uint32_t w,uint32_t h,int32_t* output,
+                                    size_t count,double* stats,size_t size) noexcept {
+    if (!valid(n,w,h,1) || n != count) return 0;
+    try {
+        cv::Mat mask(h,w,CV_8U,const_cast<uint8_t*>(data)), labels(h,w,CV_32S,output), table, center;
+        int k = cv::connectedComponentsWithStats(mask,labels,table,center);
+        if (size_t(k)*7 > size) return 0;
+        for (int i=0; i<k; ++i) {
+            for (int j=0;j<5;++j) stats[i*7+j] = table.at<int>(i,j);
+            for (int j=0;j<2;++j) stats[i*7+5+j] = center.at<double>(i,j);
+        }
+        return k;
+    } catch (...) {return 0;}
+}
+
+extern "C" uint64_t pxhud_flow(const uint8_t* first,size_t n,const uint8_t* last,size_t m,const uint8_t* mask,
+                              size_t p,uint32_t side,const double* options,size_t count,double* out,size_t size) noexcept {
+    if (!valid(n,side,side,1) || n!=m || n!=p || count!=5 || !(options[0] > 0 && options[0] <= 512)) return 0;
+    try {
+        cv::Mat a(side,side,CV_8U,const_cast<uint8_t*>(first)), b(side,side,CV_8U,const_cast<uint8_t*>(last));
+        cv::Mat roi(side,side,CV_8U,const_cast<uint8_t*>(mask));
+        std::vector<cv::Point2f> orig, next, rev;
+        std::vector<uchar> status, recovered;
+        std::vector<float> error, err;
+        cv::goodFeaturesToTrack(a,orig,int(options[0]),options[1],options[2],roi,3);
+        if (orig.empty() || orig.size()*9 > size) return 0;
+        cv::Size win{int(options[3]),int(options[3])};
+        cv::TermCriteria term(3,12,0.04);
+        cv::calcOpticalFlowPyrLK(a,b,orig,next,status,error,win,int(options[4]),term);
+        cv::calcOpticalFlowPyrLK(b,a,next,rev,recovered,err,win,int(options[4]),term);
+        for (size_t i=0;i<orig.size();++i) {
+            size_t k=i*9;
+            out[k]=orig[i].x; out[k+1]=orig[i].y; out[k+2]=next[i].x; out[k+3]=next[i].y;
+            out[k+4]=rev[i].x; out[k+5]=rev[i].y; out[k+6]=status[i]; out[k+7]=recovered[i];
+            out[k+8]=error[i];
+        }
+        return orig.size();
+    } catch (...) {return 0;}
+}
+
+extern "C" void pxhud_path(IMAGE,const int32_t* coords,size_t count,uint32_t rgb,int32_t weight,
+                           int32_t closed,double alpha) noexcept {
+    BEGIN
+    const auto p = points(coords,count);
+    if (p.size() < 2) return;
+    if (weight > 0) cv::polylines(target,p,closed!=0,color(rgb),weight,cv::LINE_AA,4);
+    else {
+        auto tmp = target.clone();
+        cv::fillConvexPoly(tmp,p,color(rgb),cv::LINE_AA,4);
+        cv::addWeighted(tmp,alpha,target,1-alpha,0,target);
+    }
+    END
+}

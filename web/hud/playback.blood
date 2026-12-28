@@ -108,7 +108,7 @@ pub fn mirrored_layouts(report:std.json.Value) -> Vec<vision.CameraLayout> {
 }
 
 priv struct Playback {
-    ctx:Context, lines:Map<i64,std.json.Value>, mirrors:Vec<vision.CameraLayout>,
+    ctx:Context, tracker:Tracker, lines:Map<i64,std.json.Value>, mirrors:Vec<vision.CameraLayout>,
     first:u64, fps:f64, roster:Map<str,str>, warnings:Vec<str>
 }
 
@@ -155,12 +155,21 @@ priv fn prepare_replay(row:Map<str,std.json.Value>,dir:str,summary:std.json.Valu
             ctx.wire_segments = project_segments(event,camera,field(static_info,"calibration_segments"),wire,w,h,mut warnings)
         }
     }
+    let sx = 1.0
+    let sy = 1.0
+    if wire_enabled && chosen is .Some(c) && c.image_size.len() >= 2 && c.image_size[0] > 0 && c.image_size[1] > 0 {
+        sx = video.width.to_f64()/c.image_size[0].to_f64()
+        sy = ctx.overhead_height.to_f64()/c.image_size[1].to_f64()
+    }
+    ctx.fuel = parse_floor_fuel(floor_data(dir),video.fps,sx,sy)
+    if ctx.fuel.frames.len() > 0 { prepare_fuel_base(mut ctx.radar) }
     let ranges = field(summary,"processing_ranges")
     let first = num(ranges.at(0) ?? .Null,0)
     if ranges.len() == 0 { warnings.push("no processing_ranges: decoding from frame 0") }
     if !(first >= 0.0 && first < 9e18) { fail problem("invalid processing_ranges") }
     let fps = real(summary,"fps",numeric(row.get("fps") ?? .Null,8.0))
-    Playback {ctx:move ctx,lines:move lines,mirrors:mirrored_layouts(field(summary,"camera_orientation")),
+    let heading = tracker(static_info,ctx,model,key,video)
+    Playback {ctx:move ctx,tracker:move heading,lines:move lines,mirrors:mirrored_layouts(field(summary,"camera_orientation")),
               first:first.to_u64(),fps:if fps > 0.0 { fps } else { 8.0 },
               roster:roster_alliance_map(row.get("blue_teams") ?? .Null,row.get("red_teams") ?? .Null),
               warnings:move warnings}

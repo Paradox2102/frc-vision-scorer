@@ -1,0 +1,77 @@
+namespace scoring
+
+/// Build the existing sparse_u8 wire format. Point attribution is on
+/// the source clock while displayed volleys follow the match clock.
+pub fn fuel_document(game:Game) -> std.json.Value {
+    let f = game.floor
+    if f.snapshots.is_empty() {return .Null}
+    let out:Map<str,std.json.Value> = Map.new()
+    put(mut out,"version",1u64)
+    let season = "2026-rebuilt-welded"
+    if game.cfg.calibrations.get_view("main") is .Some(cal) {season = fallback(cal.field_season,season)}
+    put(mut out,"season",season)
+    let dimensions:Vec<f64> = [rounded(f.field.length,4),rounded(f.field.width,4)]
+    put(mut out,"field_m",dimensions)
+    let g:Map<str,std.json.Value> = Map.new()
+    put(mut g,"cell_m",f.field.cell)
+    put(mut g,"nx",f.field.nx); put(mut g,"ny",f.field.ny)
+    put(mut g,"origin","wpilib_blue_right")
+    put(mut g,"density_scale",255u64)
+    put(mut g,"encoding","sparse_u8")
+    put(mut out,"grid",g)
+    put(mut out,"sample_hz",f.cfg.sample_hz)
+    put(mut out,"config",f.cfg)
+    put(mut out,"frames",f.snapshots)
+    let meta:Map<str,std.json.Value> = Map.new()
+    put(mut meta,"replay_id",game.cfg.replay_id)
+    put(mut meta,"event_key",game.cfg.event_key)
+    put(mut meta,"match_key",game.cfg.match_key)
+    put(mut out,"meta",meta)
+    if game.relabelled is .Some(n) {
+        let labels:Map<str,std.json.Value> = Map.new()
+        put(mut labels,"states_relabelled",n)
+        put(mut out,"launch_final_labels",labels)
+    }
+    if game.attribution.len() > 0 {out.insert("point_attribution",game.attribution.clone())}
+    put(mut out,"volleys",game.volleys)
+    json(out)
+}
+
+priv fn save_fuel(game:Game,dir:str) needs {std.sys.Fs} {
+    if game.floor.snapshots.is_empty() {return}
+    let bytes = std.bytes.of_str(std.json.encode(fuel_document(game)))
+    let compressed = std.compress.gzip.compress(bytes)
+    std.sys.Fs.write_atomic(std.path.join(dir,"floor_fuel.json.gz"),compressed) ?? return
+}
+
+test "a calibrated camera drives density, cluster and model-piece snapshots" {
+    provide {ImageOps} {
+        let cfg = Config {event_key:"e",match_key:"m",replay_id:"test",fps:30.0,year:2026,
+                          field_m:[4.0,3.0],prisms:.Some([])}
+        let cal = vision.CameraCalibration {image_size:[40,30],mode:"homography",
+            h:.Some([[0.1,0.0,0.0],[0.0,0.1,0.0],[0.0,0.0,1.0]])}
+        cfg.calibrations.insert("main",cal)
+        let game = start(cfg)
+        let frame = vision.Frame {width:40,height:30,bgr:Vec.filled<u8>(40*30*3,80)}
+        for y in 10..24u64 {
+            for x in 6..18u64 {
+                let k = 3*(40*y+x)
+                frame.bgr[k] = 0; frame.bgr[k+1] = 255; frame.bgr[k+2] = 255
+            }
+        }
+        let cameras = std.json.Value.parse(r#"{"main":{"pieces":[{"box":[8,12,12,16],"conf":0.8}]}}"#) ?? .Null
+        let data = FrameData {frame_num:0,period:"auto",t_match:.Some(0.0),cameras:cameras}
+        let _ = step_views(mut game,frame,data,Map.new())
+        data.frame_num = 15
+        data.t_match = .Some(0.5)
+        let _ = step_views(mut game,frame,data,Map.new())
+        let result = finish(mut game,.Null)
+        assert jint(result,"floor_fuel_snapshots") == 2
+        let doc = fuel_document(game)
+        let frames = doc.get("frames") ?? .Null
+        let last = frames.at(1) ?? .Null
+        assert jint(child(last,"zones","blue_alliance"),"piece_count") == 1
+        assert (last.get("cells") ?? .Null).len() >= 20
+        assert (last.get("clusters") ?? .Null).len() >= 1
+    }
+}

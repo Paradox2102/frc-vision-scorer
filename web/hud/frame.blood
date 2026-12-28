@@ -9,7 +9,7 @@ pub struct Context {
     views:Vec<vision.CameraLayout> = [], ocr_regions:std.json.Value = .Null,
     camera_gaps:std.json.Value = .Null, radar:Radar, wire:Vec<Stroke> = [],
     wire_segments:Vec<Segment> = [], phantoms:u64 = 0, approx:bool = false,
-    panel_max_width:u32 = PANEL_MAX_WIDTH
+    panel_max_width:u32 = PANEL_MAX_WIDTH,fuel:Floor = Floor {}
 }
 
 priv fn json_rect(v:std.json.Value) -> Option<vision.Rect> {
@@ -88,15 +88,31 @@ priv fn entries(mut frame:vision.Frame,items:std.json.Value,rows:Map<str,Label>,
 pub fn render_radar(r:Radar,tracks:std.json.Value,rows:Map<str,Label>,fuel:std.json.Value) -> vision.Frame
     needs { Draw } {
     let img = r.base.clone()
-    draw_references(mut img,r)
     draw_pieces(mut img,r,field(fuel,"pieces"))
+    tracks_on_map(mut img,r,tracks,rows,field(fuel,"launches"))
+    img
+}
+
+priv fn tracks_on_map(mut img:vision.Frame,r:Radar,tracks:std.json.Value,rows:Map<str,Label>,launches:std.json.Value) needs {Draw} {
+    draw_references(mut img,r)
     for trails in [true,false] {
-        if !trails { draw_launches(mut img,r,field(fuel,"launches")) }
+        if !trails { draw_launches(mut img,r,launches) }
         for i in 0..tracks.len() {
             let .Some(item) = tracks.at_view(i) else { continue }
             radar_track(mut img,r,item,rows,trails)
         }
     }
+}
+
+priv fn dashboard_map(mut overhead:vision.Frame,mut fuel:Floor,r:Radar,record:std.json.Value,rows:Map<str,Label>) -> vision.Frame needs {Draw} {
+    let tracks = field(record,"radar")
+    let n = integer(record,"frame_num",-1)
+    if fuel.frames.is_empty() || n < 0 { return render_radar(r,tracks,rows,.Null) }
+    let idx = std.num.max(1u64,ceiling_time(fuel.frames,n.to_f64()))-1
+    let img = fuel_image(mut fuel,r,idx)
+    let launches = field(fuel.frames[idx].item,"launches")
+    draw_ball_tracking_overlay(mut overhead,mut fuel,n,launches)
+    tracks_on_map(mut img,r,tracks,rows,launches)
     img
 }
 
@@ -132,7 +148,7 @@ pub fn draw_frame(mut ctx:Context,frame:vision.Frame,record:std.json.Value,rows:
     }
     if ctx.ocr_regions.len() != 0 { draw_ocr_regions(mut overhead,ctx.ocr_regions) }
     if in_gap(ctx,"main",frame_num) { draw_note(mut overhead,"camera moving") }
-    let radar = render_radar(ctx.radar,field(record,"radar"),rows,.Null)
+    let radar = dashboard_map(mut overhead,mut ctx.fuel,ctx.radar,record,rows)
     let panels:Vec<vision.Frame> = []
     let corners = field(record,"corners")
     for view in ctx.views {

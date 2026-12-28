@@ -1,0 +1,125 @@
+namespace scoring
+
+pub struct RawFrame {n:i64,frame:vision.Frame}
+
+pub struct Floor {
+    cfg:FloorConfig, field:Field, views:Vec<View> = [], lut:Chroma
+    last:Option<f64> = .None
+    density:Vec<f32>, confidence:Vec<f32>, stale:Vec<f32>, observed:Vec<bool>
+    burst:Vec<GridSample> = []
+    clusters:Vec<Cluster> = [], next_cluster:u64 = 1
+    pieces:Pieces = Pieces {}
+    persons:Map<str,std.json.Value> = Map.new()
+    snapshots:Vec<std.json.Value> = []
+}
+
+priv fn begin_floor(cfg:Config) -> Floor {
+    let c = FloorConfig {yolo_piece_rect:enabled(cfg.settings,"floor_fuel_yolo_rect",false)}
+    let f = grid(cfg,c)
+    let n = f.mask.len()
+    let views:Vec<View> = []
+    if cfg.year == 2026 && enabled(cfg.settings,"floor_fuel_track",true) {
+        for id in cfg.calibrations.keys() {
+            let cal = cfg.calibrations.get(id) ?? continue
+            if view_map(id,cal,f,c) is .Some(v) {views.push(v.clone())}
+        }
+    }
+    let lut = chroma(c)
+    Floor {cfg:c,field:f,views:views,lut:lut,density:Vec.filled<f32>(n,0.0),
+           confidence:Vec.filled<f32>(n,0.0),stale:Vec.filled<f32>(n,1e6),observed:Vec.filled<bool>(n,false)}
+}
+
+// Reject single-frame airborne streaks in a three-frame burst. When
+// blocked, carry the last density forward while confidence decays.
+priv fn advance(mut f:Floor,t:f64) {
+    let dt = std.num.max(0.0,t-(f.last ?? t))
+    f.last = .Some(t)
+    let alpha = if f.cfg.ema_tau_s > 0.0 && dt > 0.0 {1.0-(-dt/f.cfg.ema_tau_s).exp()} else {1.0}
+    let decay = if f.cfg.occluded_density_decay_tau_s > 0.0 {(-dt/f.cfg.occluded_density_decay_tau_s).exp()} else {1.0}
+    for i in 0..f.density.len() {
+        let d:f32 = 2.0
+        for sample in f.burst {
+            if sample.observed[i] && sample.density[i] < d {d = sample.density[i]}
+        }
+        f.observed[i] = d <= 1.0
+        if f.observed[i] {
+            f.density[i] = if f.stale[i] > 1e5 {d} else {(1.0-alpha).to_f32()*f.density[i]+alpha.to_f32()*d}
+            f.stale[i] = 0.0
+        } else {
+            f.density[i] *= decay.to_f32()
+            f.stale[i] += dt.to_f32()
+        }
+        f.confidence[i] = if f.cfg.occluded_conf_tau_s <= 0.0 {flag(f.observed[i]).to_f32()}
+            else if f.stale[i] >= 1e5 || !f.field.mask[i] {0.0f32}
+            else {(-f.stale[i]/f.cfg.occluded_conf_tau_s.to_f32()).exp()}
+    }
+}
+
+priv fn cells(f:Floor) -> Vec<Vec<u64>> {
+    let out:Vec<Vec<u64>> = []
+    for i in 0..f.density.len() {
+        let d = (f.density[i]*255.0).round_ties_even().to_u64()
+        if d < f.cfg.sparse_min_u8 {continue}
+        let c = (f.confidence[i]*255.0).round_ties_even().to_u64()
+        out.push([i%f.field.nx,i/f.field.nx,d,c])
+    }
+    out
+}
+
+priv fn add_view(mut a:Fusion,v:View,frame:vision.Frame,data:FrameData,f:Floor) needs {ImageOps} {
+    let m = masks_for(v.id,data,f.persons.get(v.id) ?? .Null,f.cfg)
+    project(mut a,v,frame,m,f.lut,f.cfg)
+    if data.cameras.get_view(v.id) is .Some(cam) && cam.get_view("pieces") is .Some(items) && items.is_array() {
+        a.yolo = true
+        piece_detections(mut a.candidates,items,v,m,f.field)
+    }
+}
+
+priv fn floor_step(mut f:Floor,t:f64,data:FrameData,frame:vision.Frame,views:Map<str,vision.Frame>) needs {ImageOps} {
+    if f.views.is_empty() {return}
+    let a = fusion(f.field)
+    let active = false
+    for v in f.views {
+        if data.cameras.get_view(v.id) is .Some(c) && c.get_view("persons") is .Some(persons) {
+            f.persons.insert(v.id.clone(),persons.to_owned())
+        }
+        if views.get_view(v.id) is .Some(img) {
+            if !img.valid() {continue}
+            add_view(mut a,v,img,data,f)
+        } else if views.len() == 0 && v.id == "main" && frame.valid() {
+            add_view(mut a,v,frame,data,f)
+        } else {continue}
+        active = true
+    }
+    if !active {return}
+    let robots = floor_robots(data.robots)
+    let sample = extract_grid(a,f.field,robots,f.cfg.robot_footprint_m)
+    if f.cfg.track_pieces {piece_step(mut f.pieces,t,a,f.field,f.cfg,robots)}
+    f.burst.push(sample)
+    if f.burst.len() > f.cfg.burst_frames {let _ = f.burst.remove(0) ?? return}
+    if f.last is .Some(last) && t-last < 1.0/f.cfg.sample_hz-1e-6 {return}
+    advance(mut f,t)
+    let row:Map<str,std.json.Value> = Map.new()
+    put(mut row,"frame_num",data.frame_num)
+    num(mut row,"t_match",data.t_match ?? std.f64.NAN,3)
+    num(mut row,"remaining",data.remaining ?? std.f64.NAN,2)
+    if data.period == "" {row.insert("period",.Null)} else {put(mut row,"period",data.period)}
+    analyze_floor(mut f,mut row)
+    put(mut row,"cells",cells(f))
+    put(mut row,"pieces",visible_pieces(f.pieces,f.cfg.piece_min_hits))
+    put(mut row,"launches",radar(data.launches))
+    f.snapshots.push(json(row))
+}
+
+test "floor density suppresses transient ball streaks and retains occluded observations" {
+    let cfg = Config {event_key:"e",match_key:"m",replay_id:"id",year:2026,fps:30.0,field_m:[0.25,0.25]}
+    let f = begin_floor(cfg)
+    f.burst.push(GridSample {density:[0.25],observed:[true]})
+    f.burst.push(GridSample {density:[0.95],observed:[true]})
+    advance(mut f,0.0)
+    assert f.density[0] == 0.25 && f.confidence[0] == 1.0
+    f.burst = [GridSample {density:[0.0],observed:[false]}]
+    advance(mut f,8.0)
+    assert f.density[0] == 0.25 && (f.confidence[0]-0.3678794).abs() < 1e-5
+    assert cells(f)[0][2] == 64 && cells(f)[0][3] == 94
+}

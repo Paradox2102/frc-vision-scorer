@@ -1,0 +1,240 @@
+namespace inference
+
+const NO_MATCH:f64 = 1000000.0
+
+priv fn tbd_expand(b:Box,expand:f64) -> Box {
+    let dx = (b.x2-b.x1)*expand
+    let dy = (b.y2-b.y1)*expand
+    Box{x1:b.x1-dx,y1:b.y1-dy,x2:b.x2+dx,y2:b.y2+dy}
+}
+
+pub fn expanded_iou(a:Box,b:Box,expand:f64) -> f64 {
+    let x = tbd_expand(a,expand)
+    let y = tbd_expand(b,expand)
+    let both = x.intersection(y)
+    let either = x.area()+y.area()-both
+    if both > 0.0 && either > 0.0 { both/either } else { 0.0 }
+}
+
+priv fn tbd_center(b:Box) -> vision.XY { vision.xy((b.x1+b.x2)*0.5,(b.y1+b.y2)*0.5) }
+
+priv fn tbd_shift(b:Box,x:f64,y:f64) -> Box {
+    Box{x1:b.x1+x,y1:b.y1+y,x2:b.x2+x,y2:b.y2+y}
+}
+
+priv fn tbd_integer(b:Box) -> Box {
+    Box{x1:b.x1.to_i64().to_f64(),y1:b.y1.to_i64().to_f64(),x2:b.x2.to_i64().to_f64(),y2:b.y2.to_i64().to_f64()}
+}
+
+// Shortest augmenting paths on a rectangular cost matrix. Starting with
+// reversed available columns makes ties reproducible and picks the diagonal
+// for a constant square matrix. A tall matrix is solved transposed.
+pub fn selective_assignment(cost:[f64],rows:u64,cols:u64) -> Vec<(u64,u64)> fails {Error} {
+    if rows*cols != cost.len() { fail Error{message:"Invalid assignment dimensions"} }
+    let n = std.num.min(rows,cols)
+    let m = std.num.max(rows,cols)
+    if n == 0 { return [] }
+    let u = Vec.filled<f64>(n,0.0)
+    let v = Vec.filled<f64>(m,0.0)
+    let col_for = Vec.filled<u64>(n,m)
+    let row_for = Vec.filled<u64>(m,n)
+    for start in 0..n {
+        let path = Vec.filled<u64>(m,n)
+        let pending = Vec.filled<u64>(m,0)
+        let dist = Vec.filled<f64>(m,std.f64.INFINITY)
+        let seen_rows = Vec.filled<bool>(n,false)
+        let seen_cols = Vec.filled<bool>(m,false)
+        for j in 0..m { pending[j] = m-1-j }
+        let count = m
+        let current = start
+        let sink = m
+        let base = 0.0
+        while sink == m {
+            seen_rows[current] = true
+            let best = std.f64.INFINITY
+            let k = m
+            for i in 0..count {
+                let j = pending[i]
+                let at = if rows > cols { j*cols+current } else { current*cols+j }
+                let trial = base+cost[at]-u[current]-v[j]
+                if trial < dist[j] { dist[j] = trial; path[j] = current }
+                if dist[j] < best || dist[j] == best && row_for[j] == n { k = i; best = dist[j] }
+            }
+            if !best.is_finite() || k == m { fail Error{message:"No finite detection assignment"} }
+            base = best
+            let column = pending[k]
+            if row_for[column] == n { sink = column } else { current = row_for[column] }
+            seen_cols[column] = true
+            count -= 1
+            pending[k] = pending[count]
+        }
+        u[start] += base
+        for i in 0..n {
+            if i != start && seen_rows[i] { u[i] += base-dist[col_for[i]] }
+        }
+        for j in 0..m { if seen_cols[j] { v[j] -= base-dist[j] } }
+        let j = sink
+        loop {
+            let i = path[j]
+            row_for[j] = i
+            let prior = col_for[i]
+            col_for[i] = j
+            if i == start { break }
+            j = prior
+        }
+    }
+    let pairs:Vec<(u64,u64)> = []
+    if rows > cols {
+        for i in 0..m { if row_for[i] != n { pairs.push((i,row_for[i])) } }
+    } else { for i in 0..n { pairs.push((i,col_for[i])) } }
+    pairs
+}
+
+priv struct TbdTrack {
+    oid:u64
+    box:Box
+    color:str
+    centers:Vec<vision.XY>
+    frames:Vec<u64>
+    missed:u64 = 0
+    last_seen:u64
+    emb:Vec<f32>
+}
+
+pub struct TbdTracker {
+    cfg:SelectiveConfig
+    next_oid:u64
+    history:Map<u64,Map<u64,FrameObs>>
+    gap_reappearances:Vec<Gap>
+    priv tracks:Vec<TbdTrack>
+}
+
+pub fn TbdTracker.new(cfg:SelectiveConfig,first_oid:u64=1) -> TbdTracker {
+    TbdTracker{cfg:cfg.clone(),next_oid:first_oid,history:Map.new(),gap_reappearances:[],tracks:[]}
+}
+
+pub fn TbdTracker.emb_of(t:TbdTracker,oid:u64) -> Option<Vec<f64>> {
+    for track in t.tracks {
+        if track.oid != oid || track.emb.is_empty() { continue }
+        let values:Vec<f64> = []
+        for value in track.emb { values.push(value.to_f64()) }
+        return .Some(move values)
+    }
+    .None
+}
+
+priv fn tbd_embedding(values:[f64]) -> Vec<f32> {
+    let emb:Vec<f32> = []
+    for value in values { emb.push(value.to_f32()) }
+    emb
+}
+
+priv fn tbd_update(prev:[f32],values:[f64],ema:f64) -> Vec<f32> {
+    if prev.is_empty() || prev.len() != values.len() { return tbd_embedding(values) }
+    let mixed:Vec<f32> = []
+    let sq:f32 = 0.0
+    for i in 0..prev.len() {
+        let x = ema.to_f32()*prev[i]+(1.0-ema).to_f32()*values[i].to_f32()
+        mixed.push(x)
+        sq += x*x
+    }
+    let norm = sq.sqrt()
+    if norm <= 0.0 { return tbd_embedding(values) }
+    for i in 0..mixed.len() { mixed[i] = mixed[i]/norm }
+    mixed
+}
+
+priv fn predicted_box(track:TbdTrack,deltas:u64) -> Box {
+    let n = track.centers.len()
+    if n < 2 { return track.box }
+    let k = std.num.min(std.num.max(deltas,1u64),n-1)
+    let dx = 0.0
+    let dy = 0.0
+    for i in (n-k)..n {
+        let dt = std.num.max(1.0,track.frames[i].to_f64()-track.frames[i-1].to_f64())
+        dx += (track.centers[i].x-track.centers[i-1].x)/dt
+        dy += (track.centers[i].y-track.centers[i-1].y)/dt
+    }
+    let step = if track.missed == 0 { 1.0 } else { 1.5 }
+    tbd_shift(track.box,dx/k.to_f64()*step,dy/k.to_f64()*step)
+}
+
+priv fn tbd_cost(track:TbdTrack,prediction:Box,det:TbdDetection,cfg:SelectiveConfig) -> f64 fails {Error} {
+    let overlap = expanded_iou(prediction,det.box,cfg.iou_expand+0.12*std.num.min(track.missed,3u64).to_f64())
+    if overlap <= 0.0 { return NO_MATCH }
+    let cost = 1.0-overlap
+    if !det.color.is_empty() && !track.color.is_empty() && det.color != track.color { cost += 0.3 }
+    if cfg.app_weight > 0.0 && !det.color.is_empty() && det.color == track.color && !det.emb.is_empty() && !track.emb.is_empty() {
+        if det.emb.len() != track.emb.len() { fail Error{message:"Inconsistent detector embedding dimensions"} }
+        let dot:f32 = 0.0
+        for i in 0..track.emb.len() { dot += track.emb[i]*det.emb[i].to_f32() }
+        cost += cfg.app_weight*(1.0-dot.to_f64())
+    }
+    cost
+}
+
+priv fn tbd_observation(det:TbdDetection,margin:f64) -> FrameObs {
+    let conf = det.conf
+    if conf is .Some(v) { if !v.is_finite() { conf = .None } }
+    FrameObs{box:tbd_integer(det.box),margin:margin,color:det.color.clone(),conf:conf}
+}
+
+priv fn tbd_observe(mut track:TbdTrack,det:TbdDetection,frame:u64,margin:f64,cfg:SelectiveConfig) {
+    track.box = tbd_integer(det.box)
+    track.centers.push(tbd_center(det.box))
+    track.frames.push(frame)
+    if track.color.is_empty() { track.color = det.color.clone() }
+    track.missed = 0
+    track.last_seen = frame
+    if cfg.app_weight > 0.0 && !det.emb.is_empty() && margin >= cfg.margin_exit {
+        track.emb = tbd_update(track.emb,det.emb,cfg.app_ema)
+    }
+}
+
+pub fn TbdTracker.step(mut t:TbdTracker,frame_idx:u64,dets:[TbdDetection]) -> Map<u64,FrameObs> fails {Error} {
+    let n = t.tracks.len()
+    let m = dets.len()
+    let costs:Vec<f64> = []
+    for track in t.tracks {
+        let prediction = predicted_box(track,t.cfg.velocity_deltas)
+        for det in dets { costs.push(tbd_cost(track,prediction,det,t.cfg)?) }
+    }
+    let pairs = selective_assignment(costs,n,m)?
+    let matched = Vec.filled<bool>(m,false)
+    let seen = Vec.filled<bool>(n,false)
+    let obs:Map<u64,FrameObs> = Map.new()
+    for pair in pairs {
+        let (r,c) = pair
+        let value = costs[r*m+c]
+        if value >= NO_MATCH { continue }
+        let competitor = std.f64.INFINITY
+        for i in 0..n {
+            let other = costs[i*m+c]
+            if i != r && other < NO_MATCH { competitor = std.num.min(competitor,other) }
+        }
+        let margin = competitor-value
+        let oid = t.tracks[r].oid
+        if t.tracks[r].missed >= t.cfg.gap_trigger {
+            t.gap_reappearances.push(Gap{oid:oid,last_seen:t.tracks[r].last_seen,reappear:frame_idx})
+        }
+        tbd_observe(mut t.tracks[r],dets[c],frame_idx,margin,t.cfg)
+        matched[c] = true
+        seen[r] = true
+        obs.insert(oid,tbd_observation(dets[c],margin))
+    }
+    for i in 0..n { if !seen[i] { t.tracks[i].missed += 1 } }
+    let limit = t.cfg.max_missed
+    t.tracks.retain { track => track.missed <= limit }
+    for j in 0..m {
+        if matched[j] { continue }
+        let det = dets[j]
+        let oid = t.next_oid
+        t.next_oid += 1
+        let emb:Vec<f32> = if t.cfg.app_weight > 0.0 { tbd_embedding(det.emb) } else { [] }
+        t.tracks.push(TbdTrack{oid:oid,box:tbd_integer(det.box),color:det.color.clone(),centers:[tbd_center(det.box)],
+                              frames:[frame_idx],last_seen:frame_idx,emb:move emb})
+        obs.insert(oid,tbd_observation(det,std.f64.INFINITY))
+    }
+    t.history.insert(frame_idx,obs.clone())
+    obs
+}

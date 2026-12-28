@@ -1,0 +1,185 @@
+namespace inference
+
+/// A camera's local timesteps index the exported images, not source video frames.
+pub struct TrackingInputs {
+    folder:str, width:u32, height:u32, view:View, frames:Vec<u64>, prompt:u64, fps:f64
+    scale:f64, top:f64, length:f64, field_width:f64,
+    seeds:Vec<Vec<TbdDetection>>=[]
+    people:Vec<Vec<Box>>=[],static_zones:Vec<vision.RectZone>=[],ray_zones:Vec<vision.RectZone>=[]
+    user_zones:Vec<vision.RectZone>=[],stride:f64=1.0,reprompt_every:u64=0
+}
+pub struct TrackingOutput {
+    history:Map<u64,Map<u64,SelectiveResult>>=Map.new()
+    colors:Map<u64,str>=Map.new(), stats:Map<str,std.json.Value>=Map.new()
+}
+
+pub fn image_path(folder:str,index:u64) -> str {
+    let digits="$index"
+    let pad=if digits.len()<5 {std.text.repeat("0",5-digits.len())}else{""}
+    "$folder/$pad$digits.jpg"
+}
+
+pub fn open_chunk(mut w:Worker,inputs:TrackingInputs,lo:u64,hi:u64,folder:str)
+        needs {std.sys.Fs} fails {Error} {
+    if lo>=hi || hi>inputs.frames.len() || (std.sys.Fs.exists(folder) ?? false) {fail problem("Invalid SAM chunk")}
+    std.sys.Fs.make_dir_all(folder) ?? fail problem("Cannot create SAM chunk")
+    for i in lo..hi {
+        let src=image_path(inputs.folder,i)
+        let dest=image_path(folder,i-lo)
+        std.sys.Fs.link_os(std.path.OsPath.from_str(src),std.path.OsPath.from_str(dest)) ?? fail problem("Cannot stage SAM frame $i")
+    }
+    sam_open(mut w,folder)?
+}
+
+@derive(std.Json)
+priv struct EpisodeStats {
+    frames:u64=0,windows:u64=0,sam_frames:u64=0,episodes:u64=0,dropped_windows:u64=0
+    skipped:u64=0,renames:u64=0,outcomes:Map<str,u64>=Map.new(),triggers:Map<str,u64>=Map.new()
+}
+
+priv struct TrackPrompt {id:u64,seed:u64,box:Box,latest:u64,retired:bool=false,started:bool=false}
+priv struct Episode {
+    live:Vec<TrackPrompt>,start:u64,stop:u64,machine:ExitMachine,used:u64=0,
+    cap:u64,sam2:bool,retire:bool,lazy:bool,closed:bool=false
+}
+
+priv fn track_chunk(mut w:Worker,inputs:TrackingInputs,tr:TbdTracker,mut episode:Episode,lo:u64,hi:u64)
+        needs {std.sys.Fs} fails {Error} {
+    let folder=std.path.join(inputs.folder,"chunk")
+    defer { std.sys.Fs.remove_tree(folder) ?? () }
+    open_chunk(mut w,inputs,lo,hi,folder)?
+    defer { sam_close(mut w) ?? () }
+    let seg=lo
+    while seg<hi {
+        let stop=hi
+        let seeds:u64=0
+        for i in 0..episode.live.len() {
+            let p=episode.live[i]
+            if p.retired || p.seed>=hi {continue}
+            if episode.lazy && p.seed>seg {stop=std.num.min(stop,p.seed);continue}
+            if p.started && seg>p.latest+24 {continue}
+            let prompt=std.num.max(lo,p.latest)
+            let success=sam_prompt(mut w,prompt-lo,p.id,p.box,inputs.width,inputs.height,episode.sam2,[])?
+            if success {episode.live[i].started=true;seeds+=1}
+        }
+        if seeds==0 {seg=stop;continue}
+        sam_propagate(mut w,seg-lo,stop-seg-1,false)?
+        let resume=stop
+        loop {
+            let result=sam_next(mut w)?
+            let frame=result ?? break
+            let index=frame.index+lo
+            if index<seg {continue}
+            if index>=stop {break}
+            for j in 0..episode.live.len() {
+                let id=episode.live[j].id
+                let mask=frame.masks.get_view(id) ?? continue
+                episode.live[j].latest=index
+                episode.live[j].box=mask.box()
+            }
+            episode.used+=1
+            let closed=episode.machine.step(index,tr.history,frame.masks,frame.probs)
+            if closed || episode.used>=episode.cap {episode.closed=true;return}
+            if !episode.retire || index+1>=hi {continue}
+            let retired=episode.machine.closed_oids()
+            for j in 0..episode.live.len() {
+                let item=episode.live[j]
+                if item.retired || !item.started || !retired.contains(item.id) {continue}
+                sam_retire(mut w,item.id)?
+                episode.live[j].retired=true
+                resume=index+1
+            }
+            if resume!=stop {break}
+        }
+        seg=resume
+    }
+}
+
+priv fn run_episode(mut w:Worker,inputs:TrackingInputs,tr:TbdTracker,group:[WindowSpec],
+                    s:Map<str,std.json.Value>,budget:u64,mut stats:EpisodeStats)
+    -> Vec<WindowOutcome> needs {std.sys.Fs} fails {Error} {
+    if group.len()==0 {return []}
+    let cfg=tr.cfg
+    let start=group[0].seed_frame
+    let enter=start
+    let stop=start
+    let live:Vec<TrackPrompt>=[]
+    let boxes:Map<u64,Box>=Map.new()
+    let kept:Vec<WindowSpec>=[]
+    for spec in group {
+        enter=std.num.max(enter,spec.entry_frame)
+        let size=effective_window_max(spec,cfg) ?? inputs.frames.len()
+        stop=std.num.max(stop,std.num.min(inputs.frames.len(),spec.seed_frame+size+1))
+        if !boxes.contains(spec.oid) {
+            let .Some(row)=tr.history.get_view(spec.seed_frame) else {stats.skipped+=1;continue}
+            let .Some(obs)=row.get_view(spec.oid) else {stats.skipped+=1;continue}
+            boxes.insert(spec.oid,obs.box)
+            live.push(TrackPrompt{id:spec.oid,seed:spec.seed_frame,latest:spec.seed_frame,box:obs.box})
+        }
+        kept.push(spec.clone())
+    }
+    if enter-start+cfg.min_streak+stats.sam_frames>budget {stats.dropped_windows+=group.len();return []}
+    if kept.is_empty() {return []}
+    for j in 1..live.len() {
+        let i=j
+        while i>0 && live[i-1].id>live[i].id {
+            let temp=live[i].clone()
+            live[i]=live[i-1].clone()
+            live[i-1]=move temp
+            i-=1
+        }
+    }
+    let machine=ExitMachine.new(kept,boxes,inputs.width,inputs.height,cfg)
+    let sam2=(s.get("tracking_backend") ?? .Null).as_str()==.Some("sam2")
+    let can_remove= !sam2 && !enabled(s,"sam3_multiplex",false)
+    let act=Episode{live:move live,start:start,stop:stop,machine:move machine,cap:budget-stats.sam_frames,
+                    sam2:sam2,retire:can_remove && cfg.retire_closed,lazy:can_remove && cfg.lazy_seed}
+    let size=std.num.max(1u64,number(s,"sam3_chunk_frames",200.0).to_u64())
+    let lo=start
+    while lo<stop && !act.closed {
+        let hi=std.num.min(stop,lo+size)
+        track_chunk(mut w,inputs,tr,mut act,lo,hi)?
+        lo=hi
+    }
+    stats.sam_frames+=act.used
+    stats.episodes+=1
+    ExitMachine.outcomes(move act.machine)
+}
+
+priv fn count_outcome(mut counts:Map<str,u64>,name:str) {
+    let n=counts.get(name) ?? 0
+    counts.insert(name.clone(),n+1)
+}
+
+pub fn selective(mut w:Worker,inputs:TrackingInputs,s:Map<str,std.json.Value>) -> TrackingOutput
+    needs {std.sys.Fs} fails {Error} {
+    let cfg=selective_config(s,inputs.fps)
+    let tr=TbdTracker.new(cfg)
+    let colors:Map<u64,str>=Map.new()
+    for i in 0..inputs.seeds.len() {
+        let row=tr.step(i,inputs.seeds[i])?
+        for id in row.keys_view() {
+            if !(colors.get(id) ?? "").is_empty() { continue }
+            let obs=row.get_view(id) ?? continue
+            colors.insert(id,obs.color.clone())
+        }
+    }
+    let n=inputs.frames.len()
+    let specs=find_windows(tr.history,tr.gap_reappearances,n,cfg,inputs.width,inputs.height)
+    let stats=EpisodeStats{frames:n,windows:specs.len()}
+    for spec in specs {count_outcome(mut stats.triggers,spec.trigger)}
+    let budget=(cfg.sam_budget_frac*n.to_f64()).round_ties_even().to_u64()
+    let episodes=cluster_windows(specs,cfg)
+    let outcomes:Vec<WindowOutcome>=[]
+    for group in episodes {
+        let result=run_episode(mut w,inputs,tr,group,s,budget,mut stats)?
+        for outcome in result {
+            count_outcome(mut stats.outcomes,outcome.state)
+            outcomes.push(outcome.clone())
+        }
+    }
+    let (history,swaps)=merge_selective_results(tr.history,outcomes,cfg)
+    stats.renames=swaps.len()
+    let info=std.json.decode<Map<str,std.json.Value>>(std.json.encode(stats)) ?? Map.new()
+    TrackingOutput{history:move history,colors:move colors,stats:move info}
+}

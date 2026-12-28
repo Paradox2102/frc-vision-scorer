@@ -1,0 +1,103 @@
+namespace host
+
+/// Share one decode pass between cameras. Local camera indices may diverge
+/// after corner decimation, an endgame cut or a change of calibration.
+priv fn export_cameras(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut source:vision.Reader,
+                       inputs:Vec<inference.TrackingInputs>,frames:Vec<f64>)
+        needs {std.sys.Clock,std.sys.Fs,vision.Media} fails {inference.Error} {
+    let cursor=Vec.filled<u64>(inputs.len(),0)
+    for i in 0..frames.len() {
+        let n=frames[i].to_u64()
+        if !job_control(queue,job.id,n.to_i64()) {fail inference.Error{message:"Stopped by user"}}
+        let frame=source.at(n) ?? fail inference.Error{message:"Camera export failed at frame $n"}
+        for j in 0..inputs.len() {
+            if cursor[j]>=inputs[j].frames.len() || inputs[j].frames[cursor[j]]!=n {continue}
+            inference.export_view(inputs[j],frame,cursor[j])?
+            cursor[j]+=1
+        }
+        if i%50==0 {update_progress(queue,job.id,"Preparing camera frames",15.0*i.to_f64()/frames.len().to_f64())}
+    }
+}
+
+priv fn track_cameras(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut source:vision.Reader,
+                      mut a:Analysis,field:vision.FieldModel)
+        needs {std.sys.Clock,std.sys.Fs,std.sys.Process,std.sys.Env,vision.Media} fails {inference.Error} {
+    let s=job.input.config.clone()
+    let temp=std.path.join("web/uploads","tracking-${job.id}")
+    if std.sys.Fs.exists(temp) ?? true {fail inference.Error{message:"Cannot reserve temporary tracking directory"}}
+    std.sys.Fs.make_dir_all(temp) ?? fail inference.Error{message:"Cannot create tracking directory"}
+    defer {std.sys.Fs.remove_tree(temp) ?? ()}
+    let frames=schedule_for_video(a.plan,a.stride)?
+    let cameras:Vec<inference.TrackingInputs>=[]
+    let fps=source.info.fps/a.stride.to_f64()
+    for i in 0..a.views.len() {
+        let dir=std.path.join(temp,"$i")
+        let input=inference.track_inputs(a.views[i],field,a.event,s,frames,fps,dir,a.capture.prisms) ?? continue
+        std.sys.Fs.make_dir_all(dir) ?? fail inference.Error{message:"Cannot prepare camera images"}
+        cameras.push(move input)
+    }
+    if cameras.is_empty() {a.backend="detector";return}
+    let export_start=std.sys.Clock.now()
+    export_cameras(queue,job,mut source,cameras,frames)?
+    a.times.insert("export",elapsed_s(export_start))
+    let worker=inference.Worker.open()?
+    defer inference.Worker.close(move worker)
+    let model:Option<inference.Appearance>=.None
+    if inference.number(s,"selective_app_weight",0.0)>0.0 {
+        update_progress(queue,job.id,"Loading robot appearance model",15.0)
+        match try inference.appearance(mut worker,s) {
+            .Ok(net)=>model=.Some(net.clone())
+            .Err(err)=>a.messages.push("Appearance model unavailable: ${err.message}")
+        }
+    }
+    update_progress(queue,job.id,"Loading ${a.backend}",15.0)
+    inference.sam_load(mut worker,s)?
+    for i in 0..cameras.len() {
+        let name=cameras[i].view.view.name.clone()
+        let start=std.sys.Clock.now()
+        let prev:Vec<u8>=[]
+        let n=cameras[i].frames.len()
+        for index in 0..n {
+            let source_id=cameras[i].frames[index]
+            if !job_control(queue,job.id,source_id.to_i64()) {fail inference.Error{message:"Stopped by user"}}
+            if index%25==0 {
+                let progress=15.0+45.0*(i.to_f64()+0.7*index.to_f64()/n.to_f64())/cameras.len().to_f64()
+                update_progress(queue,job.id,"Detecting robots in $name",progress)
+            }
+            inference.seed_frame(mut worker,mut cameras[i],s,index,mut prev,model)?
+        }
+        a.times.insert("detect.$name",elapsed_s(start))
+        let track_start=std.sys.Clock.now()
+        let pct=15.0+45.0*(i.to_f64()+0.7)/cameras.len().to_f64()
+        update_progress(queue,job.id,"Propagating masks in $name",pct)
+        let result=if inference.enabled(s,"selective_mask_prop",true) {
+            inference.selective(mut worker,cameras[i],s)?
+        } else {
+            inference.uniform(mut worker,cameras[i],s)?
+        }
+        a.capture.record(cameras[i],result,s)
+        a.times.insert("tracking.$name",elapsed_s(track_start))
+        cameras[i].seeds=[]
+    }
+}
+
+priv fn launch_model(mut worker:inference.Worker,weights:str,inputs:Vec<scoring.LaunchInput>) -> Map<str,f64>
+    fails {inference.Error} {
+    let result:Map<str,f64>=Map.new()
+    if inputs.is_empty() {return result}
+    // Transport contiguous 18 x 96 x 96 planes in the worker's 3-byte wire layout.
+    let batch=vision.Frame{width:96,height:0,bgr:[]}
+    let features:Vec<Vec<f32>>=[]
+    for item in inputs {
+        if item.clip.len()!=165888 || item.scalars.len()!=8 {fail inference.Error{message:"Invalid LaunchNet inputs"}}
+        batch.height+=576
+        batch.bgr.append_copy(item.clip)
+        features.push(item.scalars.clone())
+    }
+    let opts:Map<str,std.json.Value>=Map.new()
+    cp_field(mut opts,"scalars",features)
+    let res=worker.request(batch,"launch",weights,move opts)?
+    if res.probabilities.len()!=inputs.len() {fail inference.Error{message:"Invalid LaunchNet output"}}
+    for i in 0..inputs.len() {result.insert(inputs[i].id.clone(),res.probabilities[i])}
+    result
+}

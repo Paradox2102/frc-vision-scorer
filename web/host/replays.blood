@@ -185,6 +185,7 @@ priv layer Streaming(move db_path:str,move shared:std.sync.Shared<std.sync.Mutex
 
     fn routes(mut b:http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
+        b.add(.Get,"/api/diagnostic/{key}",79)?
         b.add(.Get,"/ws/infer/{job_id}",76)?
         b.add(.Get,"/api/replays/{replay_id}/video",30)?
         b.add(.Get,"/api/replays/{replay_id}/download/video",31)?
@@ -193,6 +194,11 @@ priv layer Streaming(move db_path:str,move shared:std.sync.Shared<std.sync.Mutex
     }
 
     fn handle(meta:http.RequestMeta,mut req:http.Request,_body:http.CompletedBody) -> http.Outcome {
+        if meta.route_id==79 && meta.match_status==200 {
+            return streams.with_mutex {mut open =>
+                diagnostic_stream(req,meta.request_id,mut open) ?? .Reply(http.Response.status_json(500))
+            }
+        }
         if meta.route_id >= 30 && meta.route_id <= 33 && meta.match_status == 200 {
             return streams.with_mutex { mut open =>
                 transfer_request(req,path,meta.request_id,mut open) ?? .Reply(http.Response.status_json(500))

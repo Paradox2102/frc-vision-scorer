@@ -97,6 +97,8 @@ priv fn save_results(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut rep
     cp_field(mut summary,"timer_gate_fallback_reason",a.plan.fallback)
     cp_field(mut summary,"stopped",a.stopped)
     cp_field(mut summary,"tracking_backend_used",a.backend)
+    cp_field(mut summary,"selective_stats",a.capture.stats)
+    if a.capture.blind is .Some(grid) {cp_field(mut summary,"blind_zone",grid.summary())}
     cp_field(mut summary,"config",config)
     cp_field(mut summary,"degradation_warnings",warnings)
     cp_field(mut summary,"autonomous_paths",paths)

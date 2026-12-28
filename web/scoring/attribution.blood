@@ -132,30 +132,7 @@ priv fn sorted_tenths(src:Map<str,f64>) -> Map<str,std.json.Value> {
     out
 }
 
-// Match the pairwise reduction used by NumPy for shot chart means.
-// Small summation differences otherwise affect a final tie at .005.
-priv fn pair_sum(values:Vec<f64>,start:u64,n:u64) -> f64 {
-    if n > 128 {
-        let half = (n/16)*8
-        return pair_sum(values,start,half)+pair_sum(values,start+half,n-half)
-    }
-    let sum:f64 = 0.0
-    let i:u64 = 0
-    if n >= 8 {
-        let a = zeros(8)
-        while i+8 <= n {
-            for j in 0..8 {a[j] += values[start+i+j]}
-            i += 8
-        }
-        sum = ((a[0]+a[1])+(a[2]+a[3]))+((a[4]+a[5])+(a[6]+a[7]))
-    }
-    while i < n {sum += values[start+i]; i += 1}
-    sum
-}
-
-priv fn mean(values:Vec<f64>) -> f64 {
-    if values.len() == 0 {std.f64.NAN} else {pair_sum(values,0,values.len())/values.len().to_f64()}
-}
+priv fn mean(values:Vec<f64>) -> f64 {scorer.pair_mean(values)}
 
 priv fn positions(mut report:Map<str,std.json.Value>,id:str,locs:Vec<Sample>,scores:Vec<Reading>) {
     let rows:Vec<Map<str,std.json.Value>> = []

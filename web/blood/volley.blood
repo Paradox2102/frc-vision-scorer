@@ -15,24 +15,24 @@ pub fn volleys(p: [f64], mut out: [f64]) -> u32 {
     if out.len() != n*14 { return 0 }
     for i in 0..n { out[i*14] = 0.0; out[i*14+10] = 0.0 }
     let lags = Vec.filled<f64>(n,0.0)
+    let scores = Vec.filled<f64>(n,0.0)
+    let xs = Vec.filled<f64>(n,0.0)
+    let ys = Vec.filled<f64>(n,0.0)
+    let dists = Vec.filled<f64>(n,0.0)
     let start: u64 = 0
     while start < n {
         let a = 4+9*start
         let red = p[a+6] != 0.0
         let end = start
-        let score: f64 = 0.0
-        let x: f64 = 0.0
-        let y: f64 = 0.0
-        let distance: f64 = 0.0
         while end < n {
             let b = 4+9*end
             if p[a+1] != p[b+1] || (end > start && p[b]-p[b-9] > p[1]) { break }
             let dx = p[b+4]-p[a+7]
             let dy = p[b+5]-p[a+8]
-            distance += (dx*dx+dy*dy).sqrt()
-            score += p[b+2]
-            x += p[b+4]
-            y += p[b+5]
+            dists[end] = dx.hypot(dy)
+            scores[end] = p[b+2]
+            xs[end] = p[b+4]
+            ys[end] = p[b+5]
             let j = end-start
             while j > 0 && lags[j-1] > p[b+3] { lags[j] = lags[j-1]; j -= 1 }
             lags[j] = p[b+3]
@@ -43,22 +43,21 @@ pub fn volleys(p: [f64], mut out: [f64]) -> u32 {
         let duration = last-p[a]
         if duration >= p[0] {
             let size = end-start
-            let count = size.to_f64()
             let lag = (lags[(size-1)/2]+lags[size/2])*0.5
             let first = std.num.max(0.0,p[a]-lag)
             let base = start*14
-            let mx = x/count
-            let my = y/count
+            let mx = pair_mean(xs[start..end])
+            let my = pair_mean(ys[start..end])
             out[base] = end.to_f64()
             out[base+1] = first
             out[base+2] = std.num.max(first+duration,last-lag)
             out[base+3] = duration
-            out[base+4] = score/count
+            out[base+4] = pair_mean(scores[start..end])
             out[base+5] = mx
             out[base+6] = my
             out[base+7] = if red { p[2]-mx } else { mx }
             out[base+8] = if red { p[3]-my } else { my }
-            out[base+9] = distance/count
+            out[base+9] = pair_mean(dists[start..end])
             let prev: f64 = -1000000000.0
             for j in start..end {
                 let b = 4+9*j
@@ -74,6 +73,31 @@ pub fn volleys(p: [f64], mut out: [f64]) -> u32 {
         start = end
     }
     1
+}
+
+// Match the pairwise reduction used by NumPy for shot charts and volleys.
+// Small summation differences otherwise affect a final tie at .005.
+priv fn pair_sum(values:[f64],start:u64,n:u64) -> f64 {
+    if n > 128 {
+        let half = (n/16)*8
+        return pair_sum(values,start,half)+pair_sum(values,start+half,n-half)
+    }
+    let sum:f64 = 0.0
+    let i:u64 = 0
+    if n >= 8 {
+        let a = Vec.filled<f64>(8,0.0)
+        while i+8 <= n {
+            for j in 0..8 {a[j] += values[start+i+j]}
+            i += 8
+        }
+        sum = ((a[0]+a[1])+(a[2]+a[3]))+((a[4]+a[5])+(a[6]+a[7]))
+    }
+    while i < n {sum += values[start+i]; i += 1}
+    sum
+}
+
+pub fn pair_mean(values:[f64]) -> f64 {
+    if values.len() == 0 {std.f64.NAN} else {pair_sum(values,0,values.len())/values.len().to_f64()}
 }
 
 // Hub-bound events use multiplicity for merged blobs. Ambiguous sightings

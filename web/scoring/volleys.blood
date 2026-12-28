@@ -135,3 +135,21 @@ test "match clock volleys compensate lag, align video evidence and mirror red po
     assert jnum(row,"fire_rate_bps") == 6.67
     assert index_number(row.get("mean_pos_alliance") ?? .Null,0) == 4.54
 }
+
+test "volley score and position preserve NumPy rounding at decimal ties" {
+    let xs:Vec<f64> = [3.75,1.0,0.37,1.4,5.07,2.23,2.65,9.89]
+    let scores:Vec<f64> = [0.513,0.228,0.670,0.824,0.276,0.245,0.336,0.192]
+    let rows:Vec<VolleyRow> = []
+    for i in 0..xs.len() {
+        rows.push(VolleyRow {t:i.to_f64()*0.2,action:"shooting",side:"blue",
+                             score:scores[i],lag:0.0,x:xs[i],y:2.0,target:.Null})
+    }
+    let out:Vec<Volley> = []
+    collect_volleys(mut out,"7",rows)
+    assert out.len() == 1
+    let row = json(out[0].details)
+    // Left-to-right addition would report 0.411 and 3.29.
+    assert jnum(row,"mean_score") == 0.410
+    assert index_number(row.get("mean_pos") ?? .Null,0) == 3.30
+    assert index_number(row.get("mean_pos_alliance") ?? .Null,0) == 3.30
+}

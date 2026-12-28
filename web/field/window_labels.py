@@ -103,10 +103,7 @@ def _even_picks(n: int, m: int) -> list:
     """m positions spread evenly over range(n), first and last included."""
     if n <= 0:
         return []
-    if m <= 1 or n == 1:
-        return [0]
-    m = min(m, n)
-    return sorted({round(j * (n - 1) / (m - 1)) for j in range(m)})
+    return list(map(int, native.call("spread", [n], max(1, min(m, n)))))
 
 
 def build_windows(frames: list, fps: float) -> list:
@@ -163,17 +160,7 @@ def pick_anchors(labels: dict, t0: dict) -> dict:
     start seconds. Returns team -> up to ANCHORS_PER_TEAM window ids spread
     evenly in time, for teams with at least MIN_ANCHORS windows at
     ANCHOR_MIN_P or above."""
-    by: dict = {}
-    for wid, (team, p) in labels.items():
-        if p >= ANCHOR_MIN_P:
-            by.setdefault(team, []).append((t0[wid], wid))
-    out = {}
-    for team, cands in by.items():
-        if len(cands) < MIN_ANCHORS:
-            continue
-        cands.sort()
-        out[team] = [cands[j][1] for j in _even_picks(len(cands), ANCHORS_PER_TEAM)]
-    return out
+    return _anchors(labels, t0, MIN_ANCHORS)
 
 
 def store_anchors(labels: dict, t0: dict) -> dict:
@@ -181,15 +168,27 @@ def store_anchors(labels: dict, t0: dict) -> dict:
     ANCHORS_PER_TEAM window ids at ANCHOR_MIN_P or above, spread evenly in
     time. A team's single good read is kept: it goes to the event store and,
     with event_lineup on, counts toward its own row."""
-    by: dict = {}
+    return _anchors(labels, t0, 1)
+
+
+def _anchors(labels, t0, minimum):
+    by = {}
     for wid, (team, p) in labels.items():
         if p >= ANCHOR_MIN_P:
             by.setdefault(team, []).append((t0[wid], wid))
     out = {}
     for team, cands in by.items():
-        cands.sort()
-        out[team] = [cands[j][1] for j in _even_picks(len(cands), ANCHORS_PER_TEAM)]
+        if len(cands) >= minimum:
+            cands.sort()
+            out[team] = [cands[j][1] for j in _even_picks(len(cands), ANCHORS_PER_TEAM)]
     return out
+
+
+def _top_call(keys, probs, threshold):
+    keys = list(keys)
+    values = [float(probs.get(k) or 0.0) for k in keys]
+    index = int(native.call("top_call", [threshold, *values])[0])
+    return (keys[index], values[index]) if index >= 0 else None
 
 
 def best_tile_k(wide_p: dict, tiles: dict, wid: int, team: str) -> int:
@@ -204,9 +203,8 @@ def lineup_decision(probs: Optional[dict], letters: dict, min_p: float) -> Optio
     letter reaches ``min_p``; else None."""
     if not probs or not letters:
         return None
-    letter = max(letters, key=lambda l: float(probs.get(l, 0.0)))
-    p = float(probs.get(letter, 0.0))
-    return (letters[letter], p) if p >= min_p else None
+    choice = _top_call(letters, probs, min_p)
+    return (letters[choice[0]], choice[1]) if choice else None
 
 
 def borrow_key(a: Anchor, colour: Optional[str]) -> tuple:
@@ -226,26 +224,16 @@ def fill_row(n_own: int, borrowed: list, colour: Optional[str],
     by borrow_key, at most BORROW_PER_MATCH from any one source match (both
     kinds together). Elimination anchors are used only when own plus
     borrowed digit anchors are fewer than MIN_ANCHORS."""
-    need = ANCHORS_PER_TEAM - n_own
-    if need <= 0:
+    if n_own >= ANCHORS_PER_TEAM:
         return []
     ranked = sorted(borrowed, key=lambda a: borrow_key(a, colour))
-    picked: list = []
-    per_match: dict = {}
-
-    def take(kind):
-        for a in ranked:
-            if len(picked) >= need:
-                return
-            if a.kind != kind or per_match.get(a.match_key, 0) >= BORROW_PER_MATCH:
-                continue
-            picked.append(a)
-            per_match[a.match_key] = per_match.get(a.match_key, 0) + 1
-
-    take(KIND_DIGITS)
-    if use_elimination and n_own + len(picked) < MIN_ANCHORS:
-        take(KIND_ELIM)
-    return picked
+    matches = {}
+    kinds = {KIND_DIGITS: 1, KIND_ELIM: 2}
+    data = [n_own, ANCHORS_PER_TEAM, MIN_ANCHORS, BORROW_PER_MATCH, use_elimination]
+    for a in ranked:
+        data.extend((kinds.get(a.kind, 0), matches.setdefault(a.match_key, len(matches))))
+    keep = native.call("borrow", data, len(ranked))
+    return [a for a, kind in zip(ranked, keep) if kind]
 
 
 def slot_alliance(slot) -> Optional[str]:
@@ -416,12 +404,12 @@ def _sample_team(probs, roster) -> Optional[tuple]:
     """(team, p) when a single sample's call names a team at FILL_POINT_MIN_P
     or above: its top key is a roster team (any all-digit key when no roster
     is given), never "other" / "not_robot" / "unreadable"."""
-    if not probs:
+    pick = _top_call(probs, probs, FILL_POINT_MIN_P) if probs else None
+    if not pick:
         return None
-    top = max(probs, key=lambda t: float(probs.get(t) or 0.0))
-    p = float(probs.get(top) or 0.0)
+    top, p = pick
     ok = top in roster if roster is not None else str(top).isdigit()
-    return (str(top), p) if ok and p >= FILL_POINT_MIN_P else None
+    return (str(top), p) if ok else None
 
 
 def fill_runs(frames: list, windows: list, lab: dict, fps: float, point: Optional[dict] = None,
@@ -583,75 +571,52 @@ def eliminate_chains(frames: list, windows: list, lab: dict, fps: float, red: li
     frame both drop. Survivors are written as (T, RANK_ELIM, 0.0, length of
     the window holding i)."""
     colours = colours or {}
-    rosters = {"red": {str(t) for t in red}, "blue": {str(t) for t in blue}}
-    at: dict = {}                                    # frame -> {slot: entry}, before this pass
-    for (i, slot), e in lab.items():
-        if e:
-            at.setdefault(i, {})[slot] = e
+    rosters = {"red": sorted({str(t) for t in red}), "blue": sorted({str(t) for t in blue})}
+    team_ids = {t: i + 1 for i, t in enumerate(dict.fromkeys(rosters["red"] + rosters["blue"]))}
+    teams = {v: k for k, v in team_ids.items()}
+    by_frame = {}
+    reads = (RANK_DIGITS, RANK_LINEUP)
+    for (i, slot), entry in lab.items():
+        if entry:
+            by_frame.setdefault(i, {})[slot] = entry
     chains, _ = fill_chains(frames, windows, fps)
-    cand: dict = {}                                  # (i, slot) -> (team, window len, chain)
-    skipped = 0
+    gate = [ELIM_MIN_COLOUR_SAMPLES, ELIM_COLOUR_AGREE, ELIM_SCOPE == "unread"]
+    pending = []
     for ci, (slot, ws) in enumerate(chains):
-        a = slot_alliance(slot)
-        roster_a = rosters.get(a) or set()
-        todo = [(w, i) for w in ws for i in w.idx if (i, slot) not in lab]
-        if len(roster_a) != 3 or not todo:           # nothing could be eliminated here
-            continue
+        side = slot_alliance(slot)
+        roster = [team_ids[t] for t in rosters.get(side, ())]
+        todo = [(i, slot, ci, len(w.idx)) for w in ws for i in w.idx if (i, slot) not in lab]
         seen = [c for w in ws for c in (colours.get(w.wid) or {}).values() if c is not None]
-        agree = sum(1 for c in seen if c == a)
-        if len(seen) < ELIM_MIN_COLOUR_SAMPLES or agree < ELIM_COLOUR_AGREE * len(seen) - 1e-9:
-            skipped += 1
-            continue
-        if ELIM_SCOPE == "unread" and any(
-                (lab.get((i, slot)) or (None, None))[1] in (RANK_DIGITS, RANK_LINEUP)
-                for w in ws for i in w.idx):
-            continue
-        for w, i in todo:
-            here = at.get(i) or {}
-            named_slots = [s for s, e in here.items()
-                           if s != slot and slot_alliance(s) == a
-                           and e[1] in (RANK_DIGITS, RANK_LINEUP)
-                           and e[0] in roster_a]
-            named = {here[s][0] for s in named_slots}
-            if len(named) != 2:
-                continue
-            # Duplicate-slot guard: reject if this slot sits within
-            # ELIM_DUP_PARTNER_DIST_M of either already-named partner slot
-            # (duplicate track sitting on a teammate's robot).
-            if ELIM_DUP_PARTNER_DIST_M > 0:
-                pos_by_slot = {
-                    r.get("slot"): r.get("field_pos")
-                    for r in (frames[i].get("robots") or [])
-                    if r.get("field_pos")
-                }
-                my_pos = pos_by_slot.get(slot)
-                if my_pos is not None:
-                    too_close = False
-                    for ps in named_slots:
-                        pp = pos_by_slot.get(ps)
-                        if pp is not None and math.hypot(
-                            float(my_pos[0]) - float(pp[0]),
-                            float(my_pos[1]) - float(pp[1]),
-                        ) < ELIM_DUP_PARTNER_DIST_M:
-                            too_close = True
-                            break
-                    if too_close:
-                        continue
-            team = next(iter(roster_a - named))
-            if any(s != slot and e[0] == team for s, e in here.items()):
-                continue
-            cand[(i, slot)] = (team, len(w.idx), ci)
-    rivals: dict = {}                                # (frame, team) -> candidate slots
-    for (i, _slot), (team, _wlen, _ci) in cand.items():
-        rivals[(i, team)] = rivals.get((i, team), 0) + 1
-    n, used = 0, set()
-    for (i, slot), (team, wlen, ci) in sorted(cand.items(), key=lambda kv: kv[0]):
-        if rivals[(i, team)] > 1:
-            continue
-        lab[(i, slot)] = (team, RANK_ELIM, 0.0, wlen)
-        used.add(ci)
-        n += 1
-    return {"elim_frames": n, "elim_chains": len(used), "elim_chains_colour_skipped": skipped}
+        named = any((lab.get((i, slot)) or (None, None))[1] in reads for w in ws for i in w.idx)
+        gate.extend((len(roster), len(todo), len(seen), seen.count(side), named))
+        pending.append((todo, roster))
+
+    decisions = native.call("chain_gate", gate, len(chains))
+    rows = sorted((row, roster) for (todo, roster), ok in zip(pending, decisions)
+                  if ok > 0 for row in todo)
+    data = [ELIM_DUP_PARTNER_DIST_M]
+    for (i, slot, _, _), roster in rows:
+        here = by_frame.get(i, {})
+        data.extend((i, *roster, len(here)))
+        positions = {r.get("slot"): r.get("field_pos") for r in frames[i].get("robots") or ()
+                     if r.get("field_pos")} if here and ELIM_DUP_PARTNER_DIST_M > 0 else {}
+        own = positions.get(slot)
+        for partner, entry in here.items():
+            direct = slot_alliance(partner) == slot_alliance(slot) and entry[1] in reads
+            other = positions.get(partner)
+            paired = own is not None and other is not None
+            data.extend((team_ids.get(entry[0], 0), direct, paired,
+                         float(own[0]) - float(other[0]) if paired else 0,
+                         float(own[1]) - float(other[1]) if paired else 0))
+    used = set()
+    counted = 0
+    for ((i, slot, ci, length), _), team in zip(rows, native.call("remaining_team", data, len(rows))):
+        if team:
+            lab[(i, slot)] = (teams[int(team)], RANK_ELIM, 0.0, length)
+            used.add(ci)
+            counted += 1
+    return {"elim_frames": counted, "elim_chains": len(used),
+            "elim_chains_colour_skipped": decisions.count(-1)}
 
 
 def apply_labels(frames: list, lab: dict, roster_alliance: Optional[dict] = None) -> None:

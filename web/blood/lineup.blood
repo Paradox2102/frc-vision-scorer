@@ -1,0 +1,127 @@
+namespace scorer
+
+// Indices at equally spaced positions, rounding halfway cases to even.
+// Used by digit sampling and by both kinds of event anchors.
+@export("px_spread")
+pub fn spread(p:[f64], mut out:[f64]) -> u32 {
+    if p.len() != 1 || !p[0].is_finite() || p[0] < 0.0 || p[0] > 4294967295.0 { return 0 }
+    let n = p[0].to_u64()
+    let m = out.len()
+    if m > n { return 0 }
+    if m == 0 { return 1 }
+    out[0] = 0.0
+    for j in 1..m {
+        let numer = j*(n-1)
+        let rem = 2*(numer%(m-1))
+        let idx = numer/(m-1)
+        if rem > m-1 || (rem == m-1 && idx%2 == 1) { idx += 1 }
+        out[j] = idx.to_f64()
+    }
+    1
+}
+
+// Ranked borrowed tiles: kind (1 digit, 2 elimination, 0 other), match id.
+// Keep a single match cap shared across the two passes.
+@export("px_borrow")
+pub fn borrow(p:[f64], mut out:[f64]) -> u32 {
+    if p.len() != 5+2*out.len() { return 0 }
+    let used = Vec.filled<f64>(out.len(),0.0)
+    let count = p[0]
+    for i in 0..out.len() { out[i] = 0.0 }
+    for kind in 1..=2u64 {
+        if kind == 2 && (p[4] == 0.0 || count >= p[2]) { break }
+        for i in 0..out.len() {
+            if count >= p[1] { break }
+            if p[5+2*i] != kind.to_f64() { continue }
+            let source = p[6+2*i]
+            if !source.is_finite() || source < 0.0 || source >= out.len().to_f64() { return 0 }
+            let j = source.to_u64()
+            if used[j] >= p[3] { continue }
+            used[j] += 1.0
+            count += 1.0
+            out[i] = kind.to_f64()
+        }
+    }
+    1
+}
+
+// First maximum wins ties, including ties with non-team escape classes.
+@export("px_top_call")
+pub fn top_call(p:[f64], mut out:[f64]) -> u32 {
+    if p.len() < 2 || out.len() != 1 { return 0 }
+    let top:u64 = 1
+    for i in 2..p.len() { if p[i] > p[top] { top = i } }
+    out[0] = if p[top] >= p[0] { (top-1).to_f64() } else { -1.0 }
+    1
+}
+
+// A chain with inadequate colour evidence is reported separately from a
+// chain excluded by scope. Ignore chains that have no unlabeled observations.
+@export("px_chain_gate")
+pub fn chain_gate(p:[f64], mut out:[f64]) -> u32 {
+    if p.len() != 3+5*out.len() { return 0 }
+    for i in 0..out.len() {
+        let j = 3+5*i
+        out[i] = if p[j] != 3.0 || p[j+1] == 0.0 { 0.0 }
+            else if p[j+2] < p[0] || p[j+3] < p[1]*p[j+2]-1e-9 { -1.0 }
+            else if p[2] > 0.0 && p[j+4] > 0.0 { 0.0 }
+            else { 1.0 }
+    }
+    1
+}
+
+// Sorted frame records: frame, three roster IDs, partner count, then
+// (team ID, trusted same-alliance read, known positions, dx, dy) for each
+// previously labelled slot. Only direct reads can justify elimination.
+// Any label can veto it. Drop *both* candidates in a same-frame collision.
+@export("px_remaining_team")
+pub fn remaining_team(p:[f64], mut out:[f64]) -> u32 {
+    if p.len() < 1 { return 0 }
+    let cursor:u64 = 1
+    let start:u64 = 0
+    let last = -1.0
+    let chosen = Vec.filled<f64>(out.len(),0.0)
+    for i in 0..out.len() {
+        if cursor+5 > p.len() { return 0 }
+        let frame = p[cursor]
+        if frame < last { return 0 }
+        if frame > last { start = i; last = frame }
+        let roster = p[cursor+1..cursor+4]
+        let count = p[cursor+4]
+        cursor += 5
+        if !count.is_finite() || count < 0.0 || count > ((p.len()-cursor)/5).to_f64() { return 0 }
+        let read = [false,false,false]
+        let seen = [false,false,false]
+        let close = false
+        for _ in 0..count.to_u64() {
+            for k in 0..3u64 {
+                if p[cursor] != roster[k] { continue }
+                seen[k] = true
+                if p[cursor+1] == 0.0 { continue }
+                read[k] = true
+                if p[cursor+2] > 0.0 && p[cursor+3].hypot(p[cursor+4]) < p[0] { close = true }
+            }
+            cursor += 5
+        }
+        out[i] = 0.0
+        if close { continue }
+        for k in 0..3u64 {
+            if !seen[k] && read[(k+1)%3] && read[(k+2)%3] {
+                chosen[i] = roster[k]
+                out[i] = roster[k]
+                for j in start..i {
+                    if chosen[j] == roster[k] { out[i] = 0.0; out[j] = 0.0 }
+                }
+            }
+        }
+    }
+    if cursor != p.len() { return 0 }
+    1
+}
+
+test "even tiles include both endpoints and round half to even" {
+    let out = Vec.filled<f64>(3,0.0)
+    assert spread([6.0],mut out) == 1
+    assert out[0] == 0.0 && out[1] == 2.0 && out[2] == 5.0
+    assert spread([8.0],mut out) == 1 && out[1] == 4.0
+}

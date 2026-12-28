@@ -1,0 +1,202 @@
+namespace bench
+
+priv struct Unit {
+    slot:str,key:str,period:str,stratum:str,label:str,side:std.json.Value,frame:u64,index:u64,dup:u64,
+    xy:vision.XY,id:str=""
+}
+priv struct Population {
+    groups:Map<str,Vec<Unit>>=Map.new(),labelled:u64=0,unlabelled:u64=0,
+    period:f64=0.2
+}
+
+priv fn audit_period(periods:std.json.Value,frame:u64) -> str {
+    if periods.len()==0 {return "match"}
+    for i in 0..periods.len() {
+        let row=periods.at(i) ?? continue
+        let start=otherwise(jnum(row,"processing_start_frame"),jnum(row,"start_frame"))
+        let stop=otherwise(jnum(row,"processing_end_frame"),jnum(row,"end_frame"))
+        if frame.to_f64()>=start && frame.to_f64()<=stop {
+            let label=jstr(row,"label")
+            return if label.is_empty() {"match"} else {label.clone()}
+        }
+    }
+    ""
+}
+
+priv fn audit_units(meta:std.json.Value,fps:f64) -> Population fails {Error} {
+    let frames=meta.get_view("frames") ?? fail err("Replay is missing frames.")
+    let periods=child(child(meta,"summary"),"periods")
+    let units=Population {}
+    let previous:Option<u64>=.None
+    let gaps:Vec<u64>=[]
+    for i in 0..frames.len() {
+        let f=frames.at_view(i) ?? continue
+        let frame=child(f,"frame_num").as_u64() ?? continue
+        if previous is .Some(last) && frame>last {gaps.push(frame-last)}
+        previous=.Some(frame)
+        let period=audit_period(periods,frame)
+        if period.is_empty() {continue}
+        let seen:Map<str,u64>=Map.new()
+        let robots=f.get_view("robots") ?? continue
+        for j in 0..robots.len() {
+            let item=robots.at_view(j) ?? continue
+            let xy=position(child(item,"field_pos")) ?? continue
+            let slot=jstr(item,"slot")
+            if slot.is_empty() {continue}
+            let count=(seen.get(slot) ?? 0)+1
+            seen.insert(slot.clone(),count)
+            let team=text(child(item,"team_number"))
+            let key=if count==1 {slot.clone()} else {"$slot#$count"}
+            let group=if team.is_empty() {"unlabelled|$period"} else {"$period|$slot"}
+            if team.is_empty() {units.unlabelled+=1} else {units.labelled+=1}
+            let values=units.groups.take_or(group,[])
+            values.push(Unit {slot:slot.clone(),key:key,period:period.clone(),stratum:group.clone(),label:team,
+                              side:child(item,"alliance"),frame:frame,index:i,dup:count,xy:xy})
+            units.groups.insert(group,move values)
+        }
+    }
+    if !gaps.is_empty() {gaps.sort();units.period=gaps[gaps.len()/2].to_f64()/fps}
+    units
+}
+
+priv fn sorted_names<T>(m:Map<str,T>) -> Vec<str> {
+    let names:Vec<str>=[]
+    for key in m.keys_view() {names.push(key.clone())}
+    names.sort()
+    names
+}
+
+// First reserve one observation per stratum, then distribute the remaining
+// budget by population, never selecting the same observation twice.
+priv fn allocate(counts:Map<str,u64>,limit:u64) -> Map<str,u64> {
+    let out:Map<str,u64>=Map.new()
+    let names=sorted_names(counts)
+    let sum:u64=0
+    for key in names {
+        let n=counts.get(key) ?? continue
+        sum+=n
+        out.insert(key.clone(),0)
+    }
+    let rest=std.num.min(limit,sum)
+    let ordered=names.clone()
+    ordered.sort_by(|a,b| {
+        let x=counts.get(a) ?? 0
+        let y=counts.get(b) ?? 0
+        if x>y {.Less} else if x<y {.Greater} else {.Equal}
+    })
+    for name in ordered {
+        if rest==0 || (counts.get(name) ?? 0)==0 {break}
+        out.insert(name.clone(),1)
+        rest-=1
+    }
+    while rest>0 {
+        let total:u64=0
+        for k in names {
+            let n=counts.get(k) ?? continue
+            if (out.get(k) ?? 0)<n {total+=n}
+        }
+        if total==0 {break}
+        let largest:u64=0
+        let tie=""
+        let spent:u64=0
+        for k in names {
+            let n=counts.get(k) ?? continue
+            let q=out.get(k) ?? 0
+            if q>=n {continue}
+            let add=std.num.min(n-q,rest*n/total)
+            out.insert(k.clone(),q+add)
+            spent+=add
+            if n>=largest {largest=n;tie=k.clone()}
+        }
+        if spent==0 {out.insert(tie.clone(),(out.get(tie) ?? 0)+1);spent=1}
+        rest-=spent
+    }
+    out
+}
+
+@derive(Copy)
+priv struct SampleOptions {limit:u64=150,seed:u64=0,unlabelled:f64=0.1,auto:f64=0.2}
+priv fn quota(units:Population,options:SampleOptions) -> Map<str,u64> {
+    let unlabelled:Map<str,u64>=Map.new()
+    let sizes:Map<str,u64>=Map.new()
+    for k in units.groups.keys_view() {
+        let .Some(rows)=units.groups.get_view(k) else {continue}
+        if k.starts_with("unlabelled|") {unlabelled.insert(k.clone(),rows.len())}
+        else {
+            let period=rows[0].period
+            sizes.insert(period.clone(),(sizes.get(period) ?? 0)+rows.len())
+        }
+    }
+    let count=std.num.min(units.unlabelled,(options.limit.to_f64()*options.unlabelled).round_ties_even().to_u64())
+    let labelled=options.limit-count
+    let budgets=allocate(sizes,labelled)
+    if sizes.len()>1 && sizes.lookup("auto") is .Some(autos) {
+        let floor=(labelled.to_f64()*options.auto).round_ties_even().to_u64()
+        let want=std.num.min(autos,std.num.max(budgets.get("auto") ?? 0,floor))
+        sizes.remove("auto")
+        budgets=allocate(sizes,labelled-want)
+        budgets.insert("auto",want)
+    }
+    let selected=allocate(unlabelled,count)
+    for period in budgets.keys_view() {
+        let groups:Map<str,u64>=Map.new()
+        for k in units.groups.keys_view() {
+            if !k.starts_with("$period|") {continue}
+            let .Some(rows)=units.groups.get_view(k) else {continue}
+            groups.insert(k.clone(),rows.len())
+        }
+        let split=allocate(groups,budgets.get(period) ?? 0)
+        for key in split.keys_view() {selected.insert(key.clone(),split.get(key) ?? 0)}
+    }
+    selected
+}
+
+priv fn sample_order(a:Unit,b:Unit) -> std.Ordering {
+    if a.frame<b.frame || (a.frame==b.frame && a.key<b.key) {return .Less}
+    if a.frame>b.frame || (a.frame==b.frame && a.key>b.key) {return .Greater}
+    .Equal
+}
+
+priv fn systematic(mut units:Population,options:SampleOptions) -> (Vec<Unit>,std.json.Value) {
+    let rng=identity.twister((options.seed & 4294967295).to_u32(),(options.seed >> 32).to_u32())
+    let budgets=quota(units,options)
+    let picks:Vec<Unit>=[]
+    let strata:Map<str,std.json.Value>=Map.new()
+    for key in sorted_names(budgets) {
+        let values=units.groups.take_or(key,[])
+        let limit=budgets.get(key) ?? 0
+        let group:Map<str,std.json.Value>=Map.new()
+        put(mut group,"N",values.len())
+        put(mut group,"n",limit)
+        put(mut strata,key,group)
+        if limit==0 {continue}
+        values.sort_by(sample_order)
+        let step=values.len().to_f64()/limit.to_f64()
+        let offset:f64=0.0
+        if limit<values.len() {
+            let first=(identity.next_word(mut rng)>>5).to_f64()
+            let second=(identity.next_word(mut rng)>>6).to_f64()
+            offset=(first*67108864.0+second)/9007199254740992.0*step
+        }
+        for j in 0..limit {
+            let i=std.num.min(values.len()-1,(offset+j.to_f64()*step).to_u64())
+            picks.push(values[i].clone())
+        }
+    }
+    let n=picks.len()
+    while n>1 {picks.swap(n-1,rand_index(mut rng,n));n-=1}
+    for i in 0..picks.len() {
+        let pad=if i<10 {"00"} else if i<100 {"0"} else {""}
+        picks[i].id="s$pad$i"
+    }
+    (picks,json(strata))
+}
+
+test "audit allocation respects population, stable ties and largest remainder" {
+    let counts:Map<str,u64>=Map.new()
+    counts.insert("A",2);counts.insert("B",2);counts.insert("C",20)
+    let tiny=allocate(counts,2)
+    assert tiny.get("A")?==1 && tiny.get("B")?==0 && tiny.get("C")?==1
+    let excess=allocate(counts,40)
+    assert excess.get("A")?==2 && excess.get("C")?==20
+}

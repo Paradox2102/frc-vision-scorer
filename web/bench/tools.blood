@@ -15,8 +15,26 @@ priv fn list_label_keys(dir:str) -> Vec<str> needs {std.sys.Fs} {
     keys
 }
 
-priv fn tool(args:Vec<str>) -> std.json.Value needs {std.sys.Env,std.sys.Process,std.sys.Fs,storage.SQLite,vision.Media} fails {Error} {
+priv fn tool(args:Vec<str>) -> std.json.Value needs {std.sys.Env,std.sys.Process,std.sys.Fs,storage.SQLite,vision.Media,hud.Draw,std.sys.Clock,std.tasks.Tasks} fails {Error} {
+    evaluation_options(args)?
+    if args.len()>=2 && args[1]=="audit-sample" {return audit_sample(args)?}
+    if args.len()==6 && args[1]=="audit-inputs" {
+        if !match_key(args[2]) {fail err("Invalid match key.")}
+        let data:Map<str,std.json.Value>=Map.new()
+        put(mut data,"roster",get_roster(args[4],args[2]))
+        let views:Vec<std.json.Value>=[]
+        for view in (audit_views(args[5],args[2],args[3]) ?? []) {
+            let row:Vec<std.json.Value>=[json(view.name),json(view.crop.as_vec()),json(view.calibration)]
+            views.push(json(row))
+        }
+        put(mut data,"views",views)
+        return json(data)
+    }
+    if args.len()==4 && args[1]=="roster" {return json(roster(args[2],args[3]))}
+    if args.len()>=2 && args[1]=="audit-jev" {return audit_jev(args)?}
+    if args.len()>=2 && args[1]=="audit-score" {return audit_score(args)?}
     if args.len()>=2 && (args[1]=="pulled" || args[1]=="score") {return score_tool(args,args[1]=="pulled")?}
+    if args.len()>=3 && args[1]=="replay-track" {return replay_track(args[2],amount(args,"--fps",0.0)?)?}
     if args.len()==5 && args[1]=="shift" {
         if !match_key(args[3]) {fail err("Invalid match key.")}
         let distance=std.num.parse_f64(args[4]) ?? fail err("Invalid shift.")
@@ -38,10 +56,11 @@ priv fn tool(args:Vec<str>) -> std.json.Value needs {std.sys.Env,std.sys.Process
         events.download_video("https://www.youtube.com/watch?v=$id",path) ?? fail err("Video download failed.")
         return .Str(path.clone())
     }
-    fail err("Usage: parallax evaluate fingerprint VIDEO | matches DIRECTORY | labels DIRECTORY MATCH | download ID PATH")
+    fail err("Invalid evaluation arguments. See parallax evaluate --help.")
 }
 
-pub fn tools(args:Vec<str>) -> u8 needs {std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Fs,storage.SQLite,vision.Media} {
+pub fn tools(args:Vec<str>) -> u8 needs {std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Fs,storage.SQLite,vision.Media,hud.Draw,std.sys.Clock,std.tasks.Tasks} {
+    if args.len()==1 || args.contains("--help") || args.contains("-h") {evaluation_help();return 0}
     match try tool(args) {
         .Ok(result)=>{emit(result.encode());0}
         .Err(error)=>{error_line(error.message);1}

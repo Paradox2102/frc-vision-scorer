@@ -77,10 +77,18 @@ priv fn uniform_rate(value:f64) -> u64 {
     value.round_ties_even().clamp(1.0,100000000.0).to_u64()
 }
 
+// SAM 3 chunk boundaries use a 5 Hz reference, including decimated views.
+priv fn mask_reseed_age(s:Map<str,std.json.Value>,rate:f64) -> u64 needs {std.sys.Env} {
+    let age=uniform_int("RESEED_MAX_AGE",24)
+    if (s.get("tracking_backend") ?? .Null).as_str()==.Some("sam2") {return age}
+    let fps=if enabled(s,"frame_knobs_fps_relative",true) {number(s,"sam3_track_fps",rate)}else{5.0}
+    selective_frames(age.to_f64(),fps)
+}
+
 priv fn uniform_config(inputs:TrackingInputs,s:Map<str,std.json.Value>) -> UniformConfig needs {std.sys.Env} {
     let stride = std.num.max(inputs.stride,1.0)
     let fps = if inputs.fps > 0.0 { inputs.fps } else { 10.0/stride }
-    let rate = if enabled(s,"frame_knobs_fps_relative",true) { fps*stride } else { 5.0 }
+    let rate = if enabled(s,"frame_knobs_fps_relative",true) { number(s,"sam3_track_fps",fps*stride) } else { 5.0 }
     let seconds = number(s,"opening_reprompt_seconds",0.5)
     let opening:u64 = if seconds > 0.0 { uniform_rate(fps*seconds) } else { 0 }
     let every = if inputs.reprompt_every > 0 { inputs.reprompt_every } else { uniform_rate(fps*number(s,"reprompt_seconds",2.0)) }
@@ -92,7 +100,7 @@ priv fn uniform_config(inputs:TrackingInputs,s:Map<str,std.json.Value>) -> Unifo
     UniformConfig{
         retire_culled:enabled(s,"sam3_retire_culled",true),mine:enabled(s,"hardneg_mine",false),
         sam2:backend == "sam2",chunk:if backend == "sam2" { inputs.frames.len() } else { cap },
-        reseed_age:uniform_int("RESEED_MAX_AGE",24),retirement:selective_frames(15.0,rate),
+        reseed_age:inputs.reseed_age,retirement:selective_frames(15.0,rate),
         every:every,opening:opening,window:(fps*number(s,"opening_window_seconds",6.0)).round_ties_even().clamp(0.0,1e8).to_u64(),
         max_aspect:number(s,"seed_box_max_aspect",3.0),mask_aspect:uniform_env("MASK_MAX_ASPECT",2.0),
         base_ratio:uniform_env("MASK_MIN_BASE_RATIO",0.35),base_band:uniform_env("MASK_BASE_BAND_FRAC",0.2),
@@ -144,4 +152,18 @@ priv fn uniform_gate(inputs:TrackingInputs,box:Box,cfg:UniformConfig,corroborate
     let .Some(c) = cam.center else { return true }
     let .Some(contact) = uniform_project(inputs,box,0.0) else { return true }
     !vision.ray_enters_zones(vision.xy(c.x,c.y),contact,inputs.ray_zones,3.0)
+}
+
+test "SAM3 chunk restart freshness follows the nominal rate and explicit reference overrides" {
+    provide {std.sys.Env.Test} {
+        let s=Map.new<str,std.json.Value>()
+        s.insert("sam3_track_fps",std.json.Value.from_i64(10))
+        assert mask_reseed_age(s,10.0/3.0)==48
+        std.sys.Env.Test.set("SAM3_RESEED_MAX_AGE","7")
+        assert mask_reseed_age(s,10.0/3.0)==14
+        s.insert("frame_knobs_fps_relative",.Bool(false))
+        assert mask_reseed_age(s,10.0)==7
+        std.sys.Env.Test.set("SAM3_RESEED_MAX_AGE","0")
+        assert mask_reseed_age(s,10.0)==0
+    }
 }

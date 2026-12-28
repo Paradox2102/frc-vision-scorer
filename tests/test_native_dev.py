@@ -286,12 +286,13 @@ def test_benchmark_table_regeneration_and_validation(tmp_path, machine):
     backup.rename(source)
     tables()
     rows = trials.read_text().splitlines()
-    fields = rows[1].split(",")
-    fields[rows[0].split(",").index("errors")] = "1"
-    rows[1] = ",".join(fields)
-    trials.write_text("\n".join(rows) + "\n")
-    tables(code=1)
-    assert result.read_bytes() == reference
+    for field, value in (("frames", "0"), ("errors", "1"), ("retries", "1"), ("views", "4")):
+        fields = rows[1].split(",")
+        fields[rows[0].split(",").index(field)] = value
+        changed = [rows[0], ",".join(fields), *rows[2:]]
+        trials.write_text("\n".join(changed) + "\n")
+        tables(code=1)
+        assert result.read_bytes() == reference
 
 
 def test_docker_measurement_and_exclusive_host_export(tmp_path, machine):
@@ -475,3 +476,126 @@ while line := stream.readline():
     )
     assert result.returncode == 2
     assert (tmp_path / "builds").read_text().splitlines() == ["launch.main"]
+
+
+def test_native_pulled_scoring_without_local_replay(dev, tmp_path, machine):
+    """A pulled match must not shadow or write a local replay with the same id."""
+    job = "feed-1234"
+    replay(tmp_path, job, True, wrong=True)
+    local = tmp_path / "web/replays" / job / "meta.json"
+    before = local.read_bytes()
+    database = tmp_path / "frc_scorer.db"
+    snapshot = database.read_bytes()
+    row = {"id": job, "match_key": MATCH, "created_at": "2026-12-20"}
+    file = tmp_path / "pulled.json"
+    write_json(file, row)
+    meta = json.loads(before)
+    for frame in meta["frames"]:
+        frame["robots"][0]["team_number"] = 42
+    meta["summary"].update(
+        output_center_push={"m": 0.125},
+        autonomous_paths={
+            "B2": [
+                {"timestamp": 5, "field_pos": [0, 0]},
+                {"timestamp": 6, "field_pos": [0, 8.069]},
+            ]
+        },
+    )
+    write_json(tmp_path / "pulled-meta.json", meta)
+    truth = {
+        "robots": [
+            {
+                "team_number": 42,
+                "alliance": "blue",
+                "position": 1,
+                "scouts": [{"data": {"auto_field": ["100,0", "100,52.5"]}}],
+            }
+        ]
+    }
+    write_json(tmp_path / "data/manta_cache/2026abc_qual_1.json", truth)
+    args = [
+        "evaluate", "pulled", "--replay-json", str(file),
+        "--meta", "pulled-meta.json", "--video", "input.mp4", "--match", "1",
+    ]
+    output = json.loads(run(tmp_path, machine, *args))
+    assert output["gt"]["label_correct"] == 1
+    assert output["gt"]["score_shift_m"] == 0.35
+    assert output["manta"]["agg_meanNN"] == 0
+    assert output["manta"]["slot_map"] == {"B2": "1:42"}
+    assert output["manta"]["mislabel"] == 1
+    assert output["manta"]["blue_cov"] == {"42": 100}
+    assert local.read_bytes() == before and database.read_bytes() == snapshot
+    assert "skipped" in json.loads(run(tmp_path, machine, *args, "--no-manta"))["manta"]
+
+
+def test_audit_sample_jev_and_score(dev, tmp_path, machine):
+    """Run all three stages. Replace curl with a local executable that parses stdin."""
+    job = "feed-1234"
+    replay(tmp_path, job, True)
+    write_json(
+        tmp_path / "data/field/composite_layout.json",
+        {"cameras": {"main": {"crop": [0, 0, 128, 96]}}},
+    )
+    write_json(
+        tmp_path / "web/uploads/calibration_2026abc_main.json",
+        {
+            "image_size": [128, 96],
+            "mode": "homography",
+            "H": [[0.04, 0, 0], [0, 0.04, 0], [0, 0, 1]],
+        },
+    )
+    machine["JEV_URL"] = "https://judge.invalid/v1/systemone"
+    # No installed curl or network access is required. Even an accidental
+    # command lookup elsewhere cannot escape this one-directory search path.
+    machine["PATH"] = str(tmp_path / "tools")
+    helper = tmp_path / "tools/curl"
+    helper.write_text(
+        f"#!{sys.executable}\n"
+        + """import json, os, sys
+assert 'dummy-must-not-leak' not in ' '.join(sys.argv)
+assert os.environ['PARALLAX_AUTH'] == 'dummy-must-not-leak'
+request = json.load(sys.stdin)
+assert len(request['assets']) == 1
+asset = next(iter(request['assets'].values()))
+assert asset['type'] == 'image' and asset['data_base64'].startswith('/9j/')
+assert '42' in request['questions']['team']['criteria']
+answer = {'answers': {'team': {'probabilities': {'42': .923456, '81': .076544}}}}
+print(json.dumps(answer))
+print('200', end='')
+"""
+    )
+    helper.chmod(0o755)
+
+    def command(name, *args, code=0):
+        raw = run(tmp_path, machine, "evaluate", "audit-" + name, *args, code=code)
+        return json.loads(raw) if not code else raw
+
+    folder = tmp_path / "audit"
+    summary = command("sample", "--replay", job, "--out", str(folder))
+    assert summary["strata"] == {"match|B1": {"N": 3, "n": 3}}
+    assert summary["roster"] == {"blue": ["42"], "red": ["81"]}
+    assert summary["frame_period_s"] == pytest.approx(8 / 30)
+    assert len((folder / "items.jsonl").read_text().splitlines()) == 3
+    jpg = folder / "items/s000/main.jpg"
+    assert cv2.imread(str(jpg)).shape == (512, 512, 3)
+    for mode in ("multi", "views"):
+        stats = command("jev", "--audit", str(folder), "--mode", mode)
+        assert stats["requests"] == 3
+        answers = folder / f"answers_jev_{mode}.jsonl"
+        votes = [json.loads(line) for line in answers.read_text().splitlines()]
+        assert [v["team"] for v in votes] == ["42"] * 3
+        assert votes[0]["confidence"] == 0.9235
+    report = command(
+        "score", "--audit", str(folder), "--answers", str(answers),
+        "--json", "summary.json", "--dump", "dump.jsonl", "--report",
+    )
+    result = json.loads((tmp_path / "summary.json").read_text())
+    assert result == report["score"]
+    assert result["misid"] == 0 and result["ci"] == [0, 0]
+    assert report["truth"]["matched"] >= 2
+    assert report["truth"]["wrong"] == 0
+    assert len((tmp_path / "dump.jsonl").read_text().splitlines()) == 3
+    # An altered manifest cannot use the reader to exfiltrate other files.
+    jpg.unlink()
+    jpg.symlink_to(tmp_path / "input.mp4")
+    command("jev", "--audit", str(folder), code=1)

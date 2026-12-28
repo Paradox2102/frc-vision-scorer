@@ -241,7 +241,9 @@ def git(*args, repo: Path = REPO, binary: bool = False):
 # Tracked paths shipped from `git archive <ref>`.
 CODE_PATHS = ("web", "data/field", "pyproject.toml", "deploy/runpod", "parallax",
               "deploy/docker/install-blood.sh", "launcher/index.html", "launcher/launcher.css",
-              "launcher/launcher.js", "benchmarks/results", "benchmarks/concurrency.csv")
+              "launcher/launcher.js", "benchmarks/results", "benchmarks/concurrency.csv",
+              "benchmarks/RESULTS.md", "tools/gt_annotator.html", "tools/box_annotator.html",
+              "tools/negative_pruner.html")
 # ...minus these (prefix match on the archive path).
 CODE_EXCLUDE_PREFIXES = (
     "web/uploads/", "web/replays/", "web/logs/",

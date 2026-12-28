@@ -5,7 +5,7 @@ pub struct TrackingInputs {
     folder:str, width:u32, height:u32, view:View, frames:Vec<u64>, prompt:u64, fps:f64
     scale:f64, top:f64, length:f64, field_width:f64,
     video:str="",mirrors:Vec<vision.CameraLayout>=[],prompt_source:Option<u64>=.None
-    seeds:Vec<Vec<TbdDetection>>=[],sampled:Set<u64>=Set.new()
+    reseed_age:u64=24,seeds:Vec<Vec<TbdDetection>>=[],sampled:Set<u64>=Set.new()
     people:Vec<Vec<Box>>=[],static_zones:Vec<vision.RectZone>=[],ray_zones:Vec<vision.RectZone>=[]
     user_zones:Vec<vision.RectZone>=[],source_fps:f64=0.0,stride:f64=1.0,reprompt_every:u64=0
 }
@@ -69,7 +69,7 @@ priv fn track_chunk(mut w:Worker,inputs:TrackingInputs,tr:TbdTracker,mut episode
                 seeds+=1
                 continue
             }
-            if p.started && seg>p.latest+24 {continue}
+            if p.started && seg>p.latest+inputs.reseed_age {continue}
             let prompt=std.num.max(lo,p.latest)
             let success=sam_prompt(mut w,prompt-lo,p.id,p.box,inputs.width,inputs.height,episode.sam2,[])?
             if success {episode.live[i].started=true;seeds+=1}
@@ -166,7 +166,7 @@ priv fn count_outcome(mut counts:Map<str,u64>,name:str) {
 
 pub fn selective(mut w:Worker,inputs:TrackingInputs,s:Map<str,std.json.Value>) -> TrackingOutput
     needs {std.sys.Fs,MaskProgress} fails {Error} {
-    let cfg=selective_config(s,inputs.fps)
+    let cfg=job_selective_config(s,inputs.fps)
     let tr=TbdTracker.new(cfg)
     let colors:Map<u64,str>=Map.new()
     for i in 0..inputs.seeds.len() {

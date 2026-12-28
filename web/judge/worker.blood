@@ -70,8 +70,9 @@ priv fn header(mut child:std.sys.IoChild,body:str) fails {Error} {
     child.write_all(line) ?? fail problem("model worker input failed")
 }
 
-priv fn open_worker(cfg:Config) -> std.sys.IoChild needs {std.sys.Process} fails {Error} {
+priv fn open_worker(cfg:Config) -> std.sys.IoChild needs {std.sys.Process,std.sys.Env} fails {Error} {
     let cmd = std.sys.argv_command([cfg.python.clone(),"-u","-B","-m","web.frc_judge.worker"])
+    cmd.env = .Some(domain.model_process_env())
     let options = std.sys.SpawnOptions.piped()
     options.stderr = .Inherit
     let child = std.sys.spawn_io(cmd,options) ?? fail problem("cannot start judge model worker")

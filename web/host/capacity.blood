@@ -96,9 +96,9 @@ priv fn process_mode(s:Map<str,std.json.Value>) -> bool {
 priv fn view_process_env(threads:u64) -> Vec<str> needs {std.sys.Env} {
     let env:Vec<str>=[]
     let keys:Vec<str>=["OMP_NUM_THREADS","OPENBLAS_NUM_THREADS","MKL_NUM_THREADS","NUMEXPR_NUM_THREADS"]
-    for (name,value) in std.sys.Env.vars() {
-        if name=="JEV_TYPESAFE_API_TOKEN" || name=="TBA_API_KEY" || keys.contains(name) {continue}
-        env.push("$name=$value")
+    for item in domain.model_process_env() {
+        let at=item.find("=") ?? continue
+        if !keys.contains(item[0..at]) {env.push(item.clone())}
     }
     for key in keys {
         let prior=std.num.parse_u64(std.sys.Env.var(key) ?? "") ?? threads

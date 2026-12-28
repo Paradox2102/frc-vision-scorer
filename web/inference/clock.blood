@@ -40,7 +40,7 @@ pub fn parse_clock(s:str) -> Option<i64> {
 }
 
 pub fn read_number(frame:vision.Frame,rect:vision.Rect,clock:bool) -> Option<i64>
-    needs {vision.Media,std.sys.Process} {
+    needs {vision.Media,std.sys.Process,std.sys.Env} {
     if rect.x>=frame.width || rect.y>=frame.height || rect.width>frame.width-rect.x || rect.height>frame.height-rect.y {
         return .None
     }
@@ -54,6 +54,7 @@ pub fn read_number(frame:vision.Frame,rect:vision.Rect,clock:bool) -> Option<i64
     for p in gray { pgm.push_byte(if p>150 {255} else {0}) }
     let chars = if clock { "0123456789:" } else { "0123456789" }
     let cmd = std.sys.argv_command(["tesseract","stdin","stdout","--psm","7","-c","tessedit_char_whitelist=$chars"])
+    cmd.env = .Some(domain.model_process_env())
     let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped()) ?? return .None
     if (try child.write_all(pgm.view_of())).is_err() {
         std.sys.IoChild.abort(move child)

@@ -75,7 +75,7 @@ def score(argv: list, root: Path) -> dict:
                     sample.extend(["--ground-center-offset", a.ground_center_offset])
                 evaluate("audit-sample", *replay, *sample)
             if not answers.exists():
-                evaluate("audit-jev", "--audit", directory, "--mode", "multi", "--out", answers)
+                evaluate("audit-jev", "--audit", directory, "--mode", "multi", "--out", answers, cwd=root)
             result["audit"] = evaluate(
                 "audit-score", "--audit", directory, "--answers", answers,
                 "--no-gt", "--json", directory / "audit_score.json",

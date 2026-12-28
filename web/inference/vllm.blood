@@ -68,9 +68,9 @@ priv fn vlm_card() -> f64 needs {std.sys.Process} {
 priv fn vlm_script(action:str,model:Option<domain.ReaderModel>) -> bool needs {std.sys.Process,std.sys.Env} {
     let args:Vec<str>=["bash","web/stop_vllm.sh"]
     let vars:Vec<str>=[]
-    for (key,value) in std.sys.Env.vars() {
-        if key=="VLM_MODEL_NAME" || key=="VLM_SERVER_GPU_UTIL" || key=="JEV_TYPESAFE_API_TOKEN" || key=="TBA_API_KEY" {continue}
-        vars.push("$key=$value")
+    for item in domain.model_process_env() {
+        if item.starts_with("VLM_MODEL_NAME=") || item.starts_with("VLM_SERVER_GPU_UTIL=") {continue}
+        vars.push(item.clone())
     }
     if model is .Some(m) {
         let card=vlm_card()

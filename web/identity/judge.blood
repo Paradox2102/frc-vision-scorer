@@ -61,8 +61,9 @@ priv fn health(j:Judge) -> bool needs {std.sys.Process} {
     result.status == .Code(0) && result.stdout == "200"
 }
 
-priv fn judge_script(port:u64,action:str) -> Option<str> needs {std.sys.Process} {
+priv fn judge_script(port:u64,action:str) -> Option<str> needs {std.sys.Process,std.sys.Env} {
     let cmd = std.sys.argv_command(["env","FRC_JUDGE_PORT=$port","bash","web/${action}_judge.sh"])
+    cmd.env=.Some(domain.model_process_env())
     cmd.stdout = .Capture
     let result = std.sys.Process.run_status(cmd) ?? return .None
     if result.status == .Code(0) { .Some(result.stdout.clone()) } else { .None }
@@ -73,7 +74,9 @@ priv fn ensure_judge(mut j:Judge) needs {std.sys.Process,std.sys.Env,std.sys.Clo
     if j.ready { return }
     if health(j) {j.ready = true; return}
     if judge_script(j.port,"start") is .Some(message) {
-        j.started = message.starts_with("Started FRC Judge")
+        // A second read can arrive after a cold start timeout while the same
+        // worker is still loading. Preserve ownership across that retry.
+        j.started = j.started || message.starts_with("Started FRC Judge")
         let start = std.sys.Clock.now()
         let timeout = env_number("FRC_JUDGE_START_TIMEOUT",180.0)
         while !health(j) {
@@ -195,7 +198,7 @@ pub fn tag_judge(body:str) -> Option<Map<str,f64>> needs {std.sys.Env,std.sys.Fs
 
 // A scorer job keeps a single judge across visual reading and speech. Keep
 // credentials and the launch token private to the identity package.
-pub struct ReaderSession {priv judge:Judge,priv model_key:str,capture:ReaderCapture=ReaderCapture{}}
+pub struct ReaderSession {priv judge:Judge,priv model_key:str,retain:bool=false,capture:ReaderCapture=ReaderCapture{}}
 
 pub fn reader_session() -> ReaderSession needs {std.sys.Env,std.sys.Fs} {
     ReaderSession {judge:open_judge(),model_key:std.sys.Env.var_non_empty("JEV_MODEL") ?? "jev-1.14.0"}
@@ -215,7 +218,17 @@ pub fn ReaderSession.ask(mut session:ReaderSession,mut stats:Map<str,std.json.Va
 pub fn ReaderSession.local(session:ReaderSession) -> bool {session.judge.port!=0}
 
 pub fn ReaderSession.close(move session:ReaderSession) needs {std.sys.Process,std.sys.Env,std.sys.Clock} {
-    release_judge(session.judge)
+    if !session.retain || !session.judge.ready {release_judge(session.judge)}
+}
+
+// The host gives its children a fresh scope for each server process.
+// An existing judge started manually or by another host is left alone.
+pub fn stop_warm_judge() needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+    if std.sys.Env.var_non_empty("PARALLAX_JUDGE_SCOPE").is_none() {return}
+    let url=(std.sys.Env.var("JEV_URL") ?? LOCAL_JUDGE).trim()
+    let (_,port)=local_address(url) ?? return
+    let pid=std.sys.Env.var_non_empty("FRC_JUDGE_PID") ?? ".parallax-dev/blood/run/judge-$port.pid"
+    if std.sys.Fs.exists(pid) ?? false {let _=judge_script(port,"stop")}
 }
 
 // Transcription takes an absolute local filesystem path. Never send media

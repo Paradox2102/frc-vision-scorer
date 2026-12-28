@@ -59,6 +59,9 @@ priv fn model_reads(bus:std.sync.Shared<std.sync.Mutex<ReaderBus>>,mut cfg:ident
 priv fn read_worker(bus:std.sync.Shared<std.sync.Mutex<ReaderBus>>,job:Job) -> identity.ReaderSession
     needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock,std.tasks.Tasks,vision.Media} {
     let session=identity.reader_session()
+    // Overlapping jobs share the reader. It can be released on server exit
+    // after all reader tasks have joined, never in the middle of a batch.
+    session.retain=job_limit()>1 || !inference.enabled(job.input.config,"judge_phase_exclusive",true)
     let cfg=identity.live_reader(job.input.config,session)
     defer cfg.release()
     let roster=identity.Roster{blue:job.roster.blue.clone(),red:job.roster.red.clone()}

@@ -1,0 +1,254 @@
+namespace host
+
+// Only an entry originating in the replay database can authorize playback.
+// Keep full paths out of JSON. Recheck the opened file's identity on every
+// streamed read, including seeks made after a new video replaces an old one.
+priv struct GTSource {
+    path:str,file:std.sys.Stat,id:str,fingerprint:str,name:str,info:vision.VideoInfo
+}
+priv struct GTIndex {
+    cache:Map<str,GTSource>,videos:Map<str,GTSource>,streams:Map<u64,Transfer>
+}
+
+priv fn gt_same(a:std.sys.Stat,b:std.sys.Stat) -> bool {
+    a.file_id()==b.file_id() && a.len==b.len && a.modified==b.modified && b.kind==.File
+}
+
+priv fn gt_path(raw:str) -> Option<str> needs {std.sys.Fs} {
+    if raw.is_empty() {return .None}
+    let path=std.sys.Fs.resolve(raw) ?? return .None
+    let info=std.sys.Fs.lstat(path) ?? return .None
+    if info.kind!=.File {return .None}
+    .Some(move path)
+}
+
+priv fn GTIndex.source(mut index:GTIndex,raw:str) -> Option<GTSource> needs {std.sys.Fs,vision.Media} {
+    let path=gt_path(raw) ?? return .None
+    let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let st=std.sys.Fs.stat_fd(fd) ?? return .None
+    if st.kind!=.File {return .None}
+    if index.cache.lookup(path) is .Some(hit) {
+        if gt_same(hit.file,st) {return .Some(move hit)}
+    }
+    let bytes=std.sys.Fs.read_exact_at(fd,0,std.num.min(4194304u64,st.len)) ?? return .None
+    let fingerprint="${st.len}:"
+    std.enc.push_hex(mut fingerprint,std.crypto.sha1(bytes),8)
+    let name=std.path.file_name(path) ?? return .None
+    let info=vision.probe(path) ?? vision.VideoInfo{width:0,height:0,frames:0,fps:0.0}
+    let source=GTSource{path:path.clone(),file:st,id:fingerprint.replace(":","-"),fingerprint:move fingerprint,
+                        name:move name,info:move info}
+    index.cache.insert(move path,source.clone())
+    .Some(move source)
+}
+
+@derive(std.Json)
+priv struct GTTeam {team:str,station:Option<i64>=.None}
+@derive(std.Json)
+priv struct GTRoster {blue:Vec<GTTeam>=[],red:Vec<GTTeam>=[]}
+
+priv fn gt_roster(db:storage.Database,key:str) -> GTRoster needs {storage.SQLite} fails {storage.Error} {
+    let out=GTRoster{}
+    for r in storage.annotation_roster(db,key)? {
+        let team=optional_text(r,"team_number") ?? continue
+        if !gt_key(team) {continue}
+        let slot=GTTeam{team:move team,station:optional_int(r,"position")}
+        let side=text_field(r,"alliance")
+        if side=="blue" {out.blue.push(move slot)}else if side=="red" {out.red.push(move slot)}
+    }
+    out
+}
+
+priv fn gt_text(o:std.json.Value,key:str) -> Option<str> {
+    let val=o.get(key) ?? return .None
+    if val.is_null() {return .None}
+    .Some(val.as_str() ?? val.encode())
+}
+
+priv fn gt_meta_roster(path:str) -> GTRoster needs {std.sys.Fs} {
+    let out=GTRoster{}
+    let seen:Set<str>=Set.new()
+    let meta=load_object(gt_path(path) ?? return out) ?? return out
+    let .List(frames)=meta.get_view("frames") ?? return out else {return out}
+    for frame in std.buf.view_of(frames) {
+        let .List(robots)=frame.get_view("robots") ?? continue else {continue}
+        for bot in std.buf.view_of(robots) {
+            let team=gt_text(bot,"team_number") ?? continue
+            let side=gt_text(bot,"alliance") ?? continue
+            if !(side=="blue" || side=="red") || !gt_key(team) || !seen.insert(team.clone()) {continue}
+            let slot=GTTeam{team:move team}
+            if side=="blue" {out.blue.push(move slot)}else{out.red.push(move slot)}
+        }
+    }
+    out
+}
+
+priv fn gt_periods(meta:std.json.Value) -> std.json.Value {
+    let summary=meta.get("summary") ?? .Null
+    let periods=summary.get("periods") ?? .Null
+    if periods.is_array() {return periods}
+    .List(std.buf.new<std.json.Value>())
+}
+
+priv fn gt_auto(path:str) -> Option<i64> needs {std.sys.Fs} {
+    let meta=load_object(gt_path(path) ?? return .None) ?? return .None
+    let .List(periods)=gt_periods(meta) else {return .None}
+    for p in std.buf.view_of(periods) {
+        if gt_text(p,"label")!=.Some("auto") {continue}
+        let n=p.get("start_frame") ?? continue
+        if n.as_i64() is .Some(frame) {return .Some(frame)}
+    }
+    .None
+}
+
+@derive(std.Json)
+priv struct GTMovie {
+    video_id:str,fingerprint:str,name:str,replays:u64=0,latest_replay_at:std.json.Value,
+    suggested_t0_frame:Option<i64>=.None,fps:f64,width:u32,height:u32,frame_count:u64
+}
+
+priv fn GTSource.movie(v:GTSource,time:std.json.Value) -> GTMovie {
+    GTMovie{video_id:v.id.clone(),fingerprint:v.fingerprint.clone(),name:v.name.clone(),latest_replay_at:time.clone(),
+            fps:v.info.fps,width:v.info.width,height:v.info.height,frame_count:v.info.frames}
+}
+
+priv struct GTGroup {
+    event:Option<str>,latest_meta:str="",videos:Vec<GTMovie>=[]
+}
+
+@derive(std.Json)
+priv struct GTDocumentStatus {keyframes:u64,updated_at:std.json.Value,video_fingerprint:std.json.Value}
+@derive(std.Json)
+priv struct GTMatch {
+    match_key:str,event_key:Option<str>,roster:GTRoster,roster_source:str,videos:Vec<GTMovie>,
+    default_video_id:str,gt_status:Map<str,GTDocumentStatus>
+}
+@derive(std.Json)
+priv struct GTMatches {matches:Vec<GTMatch>=[],gt_dir:str}
+
+priv fn gt_status(root:str,key:str) -> Map<str,GTDocumentStatus> needs {std.sys.Fs} {
+    let out:Map<str,GTDocumentStatus>=Map.new()
+    for doc in gt_docs(root,key) {
+        let team=gt_text(doc,"team") ?? continue
+        let video=doc.get("video") ?? .Null
+        let kfs=doc.get_view("keyframes") ?? continue
+        out.insert(move team,GTDocumentStatus{keyframes:kfs.len(),updated_at:doc.get("updated_at") ?? .Null,
+                   video_fingerprint:video.get("fingerprint") ?? .Null})
+    }
+    out
+}
+
+priv fn gt_order(a:GTMatch,b:GTMatch) -> std.Ordering {
+    let x=a.event_key.clone() ?? ""
+    let y=b.event_key.clone() ?? ""
+    if x<y {return .Less}
+    if x>y {return .Greater}
+    earlier_key(a.match_key,b.match_key)
+}
+
+priv fn gt_refresh(mut index:GTIndex,db:storage.Database,root:str) -> GTMatches
+        needs {std.sys.Fs,storage.SQLite,vision.Media} fails {storage.Error} {
+    let groups:Map<str,GTGroup>=Map.new()
+    let ids:Map<str,GTSource>=Map.new()
+    let keys:Vec<str>=[]
+    for r in storage.annotation_sources(db)? {
+        let key=text_field(r,"match_key")
+        if !gt_key(key) {continue}
+        let .Some(v)=index.source(text_field(r,"source_video_path")) else {continue}
+        if !groups.contains(key) {keys.push(key.clone())}
+        let group=groups.take_or(key,GTGroup{event:optional_text(r,"event_key")})
+        let i=group.videos.len()
+        for j in 0..i {if group.videos[j].video_id==v.id {i=j;break}}
+        if i==group.videos.len() {group.videos.push(v.movie(c_item(r,"created_at")))}
+        group.videos[i].replays+=1
+        if text_field(r,"status")=="complete" {
+            let path=text_field(r,"meta_path")
+            if group.videos[i].suggested_t0_frame.is_none() {group.videos[i].suggested_t0_frame=gt_auto(path)}
+            if group.latest_meta.is_empty() {group.latest_meta=path.clone()}
+        }
+        groups.insert(move key,move group)
+        if !ids.contains(v.id) {ids.insert(v.id.clone(),move v)}
+    }
+    let out=GTMatches{gt_dir:root.clone()}
+    for key in keys {
+        let group=groups.remove(key) ?? continue
+        let roster=gt_roster(db,key)?
+        let source="tba"
+        if roster.blue.is_empty() && roster.red.is_empty() {
+            roster=gt_meta_roster(group.latest_meta)
+            source="pipeline"
+        }
+        out.matches.push(GTMatch{match_key:key.clone(),event_key:group.event.clone(),roster:move roster,
+            roster_source:move source,default_video_id:group.videos[0].video_id.clone(),videos:group.videos.clone(),
+            gt_status:gt_status(root,key)})
+    }
+    out.matches.sort_by {a,b => gt_order(a,b)}
+    index.videos=move ids
+    out
+}
+
+priv fn gt_video(mut index:GTIndex,db:storage.Database,root:str,id:str) -> Option<GTSource>
+        needs {std.sys.Fs,storage.SQLite,vision.Media} fails {storage.Error} {
+    if index.videos.is_empty() {let _=gt_refresh(mut index,db,root)?}
+    let .Some(v)=index.videos.lookup(id) else {return .None}
+    let st=std.sys.Fs.lstat(v.path) ?? return .None
+    if !gt_same(v.file,st) {return .None}
+    .Some(move v)
+}
+
+@derive(std.Json)
+priv struct GTRuns {replays:Vec<Map<str,std.json.Value>>=[]}
+
+priv fn gt_replays(mut index:GTIndex,db:storage.Database,key:str) -> http.Response
+        needs {std.sys.Fs,storage.SQLite,vision.Media} fails {storage.Error} {
+    let out=GTRuns{}
+    for row in storage.annotation_runs(db,key)? {
+        if gt_path(text_field(row,"meta_path")).is_none() {continue}
+        let item:Map<str,std.json.Value>=Map.new()
+        for field in ["id","created_at","label"] {item.insert(field.clone(),c_item(row,field))}
+        if index.source(text_field(row,"source_video_path")) is .Some(v) {
+            item.insert("video_fingerprint",.Str(v.fingerprint.clone()))
+            item.insert("video_id",.Str(v.id.clone()))
+        }else{
+            item.insert("video_fingerprint",.Null)
+            item.insert("video_id",.Null)
+        }
+        out.replays.push(move item)
+    }
+    http.Response.json(200,out)
+}
+
+@derive(std.Json)
+priv struct GTSlot {slot:Option<str>,alliance:Option<str>,team_number:Option<str>=.None,pts:Vec<Vec<std.json.Value>>=[]}
+@derive(std.Json)
+priv struct GTTracks {replay_id:str,periods:std.json.Value,slots:Vec<GTSlot>=[]}
+
+priv fn gt_tracks(db:storage.Database,id:str) -> http.Response needs {std.sys.Fs,storage.SQLite} fails {storage.Error} {
+    let .Some(path)=storage.annotation_meta(db,id)? else {return gt_error(404,"unknown replay")}
+    let file=gt_path(path) ?? return gt_error(404,"replay meta missing")
+    let meta=load_object(file) ?? return gt_error(500,"invalid replay metadata")
+    let slots:Map<str,GTSlot>=Map.new()
+    let result=GTTracks{replay_id:id.clone(),periods:gt_periods(meta)}
+    if meta.get_view("frames") is .Some(raw) {
+        if raw is .List(frames) {for frame in std.buf.view_of(frames) {
+            let f=frame.get("frame_num") ?? continue
+            let n=f.as_i64() ?? continue
+            let .List(robots)=frame.get_view("robots") ?? continue else {continue}
+            for bot in std.buf.view_of(robots) {
+                let raw_pos=bot.get("field_pos") ?? continue
+                let .Some(p)=gt_pair(raw_pos) else {continue}
+                let slot=gt_text(bot,"slot")
+                let key=slot.clone() ?? ""
+                let entry=slots.take_or(key,GTSlot{slot:move slot,alliance:gt_text(bot,"alliance")})
+                if gt_text(bot,"team_number") is .Some(t) {if !t.is_empty() {entry.team_number=.Some(t.clone())}}
+                entry.pts.push([std.json.Value.from_i64(n),std.json.Value.from_f64(gt_round(p.x,1000.0)),
+                                std.json.Value.from_f64(gt_round(p.y,1000.0))])
+                slots.insert(move key,move entry)
+            }
+        }}
+    }
+    let names=slots.keys()
+    names.sort()
+    for name in names {result.slots.push(slots.remove(name) ?? continue)}
+    http.Response.json(200,result)
+}

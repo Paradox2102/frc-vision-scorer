@@ -168,3 +168,20 @@ test "replay controls require both clips for each parallel setting" {
     let _ = rows.pop()?
     assert replay_summary(rows) is .None
 }
+
+test "repeated controls keep equal weight across both clips" {
+    let a = Trial {device:"5090",cpus:16,batch:"A",clip:"A",views:1,requested:1,jobs:1,
+                   parallel:1,tracking:6.1,analysis:9.0,job:9.0,seconds:9.0,peak:12345,named:"6 / 6"}
+    let rows:Vec<Trial> = [a.clone()]
+    a.analysis = 11.0
+    rows.push(a.clone())
+    a.requested = 2; a.analysis = 50.0
+    rows.push(a)
+    let b = Trial {device:"5090",cpus:16,batch:"B",clip:"B",views:1,requested:1,jobs:1,
+                   parallel:1,tracking:6.1,analysis:20.0,job:9.0,seconds:9.0,peak:12345,named:"6 / 6"}
+    rows.push(b.clone())
+    b.jobs = 2; b.analysis = 80.0
+    rows.push(b)
+    assert analysis_pair(rows,1) == .Some(30.0)
+    assert analysis_pair(rows,0) is .None
+}

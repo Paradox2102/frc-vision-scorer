@@ -1,0 +1,172 @@
+namespace bench
+
+priv struct AuditCamera {name:str,crop:vision.Rect,camera:vision.Camera,calibration:vision.CameraCalibration}
+priv fn audit_views(uploads:str,key:str,created:str) -> Vec<AuditCamera> needs {std.sys.Fs} fails {Error} {
+    let event=key.split("_")[0]
+    let views=vision.load_layout("data/field/composite_layout.json",uploads,event) ?? fail err("Layout missing.")
+    let result:Vec<AuditCamera>=[]
+    for name in ["main","corner_left","corner_right"] {
+        for v in views {
+            if v.name!=name {continue}
+            let versions:Vec<vision.Version>=[]
+            for x in (vision.load_versions(uploads,event,name,false) ?? []) {
+                if created=="" || x.created_at<=created {versions.push(x.clone())}
+            }
+            let chosen=vision.select_epoch(versions,key,false) ?? continue
+            let camera=chosen.calibration.prepare() ?? continue
+            result.push(AuditCamera {name:name.clone(),crop:v.crop,camera:camera,calibration:chosen.calibration.clone()})
+        }
+    }
+    if result.is_empty() || result[0].name!="main" {fail err("No main-camera calibration existed for $key at the time of this replay.")}
+    result
+}
+
+priv struct Detections {frame:u64,centers:Vec<vision.XY>=[]}
+priv fn audit_detections(path:str) -> Map<str,Vec<Detections>> needs {std.sys.Fs} {
+    let groups:Map<str,Vec<Detections>>=Map.new()
+    let raw=std.sys.Fs.read_text(path) ?? return groups
+    for line in raw.lines() {
+        let row=std.json.Value.parse(line) ?? continue
+        let name=jstr(row,"view")
+        if name!="corner_left" && name!="corner_right" {continue}
+        let boxes=row.get_view("dets") ?? continue
+        let frame=child(row,"source_frame").as_u64() ?? continue
+        let group=Detections {frame:frame}
+        for i in 0..boxes.len() {
+            let b=child(boxes.at(i) ?? continue,"box")
+            let u=(index_number(b,0)+index_number(b,2))*0.5
+            let v=(index_number(b,1)+index_number(b,3))*0.5
+            if u.is_finite() && v.is_finite() {group.centers.push(vision.xy(u,v))}
+        }
+        let list=groups.take_or(name,[])
+        list.push(group)
+        groups.insert(name,list)
+    }
+    groups
+}
+
+priv fn distance_frames(a:u64,b:u64) -> u64 {if a>b {a-b} else {b-a}}
+
+priv fn snap(rows:Vec<Detections>,frame:u64,step:u64,xy:vision.XY,width:f64) -> Option<(vision.XY,f64)> {
+    let index=rows.len()
+    let gap=step+1
+    for i in 0..rows.len() {
+        let dt=distance_frames(frame,rows[i].frame)
+        if dt<gap || (dt==gap && index<rows.len() && rows[i].frame<rows[index].frame) {
+            index=i;gap=dt
+        }
+    }
+    if index>=rows.len() || width<=0.0 {return .None}
+    let best:f64=1e30
+    let second:f64=1e30
+    let point=xy
+    for p in rows[index].centers {
+        let d=xy.distance(p)/width
+        if d<best {second=best;best=d;point=p}
+        else if d<second {second=d}
+    }
+    if best>1.5 || second<1.5*std.num.max(best,0.25) {return .None}
+    .Some((point,best))
+}
+
+priv fn rejected(move fields:Map<str,std.json.Value>,why:str) -> std.json.Value {
+    put(mut fields,"ok",false)
+    put(mut fields,"why",why)
+    json(fields)
+}
+
+priv fn audit_target(v:AuditCamera,xy:vision.XY,detections:Map<str,Vec<Detections>>,frame:u64,step:u64) -> std.json.Value {
+    let cam=v.camera
+    let p=vision.xyz(xy.x,xy.y,0.10)
+    if cam.lens.is_some() {
+        let local=cam.to_camera(p)
+        if local.z<0.3 || local.x.hypot(local.y).atan2(local.z)>1.3089969389957472 {
+            return rejected(Map.new(),"behind/off-axis")
+        }
+    }
+    let center=cam.field_to_image(p)
+    let width:f64=0.0
+    for offset in [vision.xy(0.475,0.0),vision.xy(0.0,0.475)] {
+        let a=cam.field_to_image(vision.xyz(xy.x-offset.x,xy.y-offset.y,0.1))
+        let b=cam.field_to_image(vision.xyz(xy.x+offset.x,xy.y+offset.y,0.1))
+        let span=a.distance(b)
+        if !span.is_finite() {return rejected(Map.new(),"projection failed")}
+        width=std.num.max(width,span)
+    }
+    if !center.x.is_finite() || !center.y.is_finite() {return rejected(Map.new(),"projection failed")}
+    let side=std.num.clamp(150.0+0.5*width,120.0,420.0).round_ties_even().to_u32()
+    let target=identity.Target {u:center.x,v:center.y,side:side}
+    let fields:Map<str,std.json.Value>=Map.new()
+    put(mut fields,"side",side)
+    num(mut fields,"u",center.x,1)
+    num(mut fields,"v",center.y,1)
+    num(mut fields,"bumper_px",width,1)
+    if !target.in_view(v.crop) {return rejected(move fields,"outside view")}
+    if width<16.0 {return rejected(move fields,"bumper ${fixed(width,0)}px < 16px")}
+    if v.name!="main" {
+        let bw=rounded(width,1)
+        if bw<60.0 {return rejected(move fields,"corner bumper < 60px")}
+        let guess=vision.xy(rounded(center.x,1),rounded(center.y,1))
+        let rows=detections.get_view(v.name)
+        let nearest:Option<(vision.XY,f64)>=if rows is .Some(list) {snap(list,frame,step,guess,bw)} else {.None}
+        let .Some((hit,dist))=nearest else {return rejected(move fields,"no unique detection near projection")}
+        put(mut fields,"proj_u",guess.x)
+        put(mut fields,"proj_v",guess.y)
+        num(mut fields,"u",hit.x,1)
+        num(mut fields,"v",hit.y,1)
+        num(mut fields,"snapped_bw",dist,2)
+    }
+    put(mut fields,"ok",true)
+    fields.insert("why",.Null)
+    json(fields)
+}
+
+priv fn audit_tick(mut img:vision.Frame,x:i32,y:i32,dx:i32,dy:i32) needs {hud.Draw} {
+    let points=[hud.pt(x+dx*22,y+dy*22),hud.pt(x-dy*11,y-dx*11),hud.pt(x+dy*11,y+dx*11)]
+    hud.polygon(mut img,points,16777215,1.0)
+    hud.polyline(mut img,points,0,2,8,true)
+}
+
+priv fn draw_crop(image:vision.Frame,rect:vision.Rect,target:std.json.Value,path:str) -> std.json.Value
+    needs {vision.Media,hud.Draw,std.sys.Fs} fails {Error} {
+    if rect.x>=image.width || rect.y>=image.height {fail err("Camera view outside source frame.")}
+    let width=std.num.min(image.width-rect.x,rect.width)
+    let height=std.num.min(image.height-rect.y,rect.height)
+    let u=jnum(target,"u")
+    let v=jnum(target,"v")
+    let n=std.num.min(jint(target,"side").to_u32(),std.num.min(width,height))
+    if n<2 {fail err("Invalid audit crop.")}
+    let x=std.num.clamp(u-n.to_f64()*0.5,0.0,(width-n).to_f64()).to_u32()
+    let y=std.num.clamp(v-n.to_f64()*0.62,0.0,(height-n).to_f64()).to_u32()
+    let crop=image.crop(vision.Rect{x:rect.x+x,y:rect.y+y,width:n,height:n}) ?? fail err("Cannot extract audit crop.")
+    let comb=vision.comb_ratio(crop)
+    let correction=vision.deinterlace_if_combed(crop)
+    let fired=correction.is_some()
+    let fixed=correction ?? crop.clone()
+    let tile=fixed.resize_cubic(512,512) ?? fail err("Cannot resize audit crop.")
+    let scale=512.0/n.to_f64()
+    let tx=(u-x.to_f64())*scale
+    let ty=(v-y.to_f64())*scale
+    let a=std.num.clamp(tx,0.0,511.0).to_i32()
+    let b=std.num.clamp(ty,0.0,511.0).to_i32()
+    audit_tick(mut tile,a,0,0,1);audit_tick(mut tile,a,511,0,-1)
+    audit_tick(mut tile,0,b,1,0);audit_tick(mut tile,511,b,-1,0)
+    let jpeg=tile.jpeg(92) ?? fail err("JPEG encoder failed.")
+    std.sys.Fs.write_atomic(path,jpeg) ?? fail err("Cannot save $path.")
+    let out:Map<str,std.json.Value>=Map.new()
+    put(mut out,"x0",x);put(mut out,"y0",y);put(mut out,"side_px",n)
+    num(mut out,"scale",scale,3);num(mut out,"comb",comb,3)
+    put(mut out,"deinterlaced",fired)
+    let tick:Vec<i64>=[tx.round_ties_even().to_i64(),ty.round_ties_even().to_i64()]
+    put(mut out,"tick",tick)
+    json(out)
+}
+
+test "corner audit snaps to unique detections on adjacent processed frames" {
+    let boxes:Vec<Detections>=[Detections {frame:100,centers:[vision.xy(120.0,110.0)]}]
+    let .Some((_,d))=snap(boxes,112,12,vision.xy(100.0,110.0),50.0) else {assert false;return}
+    assert d==0.4
+    assert snap(boxes,113,12,vision.xy(100.0,110.0),50.0).is_none()
+    boxes[0].centers.push(vision.xy(80.0,110.0))
+    assert snap(boxes,100,0,vision.xy(100.0,110.0),50.0).is_none()
+}

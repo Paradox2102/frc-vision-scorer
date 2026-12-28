@@ -2362,8 +2362,8 @@ GDRIVE_REMOTE_NOTE = ("pods have no Google Drive access: the gdrive_upload knob 
 
 def replay_knobs(meta_path) -> dict:
     """The job's non-default knobs a pulled replay recorded (meta.json
-    ``summary.config``); {} for a missing / unreadable file. Stdlib twin of
-    web.gdrive_upload.replay_knobs."""
+    ``summary.config``); {} for a missing / unreadable file. Shared format with
+    the native replay uploader."""
     try:
         with open(meta_path) as f:
             meta = json.load(f)

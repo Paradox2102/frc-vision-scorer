@@ -1,0 +1,282 @@
+namespace bench
+
+priv fn read_jsonl(path:str) -> Vec<std.json.Value> needs {std.sys.Fs} fails {Error} {
+    let raw=std.sys.Fs.read_text(path) ?? fail err("Cannot read $path.")
+    let rows:Vec<std.json.Value>=[]
+    for line in raw.lines() {
+        if line.trim().is_empty() {continue}
+        let row=std.json.Value.parse(line) ?? fail err("Invalid JSON in $path.")
+        if !row.is_object() {fail err("Expected a JSON object in $path.")}
+        rows.push(row)
+    }
+    rows
+}
+
+priv fn write_jsonl(path:str,rows:Vec<std.json.Value>) needs {std.sys.Fs} fails {Error} {
+    let body=""
+    for v in rows {body.push(v.encode());body.push("\n")}
+    std.sys.Fs.write_atomic(path,body) ?? fail err("Cannot write $path.")
+}
+
+priv struct Opinion {kind:str="missing",name:str="",conf:f64=0.0}
+
+priv fn confidence(v:std.json.Value) -> f64 {
+    let token=std.text.ascii_lower_str(text(v).trim())
+    let score = match token {
+        "high"=>0.9
+        "medium"|"med"=>0.7
+        "low"=>0.4
+        _=>std.num.parse_f64(token) ?? 0.0
+    }
+    if !score.is_finite() {return 0.0}
+    std.num.clamp(if score>1.0 {score/100.0} else {score},0.0,1.0)
+}
+
+priv fn opinion(row:std.json.Value,teams:Map<str,str>) -> Opinion {
+    let token=team(child(row,"team"))
+    let kind = match token {
+        ""|"unknown"|"unsure"|"null"=>"unsure"
+        "no_robot"|"no robot"|"norobot"=>"no_robot"
+        _=>if teams.contains(token) {"team"} else {"none"}
+    }
+    Opinion {kind:kind.clone(),name:if kind=="team" {token.clone()} else {""},conf:confidence(child(row,"confidence"))}
+}
+
+priv struct Decision {
+    sample:std.json.Value,id:str,stratum:str,pipe:str,answer:Opinion,weight:f64,valid:bool,
+    gt:str="",near:f64=std.f64.NAN
+}
+
+priv fn judgeable(samples:Vec<std.json.Value>,answers:Vec<std.json.Value>,audit:std.json.Value,minimum:f64) -> Vec<Decision> fails {Error} {
+    let teams:Map<str,str>=Map.new()
+    for side in ["red","blue"] {
+        let v=child(child(audit,"roster"),side)
+        for i in 0..v.len() {teams.insert(team(v.at(i) ?? continue),side.clone())}
+    }
+    let votes:Map<str,Opinion>=Map.new()
+    for answer in answers {votes.insert(jstr(answer,"sample_id"),opinion(answer,teams))}
+    let counts:Map<str,u64>=Map.new()
+    for sample in samples {
+        if child(sample,"views").len()==0 {continue}
+        let key=jstr(sample,"stratum")
+        counts.insert(key.clone(),(counts.get(key) ?? 0)+1)
+    }
+    let strata=child(audit,"strata")
+    let period=jnum(audit,"frame_period_s")
+    let rows:Vec<Decision>=[]
+    for sample in samples {
+        if child(sample,"views").len()==0 {continue}
+        let id=jstr(sample,"sample_id")
+        let key=jstr(sample,"stratum")
+        let count=counts.get(key) ?? continue
+        let weight=jnum(child(strata,key),"N")/count.to_f64()*period
+        if !weight.is_finite() || weight<=0.0 {fail err("Invalid weight for $key.")}
+        let answer=votes.get(id) ?? Opinion {}
+        let valid=answer.kind=="team" && answer.conf>=minimum
+        rows.push(Decision {id:id,stratum:key,weight:weight,answer:answer,valid:valid,
+                            pipe:team(child(sample,"pipeline_label")),sample:sample.clone()})
+    }
+    rows
+}
+
+// Sampling with replacement from each stratum preserves the number of
+// observations in every period/slot pair, including low-confidence answers.
+priv fn rand_index(mut rng:identity.Twister,n:u64) -> u64 {
+    let size=n
+    let bits:u32=0
+    while size>0 {bits+=1;size/=2}
+    let index=n
+    while index>=n {index=(identity.next_word(mut rng)>>(32-bits)).to_u64()}
+    index
+}
+
+@derive(Copy)
+priv struct Weight {den:f64=0.0,num:f64=0.0,tail:f64=0.0,remainder:f64=0.0}
+
+// The reference uses compensated sums, including inside the bootstrap.
+priv fn residual(a:f64,b:f64) -> f64 {
+    let sum=a+b
+    if a.abs()>=b.abs() {(a-sum)+b} else {(b-sum)+a}
+}
+priv fn proportion(w:Weight) -> f64 {(w.num+w.remainder)/(w.den+w.tail)}
+priv fn add_weight(mut w:Weight,value:f64,match_flag:bool) {
+    w.tail+=residual(w.den,value)
+    w.den+=value
+    if match_flag {w.remainder+=residual(w.num,value);w.num+=value}
+}
+priv fn weight_ratio(w:Weight) -> std.json.Value {
+    if w.den>0.0 {json(proportion(w))} else {.Null}
+}
+
+priv fn confidence_interval(rows:[Decision]) -> std.json.Value {
+    let rng=identity.twister(0)
+    let keys:Vec<str>=[]
+    let groups:Map<str,Vec<Weight>>=Map.new()
+    for row in rows {
+        if row.pipe.is_empty() {continue}
+        let group=groups.take_or(row.stratum,[])
+        if group.is_empty() {keys.push(row.stratum.clone())}
+        let w=Weight {}
+        if row.valid {add_weight(mut w,row.weight,row.pipe!=row.answer.name)}
+        group.push(w)
+        groups.insert(row.stratum.clone(),move group)
+    }
+    if keys.is_empty() {return .Null}
+    let distribution:Vec<f64>=[]
+    for _ in 0..1000u64 {
+        let w=Weight {}
+        for key in keys {
+            let .Some(group)=groups.get_view(key) else {continue}
+            for _ in 0..group.len() {
+                let vote=group[rand_index(mut rng,group.len())]
+                add_weight(mut w,vote.den,vote.num!=0.0)
+            }
+        }
+        if w.den>0.0 {distribution.push(proportion(w))}
+    }
+    if distribution.len()<500 {return .Null}
+    distribution.sort_by(compare_float)
+    let n=distribution.len().to_f64()
+    let result:Vec<f64>=[distribution[(0.025*n).to_u64()],distribution[(0.975*n).to_u64()]]
+    json(result)
+}
+
+priv fn metric_summary(rows:[Decision],minimum:f64,labelled:bool) -> std.json.Value {
+    let coverage=Weight {}
+    let no_robot=Weight {}
+    let mismatch=Weight {}
+    let counts=Weight {}
+    let unweighted=Weight {}
+    let total:f64=0.0
+    let remainder:f64=0.0
+    let n:u64=0
+    let phantom:u64=0
+    for r in rows {
+        if r.pipe.is_empty()==labelled {continue}
+        remainder+=residual(total,r.weight)
+        total+=r.weight
+        n+=1
+        if r.answer.kind=="missing" {continue}
+        let empty=r.answer.kind=="no_robot" && r.answer.conf>=minimum
+        if empty {phantom+=1}
+        add_weight(mut no_robot,r.weight,empty)
+        add_weight(mut coverage,r.weight,r.valid)
+        add_weight(mut counts,1.0,r.valid)
+        if !r.valid {continue}
+        add_weight(mut mismatch,r.weight,r.pipe!=r.answer.name)
+        add_weight(mut unweighted,1.0,r.pipe!=r.answer.name)
+    }
+    let out:Map<str,std.json.Value>=Map.new()
+    put(mut out,"n_items",n)
+    put(mut out,"n_judged",counts.den.to_u64())
+    put(mut out,"n_confident",counts.num.to_u64())
+    put(mut out,"n_disagree",unweighted.num.to_u64())
+    put(mut out,"n_no_robot",phantom)
+    total+=remainder
+    put(mut out,"labelled_s",total)
+    out.insert("coverage",weight_ratio(coverage))
+    out.insert("coverage_unw",weight_ratio(counts))
+    out.insert("no_robot_rate",weight_ratio(no_robot))
+    out.insert("misid",weight_ratio(mismatch))
+    out.insert("misid_unw",weight_ratio(unweighted))
+    if mismatch.den>0.0 {put(mut out,"misid_s",proportion(mismatch)*total)}
+    else {out.insert("misid_s",.Null)}
+    json(out)
+}
+
+priv fn report_rows(rows:[Decision],key:str) -> std.json.Value {
+    let groups:Map<str,Weight>=Map.new()
+    let counts:Map<str,Weight>=Map.new()
+    for row in rows {
+        if row.pipe.is_empty() || !row.valid {continue}
+        let name=if key=="pipe" {row.pipe.clone()} else {jstr(row.sample,key)}
+        let total=groups.get(name) ?? Weight {}
+        let count=counts.get(name) ?? Weight {}
+        add_weight(mut total,row.weight,row.pipe!=row.answer.name)
+        add_weight(mut count,1.0,row.pipe!=row.answer.name)
+        groups.insert(name.clone(),total)
+        counts.insert(name.clone(),count)
+    }
+    let out:Map<str,std.json.Value>=Map.new()
+    for k in groups.keys_view() {
+        let n=counts.get(k) ?? continue
+        let r=groups.get(k) ?? continue
+        let triple:Vec<std.json.Value>=[json(n.den.to_u64()),json(n.num.to_u64()),weight_ratio(r)]
+        put(mut out,k,triple)
+    }
+    json(out)
+}
+
+priv fn dump_judgements(rows:[Decision]) -> Vec<std.json.Value> {
+    let out:Vec<std.json.Value>=[]
+    for row in rows {
+        let v:Map<str,std.json.Value>=Map.new()
+        for key in ["sample_id","frame","t_s","slot","period","views"] {v.insert(key.clone(),child(row.sample,key))}
+        v.insert("pipe",child(row.sample,"pipeline_label"))
+        v.insert("gt",if row.gt.is_empty() {.Null} else {.Str(row.gt.clone())})
+        num(mut v,"gt_dist",row.near,2)
+        if row.answer.kind=="missing" {v.insert("judge",.Null);v.insert("conf",.Null)}
+        else {
+            put(mut v,"judge",if row.answer.kind=="team" {row.answer.name.clone()} else {row.answer.kind.clone()})
+            put(mut v,"conf",row.answer.conf)
+        }
+        num(mut v,"w",row.weight,3)
+        out.push(json(v))
+    }
+    out
+}
+
+priv fn audit_score(args:Vec<str>) -> std.json.Value needs {std.sys.Fs,std.sys.Env,storage.SQLite,vision.Media} fails {Error} {
+    let dir=required_arg(args,"--audit")?
+    let input=required_arg(args,"--answers")?
+    let audit=read_json(std.path.join(dir,"audit.json"))
+    if !audit.is_object() {fail err("Cannot read audit.json.")}
+    let minimum=amount(args,"--min-conf",0.7)?
+    let samples=read_jsonl(std.path.join(dir,"samples.jsonl"))?
+    let answers=read_jsonl(input)?
+    let rows=judgeable(samples,answers,audit,minimum)?
+    let lab=metric_summary(rows,minimum,true)
+    let unlabelled=otherwise(jnum(audit,"unlabelled_slot_s"),0.0)
+    let labelled=otherwise(jnum(audit,"labelled_slot_s"),0.0)
+    let summary:Map<str,std.json.Value>=Map.new()
+    for key in ["replay","match_key","meta"] {summary.insert(key.clone(),child(audit,key))}
+    for key in ["misid","misid_s","n_confident"] {summary.insert(key.clone(),child(lab,key))}
+    put(mut summary,"audit",std.path.file_name(dir) ?? dir.clone())
+    put(mut summary,"answers",input)
+    put(mut summary,"min_conf",minimum)
+    put(mut summary,"labelled_slot_s",labelled)
+    put(mut summary,"unlabelled_slot_s",unlabelled)
+    summary.insert("label_coverage",weight_ratio(Weight {den:labelled+unlabelled,num:labelled}))
+    summary.insert("judge_coverage",child(lab,"coverage"))
+    summary.insert("ci",confidence_interval(rows))
+    let result=json(summary)
+    if arg(args,"--json") is .Some(target) {
+        std.sys.Fs.write_atomic(target,events.pretty(result)) ?? fail err("Could not write $target.")
+    }
+    let gt:std.json.Value = if args.contains("--no-gt") {.Null} else {audit_truth(args,audit,mut rows)?}
+    if arg(args,"--dump") is .Some(path) {write_jsonl(path,dump_judgements(rows))?}
+    if !args.contains("--report") {return result}
+    let report:Map<str,std.json.Value>=Map.new()
+    let counts:Map<str,u64>=Map.new()
+    let teams:Map<str,str>=Map.new()
+    for side in ["red","blue"] {
+        let v=child(child(audit,"roster"),side)
+        for i in 0..v.len() {teams.insert(team(v.at(i) ?? continue),side.clone())}
+    }
+    let cross:u64=0
+    for r in rows {
+        let kind=r.answer.kind
+        counts.insert(kind.clone(),(counts.get(kind) ?? 0)+1)
+        if !r.pipe.is_empty() && r.valid && (teams.get(r.pipe) ?? "")!=(teams.get(r.answer.name) ?? "") {cross+=1}
+    }
+    put(mut report,"kinds",counts)
+    put(mut report,"sampled",samples.len())
+    put(mut report,"cross",cross)
+    put(mut report,"answers",answers.len())
+    report.insert("score",result)
+    report.insert("labelled",lab)
+    report.insert("unlabelled",metric_summary(rows,minimum,false))
+    report.insert("truth",gt)
+    for k in ["slot","pipe","period"] {report.insert(k.clone(),report_rows(rows,k))}
+    json(report)
+}

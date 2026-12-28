@@ -1,0 +1,77 @@
+namespace bench
+
+priv fn evaluation_help() needs {std.sys.Stdio} {
+    emit("Usage: parallax evaluate COMMAND [options]")
+    emit("  score (--replay ID | --replay-json FILE | --match-key KEY [--all-replays N])")
+    emit("        [--period full|auto] [--match-radius M] [--eval-step S] [--lag-ms MS]")
+    emit("        [--score-shift M] [--gt-dir DIR] [--details] [--force] [--json FILE]")
+    emit("  pulled --replay-json FILE --meta FILE --video FILE [--root DIR]")
+    emit("         [--event KEY] [--match N] [--no-manta] [--score-shift M]")
+    emit("  audit-sample --replay ID [--out DIR] [--n N] [--seed N]")
+    emit("  audit-score --audit DIR --answers FILE [--min-conf P] [--no-gt] [--report]")
+    emit("  audit-jev --audit DIR [--mode multi|views] [--limit N] [--out FILE]")
+    emit("    Sends crops to the configured reader. Hosted calls can incur charges.")
+    emit("  fingerprint VIDEO | matches DIR | labels DIR MATCH | download ID PATH")
+    emit("  Common replay options include --root DIR, --db FILE, --meta FILE and --video FILE.")
+}
+
+// Check the entire invocation before reading images or contacting a reader.
+// In particular a misspelled --limit must never trigger an unlimited audit.
+priv fn evaluation_options(args:Vec<str>) fails {Error} {
+    if args.len()<2 {fail err("Missing evaluation command.")}
+    let action=args[1]
+    let source=action=="score" || action=="pulled" || action=="audit-sample"
+    let names=if source {"--replay --replay-json --root --db --meta --video "} else {""}
+    let flags=""
+    let i:u64=2
+    if action=="score" || action=="pulled" {
+        names.push("--gt-dir --gt-docs --period --match-radius --eval-step --lag-ms --score-shift --json")
+        flags="--details --force"
+        if action=="pulled" {names.push(" --event --match");flags.push(" --no-manta")}
+        else {names.push(" --match-key --all-replays")}
+    } else if action=="audit-sample" {
+        names.push("--out --n --seed --unlabelled-frac --auto-min-share --ground-center-offset")
+    } else if action=="audit-jev" {
+        names="--audit --mode --limit --out"
+    } else if action=="audit-score" {
+        names="--audit --answers --min-conf --json --dump --gt-dir"
+        flags="--no-gt --report"
+    } else if action=="replay-track" {
+        names="--fps";i=3
+    } else {return}
+    let seen:Vec<str>=[]
+    let known=names.split(" ")
+    let switches=flags.split(" ")
+    while i<args.len() {
+        let token=args[i]
+        let eq=token.find("=") ?? token.len()
+        let key=token[0..eq]
+        if !key.starts_with("--") {fail err("Expected an evaluation option.")}
+        if seen.contains(key) {fail err("Duplicate $key.")}
+        seen.push(key.clone())
+        i+=1
+        if switches.contains(key) && eq==token.len() {continue}
+        if !known.contains(key) {fail err("Unknown option $key.")}
+        if eq<token.len() {
+            if eq+1==token.len() {fail err("Missing value for $key.")}
+        } else {
+            if i>=args.len() || args[i].is_empty() || args[i].starts_with("--") {fail err("Missing value for $key.")}
+            i+=1
+        }
+    }
+    if source {
+        let by_key=seen.contains("--match-key")
+        if flag(by_key)+flag(seen.contains("--replay-json"))+flag(seen.contains("--replay"))!=1.0 {
+            fail err("Select exactly one replay source.")
+        }
+        if !by_key && seen.contains("--all-replays") {fail err("--all-replays needs --match-key.")}
+        if by_key && seen.contains("--meta") {fail err("--meta needs a single replay.")}
+    }
+}
+
+test "reject malformed reader options before any hosted requests" {
+    assert (try evaluation_options(["evaluate","audit-jev","--audit","folder","--limt","1"])).is_err()
+    assert (try evaluation_options(["evaluate","audit-jev","--audit","folder","--limit"])).is_err()
+    assert (try evaluation_options(["evaluate","audit-jev","--audit","folder","--limit=2","--limit=1"])).is_err()
+    assert (try evaluation_options(["evaluate","audit-jev","--audit","folder","--limit=2"])).is_ok()
+}

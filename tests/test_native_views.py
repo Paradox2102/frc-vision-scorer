@@ -1,8 +1,8 @@
-import sys
 import json
 import os
-from pathlib import Path
 import subprocess
+import sys
+from pathlib import Path
 
 
 def make_bench_views(tmp_path, root):

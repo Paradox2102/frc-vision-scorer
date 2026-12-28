@@ -1,0 +1,167 @@
+namespace bench
+
+priv fn get_roster(path:str,key:str) -> identity.Roster needs {storage.SQLite} {
+    let teams=identity.Roster {}
+    let db=storage.open_readonly(path) ?? return teams
+    defer {storage.close(move db)}
+    let row=(storage.get_match_by_key(db,key) ?? .None) ?? return teams
+    let robots=row.get("robots") ?? return teams
+    for i in 0..robots.len() {
+        let r=robots.at_view(i) ?? continue
+        let t=team(child(r,"team_number"))
+        if t.is_empty() {continue}
+        if jstr(r,"alliance")=="red" {teams.red.push(t)}
+        else if jstr(r,"alliance")=="blue" {teams.blue.push(t)}
+    }
+    teams
+}
+
+priv struct Selection {
+    views:Vec<AuditCamera>,detections:Map<str,Vec<Detections>>,
+    directory:str,source:str,teams:identity.Roster,step:u64,gco:f64,fps:f64
+}
+
+priv fn short_point(p:vision.XY) -> std.json.Value {
+    let values:Vec<f64>=[rounded(p.x,3),rounded(p.y,3)]
+    json(values)
+}
+
+priv fn write_sample(s:Selection,u:Unit,image:Option<vision.Frame>,audit:std.json.Value) -> (std.json.Value,Option<std.json.Value>)
+    needs {vision.Media,std.sys.Fs,hud.Draw} fails {Error} {
+    let name=u.id
+    let dir="${s.directory}/items/$name"
+    std.sys.Fs.make_dir_all(dir) ?? fail err("Cannot create $dir.")
+    let center=s.views[0].camera.push_from_camera(u.xy,std.num.max(0.0,0.475-s.gco))
+    let targets:Map<str,std.json.Value>=Map.new()
+    let details:Map<str,std.json.Value>=Map.new()
+    let images:Map<str,str>=Map.new()
+    let included:Vec<str>=[]
+    for v in s.views {
+        let t=audit_target(v,center,s.detections,u.frame,s.step)
+        targets.insert(v.name.clone(),t.clone())
+        if !jbool(t,"ok") {continue}
+        let .Some(img)=image else {continue}
+        let file="${v.name}.jpg"
+        details.insert(v.name.clone(),draw_crop(img,v.crop,t,"$dir/$file")?)
+        images.insert(v.name.clone(),"items/$name/$file")
+        included.push(v.name.clone())
+    }
+    let item:Map<str,std.json.Value>=Map.new()
+    put(mut item,"sample_id",name)
+    put(mut item,"frame",u.frame)
+    put(mut item,"frame_idx",u.index)
+    num(mut item,"t_s",u.frame.to_f64()/s.fps,2)
+    put(mut item,"period",u.period)
+    put(mut item,"slot",u.slot)
+    put(mut item,"slot_key",u.key)
+    put(mut item,"dup",u.dup)
+    put(mut item,"stratum",u.stratum)
+    item.insert("alliance",u.side.clone())
+    item.insert("pipeline_label",if u.label.is_empty() {.Null} else {.Str(u.label.clone())})
+    item.insert("field_pos",short_point(u.xy))
+    item.insert("centre_xy",short_point(center))
+    put(mut item,"targets",targets)
+    put(mut item,"view_meta",details)
+    put(mut item,"views",included)
+    for key in ["replay","match_key"] {item.insert(key.clone(),child(audit,key))}
+    let record=json(item)
+    std.sys.Fs.write_atomic("$dir/item.json",events.pretty(record)) ?? fail err("Cannot save item.json.")
+    if included.is_empty() {return (record,.None)}
+    let request:Map<str,std.json.Value>=Map.new()
+    put(mut request,"sample_id",name)
+    put(mut request,"images",images)
+    put(mut request,"roster",s.teams)
+    (record,.Some(json(request)))
+}
+
+priv fn render_samples(s:Selection,mut picked:Vec<Unit>,audit:std.json.Value)
+    needs {vision.Media,std.sys.Fs,hud.Draw} fails {Error} {
+    let records:Map<str,std.json.Value>=Map.new()
+    let prompts:Map<str,std.json.Value>=Map.new()
+    picked.sort_by(sample_order)
+    let reader=vision.Reader.open(s.source) ?? fail err("Cannot open audit video.")
+    defer {vision.Reader.close(move reader)}
+    let i:u64=0
+    while i<picked.len() {
+        let frame=picked[i].frame
+        let image:Option<vision.Frame>=match try reader.at(frame) {.Ok(v)=>.Some(v),.Err(_)=>.None}
+        while i<picked.len() && picked[i].frame==frame {
+            let unit=picked[i]
+            let (record,prompt)=write_sample(s,unit,image,audit)?
+            records.insert(unit.id.clone(),record)
+            if prompt is .Some(value) {prompts.insert(unit.id.clone(),value.clone())}
+            i+=1
+        }
+    }
+    let rows:Vec<std.json.Value>=[]
+    let items:Vec<std.json.Value>=[]
+    for id in sorted_names(records) {
+        rows.push(records.get(id) ?? continue)
+        items.push(prompts.get(id) ?? continue)
+    }
+    write_jsonl("${s.directory}/samples.jsonl",rows)?
+    write_jsonl("${s.directory}/items.jsonl",items)?
+}
+
+priv fn audit_sample(args:Vec<str>) -> std.json.Value
+    needs {std.sys.Fs,std.sys.Env,std.sys.Clock,storage.SQLite,vision.Media,hud.Draw} fails {Error} {
+    let root=arg(args,"--root") ?? "."
+    let db=evaluation_db(args)
+    let row=if arg(args,"--replay-json") is .Some(file) {map_of(read_json(file))} else {lookup(required_arg(args,"--replay")?,.Some(db.clone()))?}
+    let key=text(row.get("match_key") ?? .Null)
+    let id=text(row.get("id") ?? .Null)
+    if !replay_id(id) || !match_key(key) {fail err("Invalid replay metadata.")}
+    let created=text(row.get("created_at") ?? .Null)
+    let override=arg(args,"--meta")
+    let external:Option<str>=if arg(args,"--replay-json").is_some() {relocated(text(row.get("meta_path") ?? .Null))} else {.None}
+    let meta_path=override.clone() ?? external ?? relocated(std.path.join(root,"web/replays/$id/meta.json")) ??
+        relocated(text(row.get("meta_path") ?? .Null)) ?? fail err("Missing meta.json.")
+    let meta=read_json(meta_path)
+    let source=arg(args,"--video") ?? relocated(text(row.get("source_video_path") ?? .Null)) ?? fail err("Source video missing for replay $id.")
+    let info=vision.probe(source) ?? fail err("Cannot decode $source.")
+    let fps=if info.fps>1.0 {info.fps} else {60.0}
+    let config=child(child(meta,"summary"),"config")
+    let applied=otherwise(jnum(config,"ground_center_offset_m"),0.0)+applied_push(meta)
+    let options=SampleOptions {limit:std.num.parse_u64(arg(args,"--n") ?? "150") ?? fail err("Invalid sample count."),
+        seed:std.num.parse_u64(arg(args,"--seed") ?? "0") ?? fail err("Invalid audit seed."),
+        unlabelled:amount(args,"--unlabelled-frac",0.1)?,auto:amount(args,"--auto-min-share",0.2)?}
+    if options.unlabelled<0.0 || options.unlabelled>1.0 || options.auto<0.0 || options.auto>1.0 {fail err("Invalid sample proportions.")}
+    let population=audit_units(meta,fps)?
+    let (picks,strata)=systematic(mut population,options)
+    let uploads=std.path.join(root,"web/uploads")
+    let views=audit_views(uploads,key,created)?
+    let crops:Map<str,std.json.Value>=Map.new()
+    for v in views {put(mut crops,v.name,v.crop.as_vec())}
+    let teams=get_roster(db,key)
+    let short=id[0..std.num.min(8u64,id.len())]
+    let dir=arg(args,"--out") ?? "data/eval/audit/${key}_$short"
+    std.sys.Fs.make_dir_all("$dir/items") ?? fail err("Cannot create items directory.")
+    let job=Selection {views:views,detections:audit_detections("$uploads/detections_$id.jsonl"),directory:dir.clone(),
+        source:source.clone(),teams:teams,step:(population.period*fps).round_ties_even().to_u64(),fps:fps,gco:amount(args,"--ground-center-offset",applied)?}
+    let audit:Map<str,std.json.Value>=Map.new()
+    put(mut audit,"replay",id)
+    put(mut audit,"match_key",key)
+    put(mut audit,"replay_created_at",created)
+    put(mut audit,"video",std.path.file_name(source) ?? source.clone())
+    put(mut audit,"meta",override)
+    put(mut audit,"fps",fps)
+    put(mut audit,"frame_period_s",population.period)
+    put(mut audit,"n_requested",options.limit)
+    put(mut audit,"seed",options.seed)
+    put(mut audit,"unlabelled_frac",options.unlabelled)
+    put(mut audit,"auto_min_share",options.auto)
+    put(mut audit,"ground_center_offset_m",job.gco)
+    put(mut audit,"roster",job.teams)
+    audit.insert("strata",strata)
+    num(mut audit,"labelled_slot_s",population.labelled.to_f64()*population.period,1)
+    num(mut audit,"unlabelled_slot_s",population.unlabelled.to_f64()*population.period,1)
+    put(mut audit,"views",crops)
+    put(mut audit,"out_px",512u64)
+    put(mut audit,"min_bumper_px",16.0f64)
+    let now=std.time.format_rfc3339(std.sys.Clock.wall())
+    put(mut audit,"created",now[0..19])
+    let summary=json(audit)
+    render_samples(job,mut picks,summary)?
+    std.sys.Fs.write_atomic("$dir/audit.json",events.pretty(summary)) ?? fail err("Cannot save audit.json.")
+    summary
+}

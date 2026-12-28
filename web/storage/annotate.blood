@@ -1,0 +1,42 @@
+namespace storage
+
+// Small read-only projections work with databases created before the replay
+// renderer gained orientation and progress columns.
+pub fn annotation_sources(db:Database) -> Vec<Map<str,std.json.Value>> needs {SQLite} fails {Error} {
+    query(db,r#"
+        SELECT id, created_at, event_key, match_key, source_video_path, meta_path, status
+        FROM replays WHERE match_key IS NOT NULL AND source_video_path IS NOT NULL
+        ORDER BY created_at DESC
+    "#,[])?
+}
+
+pub fn annotation_roster(db:Database,key:str) -> Vec<Map<str,std.json.Value>> needs {SQLite} fails {Error} {
+    query(db,r#"
+        SELECT r.alliance, r.position, r.team_number FROM matches m
+        JOIN match_robots r ON r.match_id = m.id WHERE m.tba_match_key = ?
+        ORDER BY r.alliance, r.position
+    "#,[text(key)])?
+}
+
+pub fn annotation_event(db:Database,key:str) -> Option<str> needs {SQLite} fails {Error} {
+    let rows=query(db,r#"
+        SELECT event_key FROM replays WHERE match_key = ? AND event_key IS NOT NULL
+        ORDER BY created_at DESC LIMIT 1
+    "#,[text(key)])?
+    if rows.is_empty() {return .None}
+    .Some(string(rows[0],"event_key")?)
+}
+
+pub fn annotation_runs(db:Database,key:str) -> Vec<Map<str,std.json.Value>> needs {SQLite} fails {Error} {
+    query(db,r#"
+        SELECT id, created_at, label, source_video_path, meta_path FROM replays
+        WHERE match_key = ? AND status = 'complete' ORDER BY created_at DESC LIMIT 40
+    "#,[text(key)])?
+}
+
+pub fn annotation_meta(db:Database,id:str) -> Option<str> needs {SQLite} fails {Error} {
+    let rows=query(db,"SELECT meta_path FROM replays WHERE id = ?",[text(id)])?
+    if rows.is_empty() {return .None}
+    let value=rows[0].get("meta_path") ?? .Null
+    .Some(value.as_str() ?? "")
+}

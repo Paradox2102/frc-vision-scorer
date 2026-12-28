@@ -95,6 +95,17 @@ priv fn resolve_alliance(mut ids:inference.Registry,evidence:Evidence,names:Vec<
     }
 }
 
+// Replay re-resolution uses the registered observation at each source frame.
+// The live filter position is only the fallback when the whole rebuild fails
+// the minimum retention guard.
+priv fn resolved_point(mut robot:identity.Robot,index:i64,points:Map<str,vision.XY>) -> bool {
+    let p=points.get("$index/${robot.slot}") ?? return false
+    robot.position=.Some(p)
+    let pair:Vec<f64>=[p.x,p.y]
+    cp_field(mut robot.attrs,"field_pos",pair)
+    true
+}
+
 priv fn backward_confirm(mut a:Analysis,mut replay:vision.Replay,job:Job,fps:f64) needs {std.sys.Env} {
     if (std.sys.Env.var("BACKWARD_CONFIRM_ENABLED") ?? "1")!="1" {return}
     let cfg=job.input.config.clone()
@@ -120,29 +131,25 @@ priv fn backward_confirm(mut a:Analysis,mut replay:vision.Replay,job:Job,fps:f64
         a.evidence.segments=swap_segments(a.ids,a.evidence,job.roster,a.gallery,fps,
             inference.number(cfg,"identity_swap_prox_m",1.5),inference.number(cfg,"identity_swap_lambda",3.0))
     }
-    let verdicts:Map<str,inference.Verdict>=Map.new()
-    let total:u64=0
-    let kept:u64=0
+    let points=Map.new<str,vision.XY>()
     for slot in 0..6u64 {
         let samples=a.evidence.tracks.get_view(slot) ?? continue
         let v=inference.track_verdict(samples,fps,window,threshold,overlap,split)
-        total+=samples.len()
-        for s in samples {if v.allows(s.n) {kept+=1}}
+        let name=hud.slot_label(slot.to_i64())
+        for s in samples {if v.allows(s.n) {points.insert("${s.n}/$name",s.p)}}
         a.evidence.verdicts.insert(v.kind.clone(),(a.evidence.verdicts.get(v.kind) ?? 0)+1)
-        verdicts.insert(hud.slot_label(slot.to_i64()),move v)
     }
-    if total==0 {return}
-    let prune=kept.to_f64()>=total.to_f64()*env_decimal("RERESOLVE_MIN_KEEP_FRAC",0.5)
     let frames=identity.read_frames(replay.metadata.frames)
+    let total:u64=0
+    for frame in frames {total+=frame.robots.len()}
+    if total==0 || points.len().to_f64()<total.to_f64()*env_decimal("RERESOLVE_MIN_KEEP_FRAC",0.5) {return}
     for i in 0..frames.len() {
         let index=frames[i].number ?? continue
         let rows:Vec<identity.Robot>=[]
         for item in frames[i].robots {
             let slot=hud.slot_id_from_label(item.slot) ?? continue
-            if prune {
-                if verdicts.get_view(item.slot) is .Some(v) {if !v.allows(index) {continue}}
-            }
             let robot=item.clone()
+            if !resolved_point(mut robot,index,points) {continue}
             if a.ids.canonical.get_view(slot.to_u64()) is .Some(j) {
                 let r=a.ids.live[j]
                 robot.team=r.team.clone() ?? ""
@@ -183,4 +190,15 @@ test "alliance matching considers every slot, retains ties as unknown and never 
     evidence.scores.insert(2,std.json.decode<Map<str,f64>>(r#"{"C": 1}"#)?)
     resolve_alliance(mut ids,evidence,["A","B","C"],0)
     assert ids.live[0].team.is_none() && ids.live[1].team.is_none() && ids.live[2].team==.Some("C")
+}
+
+test "backward confirmation restores identity observation before window cuts and drops absent samples" {
+    let points=Map.new<str,vision.XY>()
+    points.insert("420/B1",vision.xy(4.2,3.1))
+    let robot=identity.Robot{slot:"B1",position:.Some(vision.xy(3.7,3.0))}
+    assert !resolved_point(mut robot,414,points)
+    assert resolved_point(mut robot,420,points)
+    let point=robot.position ?? vision.xy(0.0,0.0)
+    assert point.x==4.2 && point.y==3.1
+    assert (robot.attrs.get("field_pos") ?? .Null).encode()=="[4.2,3.1]"
 }

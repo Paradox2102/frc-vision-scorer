@@ -1,11 +1,11 @@
 """Run the real curation API against a disposable directory."""
 
 import os
-from pathlib import Path
 import shutil
 import socket
 import subprocess
 import time
+from pathlib import Path
 
 import httpx
 import pytest

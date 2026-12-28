@@ -1,0 +1,54 @@
+namespace domain
+
+// Tensor workers need the resolved model, device and interpreter settings,
+// including HF_TOKEN for gated checkpoints. Provider and publishing
+// credentials stay with the scorer that owns the corresponding client.
+priv fn model_variable(name:str) -> bool {
+    if name.is_empty() || name=="PARALLAX_AUTH" || name=="DEEPSEEK_API" ||
+        name=="GOOGLE_APPLICATION_CREDENTIALS" || name=="JEV_URL" ||
+        name=="API_TOKEN" || name=="ROBORECON_TOKEN" {return false}
+    if name.starts_with("HF_") || name.starts_with("HUGGING_FACE_") || name.starts_with("HUGGINGFACE_") {return true}
+    if name.ends_with("_API_KEY") || name.ends_with("_API_TOKEN") {return false}
+    for prefix in ["JEV_TYPESAFE_","CLOUDFLARE_","TBA_","MATCH13_","ROBORECON_","RCLONE_","GDRIVE_","YTDLP_"] {
+        if name.starts_with(prefix) {return false}
+    }
+    true
+}
+
+// Commands without an explicit environment inherit the OS environment,
+// bypassing std.sys.Env.Fixed and project .env assignments.
+pub fn model_process_env() -> Vec<str> needs {std.sys.Env} {
+    let env:Vec<str>=[]
+    for (key,value) in std.sys.Env.vars() {
+        if model_variable(key) {env.push("$key=$value")}
+    }
+    env
+}
+
+// Benchmark and parallel view workers may supply their own thread budgets.
+pub fn filter_model_env(values:[str]) -> Vec<str> {
+    let env:Vec<str>=[]
+    for item in values {
+        let at=item.find("=") ?? continue
+        if model_variable(item[0..at]) {env.push(item.clone())}
+    }
+    env
+}
+
+test "model workers inherit settings and gated weight access without service credentials" {
+    provide {std.sys.Env.Test} {
+        for key in ["TBA_API_KEY","MATCH13_API_KEY","ROBORECON_TOKEN","CLOUDFLARE_API_TOKEN",
+                    "CLOUDFLARE_ACCOUNT_ID","DEEPSEEK_API","JEV_TYPESAFE_API_TOKEN","RCLONE_CONFIG_PASS",
+                    "YTDLP_COOKIES_FILE","GOOGLE_APPLICATION_CREDENTIALS","PARALLAX_AUTH"] {
+            std.sys.Env.Test.set(key,"hidden")
+        }
+        std.sys.Env.Test.set("HF_TOKEN","fixture=1")
+        std.sys.Env.Test.set("FRC_JUDGE_4BIT","1")
+        std.sys.Env.Test.set("OMP_NUM_THREADS","3")
+        let env=model_process_env()
+        assert env.len()==3
+        assert env.contains("HF_TOKEN=fixture=1") && env.contains("FRC_JUDGE_4BIT=1") && env.contains("OMP_NUM_THREADS=3")
+        let custom=filter_model_env(["HF_TOKEN=fixture=1","DEEPSEEK_API=hidden","OMP_NUM_THREADS=2","bad"])
+        assert custom.len()==2 && custom[0]=="HF_TOKEN=fixture=1" && custom[1]=="OMP_NUM_THREADS=2"
+    }
+}

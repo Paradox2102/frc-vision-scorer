@@ -6,7 +6,7 @@ root="$(cd "$(dirname "$0")/.." && pwd -P)"
 cd "$root"
 rev=24efc1efbc08eb3929cd4118ae0ad53027cf16dd
 base="$root/.parallax-dev"
-dest="$base/python-reference"
+dest="$base/python-reference-${rev:0:9}"
 mkdir -p "$base"
 (
     flock -x 9
@@ -17,12 +17,12 @@ mkdir -p "$base"
         fi
         temp=$(mktemp -d "$base/prepare-reference.XXXXXXXX")
         trap 'rm -rf "$temp"' EXIT
-        git archive "$rev" -- web launcher | tar -xf - -C "$temp"
+        git archive "$rev" -- web launcher benchmarks | tar -xf - -C "$temp"
         mkdir -p "$temp/.parallax-dev" "$temp/data"
         ln -s "$base/blood" "$temp/.parallax-dev/blood"
         # Only share tracked resources. Local events, credentials, job data
         # and the scorer database stay outside the reference directory.
-        for path in data/field data/eval docs AGENTS.md CLAUDE.md pyproject.toml tests deploy scripts benchmarks; do
+        for path in data/field data/eval docs AGENTS.md CLAUDE.md pyproject.toml tests deploy scripts; do
             ln -s "$root/$path" "$temp/$path"
         done
         printf '%s\n' "$rev" > "$temp/revision"
@@ -34,5 +34,6 @@ mkdir -p "$base"
 if [[ ${1:-} == --prepare ]]; then exit 0; fi
 if [[ $# -eq 0 ]]; then echo 'Usage: tests/with-reference.sh COMMAND [arg ...]' >&2; exit 2; fi
 bash web/blood/build.sh --if-needed >&2
-export PYTHONPATH="$dest${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONSAFEPATH=1
+export PYTHONPATH="$dest:$root${PYTHONPATH:+:$PYTHONPATH}"
 exec "$@"

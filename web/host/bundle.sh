@@ -33,7 +33,7 @@ while IFS= read -r f; do
 done <web/host/model-files.txt
 # Only tracked public assets may enter the bundle. Never traverse uploads,
 # caches, job logs, local events, model repositories or the user's .env.
-git ls-files -z -- web/static 'web/scouting/*.json' data/field 'benchmarks/results/*.json' benchmarks/concurrency.csv \
+git ls-files -z -- web/static 'web/scouting/*.json' data/field 'benchmarks/results/*.json' benchmarks/concurrency.csv benchmarks/RESULTS.md \
     'deploy/runpod/requirements-*.txt' 'deploy/mac/requirements-*.txt' |
 while IFS= read -r -d '' f; do
     copy_file "$f"

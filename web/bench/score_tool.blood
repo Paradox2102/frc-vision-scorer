@@ -55,12 +55,55 @@ priv fn short_metrics(result:std.json.Value,options:ScoringOptions) -> std.json.
     json(v)
 }
 
+priv fn evaluation_db(args:Vec<str>) -> str needs {std.sys.Env} {
+    arg(args,"--db") ?? if arg(args,"--root") is .Some(root) {std.path.join(root,"frc_scorer.db")} else {db_path()}
+}
+
+// list_replays orders the newest complete rows first. Use the same order as
+// replay selection in the scorer and keep per-replay errors in batch output.
 priv fn score_tool(args:Vec<str>,pulled:bool) -> std.json.Value
     needs {std.sys.Fs,std.sys.Env,storage.SQLite,vision.Media} fails {Error} {
+    let db=evaluation_db(args)
+    let rows:Vec<Map<str,std.json.Value>>=[]
+    if arg(args,"--match-key") is .Some(key) {
+        if !match_key(key) {fail err("Invalid match key.")}
+        let limit=std.num.parse_u64(arg(args,"--all-replays") ?? "1") ?? fail err("Invalid --all-replays.")
+        for row in database_rows(db)? {
+            if text(row.get("status") ?? .Null)!="complete" || text(row.get("match_key") ?? .Null)!=key {continue}
+            rows.push(row.clone())
+            if rows.len()>=limit {break}
+        }
+        if rows.is_empty() {fail err("no complete replays for $key")}
+    } else if arg(args,"--replay-json") is .Some(path) {
+        rows.push(map_of(read_json(path)))
+    } else {
+        rows.push(lookup(required_arg(args,"--replay")?,.Some(db.clone()))?)
+    }
+    let results:Vec<std.json.Value>=[]
+    for row in rows {
+        match try score_row(args,pulled,db,row) {
+            .Ok(result)=>results.push(result)
+            .Err(e)=>{
+                if rows.len()==1 {fail e}
+                let record:Map<str,std.json.Value>=Map.new()
+                record.insert("replay_id",row.get("id") ?? .Null)
+                put(mut record,"error",e.message)
+                results.push(json(record))
+            }
+        }
+    }
+    let value=if results.len()==1 {results.pop() ?? .Null} else {json(results)}
+    if arg(args,"--json") is .Some(file) {
+        std.sys.Fs.write_atomic(file,events.pretty(value)) ?? fail err("Cannot write $file.")
+    }
+    value
+}
+
+priv fn score_row(args:Vec<str>,pulled:bool,db:str,entry:Map<str,std.json.Value>) -> std.json.Value
+    needs {std.sys.Fs,storage.SQLite,vision.Media} fails {Error} {
     let root = arg(args,"--root") ?? "."
     let gt = arg(args,"--gt-dir") ?? std.path.join(root,LABELS)
-    let row = if arg(args,"--replay-json") is .Some(path) {map_of(read_json(path))}
-              else {lookup(required_arg(args,"--replay")?)?}
+    let row = entry.clone()
     let id = text(row.get("id") ?? .Null)
     if !replay_id(id) {fail err("Invalid replay id.")}
     let key = text(row.get("match_key") ?? .Null)
@@ -68,7 +111,8 @@ priv fn score_tool(args:Vec<str>,pulled:bool) -> std.json.Value
     let video = arg(args,"--video")
     if video is .Some(source) {put(mut row,"source_video_path",source)}
     let meta_path = arg(args,"--meta")
-    let path = meta_path.clone() ?? relocated("web/replays/$id/meta.json") ??
+    let explicit:Option<str>=if arg(args,"--replay-json").is_some() {relocated(text(row.get("meta_path") ?? .Null))} else {.None}
+    let path = meta_path.clone() ?? explicit ?? relocated(std.path.join(root,"web/replays/$id/meta.json")) ??
                relocated(text(row.get("meta_path") ?? .Null)) ?? fail err("meta.json missing for replay $id")
     let meta = read_json(path)
     if !meta.is_object() {fail err("meta.json missing for replay $id")}
@@ -76,7 +120,6 @@ priv fn score_tool(args:Vec<str>,pulled:bool) -> std.json.Value
                else {labels(key,gt)}
     let period=arg(args,"--period") ?? "full"
     if period!="full" && period!="auto" {fail err("Expected full or auto for --period.")}
-    let db=arg(args,"--db") ?? if pulled {std.path.join(root,"frc_scorer.db")} else {db_path()}
     let config = Evaluation {period:period,eval_step_s:amount(args,"--eval-step",0.25)?,lag_ms:amount(args,"--lag-ms",0.0)?,
         match_radius_m:amount(args,"--match-radius",1.0)?,details:args.contains("--details"),
         force:args.contains("--force"),roster:roster(db,key)}

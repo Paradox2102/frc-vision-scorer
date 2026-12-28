@@ -70,7 +70,7 @@ pub fn track_inputs(v:View,field:vision.FieldModel,event:str,s:Map<str,std.json.
     .Some(TrackingInputs{folder:folder.clone(),width:(r.width.to_f64()*scale).to_u32(),
         height:((r.height.to_f64()-top)*scale).to_u32(),view:v.clone(),frames:move local,
         prompt:result[1].to_u64(),prompt_source:.Some(frames[initial.to_u64()].to_u64()),fps:rate/stride,scale:scale,top:top,length:field.length_m,field_width:field.width_m,
-        static_zones:move fixed,ray_zones:move ray,user_zones:move zones,stride:stride,
+        reseed_age:mask_reseed_age(s,rate),static_zones:move fixed,ray_zones:move ray,user_zones:move zones,stride:stride,
         reprompt_every:std.num.max(1u64,(number(s,"reprompt_seconds",2.0)*rate/stride).round_ties_even().to_u64())})
 }
 

@@ -113,12 +113,16 @@ pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
             if std.sys.Env.var(name).is_some() || name=="PARALLAX_CALIBRATION_JOB" {continue}
             env=std.sys.EnvMap.set(move env,name,extra.get(name) ?? "") ?? return 2
         }
+        let owner=std.Uuid.v4() ?? return 2
+        env=std.sys.EnvMap.set(move env,"PARALLAX_JUDGE_SCOPE",owner.text()) ?? return 2
         provide {std.sys.Env.Fixed(move env)} {
             if !args.is_empty() && args[0]=="boxes" {return serve_boxes(args)?}
+            if !args.is_empty() && args[0]=="annotate" {return annotate(args)?}
             if !args.is_empty() && args[0]=="bench-views" {
                 provide {std.tasks.PoolTasks} {return bench_views(args)}
             }
-            if !args.is_empty() {std.sys.Stdio.eprintln("Use native, native boxes or native bench-views");return 2}
+            if !args.is_empty() {std.sys.Stdio.eprintln("Use native, native boxes, native annotate or native bench-views");return 2}
+            defer identity.stop_warm_judge()
             let initial = read_settings()
             let addr = std.sys.Env.var("FRC_HOST") ?? "127.0.0.1"
             let port_str = std.sys.Env.var("FRC_PORT") ?? "8004"

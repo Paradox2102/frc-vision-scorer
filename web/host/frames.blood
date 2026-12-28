@@ -34,7 +34,7 @@ priv fn hud_layout(event:str,views:Vec<inference.View>,roi:inference.Regions,hei
 @derive(std.Json)
 priv struct RobotRow {
     slot:str, alliance:str, identity_id:Option<u64>=.None, team_number:Option<str>=.None, confirmed:bool=false,
-    occluded:Option<str>=.None,field_pos:Vec<f64>, state:str, tracker_prob:Option<f64>,det_conf:f64,box:Option<Vec<f64>>=.None
+    occluded:Option<str>=.None,field_pos:Vec<f64>, state:str, tracker_prob:Option<f64>=.None,det_conf:Option<f64>=.None,box:Option<Vec<f64>>=.None
 }
 @derive(std.Json)
 priv struct LiveRow {
@@ -69,8 +69,13 @@ priv fn robot_rows(tr:inference.Tracker,ids:inference.Registry) -> Vec<RobotRow>
     for t in tr.slots {
         if t.vector.is_empty() {continue}
         let row=RobotRow{slot:hud.slot_label(t.id.to_i64()),alliance:t.alliance.clone(),
-            occluded:t.cause.clone(),field_pos:[t.vector[0],t.vector[1]],state:if t.missed>0 {"coasting"}else{"visible"},
-            tracker_prob:t.probability,det_conf:(t.confidence*10000.0).round_ties_even()/10000.0}
+            occluded:t.cause.clone(),field_pos:[t.vector[0],t.vector[1]],state:if t.missed>0 {"coasting"}else{"visible"}}
+        if t.missed==0 {
+            if t.probability is .Some(prob) && prob.is_finite() {
+                row.tracker_prob=.Some((prob*10000.0).round_ties_even()/10000.0)
+            }
+            if t.confidence.is_finite() {row.det_conf=.Some((t.confidence*10000.0).round_ties_even()/10000.0)}
+        }
         if ids.canonical.get_view(t.id) is .Some(i) {
             if ids.live[i].slot==.Some(t.id) {
                 row.identity_id=.Some(ids.live[i].id)
@@ -159,4 +164,16 @@ priv fn send_job(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,id:str,line:str) {
     queue.with_mutex {mut jobs =>
         if locate(jobs,id) is .Some(i) {push_message(mut jobs.items[i],line)}
     }
+}
+
+test "coasting replay rows never reuse the previous detector or tracker confidence" {
+    let tr=inference.tracker(16.0,Map.new())
+    tr.slots[0].vector=[1.0,2.0]
+    tr.slots[0].confidence=0.81234
+    tr.slots[0].probability=.Some(0.97778)
+    let visible=robot_rows(tr,inference.Registry{})
+    assert visible[0].det_conf==.Some(0.8123) && visible[0].tracker_prob==.Some(0.9778)
+    tr.slots[0].missed=1
+    let coast=robot_rows(tr,inference.Registry{})
+    assert coast[0].det_conf.is_none() && coast[0].tracker_prob.is_none()
 }

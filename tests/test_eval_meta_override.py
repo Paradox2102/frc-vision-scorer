@@ -33,13 +33,11 @@ def test_the_gt_scorer_can_score_an_override_meta(tmp_path, monkeypatch):
 
 
 def test_the_auditor_can_take_labels_from_an_override_meta(tmp_path, monkeypatch):
-    import scripts.build_track_truth as btt
-    import scripts.relabel_replay as rr
     other = _replay_dir(tmp_path)
     monkeypatch.setattr(sg, "REPLAYS_DIR", tmp_path / "replays")
     monkeypatch.setattr(sg, "replay_row", lambda rid: dict(ROW))
-    monkeypatch.setattr(btt, "job_views", lambda *a: [])
-    monkeypatch.setattr(rr, "job_roster", lambda mk: (["1"], ["2"]))
+    monkeypatch.setattr(sg, "DB_PATH", tmp_path / "empty.db")
+    monkeypatch.setattr(ar, "REPO", tmp_path)
     assert ar.load_replay_inputs("rid")["meta"]["tag"] == "own"
     assert ar.load_replay_inputs("rid", str(other))["meta"]["tag"] == "arm"
 

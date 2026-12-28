@@ -1,0 +1,180 @@
+namespace bench
+
+// Restrict an audit item to the crops generated for that sample. The
+// manifest is local data and must never authorize uploading arbitrary files.
+priv fn audit_image(root:str,sid:str,view:str,images:std.json.Value) -> Vec<u8> needs {std.sys.Fs} fails {Error} {
+    let relative=jstr(images,view)
+    let expected="items/$sid/$view.jpg"
+    if relative!=expected || !sid.starts_with("s") || !digits(sid[1..sid.len()]) {fail err("Invalid audit image reference.")}
+    let path=std.path.join(root,relative)
+    if (std.sys.Fs.resolve(path) ?? "")!=path {fail err("Invalid path for $relative.")}
+    let data=std.sys.Fs.read_regular_bounded_nofollow(path,4194304) ?? fail err("Cannot read $relative.")
+    if data.len()<4 || data.byte(0)!=255 || data.byte(1)!=216 {fail err("Invalid JPEG in $relative.")}
+    std.bytes.Bytes.into_vec(move data)
+}
+
+priv struct AuditImage {name:str,bytes:Vec<u8>}
+priv fn multi_view(model:str,images:[AuditImage],roster:identity.Roster) -> str fails {Error} {
+    // Start with the normal bumper task's measured wording and team order.
+    let single=identity.window_payload(model,[], "wide",roster)
+    let body=std.json.Value.parse(single) ?? fail err("Bad window payload.")
+    let original=jstr(child(body,"state"),"context")
+    let mark=original.find("White triangular tick marks") ?? fail err("Missing marker instructions.")
+    let names:Vec<str>=[]
+    let state:Map<str,std.json.Value>=Map.new()
+    let assets:Map<str,std.json.Value>=Map.new()
+    for img in images {
+        let label=match img.name {"main"=>"main_view","corner_left"=>"left_corner_view",_=>"right_corner_view"}
+        names.push("`$label`")
+        let ref="${label}_image"
+        put(mut state,label,ref)
+        let asset:Map<str,std.json.Value>=Map.new()
+        put(mut asset,"type","image")
+        put(mut asset,"format","jpg")
+        put(mut asset,"data_base64",std.enc.base64_str(img.bytes,.Standard))
+        put(mut assets,ref,asset)
+    }
+    let intro=std.text.join(names,", ")
+    let phrase=if images.len()>1 {"are crops"} else {"is a crop"}
+    intro.push(" $phrase cut at the SAME moment from different cameras filming an FRC (FIRST Robotics Competition) match, around the spot where a tracker believes one robot is; every crop shows that same spot from its own camera (the side-camera spots can be off by up to a robot's width). ")
+    intro.push(original[mark..original.len()])
+    put(mut state,"context",intro)
+    let question=map_of(child(child(body,"questions"),"team"))
+    put(mut question,"instructions","Which option matches the white team-number digits on the bumper of the robot at the marked spot, using every crop? Choose an escape option unless you can actually see a listed team's digits on that robot's bumper in at least one crop.")
+    let questions:Map<str,std.json.Value>=Map.new()
+    put(mut questions,"team",question)
+    let request:Map<str,std.json.Value>=Map.new()
+    put(mut request,"model",model);put(mut request,"state",state)
+    put(mut request,"assets",assets);put(mut request,"questions",questions)
+    json(request).encode()
+}
+
+priv fn round_probs(values:Map<str,f64>) -> std.json.Value {
+    let out:Map<str,std.json.Value>=Map.new()
+    for k in values.keys_view() {num(mut out,k,values.get(k) ?? continue,4)}
+    json(out)
+}
+
+priv fn judge_answer(groups:[Map<str,f64>],teams:Vec<str>) -> Map<str,std.json.Value> {
+    let choices:Vec<str>=[]
+    let winner="unsure"
+    let best:f64= -1.0
+    for values in groups {
+        let high:f64= -1.0
+        let key=""
+        for option in values.keys_view() {
+            let p=values.get(option) ?? continue
+            if p>high || (p==high && option>key) {high=p;key=option.clone()}
+        }
+        if key.is_empty() {continue}
+        let value=if teams.contains(key) {key.clone()} else if key=="not_robot" || key=="printed" {"no_robot"}
+                  else if key=="other" {"none"} else {"unsure"}
+        let score=rounded(high,4)
+        if teams.contains(value) && score>=0.5 && !choices.contains(value) {choices.push(value.clone())}
+        if (teams.contains(value) && !teams.contains(winner)) || (teams.contains(value)==teams.contains(winner) && score>best) {
+            winner=value.clone();best=score
+        }
+    }
+    let out:Map<str,std.json.Value>=Map.new()
+    if best<0.0 {best=0.0;put(mut out,"error",true)}
+    if choices.len()>1 {
+        choices.sort();put(mut out,"conflict",choices);best=0.0;winner="unsure"
+    }
+    put(mut out,"team",winner)
+    put(mut out,"confidence",best)
+    out
+}
+
+priv struct Question {id:str,teams:Vec<str>,views:Vec<str>}
+priv fn audit_batch(dir:str,items:[std.json.Value],mode:str,mut session:identity.ReaderSession,mut stats:Map<str,std.json.Value>,mut answers:Vec<std.json.Value>)
+    needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock,std.tasks.Tasks} fails {Error} {
+    let requests:Vec<str>=[]
+    let order:Vec<Question>=[]
+    let model=session.model()
+    for item in items {
+        let sid=jstr(item,"sample_id")
+        let teams=std.json.decode<identity.Roster>(child(item,"roster").encode()) ?? fail err("Invalid roster in $sid.")
+        let question=Question {id:sid.clone(),teams:teams.teams(),views:[]}
+        let images:Vec<AuditImage>=[]
+        for view in ["main","corner_left","corner_right"] {
+            let name=jstr(child(item,"images"),view)
+            if name.is_empty() {continue}
+            let bytes=audit_image(dir,sid,view,child(item,"images"))?
+            if mode=="views" {requests.push(identity.window_payload(model,bytes,"wide",teams));question.views.push(view.clone())}
+            else {images.push(AuditImage {name:view.clone(),bytes:bytes})}
+        }
+        if mode=="multi" && !images.is_empty() {
+            requests.push(multi_view(model,images,teams)?)
+            question.views.push("multi")
+        }
+        if question.views.is_empty() {fail err("No usable images in $sid.")}
+        order.push(question)
+    }
+    let replies=session.ask(mut stats,requests,"team",std.sys.Clock.now()) catch {inference.Error{message}=>fail err(message)}
+    if replies.len()!=requests.len() {fail err("Reader returned an incomplete batch.")}
+    let k:u64=0
+    for q in order {
+        let probabilities:Vec<Map<str,f64>>=[]
+        let by_view:Map<str,std.json.Value>=Map.new()
+        for view in q.views {
+            let probs=replies[k].clone() ?? Map.new<str,f64>()
+            by_view.insert(view.clone(),round_probs(probs))
+            probabilities.push(probs)
+            k+=1
+        }
+        let row=judge_answer(probabilities,q.teams)
+        put(mut row,"sample_id",q.id)
+        put(mut row,"judge","jev-$mode")
+        row.insert("probs",if mode=="multi" {by_view.get("multi") ?? .Null} else {json(by_view)})
+        answers.push(json(row))
+    }
+}
+
+priv fn audit_jev(args:Vec<str>) -> std.json.Value needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.tasks.Tasks} fails {Error} {
+    let dir=std.sys.Fs.resolve(required_arg(args,"--audit")?) ?? fail err("Cannot find the audit directory.")
+    let mode=arg(args,"--mode") ?? "multi"
+    if mode!="multi" && mode!="views" {fail err("Expected multi or views as --mode.")}
+    let items=read_jsonl("$dir/items.jsonl")?
+    let limit=std.num.parse_u64(arg(args,"--limit") ?? "0") ?? fail err("Invalid --limit.")
+    let n=if limit==0 {items.len()} else {std.num.min(items.len(),limit)}
+    let destination=arg(args,"--out") ?? "$dir/answers_jev_$mode.jsonl"
+    let answers:Vec<std.json.Value>=[]
+    let stats:Map<str,std.json.Value>=Map.new()
+    let env=std.sys.Env.snapshot()
+    let file=domain.env_file()
+    for name in ["JEV_MODEL","JEV_URL","CLEF_TIMEOUT_S","CLEF_RETRIES"] {
+        if std.sys.Env.var(name).is_some() {continue}
+        let fallback=if name=="CLEF_TIMEOUT_S" {"30"} else if name=="CLEF_RETRIES" {"1"} else {""}
+        let value=file.get(name) ?? fallback.clone()
+        if value.is_empty() && !file.contains(name) {continue}
+        env=std.sys.EnvMap.set(move env,name,value) ?? fail err("Invalid $name.")
+    }
+    provide {std.sys.Env.Fixed(move env)} {
+        let session=identity.reader_session()
+        defer {identity.ReaderSession.close(move session)}
+        let i:u64=0
+        while i<n {
+            let end=std.num.min(n,i+if mode=="multi" {32u64} else {10u64})
+            audit_batch(dir,items[i..end],mode,mut session,mut stats,mut answers)?
+            i=end
+        }
+    }
+    write_jsonl(destination,answers)?
+    put(mut stats,"path",destination)
+    put(mut stats,"items",n)
+    json(stats)
+}
+
+test "audit fuses only consistent high-confidence views" {
+    let votes:Vec<Map<str,f64>>=[]
+    let teams:Vec<str>=["254","1678"]
+    let first:Map<str,f64>=Map.new()
+    first.insert("254",0.65)
+    votes.push(first)
+    assert jstr(json(judge_answer(votes,teams)),"team")=="254"
+    let second:Map<str,f64>=Map.new()
+    second.insert("1678",0.8)
+    votes.push(second)
+    let result=json(judge_answer(votes,teams))
+    assert jstr(result,"team")=="unsure" && child(result,"conflict").len()==2
+}

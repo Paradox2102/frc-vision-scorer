@@ -95,14 +95,7 @@ def _probe_fps(path: Path) -> Optional[float]:
 def match_roster(match_key: str) -> dict:
     """{team: alliance} from the TBA roster in the DB (covers no-show teams that
     have no GT doc, so a label of theirs is classified cross/same alliance)."""
-    try:
-        con = sqlite3.connect(str(DB_PATH))
-        rows = con.execute("SELECT r.team_number, r.alliance FROM match_robots r JOIN matches m "
-                           "ON m.id = r.match_id WHERE m.tba_match_key = ?", (match_key,)).fetchall()
-        con.close()
-        return {str(t): a for t, a in rows}
-    except sqlite3.Error:
-        return {}
+    return evaluate("roster", DB_PATH.resolve(), match_key)
 
 
 def list_gt(match_key: str, gt_dir: Path = GT_DIR) -> list:
@@ -120,6 +113,43 @@ def _shift_meta(meta: dict, event_key: str, match_key: str, offset_m: float) -> 
         path = Path(tmp) / "meta.json"
         path.write_text(json.dumps(meta))
         return evaluate("shift", path, match_key, offset_m)
+
+
+def replay_from_meta(meta: dict, *, src_fps=None, fingerprint=None):
+    """Expose the native replay arrays to NumPy-based research scripts."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "meta.json"
+        path.write_text(json.dumps(meta))
+        row = evaluate("replay-track", path, "--fps", src_fps or 0)
+    shape = (len(row["frame_nums"]), len(row["slots"]))
+    row["xy"] = np.asarray(row["xy"], dtype=float).reshape(*shape, 2)
+    row["teams"] = np.asarray(row["teams"], dtype=object).reshape(shape)
+    row["frame_nums"] = np.asarray(row["frame_nums"], dtype=float)
+    row["ranges"] = list(map(tuple, row["ranges"]))
+    row["auto"] = tuple(row["auto"]) if row["auto"] else None
+    row["fingerprint"] = fingerprint
+    return SimpleNamespace(**row)
+
+
+def load_replay(row: dict, score_shift_m: float = 0.0, meta_path=None):
+    path = Path(meta_path) if meta_path else REPLAYS_DIR / row["id"] / "meta.json"
+    if not meta_path and not path.exists():
+        path = _resolve(row.get("meta_path"))
+    if path is None or not path.exists():
+        raise FileNotFoundError(f"meta.json missing for replay {row['id']}")
+    meta = json.loads(path.read_text())
+    key = row.get("match_key") or ""
+    if score_shift_m:
+        meta = _shift_meta(meta, key.split("_")[0], key, score_shift_m)
+    video = _resolve(row.get("source_video_path"))
+    return replay_from_meta(
+        meta, src_fps=_probe_fps(video) if video else None,
+        fingerprint=video_fingerprint(video) if video else None,
+    )
 
 
 def score_replay(replay_id: str, *, period: str = "full", match_radius_m: float = 1.0,

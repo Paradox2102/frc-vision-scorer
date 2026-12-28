@@ -19,6 +19,7 @@ priv fn print_help() needs {std.sys.Stdio} {
     emit("  dev                         List, prepare, run and evaluate reference matches")
     emit("  evaluate score | pulled      Compare a replay with hand-labeled tracks")
     emit("  native bench-views           Compare serial and parallel camera tracking")
+    emit("  native annotate [--port PORT] Label ground-truth robot tracks on localhost")
     emit("  native boxes [--port PORT]   Annotate and prune training crops on localhost")
     emit("  vllm list | start KEY | stop  Inspect or manage the local reader")
     emit("  benchmarks [--check]        Rebuild or verify the hardware comparison table")
@@ -106,11 +107,11 @@ priv fn cli(args:Vec<str>) -> u8
     needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Signals,std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.Stdio,vision.Media,hud.Draw,storage.SQLite,Window,std.tasks.Tasks}
     fails {Error} {
     if args.is_empty() {return ui_serve(default_action()=="desktop",.None)}
+    if args[0]=="evaluate" {return bench.tools(args)}
     if args.contains("--help") || args.contains("-h") {print_help();return 0}
     let action=args[0]
     if action=="vllm" {return vllm_cli(args)?}
     if action=="benchmarks" {return bench.tables(args)}
-    if action=="evaluate" {return bench.tools(args)}
     if action=="settings" {return catalog_cli(args)?}
     if action=="--version" {emit(version());return 0}
     if action=="web" || action=="desktop" {return ui_serve(action=="desktop",ui_port(args)?)}

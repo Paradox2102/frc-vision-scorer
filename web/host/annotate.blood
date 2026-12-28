@@ -1,0 +1,179 @@
+namespace host
+
+// A separate loopback exchange. The scorer never mounts ground-truth writes.
+priv fn gt_drawing(req:http.Request) -> http.Response needs {std.sys.Fs} {
+    let image=req.route_id()==3
+    let season=if image {
+        let raw=req.param(0) ?? ""
+        raw.strip_suffix(".jpg") ?? return gt_error(404,"missing")
+    }else{query_params(req).get("season") ?? "2026"}
+    let _=domain.year_of(season) ?? return gt_error(400,"bad season")
+    let name=season[0..4].clone()
+    let root="data/field/advantagescope"
+    if std.text.ascii_lower_str(season).contains("andymark") && exists("$root/${name}_andymark_field2d.json") {
+        name.push("_andymark")
+    }
+    let path="$root/${name}_field2d"
+    if image {
+        let bytes=std.sys.Fs.read("$path.jpg") ?? return gt_error(404,"missing")
+        return http.Response.bytes(200,move bytes).with_content_type("image/jpeg")
+    }
+    let info=c_read("$path.json")
+    if info.is_empty() || !exists("$path.jpg") {return gt_error(404,"no field drawing for $name")}
+    info.insert("image_url",.Str("/api/field2d/$name.jpg"))
+    http.Response.json(200,info)
+}
+
+priv fn gt_stream(mut index:GTIndex,req:http.Request,v:GTSource,id:u64) -> http.Outcome fails {http.InvalidHeader} {
+    let size=v.file.len
+    let start:u64=0
+    let stop=size
+    let head=http.ResponseHead.ok()
+    if req.header("range") is .Some(range) {
+        let bounds=interval(range,size) ?? return .Reply(
+            http.Response.bytes(416,[]).with_header("Content-Range","bytes */$size"))
+        start=bounds.0
+        stop=bounds.1
+        head=http.ResponseHead.new(206).with_header("Content-Range","bytes $start-${stop-1}/$size")?
+    }
+    head=head.with_content_type("video/mp4")?
+    head=head.with_header("Accept-Ranges","bytes")?
+    head=head.with_header("X-Content-Type-Options","nosniff")?
+    index.streams.insert(id,Transfer{path:v.path.clone(),offset:start,stop:stop,file:v.file.clone()})
+    .Pull{head:move head,flight:http.FlightId.new(id)}
+}
+
+priv fn gt_request(mut index:GTIndex,req:http.Request,id:u64,db_path:str,root:str) -> http.Outcome
+        needs {std.sys.Fs,std.sys.Clock,storage.SQLite,vision.Media} fails {storage.Error,http.InvalidHeader} {
+    let route=req.route_id()
+    let key=req.param(0) ?? ""
+    let team=req.param(1) ?? ""
+    if route==1 {
+        let data=std.sys.Fs.read("tools/gt_annotator.html") ?? return .Reply(gt_error(404,"annotator not installed"))
+        return .Reply(http.Response.bytes(200,move data).with_content_type("text/html; charset=utf-8")
+            .with_header("Content-Security-Policy","default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'"))
+    }
+    if route==2 || route==3 {return .Reply(gt_drawing(req))}
+    if route==5 || route==6 {return .Reply(gt_views(req,key))}
+    if route==7 {return .Reply(gt_project(req))}
+    if route>=8 && route<=11 && !gt_key(key) {return .Reply(gt_error(400,"unsafe match_key"))}
+    if (route==9 || route==10) && !gt_key(team) {return .Reply(gt_error(400,"unsafe team"))}
+    if route==8 {return .Reply(http.Response.json(200,GTList{docs:gt_docs(root,key)}))}
+    if route==9 {return .Reply(gt_read(root,key,team))}
+    let db=storage.open_readonly(db_path)?
+    defer storage.close(move db)
+    if route==4 {return .Reply(http.Response.json(200,gt_refresh(mut index,db,root)?))}
+    if route==11 {return .Reply(gt_replays(mut index,db,key)?)}
+    if route==12 {return .Reply(gt_tracks(db,key)?)}
+    if route==13 {
+        let .Some(video)=gt_video(mut index,db,root,key)? else {return .Reply(gt_error(404,"unknown video"))}
+        return gt_stream(mut index,req,video,id)?
+    }
+    if route==10 {
+        let body=std.json.decode_bytes<Map<str,std.json.Value>>(req.body_bytes()) ?? return .Reply(gt_error(400,"expected JSON object"))
+        let .Some(event)=storage.annotation_event(db,key)? else {return .Reply(gt_error(404,"unknown match"))}
+        let video_id=text_field(body,"video_id")
+        let .Some(video)=gt_video(mut index,db,root,video_id)? else {return .Reply(gt_error(404,"unknown video"))}
+        return .Reply(gt_save(root,key,event,team,video,gt_roster(db,key)?,body))
+    }
+    .Reply(missing())
+}
+
+priv fn gt_index() -> std.sync.Shared<std.sync.Mutex<GTIndex>> {
+    std.sync.Shared.new_mutex<GTIndex>(GTIndex{videos:Map.new(),cache:Map.new(),streams:Map.new()})
+}
+
+priv fn gt_local(req:http.Request,port:u16) -> bool {
+    let host=std.text.ascii_lower_str(req.header("host") ?? "")
+    if host!="127.0.0.1:$port" && host!="localhost:$port" && !(port==80 && (host=="localhost" || host=="127.0.0.1")) {
+        return false
+    }
+    if req.header("origin") is .Some(origin) {if origin!="http://$host" {return false}}
+    if req.header("sec-fetch-site") is .Some(site) {if site=="cross-site" {return false}}
+    if req.method() is .Put || req.method() is .Post {
+        let mime=req.header("content-type") ?? ""
+        if std.text.ascii_lower_str(mime.split(";")[0].trim())!="application/json" {return false}
+    }
+    true
+}
+
+priv layer Annotator(move path:str,move dir:str,bound:u16): http.Exchange
+        needs {std.sys.Fs,std.sys.Clock,storage.SQLite,vision.Media} {
+    let db:str=own_path(move path)
+    let root:str=own_path(move dir)
+    let port:u16=bound
+    let state:std.sync.Shared<std.sync.Mutex<GTIndex>>=gt_index()
+    fn routes(mut b:http.RouterBuilder) fails {http.RouteConflict} {
+        b.add(.Get,"/",1)?
+        b.add(.Get,"/api/field2d",2)?
+        b.add(.Get,"/api/field2d/{image}",3)?
+        b.add(.Get,"/api/matches",4)?
+        b.add(.Get,"/api/event/{event}/views",5)?
+        b.add(.Get,"/api/event/{event}/robot_box_grid",6)?
+        b.add(.Post,"/api/project",7,http.RoutePolicy{max_body:.Some(65536)})?
+        b.add(.Get,"/api/gt/{match}",8)?
+        b.add(.Get,"/api/gt/{match}/{team}",9)?
+        b.add(.Put,"/api/gt/{match}/{team}",10,http.RoutePolicy{max_body:.Some(16777216)})?
+        b.add(.Get,"/api/replays/{match}",11)?
+        b.add(.Get,"/api/replay/{replay}/tracks",12)?
+        b.add(.Get,"/api/video/{video}",13)?
+    }
+    fn handle(meta:http.RequestMeta,mut req:http.Request,_body:http.CompletedBody) -> http.Outcome {
+        if !gt_local(req,port) {return .Reply(gt_error(403,"forbidden origin or content type"))}
+        if http.unmatched_response(req) is .Some(reply) {return .Reply(move reply)}
+        let result=state.with_mutex {mut index =>
+            gt_request(mut index,req,meta.request_id,db,root) ?? .Reply(gt_error(500,"could not read replay library"))
+        }
+        if result is .Reply(response) {
+            return .Reply(response.clone().with_header("Cache-Control","no-store")
+                    .with_header("X-Content-Type-Options","nosniff").with_header("Referrer-Policy","no-referrer"))
+        }
+        result
+    }
+    fn pull(_meta:http.RequestMeta,flight:http.FlightId,mut out:std.bytes.Bytes) -> http.PullStep {
+        state.with_mutex {mut index => send_chunk(mut index.streams,flight.raw(),mut out)}
+    }
+    fn on_close(meta:http.RequestMeta,_reason:http.StreamCloseReason) {
+        state.with_mutex {mut index => let _=index.streams.remove(meta.request_id)}
+    }
+}
+
+priv fn annotate(args:Vec<str>) -> u8
+        needs {std.sys.Stdio,std.sys.Net,std.sys.Signals,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,storage.SQLite,vision.Media}
+        fails {std.sys.IoError,http.RouteConflict} {
+    let db=std.sys.Env.var_non_empty("GT_ANNOTATOR_DB") ?? (std.sys.Env.var_non_empty("PARALLAX_DB_PATH") ?? "frc_scorer.db")
+    let dir=std.sys.Env.var_non_empty("GT_ANNOTATOR_DIR") ?? "data/eval/ground_truth"
+    let port=8766u64
+    let i=1u64
+    while i<args.len() {
+        let arg=args[i]
+        if arg=="-h" || arg=="--help" {
+            std.sys.Stdio.write_out("Usage: parallax native annotate [--port N] [--db FILE] [--gt-dir DIR] [--host 127.0.0.1]\n")?
+            return 0
+        }
+        if i+1>=args.len() || args[i+1].is_empty() {return 2}
+        let value=args[i+1]
+        if arg=="--port" {port=std.num.parse_u64(value) ?? return 2}
+        else if arg=="--db" {db=value.clone()}
+        else if arg=="--gt-dir" {dir=value.clone()}
+        else if arg=="--host" {
+            if value!="localhost" && value!="127.0.0.1" {
+                std.sys.Stdio.eprintln("Ground-truth annotation is available only on loopback.")
+                return 2
+            }
+        }else{return 2}
+        i+=2
+    }
+    if port>65535 {return 2}
+    if !dir.starts_with("/") {dir=std.path.normalize(std.path.join(std.sys.Fs.resolve(".")?,dir))}
+    let signals=std.sys.Signals.open([.Int,.Term])?
+    defer signals.close() ?? ()
+    let (server,handle)=http.BoundServer.bind(http.ServerConfig{addr:http.LOOPBACK,port:port.to_u16()})?
+    defer handle.release()
+    let bound=handle.port()
+    std.sys.Stdio.write_out("GT annotator on http://127.0.0.1:$bound  (gt dir: $dir)\n") ?? ()
+    provide {Annotator(move db,move dir,bound),http.Ticker.None,http.SseHub.None,http.WorkerLane.None,http.PipeLane.None} {
+        server.run_on_signals(signals)?
+    }
+    0
+}

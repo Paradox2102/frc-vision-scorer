@@ -1,0 +1,201 @@
+namespace host
+
+// All keys are single ASCII path components, exactly as in the on-disk
+// ground-truth format. Only the command line chooses the root directory.
+priv fn gt_key(key:str) -> bool {
+    if key.is_empty() || key.len()>64 {return false}
+    for c in key.chars() {
+        if !(c>='0' && c<='9' || c>='a' && c<='z' || c>='A' && c<='Z' || c=='_' || c=='-') {return false}
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct GTError {detail:str}
+priv fn gt_error(status:u16,msg:str) -> http.Response {http.Response.json(status,GTError{detail:msg.clone()})}
+
+priv fn gt_directory(path:str) -> bool needs {std.sys.Fs} {
+    let info=std.sys.Fs.lstat(path) ?? return false
+    info.kind==.Dir
+}
+
+priv fn gt_docs(root:str,key:str) -> Vec<std.json.Value> needs {std.sys.Fs} {
+    let out:Vec<std.json.Value>=[]
+    let dir=std.path.join(root,key)
+    if !gt_key(key) || !gt_directory(dir) {return out}
+    let names:Vec<str>=[]
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        if entry.kind!=.File || !entry.name.ends_with(".json") || entry.name.starts_with(".") {continue}
+        names.push(entry.name.clone())
+    }
+    names.sort()
+    for name in names {
+        let file=regular_path(dir,name) ?? continue
+        if load_object(file) is .Some(data) {out.push(data.clone())}
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct GTList {docs:Vec<std.json.Value>}
+@derive(std.Json)
+priv struct GTRead {doc:std.json.Value}
+@derive(std.Json)
+priv struct GTWrite {doc:std.json.Value,unprojectable_frames:Vec<i64>}
+
+priv fn gt_read(root:str,key:str,team:str) -> http.Response needs {std.sys.Fs} {
+    let path=regular_path(root,"$key/$team.json") ?? return http.Response.json(200,GTRead{doc:.Null})
+    let doc=load_object(path) ?? return gt_error(500,"invalid ground truth file")
+    http.Response.json(200,GTRead{doc:move doc})
+}
+
+priv fn gt_limit(text:str,n:u64) -> str {
+    let out=""
+    let count:u64=0
+    for c in text.chars() {
+        if count==n {break}
+        out.push(std.text.from_scalar(c))
+        count+=1
+    }
+    out
+}
+
+priv fn gt_int(value:std.json.Value) -> Option<i64> {
+    if value.as_i64() is .Some(i) {return .Some(i)}
+    let .Some(raw)=value.as_str() else {return .None}
+    .Some(std.num.parse_i64(raw.trim()) ?? return .None)
+}
+
+priv struct GTFrames {rows:Vec<Map<str,std.json.Value>>=[],off:Vec<i64>=[]}
+priv fn gt_frames(value:std.json.Value,geometry:GTGeometry,z:f64) -> GTFrames fails {GTError} {
+    let result=GTFrames{}
+    if value.is_null() {return result}
+    let .List(list)=value else {fail GTError{detail:"keyframes must be a list"}}
+    let by_frame:Map<i64,Map<str,std.json.Value>>=Map.new()
+    for row in std.buf.view_of(list) {
+        if !row.is_object() {fail GTError{detail:"keyframe must be an object"}}
+        let frame=gt_int(row.get("frame") ?? .Null) ?? fail GTError{detail:"bad keyframe frame"}
+        if frame<0 {fail GTError{detail:"keyframes must have non-negative integer frames"}}
+        let data:Map<str,std.json.Value>=Map.new()
+        data.insert("frame",std.json.Value.from_i64(frame))
+        for name in ["state","src","note"] {
+            let raw=row.get(name) ?? continue
+            if !raw.is_null() {data.insert(name.clone(),move raw)}
+        }
+        let rate=row.get("rate") ?? .Null
+        if !rate.is_null() {
+            let n=gt_number(rate) ?? fail GTError{detail:"bad keyframe rate"}
+            data.insert("rate",std.json.Value.from_f64(n))
+        }
+        let uv=row.get("uv") ?? .Null
+        if !uv.is_null() && text_field(data,"state")!="unknown" {
+            let p=gt_pair(uv) ?? fail GTError{detail:"bad keyframe uv"}
+            let xy:Vec<f64>=[gt_round(p.x,100.0),gt_round(p.y,100.0)]
+            cp_field(mut data,"uv",xy)
+        }
+        by_frame.insert(frame,move data)
+    }
+    // Sort after resolving duplicates. The latest edit to any frame wins.
+    let frames=by_frame.keys()
+    frames.sort()
+    for frame in frames {
+        let data=by_frame.remove(frame) ?? continue
+        let state=text_field(data,"state")
+        if state=="visible" || state=="estimated" {
+            let p=gt_pair(c_item(data,"uv")) ?? fail GTError{detail:"$state keyframe at frame $frame needs uv [x, y]"}
+            let hit=gt_hit(geometry,p,z)
+            cp_field(mut data,"view",hit.view)
+            cp_field(mut data,"field_xy",hit.field_xy)
+            if hit.field_xy.is_none() {result.off.push(frame)}
+        }else if state!="unknown" {fail GTError{detail:"bad keyframe state at frame $frame"}}
+        result.rows.push(move data)
+    }
+    result
+}
+
+@derive(std.Json)
+priv struct GTVideo {
+    name:str,fingerprint:str,fps:f64,width:u32,height:u32,frame_count:u64
+}
+
+@derive(std.Json)
+priv struct GTDoc {
+    schema:u64=1,match_key:str,event_key:str,team:str,alliance:Option<str>=.None,station:Option<i64>=.None,
+    video:GTVideo,match_t0_frame:Option<i64>=.None,annotator:str,calibration:Map<str,str>,click_height_m:f64,
+    keyframes:Vec<Map<str,std.json.Value>>,notes:str,created_at:str,updated_at:str
+}
+
+priv fn gt_alliance(mut doc:GTDoc,roster:GTRoster,fallback:str) {
+    for team in roster.blue {
+        if team.team==doc.team {doc.alliance=.Some("blue");doc.station=team.station;return}
+    }
+    for team in roster.red {
+        if team.team==doc.team {doc.alliance=.Some("red");doc.station=team.station;return}
+    }
+    if fallback=="blue" || fallback=="red" {doc.alliance=.Some(fallback.clone())}
+}
+
+priv fn gt_save(root:str,key:str,event:str,team:str,v:GTSource,roster:GTRoster,body:Map<str,std.json.Value>)
+        -> http.Response needs {std.sys.Fs,std.sys.Clock} {
+    if !gt_key(event) {return gt_error(400,"invalid event key")}
+    if v.info.fps<=0.0 || !v.info.fps.is_finite() {return gt_error(400,"ground truth video missing fps")}
+    let dir=std.path.join(root,key)
+    let path=std.path.join(dir,"$team.json")
+    if (try std.sys.Fs.lstat(dir)).is_ok() && !gt_directory(dir) {return gt_error(400,"unsafe match directory")}
+    let prior:Option<Vec<u8>>=.None
+    let height=GT_HEIGHT
+    let stamp=now()
+    let created=stamp.clone()
+    if (try std.sys.Fs.lstat(path)).is_ok() {
+        let checked=regular_path(root,"$key/$team.json") ?? return gt_error(400,"unsafe annotation file")
+        let raw=std.sys.Fs.read(checked) ?? return gt_error(500,"could not read existing ground truth")
+        let old=std.json.Value.parse_bytes(raw) ?? return gt_error(500,"invalid existing ground truth")
+        if !old.is_object() {return gt_error(500,"invalid existing ground truth")}
+        let frames=old.get("keyframes") ?? .Null
+        let video=old.get("video") ?? .Null
+        if frames.len()>0 && !c_flag(body,"force_video") && gt_text(video,"fingerprint")!=.Some(v.fingerprint.clone()) {
+            let name=gt_text(video,"name") ?? ""
+            return gt_error(409,"existing ground truth was annotated on a different video ($name); frames would not line up")
+        }
+        if gt_text(old,"created_at") is .Some(time) {if !time.is_empty() {created=time.clone()}}
+        if gt_number(old.get("click_height_m") ?? .Null) is .Some(z) {height=z}
+        prior=.Some(move raw)
+    }
+    let geo=gt_geometry(event,key)
+    let frames=match try gt_frames(c_item(body,"keyframes"),geo,height) {
+        .Ok(clean)=>move clean
+        .Err(err)=>return gt_error(400,err.detail)
+    }
+    let video=GTVideo{name:v.name.clone(),fingerprint:v.fingerprint.clone(),fps:v.info.fps,
+                      width:v.info.width,height:v.info.height,frame_count:v.info.frames}
+    let doc=GTDoc{match_key:key.clone(),event_key:event.clone(),team:team.clone(),video:move video,
+        annotator:gt_limit(text_field(body,"annotator"),80),notes:gt_limit(text_field(body,"notes"),4000),
+        calibration:geo.calibration.clone(),click_height_m:height,keyframes:frames.rows.clone(),
+        created_at:move created,updated_at:move stamp}
+    let t0=c_item(body,"match_t0_frame")
+    if !t0.is_null() {doc.match_t0_frame=.Some(gt_int(t0) ?? return gt_error(400,"bad match_t0_frame"))}
+    gt_alliance(mut doc,roster,text_field(body,"alliance"))
+    let data=std.json.encode_pretty_with(doc,std.json.PrettyOptions{indent:1})
+    data.push("\n")
+    // No write occurs until the complete new document has been validated.
+    std.sys.Fs.make_dir_all(dir) ?? return gt_error(500,"could not create ground truth directory")
+    if !gt_directory(dir) {return gt_error(400,"unsafe match directory")}
+    if prior is .Some(bytes) {
+        std.sys.Fs.write_atomic("$path.bak",bytes) ?? return gt_error(500,"could not back up ground truth")
+    }
+    std.sys.Fs.write_atomic(path,std.bytes.of_str(data)) ?? return gt_error(500,"could not save ground truth")
+    let saved=std.json.Value.parse(data) ?? return gt_error(500,"invalid generated ground truth")
+    http.Response.json(200,GTWrite{doc:move saved,unprojectable_frames:frames.off.clone()})
+}
+
+test "annotation keys and server projections reject path components and invented client positions" {
+    assert gt_key("2026event_qm8") && !gt_key("a.b") && !gt_key("bad%2fkey") && !gt_key("α")
+    let geo=GTGeometry{calibration:Map.new(),field:GTField{length_m:16.5,width_m:8.0},season:"",info:domain.season(2026,false)}
+    let raw=std.json.Value.parse(r#"[{"frame":3,"state":"visible","uv":[2,5],"field_xy":[1,1]},{"frame":1,"state":"visible"},{"frame":1,"state":"unknown","uv":[0,1]}]"#) ?? .Null
+    let result=try gt_frames(raw,geo,GT_HEIGHT)
+    assert result.is_ok()
+    if result is .Ok(good) {
+        assert good.rows.len()==2 && good.off.len()==1 && good.off[0]==3
+        assert !good.rows[0].contains("uv") && c_item(good.rows[1],"field_xy").is_null()
+    }
+}

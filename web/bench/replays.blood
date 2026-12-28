@@ -31,11 +31,15 @@ priv fn db_path() -> str needs {std.sys.Env} {std.sys.Env.var("PARALLAX_DB_PATH"
 
 priv fn replay_id(v:str) -> bool {!v.is_empty() && allowed(v,"-",v.len())}
 
-priv fn lookup(prefix:str) -> Map<str,std.json.Value> needs {std.sys.Env,storage.SQLite} fails {Error} {
-    if !replay_id(prefix) {fail err("Use a replay ID or unique prefix.")}
-    let db = storage.open_readonly(db_path()) ?? fail err("Scorer database not found.")
+priv fn database_rows(path:str) -> Vec<Map<str,std.json.Value>> needs {storage.SQLite} fails {Error} {
+    let db = storage.open_readonly(path) ?? fail err("Scorer database not found.")
     defer {storage.close(move db)}
-    let rows = storage.list_replays(db) ?? fail err("Could not list scorer replays.")
+    storage.list_replays(db) ?? fail err("Could not list scorer replays.")
+}
+
+priv fn lookup(prefix:str,path:Option<str> = .None) -> Map<str,std.json.Value> needs {std.sys.Env,storage.SQLite} fails {Error} {
+    if !replay_id(prefix) {fail err("Use a replay ID or unique prefix.")}
+    let rows = database_rows(path ?? db_path())?
     let result:Map<str,std.json.Value> = Map.new()
     let n:u64 = 0
     for row in rows {

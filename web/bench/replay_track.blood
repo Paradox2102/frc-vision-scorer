@@ -1,0 +1,41 @@
+namespace bench
+
+// Numeric arrays for existing research clients. All frame de-duplication,
+// normalization, spacing and alignment use the same replay as evaluation.
+priv fn replay_track(path:str,fps:f64) -> std.json.Value needs {std.sys.Fs} fails {Error} {
+    let meta=read_json(path)
+    if !meta.is_object() {fail err("Invalid replay document at $path.")}
+    let rt=replay_frames(meta,Evaluation {source_fps:fps})
+    let out:Map<str,std.json.Value>=Map.new()
+    let frames:Vec<f64>=[]
+    let xy:Vec<std.json.Value>=[]
+    let labels:Vec<std.json.Value>=[]
+    for frame in rt.frames {
+        frames.push(frame.num)
+        let positions:Vec<std.json.Value>=[]
+        let names:Vec<std.json.Value>=[]
+        for slot in rt.slots {
+            if frame.robots.get_view(slot) is .Some(bot) {
+                let point:Vec<f64>=[bot.xy.x,bot.xy.y]
+                positions.push(json(point))
+                names.push(if bot.team.is_empty() {.Null} else {.Str(bot.team.clone())})
+            } else {
+                let missing:Vec<std.json.Value>=[.Null,.Null]
+                positions.push(json(missing))
+                names.push(.Null)
+            }
+        }
+        xy.push(json(positions));labels.push(json(names))
+    }
+    let ranges:Vec<Vec<f64>>=[]
+    for span in rt.ranges {ranges.push([span.a,span.b])}
+    put(mut out,"frame_nums",frames)
+    put(mut out,"xy",xy);put(mut out,"teams",labels)
+    put(mut out,"slots",rt.slots);put(mut out,"spacing",rt.spacing)
+    put(mut out,"src_fps",rt.fps);put(mut out,"ranges",ranges)
+    if rt.auto_start.is_some() {
+        let times:Vec<std.json.Value>=[json(rt.auto_start),json(rt.auto_end)]
+        put(mut out,"auto",times)
+    } else {out.insert("auto",.Null)}
+    json(out)
+}

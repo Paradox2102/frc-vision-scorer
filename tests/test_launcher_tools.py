@@ -438,52 +438,6 @@ def test_preset_protocol_matches_published_reports():
     assert (presets.SECONDS, presets.REPEATS, presets.CHUNK) == (20, 3, 200)
 
 
-def test_concurrency_table_rejects_incomplete_or_degraded_results(tmp_path):
-    import csv
-
-    from benchmarks.concurrency import render
-
-    csv_path = tmp_path / "replays.csv"
-    original = config.ROOT / "benchmarks" / "concurrency.csv"
-    with original.open(encoding="utf-8", newline="") as stream:
-        rows = list(csv.DictReader(stream))
-    assert rows
-    pristine = rows[0].copy()
-    for field, value in (
-        ("frames", "0"),
-        ("errors", "1"),
-        ("retries", "1"),
-        ("views", "4"),
-    ):
-        rows[0] = pristine | {field: value}
-        with csv_path.open("w", encoding="utf-8", newline="") as stream:
-            writer = csv.DictWriter(stream, fieldnames=list(pristine))
-            writer.writeheader()
-            writer.writerows(rows)
-        with pytest.raises(ValueError, match="Incomplete replay"):
-            render(csv_path)
-
-
-def test_concurrency_uses_equal_weight_per_clip():
-    from benchmarks.concurrency import paired
-
-    def sample(clip, seconds, **overrides):
-        return {
-            "jobs": "1",
-            "requested": "1",
-            "clip": clip,
-            "parallel": "1",
-            "analysis_s": str(seconds),
-        } | overrides
-
-    # A repeated clip or a reduced camera count must not dominate the controls.
-    rows = [sample("A", 9), sample("A", 11), sample("B", 20)]
-    rows.extend([sample("A", 50, requested="2"), sample("B", 80, jobs="2")])
-    assert paired(rows, "1", "analysis_s") == 30
-    with pytest.raises(ValueError, match="Missing paired"):
-        paired(rows, "0", "analysis_s")
-
-
 @pytest.mark.parametrize(
     "host,workers,jobs,analysis",
     [
@@ -570,7 +524,7 @@ def test_replay_examples_include_cpu_quotas_and_admitted_cameras(tmp_path):
 
 
 def test_apple_report_without_peak_memory_renders_a_dash(runtime, tmp_path):
-    from benchmarks.__main__ import render
+    from tests.test_native_launcher import BIN, ROOT
     from launcher.reports import medians, peak_mib, report
 
     mac = Hardware("Darwin", "arm64", "Apple M3 Max", 0, 12, 64)
@@ -590,9 +544,13 @@ def test_apple_report_without_peak_memory_renders_a_dash(runtime, tmp_path):
     row = report(plan, "local", SAMPLE.copy(), tracking=tracking)
     assert peak_mib(row["tracking"]) is None
     assert medians(row["tracking"]) == {"speed": 11, "balanced": 21, "detail": 31}
-    line = next(
-        line for line in render([("mac.json", row)]).splitlines() if line.startswith("| [Apple M3 Max]")
-    )
+    tables = tmp_path / "benchmarks"
+    (tables / "results").mkdir(parents=True)
+    (tables / "results/mac.json").write_text(json.dumps(row))
+    shutil.copy(ROOT / "benchmarks/concurrency.csv", tables)
+    subprocess.run([BIN, "benchmarks"], cwd=tmp_path, check=True)
+    lines = (tables / "RESULTS.md").read_text().splitlines()
+    line = next(line for line in lines if line.startswith("| [Apple M3 Max]"))
     assert "| — |" in line and "11.00 s" in line and "21.00 s" in line and "31.00 s" in line
 
     with pytest.raises(ValueError):

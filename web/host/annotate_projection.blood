@@ -1,0 +1,186 @@
+namespace host
+
+// The cursor previews the carpet, while positioned annotations are recomputed
+// from the original composite coordinates on the document's bumper plane.
+priv const GT_MARGIN:f64=0.5
+priv const GT_HEIGHT:f64=0.10
+priv const GT_FOOTPRINT:f64=0.95
+priv const GT_ROBOT_HEIGHT:f64=0.60
+
+@derive(std.Json)
+priv struct GTView {name:str,crop:Vec<u32>,mode:str,version_id:Option<str>}
+@derive(std.Json)
+priv struct GTField {length_m:f64,width_m:f64}
+priv struct GTGeometry {
+    calibration:Map<str,str>,field:GTField,season:str,info:domain.Season,
+    views:Vec<GTView>=[],cameras:Vec<vision.Camera>=[]
+}
+
+priv fn gt_geometry(event:str,key:str) -> GTGeometry needs {std.sys.Fs} {
+    let sel:Map<str,str>=Map.new()
+    for layout in vision.load_layout(CAL_LAYOUT,CAL_UPLOADS,event) ?? [] {
+        if vision.select_epoch(c_versions(event,layout.name),key,false) is .Some(v) {
+            sel.insert(layout.name.clone(),v.version_id.clone())
+        }
+    }
+    let views=vision.load_views(CAL_LAYOUT,CAL_UPLOADS,event,sel) ?? []
+    let info=event_season(event)
+    let season=info.tag_layout.clone() ?? "2026-rebuilt-welded"
+    for view in views {
+        let .Some(cal)=view.calibration else {continue}
+        if !cal.field_season.is_empty() {season=cal.field_season.clone();break}
+    }
+    if domain.year_of(season) is .Some(y) {
+        let alt=domain.season(y,season.contains("andymark"))
+        if alt.tag_layout==.Some(season.clone()) {info=move alt}
+    }
+    let field=GTField{length_m:16.541,width_m:8.069}
+    if cal_field(season) is .Some(f) {field=GTField{length_m:f.length_m,width_m:f.width_m}}
+    let data=GTGeometry{calibration:move sel,field:move field,season:move season,info:move info}
+    for view in views {
+        let .Some(cal)=view.calibration else {continue}
+        let cam=cal.prepare() ?? continue
+        data.cameras.push(move cam)
+        data.views.push(GTView{name:view.name.clone(),crop:view.crop.as_vec(),mode:cal.mode.clone(),
+                               version_id:data.calibration.lookup(view.name)})
+    }
+    data
+}
+
+priv fn GTField.contains(f:GTField,p:vision.XY) -> bool {
+    p.x>=-GT_MARGIN && p.x<=f.length_m+GT_MARGIN && p.y>=-GT_MARGIN && p.y<=f.width_m+GT_MARGIN
+}
+
+priv fn gt_point(cam:vision.Camera,uv:vision.XY,z:f64) -> Option<vision.XY> {
+    let .Some(p)=cam.image_to_field(uv,z) else {return .None}
+    if !p.x.is_finite() || !p.y.is_finite() {return .None}
+    .Some(p)
+}
+
+@derive(std.Json)
+priv struct GTHit {view:Option<str>=.None,field_xy:Option<Vec<f64>>=.None,on_field:bool=false}
+
+priv fn gt_hit(data:GTGeometry,uv:vision.XY,z:f64) -> GTHit {
+    // load_views orders main before corner panels so main wins at the seam.
+    for i in 0..data.views.len() {
+        let v=data.views[i]
+        let u=uv.x-v.crop[0].to_f64()
+        let y=uv.y-v.crop[1].to_f64()
+        if u<0.0 || y<0.0 || u>=v.crop[2].to_f64() || y>=v.crop[3].to_f64() {continue}
+        let hit=GTHit{view:.Some(v.name.clone())}
+        if gt_point(data.cameras[i],vision.xy(u,y),z) is .Some(p) {
+            hit.field_xy=.Some([precision(p.x),precision(p.y)])
+            hit.on_field=data.field.contains(p)
+        }
+        return hit
+    }
+    GTHit{}
+}
+
+priv fn gt_round(n:f64,scale:f64) -> f64 {(n*scale).round_ties_even()/scale}
+
+priv fn gt_offset(cam:vision.Camera,p:vision.XY,field:GTField,w:u32,h:u32) -> Option<Vec<f64>> {
+    if !field.contains(p) {return .None}
+    let half=GT_FOOTPRINT/2.0
+    let base=cam.field_to_image(vision.xyz(p.x,p.y,0.0))
+    let x0=1e100
+    let y0=1e100
+    let x1=-1e100
+    let y1=-1e100
+    for dx in [-half,half] {for dy in [-half,half] {for z in [0.0f64,GT_ROBOT_HEIGHT] {
+        let pt=cam.field_to_image(vision.xyz(p.x+dx,p.y+dy,z))
+        let x=pt.x-base.x
+        let y=pt.y-base.y
+        if !x.is_finite() || !y.is_finite() {return .None}
+        x0=std.num.min(x0,x)
+        x1=std.num.max(x1,x)
+        y0=std.num.min(y0,y)
+        y1=std.num.max(y1,y)
+    }}}
+    let box:Vec<f64>=[gt_round(x0,10.0),gt_round(y0,10.0),gt_round(x1,10.0),gt_round(y1,10.0)]
+    if box[2]-box[0]>0.6*w.to_f64() || box[3]-box[1]>0.9*h.to_f64() {return .None}
+    .Some(move box)
+}
+
+@derive(std.Json)
+priv struct GTGrid {
+    name:str,crop:Vec<u32>,step:u32,nx:u32,ny:u32,
+    @std.Json(omit_empty) xy:Option<Vec<Option<Vec<f64>>>>=.None,
+    @std.Json(omit_empty) box:Option<Vec<Option<Vec<f64>>>>=.None
+}
+
+priv fn GTGeometry.grid(data:GTGeometry,boxes:bool) -> Vec<GTGrid> {
+    let out:Vec<GTGrid>=[]
+    let step:u32=if boxes {32}else{8}
+    for k in 0..data.views.len() {
+        let view=data.views[k]
+        let w=view.crop[2]
+        let h=view.crop[3]
+        let nx=w/step+2
+        let ny=h/step+2
+        let pts:Vec<Option<Vec<f64>>>=[]
+        // A corrupted layout must not allocate an unbounded preview.
+        if nx.to_u64()*ny.to_u64()>4000000 {continue}
+        for j in 0..ny.to_u64() {for i in 0..nx.to_u64() {
+            let uv=vision.xy(i.to_f64()*step.to_f64(),j.to_f64()*step.to_f64())
+            let .Some(p)=gt_point(data.cameras[k],uv,0.0) else {pts.push(.None);continue}
+            if boxes {pts.push(gt_offset(data.cameras[k],p,data.field,w,h))}
+            else {pts.push(.Some([gt_round(p.x,1000.0),gt_round(p.y,1000.0)]))}
+        }}
+        let row=GTGrid{name:view.name.clone(),crop:view.crop.clone(),step:step,nx:nx,ny:ny}
+        if boxes {row.box=.Some(move pts)}else{row.xy=.Some(move pts)}
+        out.push(move row)
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct GTBoxGrid {
+    event_key:str,calibration:Map<str,str>,footprint_m:f64=GT_FOOTPRINT,
+    height_m:f64=GT_ROBOT_HEIGHT,grid:Vec<GTGrid>
+}
+@derive(std.Json)
+priv struct GTViews {
+    event_key:str,match_key:Option<str>,season:str,season_info:std.json.Value,
+    field:GTField,on_field_margin_m:f64=GT_MARGIN,calibration:Map<str,str>,views:Vec<GTView>,
+    @std.Json(omit_empty) grid:Option<Vec<GTGrid>>=.None
+}
+
+priv fn gt_views(req:http.Request,event:str) -> http.Response needs {std.sys.Fs} {
+    let query=query_params(req)
+    let key=query.get("match_key") ?? ""
+    if !gt_key(event) || (!key.is_empty() && !gt_key(key)) {return gt_error(400,"invalid event or match key")}
+    let data=gt_geometry(event,key)
+    if req.route_id()==6 {
+        return http.Response.json(200,GTBoxGrid{event_key:event.clone(),calibration:data.calibration.clone(),grid:data.grid(true)})
+    }
+    let grid=std.text.ascii_lower_str(param(req,"grid"))
+    let reply=GTViews{event_key:event.clone(),match_key:query.lookup("match_key"),season:data.season.clone(),
+                     season_info:data.info.public_fields(),field:data.field.clone(),calibration:data.calibration.clone(),
+                     views:data.views.clone()}
+    if grid=="1" || grid=="true" || grid=="yes" || grid=="on" {reply.grid=.Some(data.grid(false))}
+    http.Response.json(200,reply)
+}
+
+priv fn gt_number(raw:std.json.Value) -> Option<f64> {
+    let n=raw.as_f64() ?? (std.num.parse_f64(raw.as_str() ?? "") ?? return .None)
+    if !n.is_finite() {return .None}
+    .Some(n)
+}
+
+priv fn gt_pair(raw:std.json.Value) -> Option<vision.XY> {
+    let .List(items)=raw else {return .None}
+    if items.len()!=2 {return .None}
+    let x=gt_number(items[0]) ?? return .None
+    let y=gt_number(items[1]) ?? return .None
+    .Some(vision.xy(x,y))
+}
+
+priv fn gt_project(req:http.Request) -> http.Response needs {std.sys.Fs} {
+    let data=std.json.decode_bytes<Map<str,std.json.Value>>(req.body_bytes()) ?? return gt_error(400,"expected JSON object")
+    let event=text_field(data,"event_key")
+    let key=text_field(data,"match_key")
+    if !gt_key(event) || (!key.is_empty() && !gt_key(key)) {return gt_error(400,"invalid event or match key")}
+    let uv=gt_pair(c_item(data,"uv")) ?? return gt_error(400,"bad uv")
+    http.Response.json(200,gt_hit(gt_geometry(event,key),uv,GT_HEIGHT))
+}

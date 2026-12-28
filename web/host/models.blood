@@ -48,7 +48,7 @@ priv fn cached(root:str,repo:str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn local_judge() -> bool needs { std.sys.Env } {
-    let url = std.sys.Env.var("JEV_URL") ?? return false
+    let url = std.sys.Env.var("JEV_URL") ?? "http://127.0.0.1:8105/v1/systemone"
     let parts = std.url.parse(url.trim()) ?? return false
     parts.scheme == "http" && (parts.host == "localhost" || parts.host == "127.0.0.1")
 }

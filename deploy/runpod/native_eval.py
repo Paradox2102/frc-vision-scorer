@@ -16,11 +16,11 @@ def launcher() -> Path:
     ).resolve()
 
 
-def evaluate(*args):
+def evaluate(*args, cwd=ROOT):
     binary = launcher()
     entry = binary if binary.is_file() else ROOT / "parallax"
     result = subprocess.run(
-        [entry, "evaluate", *map(str, args)], cwd=ROOT, capture_output=True, text=True
+        [entry, "evaluate", *map(str, args)], cwd=cwd, capture_output=True, text=True
     )
     if result.returncode:
         raise ValueError(result.stderr.strip() or "Native evaluation failed")

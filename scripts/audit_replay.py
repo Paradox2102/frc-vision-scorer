@@ -29,7 +29,7 @@ Answers file (JSONL), one row per item:
 team; ``unsure``: a robot is there, team not determinable; ``no_robot``: no robot
 at the marked spot.
 
-Geometry is the window-label stage's (web/field/window_crops.py): the slot's
+The native evaluator uses the window-label stage's geometry (web/bench): the slot's
 field_pos is pushed half a robot away from the MAIN camera (the pipeline tracks
 the near bumper edge), the footprint centre at 0.10 m is projected into each
 view with the calibration version in force when the job ran
@@ -43,7 +43,6 @@ import json
 import math
 import random
 import sys
-import time
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Optional
@@ -51,37 +50,20 @@ from typing import Optional
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
+from deploy.runpod.native_eval import evaluate  # noqa: E402
+
 AUDIT_ROOT = REPO / "data" / "eval" / "audit"
-SCORE_SHIFT_M = 0.475            # the GT scorer's toward-camera correction (relabel_replay)
-GT_RADIUS_M = 1.0                # score_match's default match radius
-OUT_PX = 512                     # every view crop is written at OUT_PX x OUT_PX
-MIN_BUMPER_PX = 16.0             # projected 0.95 m bumper narrower than this: view skipped
-MAX_OFF_AXIS_DEG = 75.0          # target further off a camera's axis than this: skipped
-MIN_DEPTH_M = 0.3                # target must be at least this far in front of the camera
-VIEW_ORDER = ("main", "corner_left", "corner_right")
-# Corner views: the corner calibrations (2026-06-30) are only good near each
-# camera. Measured on qm8/qm13 against the job's own corner detections, the
-# projected spot is within 1 bumper width of a detection for <10% of targets
-# whose projected bumper is < 40 px and only ~50-75% of those >= 100 px (main:
-# 80%). So a corner view is used only when its projected bumper is at least
-# CORNER_MIN_BUMPER_PX and ONE detection of the job (same or adjacent processed
-# frame) lies within SNAP_R_BW bumper widths of the projection (the runner-up
-# at least SNAP_MARGIN times farther); the crop is then centred on that
-# detection. Detection colour is not used (it would leak the slot's alliance).
-CORNER_MIN_BUMPER_PX = 60.0
+GT_RADIUS_M = 1.0
 SNAP_R_BW = 1.5
 SNAP_MARGIN = 1.5
 CONF_WORDS = {"high": 0.9, "medium": 0.7, "med": 0.7, "low": 0.4}
-ESCAPES = ("none", "unsure", "no_robot")
 DEFAULT_MIN_CONF = 0.7
 UNLABELLED_FRAC = 0.10
 AUTO_MIN_SHARE = 0.20
 
 
-# --------------------------------------------------------------------------- #
-# Pure: sampling
-# --------------------------------------------------------------------------- #
-
+# Importable helpers for external research notebooks and historical reports.
+# The CLI below executes its sampling, inference and scoring in Blood.
 def period_of(frame_num: int, periods: list) -> Optional[str]:
     """'auto' / 'teleop' (the summary period whose processing range holds the
     frame), or None outside every processed period."""
@@ -362,63 +344,6 @@ def calibration_table(recs: list, bins=(0.0, 0.5, 0.7, 0.9, 1.01)) -> list:
 # Geometry and crops
 # --------------------------------------------------------------------------- #
 
-def centre_xy(cal_main, field_pos, ground_center_offset_m: float = 0.0):
-    """Footprint centre: field_pos pushed the rest of half a robot away from
-    the main camera (window_crops.target)."""
-    from web.field.calibration import push_from_camera
-    from web.field.window_crops import ROBOT_CENTRE_OFFSET_M
-    off = max(0.0, ROBOT_CENTRE_OFFSET_M - float(ground_center_offset_m or 0.0))
-    return push_from_camera(cal_main, (float(field_pos[0]), float(field_pos[1])), off)
-
-
-def _in_front(cal, xyz) -> bool:
-    """The point is in front of the camera and within MAX_OFF_AXIS_DEG of its
-    axis (fisheye corner cameras project points behind or far to the side to
-    finite but meaningless pixels)."""
-    import cv2
-    import numpy as np
-    if getattr(cal, "mode", None) == "homography" or getattr(cal, "rvec", None) is None:
-        return True
-    R, _ = cv2.Rodrigues(np.asarray(cal.rvec, float))
-    pc = R @ np.asarray(xyz, float) + np.asarray(cal.tvec, float).reshape(3)
-    if pc[2] < MIN_DEPTH_M:
-        return False
-    return math.degrees(math.atan2(math.hypot(pc[0], pc[1]), pc[2])) <= MAX_OFF_AXIS_DEG
-
-
-def view_target(cal, crop: tuple, xy) -> Optional[dict]:
-    """Where the footprint centre ``xy`` lands in one view: {u, v (view px),
-    bumper_px, side, ok, why}. ``ok`` is False when it can't be cut usefully."""
-    import numpy as np
-    from web.field.window_crops import (CROP_BASE_PX, CROP_MAX_PX, CROP_MIN_PX,
-                                        CROP_WIDTH_GAIN, HALF_BUMPER_M, TARGET_Z_M, in_view)
-    w, h = crop[2], crop[3]
-    if xy is None:
-        return None
-    if not _in_front(cal, (xy[0], xy[1], TARGET_Z_M)):
-        return {"ok": False, "why": "behind/off-axis"}
-    try:
-        u, v = cal.field_to_image((xy[0], xy[1], TARGET_Z_M))
-        spans = []
-        for dx, dy in ((HALF_BUMPER_M, 0.0), (0.0, HALF_BUMPER_M)):
-            a = cal.field_to_image((xy[0] - dx, xy[1] - dy, TARGET_Z_M))
-            b = cal.field_to_image((xy[0] + dx, xy[1] + dy, TARGET_Z_M))
-            spans.append(float(np.hypot(a[0] - b[0], a[1] - b[1])))
-    except Exception:
-        return {"ok": False, "why": "projection failed"}
-    if not np.all(np.isfinite([u, v] + spans)):
-        return {"ok": False, "why": "projection failed"}
-    bw = max(spans)
-    side = int(round(min(CROP_MAX_PX, max(CROP_MIN_PX, CROP_BASE_PX + CROP_WIDTH_GAIN * bw))))
-    t = {"u": round(float(u), 1), "v": round(float(v), 1), "bumper_px": round(bw, 1),
-         "side": side, "ok": True, "why": None}
-    if not in_view(u, v, (w, h)):
-        t.update(ok=False, why="outside view")
-    elif bw < MIN_BUMPER_PX:
-        t.update(ok=False, why=f"bumper {bw:.0f}px < {MIN_BUMPER_PX:.0f}px")
-    return t
-
-
 def snap_to_detection(t: dict, dets: list, r_bw: float = SNAP_R_BW,
                       margin: float = SNAP_MARGIN) -> Optional[tuple]:
     """``dets``: [(cx, cy)] detection box centres in the view. The one centre
@@ -436,23 +361,6 @@ def snap_to_detection(t: dict, dets: list, r_bw: float = SNAP_R_BW,
     return cx, cy, d0
 
 
-def load_detections(job_id: str) -> dict:
-    """{view: {source_frame: [(cx, cy)]}} from the job's detections file
-    (view-local pixels), or {} when the job wrote none."""
-    p = REPO / "web" / "uploads" / f"detections_{job_id}.jsonl"
-    out: dict = defaultdict(dict)
-    if not p.exists():
-        return {}
-    for line in p.read_text().splitlines():
-        if not line.strip():
-            continue
-        d = json.loads(line)
-        out[d["view"]][int(d["source_frame"])] = [
-            ((b["box"][0] + b["box"][2]) / 2.0, (b["box"][1] + b["box"][3]) / 2.0)
-            for b in d.get("dets") or [] if b.get("box")]
-    return dict(out)
-
-
 def dets_near(view_dets: dict, frame: int, max_df: int) -> Optional[list]:
     """Detections of the processed frame nearest ``frame`` within ``max_df``."""
     if not view_dets:
@@ -463,75 +371,11 @@ def dets_near(view_dets: dict, frame: int, max_df: int) -> Optional[list]:
     return view_dets[best] if abs(best - frame) <= max_df else None
 
 
-def corner_gate(t: dict, dets: Optional[list]) -> dict:
-    """Apply the corner-view rule (see CORNER_MIN_BUMPER_PX) to one target."""
-    t = dict(t)
-    if t["bumper_px"] < CORNER_MIN_BUMPER_PX:
-        t.update(ok=False, why=f"corner bumper < {CORNER_MIN_BUMPER_PX:.0f}px")
-        return t
-    snap = snap_to_detection(t, dets or [])
-    if snap is None:
-        t.update(ok=False, why="no unique detection near projection")
-        return t
-    t.update(proj_u=t["u"], proj_v=t["v"], u=round(snap[0], 1), v=round(snap[1], 1),
-             snapped_bw=round(snap[2], 2))
-    return t
-
-
-def cut_square(view_img, u: float, v: float, side: int):
-    """Square ``side`` crop around (u, v) placed like window_crops.wide_tile
-    (target at 50% across, 62% down), clamped inside the view. Returns
-    (crop, x0, y0, s)."""
-    from web.field.window_crops import TARGET_X, TARGET_Y
-    h, w = view_img.shape[:2]
-    s = int(max(2, min(side, w, h)))
-    x0 = max(0, min(w - s, int(u - s * TARGET_X)))
-    y0 = max(0, min(h - s, int(v - s * TARGET_Y)))
-    return view_img[y0:y0 + s, x0:x0 + s].copy(), x0, y0, s
-
-
-def draw_ticks(img, tx: float, ty: float, size: int = 22) -> None:
-    """White, black-edged triangles on the four edges pointing at (tx, ty)."""
-    import cv2
-    import numpy as np
-    h, w = img.shape[:2]
-    tx, ty = min(max(int(tx), 0), w - 1), min(max(int(ty), 0), h - 1)
-    half = size // 2
-    for px, py, dx, dy in ((tx, 0, 0, 1), (tx, h - 1, 0, -1), (0, ty, 1, 0), (w - 1, ty, -1, 0)):
-        tri = np.array([(px + dx * size, py + dy * size), (px - dy * half, py - dx * half),
-                        (px + dy * half, py + dx * half)], np.int32)
-        cv2.fillConvexPoly(img, tri, (255, 255, 255))
-        cv2.polylines(img, [tri], True, (0, 0, 0), 2)
-
-
-def render_view(view_img, t: dict) -> tuple:
-    """Cut, deinterlace (web/bumper_register.deinterlace_crop), upscale to
-    OUT_PX and tick-mark one view crop. Returns (image, meta)."""
-    import cv2
-    from web.bumper_register import comb_ratio, deinterlace_crop
-    crop, x0, y0, s = cut_square(view_img, t["u"], t["v"], t["side"])
-    comb = comb_ratio(crop)
-    di = deinterlace_crop(crop)
-    out = cv2.resize(di, (OUT_PX, OUT_PX), interpolation=cv2.INTER_CUBIC)
-    k = OUT_PX / float(s)
-    tx, ty = (t["u"] - x0) * k, (t["v"] - y0) * k
-    draw_ticks(out, tx, ty)
-    return out, {"x0": x0, "y0": y0, "side_px": s, "scale": round(k, 3),
-                 "tick": [round(tx), round(ty)], "comb": round(comb, 3),
-                 "deinterlaced": di is not crop}
-
-
-# --------------------------------------------------------------------------- #
-# Loading
-# --------------------------------------------------------------------------- #
-
 def load_replay_inputs(replay_id: str, meta_path: Optional[str] = None) -> dict:
     """Replay row, meta (``meta_path`` overrides the replay's own meta.json,
     e.g. an offline relabel: labels from it, positions are the same), video,
     views, roster and fps."""
-    from scripts.build_track_truth import job_views
-    from scripts.relabel_replay import job_roster
-    from scripts.score_ground_truth import REPLAYS_DIR, _probe_fps, _resolve, replay_row
+    from scripts.score_ground_truth import DB_PATH, REPLAYS_DIR, _probe_fps, _resolve, replay_row
     row = replay_row(replay_id)
     if meta_path:
         meta_p = Path(meta_path)
@@ -545,20 +389,12 @@ def load_replay_inputs(replay_id: str, meta_path: Optional[str] = None) -> dict:
     video = _resolve(row.get("source_video_path"))
     meta = json.loads(meta_p.read_text())
     mk = row["match_key"]
-    views = job_views(mk.split("_")[0], mk, row["created_at"])
-    red, blue = job_roster(mk)
+    data = evaluate("audit-inputs", mk, row.get("created_at") or "", DB_PATH, REPO / "web/uploads")
+    views = data["views"]
+    red, blue = data["roster"]["red"], data["roster"]["blue"]
     fps = _probe_fps(video) if video else None
     return {"row": row, "meta": meta, "video": video, "views": views, "red": red,
             "blue": blue, "fps": fps or 60.0}
-
-
-def frame_period_s(frames: list, fps: float) -> float:
-    from web.field.window_labels import frame_period_s as fp
-    return fp(frames, fps) or 0.2
-
-
-def audit_dir_for(row: dict) -> Path:
-    return AUDIT_ROOT / f"{row['match_key']}_{row['id'][:8]}"
 
 
 def read_jsonl(p: Path) -> list:
@@ -574,148 +410,6 @@ def write_jsonl(p: Path, rows: list) -> None:
 # --------------------------------------------------------------------------- #
 # sample
 # --------------------------------------------------------------------------- #
-
-def cmd_sample(args) -> None:
-    import cv2
-    from web.field.window_crops import iter_view_frames
-    inp = load_replay_inputs(args.replay, getattr(args, "meta", None))
-    row, meta, views = inp["row"], inp["meta"], inp["views"]
-    if inp["video"] is None:
-        raise SystemExit(f"source video missing for replay {row['id']}")
-    frames = meta["frames"]
-    periods = (meta.get("summary") or {}).get("periods") or []
-    # near-edge -> centre offset already in field_pos (in-tracker + output push)
-    from web.field.output_push import centre_offset_applied
-    gco = (float(args.ground_center_offset) if args.ground_center_offset is not None
-           else centre_offset_applied(meta.get("summary")))
-    units = slot_units(frames, periods)
-    samples, strata = plan_sample(units, args.n, args.seed, args.unlabelled_frac,
-                                  args.auto_min_share)
-    out_dir = Path(args.out) if args.out else audit_dir_for(row)
-    (out_dir / "items").mkdir(parents=True, exist_ok=True)
-    cal_main = next(c for n, _, c in views if n == "main")
-    period_s = frame_period_s(frames, inp["fps"])
-    step = int(round(period_s * inp["fps"]))
-    dets = load_detections(row["id"])
-    if not dets:
-        print("WARNING: no detections file for this job: corner views are skipped")
-    print(f"replay {row['id'][:8]} {row['match_key']}  {len(units)} slot-frames "
-          f"({sum(u['team'] is not None for u in units)} labelled), {len(samples)} samples "
-          f"-> {out_dir}")
-
-    want: dict = defaultdict(list)
-    for s in samples:
-        xy = centre_xy(cal_main, s["xy"], gco)
-        s["centre_xy"] = [round(xy[0], 3), round(xy[1], 3)] if xy else None
-        s["targets"] = {}
-        for name, crop, cal in views:
-            t = view_target(cal, crop, xy)
-            if t and t["ok"] and name != "main":
-                t = corner_gate(t, dets_near(dets.get(name) or {}, s["frame"], step))
-            if t:
-                s["targets"][name] = t
-        want[s["frame"]].append(s)
-    W = max(c[0] + c[2] for _, c, _ in views)
-    H = max(c[1] + c[3] for _, c, _ in views)
-    t0 = time.time()
-    n_dec = 0
-    for fnum, img in iter_view_frames(inp["video"], list(want), (0, 0, W, H)):
-        n_dec += 1
-        for s in want[fnum]:
-            s["views"], s["view_meta"] = [], {}
-            d = out_dir / "items" / s["sample_id"]
-            d.mkdir(parents=True, exist_ok=True)
-            for name, (x, y, w, h), _cal in views:
-                t = s["targets"].get(name)
-                if not t or not t["ok"]:
-                    continue
-                im, vm = render_view(img[y:y + h, x:x + w], t)
-                cv2.imwrite(str(d / f"{name}.jpg"), im, [cv2.IMWRITE_JPEG_QUALITY, 92])
-                s["views"].append(name)
-                s["view_meta"][name] = vm
-    print(f"decoded {n_dec}/{len(want)} frames in {time.time() - t0:.0f}s")
-
-    roster = {"red": inp["red"], "blue": inp["blue"]}
-    recs, items = [], []
-    for s in sorted(samples, key=lambda s: s["sample_id"]):
-        s.setdefault("views", [])
-        s["views"].sort(key=VIEW_ORDER.index)
-        rec = {"sample_id": s["sample_id"], "replay": row["id"], "match_key": row["match_key"],
-               "frame": s["frame"], "frame_idx": s["idx"], "t_s": round(s["frame"] / inp["fps"], 2),
-               "period": s["period"], "slot": s["slot"], "slot_key": s["slot_key"],
-               "dup": s["dup"], "alliance": s["alliance"], "pipeline_label": s["team"],
-               "stratum": s["stratum"], "field_pos": [round(c, 3) for c in s["xy"]],
-               "centre_xy": s["centre_xy"], "views": s["views"],
-               "targets": s["targets"], "view_meta": s.get("view_meta", {})}
-        d = out_dir / "items" / s["sample_id"]
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "item.json").write_text(json.dumps(rec, indent=1))
-        recs.append(rec)
-        if s["views"]:
-            items.append({"sample_id": s["sample_id"],      # paths relative to the audit dir
-                          "images": {n: f"items/{s['sample_id']}/{n}.jpg" for n in s["views"]},
-                          "roster": roster})
-    write_jsonl(out_dir / "samples.jsonl", recs)
-    write_jsonl(out_dir / "items.jsonl", items)
-    audit = {"replay": row["id"], "match_key": row["match_key"],
-             "replay_created_at": row["created_at"], "video": inp["video"].name,
-             "meta": getattr(args, "meta", None),
-             "fps": inp["fps"], "frame_period_s": period_s, "n_requested": args.n,
-             "seed": args.seed, "unlabelled_frac": args.unlabelled_frac,
-             "auto_min_share": args.auto_min_share,
-             "ground_center_offset_m": gco, "roster": roster,
-             "strata": strata,
-             "labelled_slot_s": round(sum(u["team"] is not None for u in units) * period_s, 1),
-             "unlabelled_slot_s": round(sum(u["team"] is None for u in units) * period_s, 1),
-             "views": {n: list(c) for n, c, _ in views},
-             "out_px": OUT_PX, "min_bumper_px": MIN_BUMPER_PX,
-             "created": time.strftime("%Y-%m-%dT%H:%M:%S")}
-    (out_dir / "audit.json").write_text(json.dumps(audit, indent=1))
-    vc = Counter(len(r["views"]) for r in recs)
-    pv = Counter(v for r in recs for v in r["views"])
-    why = Counter(f"{n}: {t['why']}" for r in recs for n, t in r["targets"].items() if not t["ok"])
-    print(f"items {len(items)}/{len(recs)} with >=1 view; views per item {dict(sorted(vc.items()))}; "
-          f"per view {dict(pv)}")
-    print("skipped views: " + ", ".join(f"{k} x{v}" for k, v in why.most_common()))
-
-
-# --------------------------------------------------------------------------- #
-# jev
-# --------------------------------------------------------------------------- #
-
-def jev_multi_payload(model_key: str, imgs: dict, red: list, blue: list) -> tuple:
-    """One Jev request with every view crop of one moment (``imgs``: view name
-    -> JPEG bytes). Same option set and wording as the window-label digit
-    request (web/jev_reader.build_jev_window_payload)."""
-    from web import jev_reader as jr
-    state, assets, sizes = {}, {}, []
-    names = {"main": "main_view", "corner_left": "left_corner_view",
-             "corner_right": "right_corner_view"}
-    for n, jpg in imgs.items():
-        ref = f"{names.get(n, n)}_image"
-        a, wh = jr.jev_asset(jpg)
-        state[names.get(n, n)] = ref
-        assets[ref] = a
-        sizes.append(wh)
-    views_txt = ", ".join(f"`{names.get(n, n)}`" for n in imgs)
-    context = (
-        f"{views_txt} {'are crops' if len(imgs) > 1 else 'is a crop'} cut at the SAME moment "
-        "from different cameras filming an FRC (FIRST Robotics Competition) match, around the "
-        "spot where a tracker believes one robot is; every crop shows that same spot from its "
-        "own camera (the side-camera spots can be off by up to a robot's width). "
-        + jr.WINDOW_MARK + jr.WINDOW_BUMPER + jr._window_teams_line(red, blue))
-    criteria = {t: f"Team {t} (red bumper)" for t in red}
-    criteria.update({t: f"Team {t} (blue bumper)" for t in blue})
-    criteria["not_robot"] = jr.WINDOW_NOT_ROBOT
-    criteria.update({e: jr.JEV_ESCAPE_TEXT[e] for e in ("unreadable", "printed", "other")})
-    q = ("Which option matches the white team-number digits on the bumper of the robot at the "
-         "marked spot, using every crop? Choose an escape option unless you can actually see a "
-         "listed team's digits on that robot's bumper in at least one crop.")
-    state["context"] = context
-    return ({"model": jr.JEV_MODELS[model_key]["model"], "state": state, "assets": assets,
-             "questions": {"team": {"type": "choice", "instructions": q,
-                                    "criteria": criteria}}}, sizes)
-
 
 def jev_to_answer(probs: Optional[dict], roster: list) -> dict:
     """Jev option probabilities -> answer row fields (team, confidence)."""
@@ -750,101 +444,43 @@ def fuse_views(per_view: dict, roster: list) -> dict:
     return dict(max(answers.values(), key=lambda a: a["confidence"]))
 
 
+def cmd_sample(args) -> None:
+    options = [
+        "--replay", args.replay, "--n", args.n, "--seed", args.seed,
+        "--unlabelled-frac", args.unlabelled_frac,
+        "--auto-min-share", args.auto_min_share,
+    ]
+    for name in ("out", "meta", "ground_center_offset"):
+        value = getattr(args, name, None)
+        if value is not None:
+            options.extend(["--" + name.replace("_", "-"), value])
+    result = evaluate("audit-sample", *options)
+    out = Path(args.out) if args.out else AUDIT_ROOT / (
+        result["match_key"] + "_" + result["replay"][:8]
+    )
+    samples = read_jsonl(out / "samples.jsonl")
+    usable = [s for s in samples if s["views"]]
+    counts = Counter(v for sample in samples for v in sample["views"])
+    skipped = Counter(
+        f"{view} {target['why']}" for sample in samples
+        for view, target in sample["targets"].items() if not target["ok"]
+    )
+    print(f"Audit {result['match_key']} · {len(usable)}/{len(samples)} usable samples · {out}")
+    print("Views", dict(counts))
+    if skipped:
+        print("Skipped views", dict(skipped))
+
+
 def cmd_jev(args) -> None:
-    from dotenv import load_dotenv
-    load_dotenv(REPO / ".env")
-    from web import jev_reader as jr
-    audit_dir = Path(args.audit)
-    items = read_jsonl(audit_dir / "items.jsonl")
-    if args.limit:
-        items = items[:args.limit]
-    session = jr.JevSession(jr.DEFAULT_MODEL, timeout_s=30.0, retries=1)
-    if not session.available:
-        raise SystemExit(f"Jev unavailable: {session.disabled_reason}")
-    specs, owners = [], []
-    for it in items:
-        red, blue = it["roster"]["red"], it["roster"]["blue"]
-        imgs = {n: (audit_dir / p).read_bytes() for n, p in it["images"].items()}
-        if args.mode == "multi":
-            specs.append(jev_multi_payload(jr.DEFAULT_MODEL, imgs, red, blue))
-            owners.append((it["sample_id"], None))
-        else:
-            for n, jpg in imgs.items():
-                specs.append(jr.build_jev_window_payload(jr.DEFAULT_MODEL, jpg, "wide", red, blue))
-                owners.append((it["sample_id"], n))
-    t0 = time.time()
-    res = []
-    for i in range(0, len(specs), 32):
-        res += session.ask(specs[i:i + 32], "team")
-    per: dict = defaultdict(dict)
-    errors = 0
-    for (sid, view), r in zip(owners, res):
-        if "probs" not in r:
-            errors += 1
-        per[sid][view] = r.get("probs")
-    out = []
-    for it in items:
-        sid = it["sample_id"]
-        roster = it["roster"]["red"] + it["roster"]["blue"]
-        p = per.get(sid, {})
-        a = jev_to_answer(p.get(None), roster) if args.mode == "multi" else fuse_views(p, roster)
-        row = {"sample_id": sid, **a, "judge": f"jev-{args.mode}"}
-        row["probs"] = ({k: round(v, 4) for k, v in (p.get(None) or {}).items()}
-                        if args.mode == "multi" else
-                        {n: {k: round(v, 4) for k, v in (q or {}).items()} for n, q in p.items()})
-        out.append(row)
-    out_p = Path(args.out) if args.out else audit_dir / f"answers_jev_{args.mode}.jsonl"
-    write_jsonl(out_p, out)
-    st = session.stats()
-    print(f"jev {args.mode}: {len(specs)} requests, {errors} errors, {time.time() - t0:.0f}s, "
-          f"${float(st.get('cost_usd', 0.0)):.4f} -> {out_p}")
-
-
-# --------------------------------------------------------------------------- #
-# score
-# --------------------------------------------------------------------------- #
-
-def gt_lookup(audit: dict, recs: list):
-    """{sample_id: (gt team or None, nearest GT distance)} for a match with
-    hand GT, else None. Pipeline positions are shifted SCORE_SHIFT_M away from
-    the main camera like the GT scorer; GT positions are gt_scoring's."""
-    import numpy as np
-    from scripts.score_ground_truth import (REPLAYS_DIR, _probe_fps, _resolve, _shift_meta,
-                                            replay_row)
-    from web.field.ground_truth import GT_DIR, list_gt, video_fingerprint
-    from web.field.gt_scoring import gt_position_at, gt_track, replay_from_meta
-    mk = audit["match_key"]
-    docs = [d for d in list_gt(mk, GT_DIR) if isinstance(d, dict) and d.get("team")
-            and "keyframes" in d]
-    if not docs:
-        return None
-    row = replay_row(audit["replay"])
-    meta = json.loads((REPLAYS_DIR / row["id"] / "meta.json").read_text())
-    from web.field.output_push import applied_m
-    # positions already pushed by output_center_push_m: shift only the rest
-    shifted = _shift_meta(meta, mk.split("_")[0], mk,
-                          max(0.0, SCORE_SHIFT_M - applied_m(meta.get("summary"))))
-    video = _resolve(row.get("source_video_path"))
-    rt = replay_from_meta(shifted, src_fps=_probe_fps(video) if video else None,
-                          fingerprint=video_fingerprint(video) if video else None)
-    tracks = [gt_track(d, rt) for d in docs]
-    T = np.array([float(r["frame"]) for r in recs])
-    gpos = {tr.team: gt_position_at(tr, T) for tr in tracks}
-    out = {}
-    for j, r in enumerate(recs):
-        f = shifted["frames"][r["frame_idx"]]
-        seen: Counter = Counter()
-        pipe = {}
-        for rr in f.get("robots") or []:
-            pos = rr.get("field_pos")
-            if not rr.get("slot") or not pos or pos[0] is None:
-                continue
-            seen[rr["slot"]] += 1
-            k = rr["slot"] if seen[rr["slot"]] == 1 else f"{rr['slot']}#{seen[rr['slot']]}"
-            pipe[k] = (float(pos[0]), float(pos[1]))
-        g = {t: tuple(p[j]) for t, p in gpos.items() if not np.isnan(p[j][0])}
-        out[r["sample_id"]] = gt_match(r["slot_key"], pipe, g)
-    return out
+    options = ["--audit", args.audit, "--mode", args.mode, "--limit", args.limit]
+    if args.out:
+        options.extend(["--out", args.out])
+    stats = evaluate("audit-jev", *options)
+    print(f"Jev {args.mode} · {stats.get('requests', 0)} requests · "
+          f"{stats.get('request_errors', 0)} errors · {stats['items']} items")
+    if stats.get("cost_cents"):
+        print(f"Estimated cost ${stats['cost_cents'] / 100:.4f}")
+    print(stats["path"])
 
 
 def _pct(v) -> str:
@@ -852,128 +488,60 @@ def _pct(v) -> str:
 
 
 def cmd_score(args) -> None:
-    audit_dir = Path(args.audit)
-    audit = json.loads((audit_dir / "audit.json").read_text())
-    samples = read_jsonl(audit_dir / "samples.jsonl")
-    roster = set(audit["roster"]["red"]) | set(audit["roster"]["blue"])
-    alliance_of = {t: a for a in ("red", "blue") for t in audit["roster"][a]}
-    judgeable = [s for s in samples if s["views"]]
-    w = sample_weights(judgeable, audit["strata"], audit["frame_period_s"])
-    answers = {}
-    for a in read_jsonl(Path(args.answers)):
-        answers[a["sample_id"]] = parse_answer(a, roster)
-    recs = [{**s, "w": w[s["sample_id"]], "pipe": s["pipeline_label"],
-             "ans": answers.get(s["sample_id"])} for s in judgeable]
-    lab = [r for r in recs if r["pipe"] is not None]
-    unl = [r for r in recs if r["pipe"] is None]
-    mc = args.min_conf
-    print(f"audit {audit_dir.name}  replay {audit['replay'][:8]}  answers {Path(args.answers).name}"
-          f"  min_conf {mc}")
-    print(f"items {len(recs)} judgeable of {len(samples)} sampled; answered {len(answers)}; "
-          f"labelled {len(lab)}, unlabelled {len(unl)}")
-    kinds = Counter((r["ans"] or {}).get("kind", "missing") for r in recs)
-    print("judge answers: " + ", ".join(f"{k} {v}" for k, v in kinds.most_common()))
-
-    est = misid_estimate(lab, mc)
-    ci = bootstrap_ci(lab, mc)
-    conf = [r for r in lab if r["ans"] and r["ans"]["kind"] == "team" and r["ans"]["conf"] >= mc]
-    dis = [r for r in conf if r["ans"]["team"] != r["pipe"]]
-    cross = sum(alliance_of.get(r["ans"]["team"]) != alliance_of.get(r["pipe"]) for r in dis)
-    print(f"\nLABELLED  judge coverage {_pct(est['coverage'])} (time-weighted; "
-          f"{est['n_confident']}/{est['n_judged']} items)  agreement "
-          f"{_pct(None if est['misid'] is None else 1 - est['misid'])}")
-    print(f"  estimated mis-ID {_pct(est['misid'])} "
-          f"[95% CI {_pct(ci[0]) if ci else '-'} - {_pct(ci[1]) if ci else '-'}] "
-          f"(unweighted {_pct(est['misid_unw'])}, {est['n_disagree']} disagreements: "
-          f"{cross} cross-alliance / {len(dis) - cross} same)")
-    if est["misid_s"] is not None:
-        print(f"  = ~{est['misid_s']:.0f} slot-seconds mis-IDed of {est['labelled_s']:.0f} "
-              f"labelled slot-seconds (coverage-extrapolated)")
-    print(f"  judge says no robot at the spot: {_pct(est['no_robot_rate'])} of labelled time "
-          f"({est['n_no_robot']} items)")
-    for key, name in (("slot", "slot"), ("pipe", "pipeline team"), ("period", "period")):
-        print(f"  by {name}: " + "  ".join(
-            f"{k} {d}/{n} ({_pct(r)})" for k, (n, d, r) in breakdown(lab, key, mc).items()))
-    if unl:
-        ok = [r for r in unl if r["ans"]]
-        nameable = [r for r in ok if r["ans"]["kind"] == "team" and r["ans"]["conf"] >= mc]
-        nor = [r for r in ok if r["ans"]["kind"] == "no_robot" and r["ans"]["conf"] >= mc]
-        tot = audit.get("unlabelled_slot_s") or 0
-        lab_s = audit.get("labelled_slot_s") or 0
-        share = ratio([(r["w"], r in nameable) for r in ok])
-        print(f"\nUNLABELLED ({len(ok)} judged; {tot:.0f} of {tot + lab_s:.0f} slot-s unlabelled): "
-              f"judge names a team on {_pct(share)}, "
-              f"no robot on {_pct(ratio([(r['w'], r in nor) for r in ok]))}")
-        if share is not None and tot + lab_s:
-            print(f"  -> label coverage {_pct(lab_s / (tot + lab_s))} of slot-time; a further "
-                  f"~{share * tot:.0f} slot-s show a robot the judge could name")
-
-    if getattr(args, "json", None):
-        tot = audit.get("unlabelled_slot_s") or 0
-        lab_s = audit.get("labelled_slot_s") or 0
-        Path(args.json).write_text(json.dumps({
-            "audit": audit_dir.name, "replay": audit["replay"], "match_key": audit["match_key"],
-            "meta": audit.get("meta"), "answers": str(args.answers), "min_conf": mc,
-            "misid": est["misid"], "ci": list(ci) if ci else None, "misid_s": est["misid_s"],
-            "judge_coverage": est["coverage"], "n_confident": est["n_confident"],
-            "labelled_slot_s": lab_s, "unlabelled_slot_s": tot,
-            "label_coverage": (lab_s / (tot + lab_s)) if tot + lab_s else None}, indent=1))
-        print(f"score json -> {args.json}")
-
-    gt = None if args.no_gt else gt_lookup(audit, recs)
-    if gt is None:
-        if args.dump:
-            write_jsonl(Path(args.dump), [_dump_row(r, None) for r in recs])
-        return
-    for r in recs:
-        r["gt"], r["gt_dist"] = gt.get(r["sample_id"], (None, None))
-    glab = [r for r in lab if r["gt"]]
-    print(f"\nGROUND TRUTH ({audit['match_key']}): {len(glab)}/{len(lab)} labelled items on a GT "
-          f"robot within {GT_RADIUS_M} m (the rest: unannotated robot, phantom slot, or GT gap)")
-    pipe_wrong = ratio([(r["w"], r["pipe"] != r["gt"]) for r in glab])
-    print(f"  pipeline vs GT, all GT-matched labelled items: wrong {_pct(pipe_wrong)} "
-          f"({sum(r['pipe'] != r['gt'] for r in glab)}/{len(glab)})")
-    gconf = [r for r in glab if r["ans"] and r["ans"]["kind"] == "team" and r["ans"]["conf"] >= mc]
-    if gconf:
-        jr_ = sum(r["ans"]["team"] == r["gt"] for r in gconf)
-        print(f"  judge vs GT (confident): right {jr_}/{len(gconf)} = {_pct(jr_ / len(gconf))}")
-        a_est = ratio([(r["w"], r["ans"]["team"] != r["pipe"]) for r in gconf])
-        g_est = ratio([(r["w"], r["pipe"] != r["gt"]) for r in gconf])
-        print(f"  same items (GT-matched + judge-confident, n={len(gconf)}): audit mis-ID "
-              f"{_pct(a_est)} vs GT mis-ID {_pct(g_est)}")
-        fa = sum(r["ans"]["team"] != r["pipe"] and r["pipe"] == r["gt"] for r in gconf)
-        miss = sum(r["ans"]["team"] == r["pipe"] and r["pipe"] != r["gt"] for r in gconf)
-        both = sum(r["ans"]["team"] != r["pipe"] and r["pipe"] != r["gt"] for r in gconf)
-        print(f"    judge flags a label GT says is right: {fa}; judge agrees with a label GT says "
-              f"is wrong: {miss}; both say wrong: {both}")
-        print(f"  coverage bias: GT mis-ID on judge-confident items {_pct(g_est)} vs on all "
-              f"GT-matched items {_pct(pipe_wrong)}")
-    gab = [r for r in glab if r["ans"] and r["ans"]["kind"] != "team"]
-    if gab:
-        print(f"  judge abstains on {len(gab)} GT-matched items: "
-              + ", ".join(f"{k} {v}" for k, v in Counter(r["ans"]["kind"] for r in gab).items())
-              + f"; pipeline wrong on {sum(r['pipe'] != r['gt'] for r in gab)} of them")
-    nogt_np = [r for r in lab if not r["gt"] and r["ans"] and r["ans"]["kind"] == "no_robot"]
-    print(f"  judge 'no_robot' on labelled items with no GT robot within {GT_RADIUS_M} m: "
-          f"{len(nogt_np)} / {sum(1 for r in lab if not r['gt'])}")
-    print("  calibration (judge team answers on GT-matched items, labelled + unlabelled):")
-    print("    conf bin      n  right  P(right)")
-    for lo, hi, n, k in calibration_table([r for r in recs if r["gt"]]):
-        print(f"    [{lo:.2f},{min(hi, 1.0):.2f})  {n:4d}  {k:5d}  {_pct(k / n) if n else '-'}")
+    options = [
+        "--audit", args.audit, "--answers", args.answers,
+        "--min-conf", args.min_conf, "--report",
+    ]
+    if args.no_gt:
+        options.append("--no-gt")
     if args.dump:
-        write_jsonl(Path(args.dump), [_dump_row(r, r.get("gt")) for r in recs])
-        print(f"per-item rows -> {args.dump}")
+        options.extend(["--dump", args.dump])
+    if getattr(args, "json", None):
+        options.extend(["--json", args.json])
+    report = evaluate("audit-score", *options)
+    score = report["score"]
+    lab = report["labelled"]
+    unlabelled = report["unlabelled"]
+    print(f"Audit {score['audit']} · {score['match_key']} · {score['replay'][:8]} · "
+          f"confidence threshold {score['min_conf']}")
+    print(f"{report['sampled']} sampled · {lab['n_items']} labelled · "
+          f"{unlabelled['n_items']} unlabelled · {report['answers']} answered")
+    print("Judge answers", report["kinds"])
+    print(f"Labelled judge coverage {_pct(lab['coverage'])} "
+          f"({lab['n_confident']}/{lab['n_judged']} items)")
+    lo, hi = score.get("ci") or (None, None)
+    print(f"Estimated mis-ID {_pct(score['misid'])} · 95% interval {_pct(lo)}–{_pct(hi)} · "
+          f"unweighted {_pct(lab['misid_unw'])}")
+    print(f"{lab['n_disagree']} disagreements · {report['cross']} across alliances · "
+          f"{lab['n_disagree'] - report['cross']} within an alliance")
+    if score["misid_s"] is not None:
+        print(f"About {score['misid_s']:.0f} of {lab['labelled_s']:.0f} labelled slot-seconds")
+    print(f"Judge saw no robot {_pct(lab['no_robot_rate'])} of labelled time")
+    for key in ("slot", "pipe", "period"):
+        print(key, "  ".join(
+            f"{k} {d}/{n} ({_pct(r)})" for k, (n, d, r) in sorted(report[key].items())
+        ))
+    if unlabelled["n_items"]:
+        print(f"Unlabelled · {unlabelled['n_judged']} judged · "
+              f"team named {_pct(unlabelled['coverage'])} · "
+              f"no robot {_pct(unlabelled['no_robot_rate'])}")
+        print(f"Label coverage {_pct(score['label_coverage'])} of slot-time")
+    gt = report["truth"]
+    if gt:
+        print(f"Hand labels matched {gt['matched']}/{lab['n_items']} labelled samples")
+        print(f"Pipeline vs truth · {_pct(gt['pipeline_misid'])} wrong ({gt['wrong']} items)")
+        print(f"Judge vs truth · {gt['judge_correct']}/{gt['confident']} confident answers right")
+        print(f"On confident samples, estimated mis-ID {_pct(gt['judge_misid'])}, "
+              f"actual mis-ID {_pct(gt['confident_misid'])}")
+        print(f"{gt['false_alerts']} false alarms · {gt['misses']} missed errors · "
+              f"{gt['both_wrong']} both wrong")
+        print(f"{gt['abstentions']} abstentions included {gt['abstention_errors']} label errors")
+        print(f"Unmatched samples with no robot reported {gt['unmatched_no_robot']}/{gt['unmatched']}")
+        print("Confidence bin       n    right     accuracy")
+        for low, high, n, correct in gt["calibration"]:
+            print(f"[{low:.2f}, {min(high, 1.0):.2f})    {n:5d}    {correct:5d}     "
+                  f"{_pct(correct / n) if n else '-'}")
 
-
-def _dump_row(r: dict, gt) -> dict:
-    return {"sample_id": r["sample_id"], "frame": r["frame"], "t_s": r["t_s"], "slot": r["slot"],
-            "period": r["period"], "views": r["views"], "pipe": r["pipe"], "gt": gt,
-            "gt_dist": None if r.get("gt_dist") is None else round(r["gt_dist"], 2),
-            "judge": (r["ans"] or {}).get("team") or (r["ans"] or {}).get("kind"),
-            "conf": (r["ans"] or {}).get("conf"), "w": round(r["w"], 3)}
-
-
-# --------------------------------------------------------------------------- #
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -1005,7 +573,10 @@ def main() -> None:
     c.add_argument("--dump", default=None, help="write per-item rows (JSONL) here")
     c.add_argument("--json", default=None, help="write the estimates (JSON) here")
     args = ap.parse_args()
-    {"sample": cmd_sample, "jev": cmd_jev, "score": cmd_score}[args.cmd](args)
+    try:
+        {"sample": cmd_sample, "jev": cmd_jev, "score": cmd_score}[args.cmd](args)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(str(exc)) from None
 
 
 if __name__ == "__main__":

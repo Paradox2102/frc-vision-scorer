@@ -80,6 +80,12 @@ priv fn track_export(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut cam
                      mut a:Analysis,s:Map<str,std.json.Value>)
         needs {std.sys.Clock,std.sys.Fs,std.sys.Process,std.sys.Env,vision.Media,std.tasks.Tasks} fails {inference.Error} {
     let loading=std.sys.Clock.now()
+    if job_limit()==1 && !job.view_bench {
+        if inference.enabled(s,"judge_phase_exclusive",true) {identity.stop_warm_judge()}
+        if optional_text(s,"team_reader")==.Some("vllm") && inference.enabled(s,"vllm_phase_exclusive",true) {
+            inference.vllm_release(false)
+        }
+    }
     let worker=inference.Worker.open()?
     defer inference.Worker.close(move worker)
     let model:Option<inference.Appearance>=.None

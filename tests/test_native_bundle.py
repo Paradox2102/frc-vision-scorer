@@ -65,6 +65,7 @@ def test_native_distribution(tmp_path):
         run("./parallax", "--version").strip() in (dist / "pyproject.toml").read_text()
     )
     assert "2026cur_qm8" in run("./parallax", "dev", "list")
+    run("./parallax", "benchmarks", "--check")
     try:
         run("bash", "web/start.sh")
         with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False) as c:

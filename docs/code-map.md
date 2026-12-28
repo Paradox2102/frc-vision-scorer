@@ -1,36 +1,33 @@
 # Where to change Parallax
 
-[Development commands](development.md) · [Registry](settings.md) · [Past results](experiments.md) · [CPU tests](testing.md)
+[Native build and model boundary](blood-native.md) · [First match](development.md) · [Settings](settings.md) · [Regression tests](testing.md)
 
-Start with one row. Paths are relative to the checkout root. Use `.venv/bin/python -m pytest -q <test-path>` in a full native environment. The [CPU allowlist](../tests/cpu.sh) identifies the tests that CI runs without inference.
+The [workspace](../web/workspace.blood) contains the scorer, launcher and local judge. Run `blood map`, `blood check host` or `blood test inference` from `web/`. Run the launcher and shell scripts at the checkout root.
 
-| Change | Inputs → implementation → output | Controls | Focused test | Reference |
-|---|---|---|---|---|
-| Installation or GPU detection | Hardware → `launcher/config.py`, `installer.py`, `runtime.py` in launcher → launch environment | profile, runtime, jobs, workers | `tests/test_launcher.py` | doctor with models |
-| Hardware comparison | Generated frames → `launcher/presets.py`, `launcher/benchmark.py` → `launcher/reports.py` and `benchmarks/results/` | benchmark --presets | `tests/test_launcher_tools.py` | synthetic |
-| Field layout and camera pose | Event, tags and footage → `web/field/season.py`, `auto_calibrate.py`, `calibration.py` → camera epochs in `web/field/store.py` | calib_auto_on_move, corner_per_match_calib | `tests/field/test_calib_auto_on_move.py`, `tests/field/test_endgame_job.py` | CASND QM14, 2025 HOP QM2 |
-| Detection and masks | View frames and prompts → `web/field/sam3_tracker.py`, `mask_tracker.py`, `selective_prop.py` → per-view tracklets | sam3_track_fps, selective_mask_prop | `tests/field/test_selective_prop_windows.py` | Curie QM11 |
-| View concurrency | View requests → `web/field/process_views.py`, `parallel_views.py` → ordered results | sam3_view_processes, sam3_parallel_max | `tests/test_sam3_process_views.py` | Curie QM8 |
-| Projection and fusion | Camera observations → `web/field/fusion.py` and `fused_track_id.py` → field detections | fuse_ray_gate, merge_main_guard | `tests/field/test_fusion.py` | HOP QM45 |
-| Robot continuity | Fused detections → `web/field/tracker.py` FieldTracker.update → slots and positions | sticky_max_dist_m, blind_zone_coast | `tests/field/test_tracker_stability.py` | Curie QM8 |
-| Digit and team identity | Bumper crops and roster → `web/field/window_student.py`, `window_labels.py` → final assignments | window_labels_reader, window_labels_fill | `tests/field/test_window_labels.py` | Curie QM8 and QM11 |
-| Event lineup | Verified rows → `web/field/event_anchors.py` → stored reference tiles for later matches | event_lineup | `tests/field/test_window_labels_event.py` | Curie QM8 then QM11 |
-| Replay and HUD | Draw list and final labels → `web/replay_recorder.py`, `web/hud_draw.py`, `web/hud_render.py` → replay data and HUD | hud_post_render, floor_fuel_track | `tests/test_hud_golden.py` | CASND QM14 |
-| [Robot orientation](curie-heading-2026-12-26.md#orientation-in-the-scorer) | Final labels, calibrated cameras and optional earlier-match models → `web/field/robot_orientation.py`, `web/hud_render.py` → #4 video and angle JSON | robot_orientation (off) | `tests/field/test_robot_orientation.py`, `tests/test_orientation_replay.py`, `tests/test_orientation_browser.py` | Curie SF13 |
-| Scouting output | Replays → `web/scouting/loader.py`, `metrics/`, `export.py` → [export schema](scouting-export/README.md) | match and metric selection | `tests/test_scouting_export_v3.py` | 2025 HOP QM2 |
-| Accuracy | Replay and hand tracks → `web/field/gt_scoring.py` → per-robot and aggregate metrics | score period, radius, alignment | `tests/test_gt_scoring.py` | all four labelled matches |
+| Change | Code in `web/` | Check |
+|---|---|---|
+| Hardware profiles, installation and environment | `launch/hardware.blood`, `launch/plan.blood`, `launch/installer_plan.blood`, `launch/environment.blood` | `tests/test_native_launcher.py`, `./parallax doctor --models` |
+| Launcher window, local HTTP, updates | `launch/ui*.blood`, `launch/updates.blood`, `launch/runtime.blood` and the assets in `launcher/` at the checkout root | `tests/test_native_launcher_ui.py` |
+| Settings and job snapshots | `domain/catalog_*.blood`, `domain/settings.blood`, `host/settings.blood` | `./parallax settings`, `tests/test_settings_oracle.py` |
+| Event, roster and video sources | [events](../web/events/README.md), `host/session.blood`, `host/outbound.blood` | `tests/test_native_host.py` |
+| HTTP, WebSocket and job scheduling | `host/main.blood`, `host/socket.blood`, `host/jobs.blood`, `host/dispatch.blood` | Submit, pause, stop, retry, simultaneous jobs and terminal reattachment |
+| Calibration, camera motion and season geometry | [vision](../web/vision/README.md), `host/calibrate*.blood`, `host/viewplan.blood` | `tests/test_native_calibration.py`, CASND QM14, HOP 2025 QM2 |
+| Detection, masks and camera workers | `host/tracking.blood`, `host/prefetch.blood`, `inference/sequence.blood`, `inference/selective*.blood` | `tests/test_native_views.py`, Curie QM11 |
+| Fusion, coasting and robot continuity | `inference/fusion.blood`, `inference/tracker.blood`, `inference/registry.blood` | Curie QM8 and HOP QM45 |
+| Readers, identity and post-match lineup | [identity](../web/identity/README.md), [judge](../web/judge/README.md), `host/reader_*.blood`, `host/resolve.blood`, `host/announcer.blood` | Curie QM8 followed by QM11, inspect reader results and changes in identity |
+| Season rules, match clock and point attribution | [scoring](../web/scoring/README.md), `host/scan.blood`, `host/process.blood` | Scoreboard and autonomous boundary on each replay |
+| SQLite, replay data and rendering | [storage](../web/storage/README.md), `host/results.blood`, `host/replays.blood`, [HUD](../web/hud/README.md) | End-to-end calibrated job, byte ranges, label edits and re-render |
+| Scouting, comparisons and exports | [insights](../web/insights/README.md), `host/reports.blood` | [Export schema](scouting-export/README.md), `node --test tests/scouting_examples.test.mjs` |
+| Accuracy and annotation | `bench/evaluation.blood`, `bench/replays.blood`, `host/annotate*.blood`, `host/boxes.blood` | `tests/test_native_dev.py`, `tests/test_native_annotate.py`, `tests/test_native_boxes.py` |
 
 ## Trace one job
 
-1. The launcher resolves machine settings before ML imports. The [Blood registry](../web/domain/settings.blood) defines per-job controls in the three `catalog_*.blood` files. [JobConfig](../web/job_config.py) reads the environment and runtime settings. Rebuild with `bash web/blood/build.sh` after changing a catalog. `GET /api/settings` returns effective values and sources. A Web UI override lasts until the scorer restarts.
-2. Search [web/app.py](../web/app.py) by symbol. `load_event` saves rosters and schedules calibration. A proposed pose waits for review. Confirmed versions apply by match order. Field coordinates are in metres from the blue end ([field reference](../data/field/FIELD_REFERENCE.md)).
-3. `infer` accepts the upload and validates settings. The WebSocket drives `InferenceJob.process_video`. `_run_view_tracking` and `_track_views_parallel` handle per-camera propagation. Camera workers and concurrent match jobs are separate limits. The latter share a single SAM phase.
-4. A fused ID, a tracker slot and a team number are different. Several view observations can describe one robot. Slots can change occupants. The reader sees a roster and can decline. The [SAM guide](SAM3.md) covers selective masks and fallback.
-5. `_replay_provenance` records job context. The initial completion signal can precede window labels. [The local job driver](../deploy/runpod/pod_job.py) waits for the replay row and final summary. HUD encoding can finish later. Inspect `web/replays/<id>/meta.json` for positions and `floor_fuel.json.gz` for 2026 floor tracking.
+1. The launcher resolves the hardware profile and model locations. The scorer takes settings from the request, runtime overrides, environment and defaults in that order. A job keeps its snapshot across subsequent changes to `/api/settings`.
+2. Event loading supplies rosters and camera context. Calibration review selects versions by match order. [Field coordinates](../data/field/FIELD_REFERENCE.md) are metres from the blue end.
+3. `POST /api/infer` accepts the video. Connect to `/ws/infer/<id>` and send the identification message. Follow `run_video` in [process.blood](../web/host/process.blood) through clock scanning, view selection, SAM tracking, analysis, identity resolution and persistence. The job count and the number of simultaneous camera workers are independent controls.
+4. A fused detection can have observations from several cameras. A slot can change occupants. A team number may remain unknown. The replay stores both projection and identity evidence. Review possible errors against the source video.
+5. Wait for the replay row, `web/replays/<id>/meta.json` and the window-label result when enabled. Rendering can finish later. Inspect `degradation_warnings`, `window_labels`, reader results and diagnostics. Successful WebSocket delivery alone does not establish that all model stages succeeded.
 
-## Specialist workflows
+## Research and training
 
-- Use `scripts/replay_field_tracker.py --fidelity` on a recorded TRACKER_TRACE dump to check whether the offline run reproduces the original assignments. Use `scripts/score_ground_truth.py` for actual accuracy.
-- [Ground-truth annotation](../web/README.md#ground-truth-annotator) stores a video fingerprint, autonomous start and visible, estimated or unknown states per robot.
-- Training starts in `scripts/teacher/events.py` for event splits and `scripts/teacher/harvest.py` for crops. Keep event splits intact. `web/students/` runs the trained models. S1 reads the bumper crop, S4 embeds the robot. The [installation guide](installation.md#model-weights) lists published weights and data.
-- Replay render and relabel tools can update stored outputs. Work on an isolated copy when reproducing a past run. `scripts/archive/` contains historical configurations, outside the current comparison set.
+Training and dataset tools live in `scripts/`. Event splits and crops start in `scripts/teacher/`. Model training helpers are in `scripts/training/`. Use the [model manifest](../web/host/model-files.txt) to see which Python modules ship with the scorer. Some historical experiments import the old Python API and need the [pinned comparison environment](testing.md). Work on copies of data for scripts that relabel or rewrite replays.

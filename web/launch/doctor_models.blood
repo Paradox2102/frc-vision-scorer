@@ -69,6 +69,7 @@ priv fn doctor_py(op:str) -> std.json.Value needs {std.sys.Env,std.sys.Fs,std.sy
         python = std.sys.Env.var_non_empty("FRC_JUDGE_PYTHON") ?? "$env/bin/python"
     }
     let cmd = std.sys.argv_command([move python,"-B","-m","web.launch.model_probe",op.clone()])
+    cmd.env = .Some(domain.model_process_env())
     cmd.stdout = .Capture
     cmd.stderr = .Inherit
     std.sys.timeout(mut cmd,180000000000)

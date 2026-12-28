@@ -139,7 +139,11 @@ def test_named_run_and_score(local, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(score_ground_truth, "DB_PATH", tmp_path / "frc_scorer.db")
     monkeypatch.setattr(score_ground_truth, "REPLAYS_DIR", tmp_path / "web/replays")
     docs = [gt("100", [(0, "visible", (1, 2)), (60, "visible", (1, 2))], t0=0)]
-    monkeypatch.setattr(score_ground_truth, "list_gt", lambda *args: docs)
+    original_score = score_ground_truth.score_replay
+    monkeypatch.setattr(
+        score_ground_truth, "score_replay",
+        lambda replay_id: original_score(replay_id, gt_docs=docs),
+    )
     ids = iter(["abc1", "abc2"])
 
     def submit(cmd, **kwargs):
@@ -184,7 +188,7 @@ def test_named_run_and_score(local, tmp_path, monkeypatch, capsys):
         Path(cmd[cmd.index("--out") + 1]).write_text(json.dumps(job))
         return SimpleNamespace(returncode=0)
 
-    monkeypatch.setattr(dev.subprocess, "run", submit)
+    monkeypatch.setattr(dev, "subprocess", SimpleNamespace(run=submit))
     main(["dev", "run", MATCH, "--name", "baseline"])
     with pytest.raises(ValueError, match="already exists"):
         main(["dev", "run", MATCH, "--name", "baseline"])

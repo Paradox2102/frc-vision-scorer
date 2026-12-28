@@ -19,6 +19,61 @@ HOST = Path(
 ).resolve()
 
 
+def local_reader(root, request):
+    """Real loopback HTTP, model answers only. The host must manage its lifetime."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    class Judge(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            assert self.path == "/healthz"
+            self.send_response(200 if (root / "active.pid").exists() else 503)
+            self.end_headers()
+
+        def do_POST(self):
+            assert self.path == "/v1/systemone"
+            assert (root / "active.pid").exists()
+            assert not self.headers.get("Authorization")
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert body
+            answers = {
+                "team": {"probabilities": {"3128": 0.99, "unreadable": 0.01}},
+                "surface": {"choice": "bumper", "confidence": 0.99},
+            }
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({"answers": answers}).encode())
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Judge)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    request.addfinalizer(server.server_close)
+    request.addfinalizer(server.shutdown)
+    port = server.server_port
+    (root / ".env").write_text(
+        f"JEV_URL=http://127.0.0.1:{port}/v1/systemone\n"
+        "FRC_JUDGE_START_TIMEOUT=2\nFRC_JUDGE_STOP_TIMEOUT=1\n"
+        "FRC_JUDGE_PID=active.pid\nFRC_JUDGE_MODEL=from_project\n"
+        "JEV_TYPESAFE_API_TOKEN=unused-credential\nTBA_API_KEY=unused-sports-key\n"
+    )
+    (root / "web/start_judge.sh").write_text("""set -eu
+test "$FRC_JUDGE_MODEL" = from_project
+test -z "${TBA_API_KEY:-}${JEV_TYPESAFE_API_TOKEN:-}"
+test -n "$PARALLAX_JUDGE_SCOPE"
+echo "$PARALLAX_JUDGE_SCOPE" > "$FRC_JUDGE_PID"
+echo started >> transitions
+echo 'Started FRC Judge'
+""")
+    (root / "web/stop_judge.sh").write_text("""set -eu
+test "$(cat "$FRC_JUDGE_PID")" = "$PARALLAX_JUDGE_SCOPE"
+rm "$FRC_JUDGE_PID"
+echo stopped >> transitions
+""")
+
+
 @pytest.fixture
 def native_server(tmp_path, request):
     if not HOST.is_file():
@@ -40,6 +95,10 @@ def native_server(tmp_path, request):
         "MAX_CONCURRENT_JOBS": str(getattr(request, "param", 1)),
         "PARALLAX_DB_PATH": str(db),
     }
+    mode = getattr(request, "param", 1)
+    if mode in ("warm", "exclusive"):
+        env["MAX_CONCURRENT_JOBS"] = "1"
+        local_reader(tmp_path, request)
     with (
         subprocess.Popen([HOST], cwd=tmp_path, env=env) as proc,
         httpx.Client(
@@ -69,6 +128,12 @@ def native_server(tmp_path, request):
                 proc.wait(timeout=4)
             except subprocess.TimeoutExpired:
                 proc.kill()
+            if mode in ("warm", "exclusive") and (tmp_path / "transitions").exists():
+                assert not (tmp_path / "active.pid").exists()
+                assert (tmp_path / "transitions").read_text().splitlines() == [
+                    "started",
+                    "stopped",
+                ]
 
 
 def test_serve_native_assets(native_server):
@@ -265,7 +330,7 @@ def test_native_model_pickers(native_server, tmp_path):
     assert readers["default"] == readers["models"][0]["key"] == "qwen3-vl-4b"
     assert readers["models"][0]["status"] == "ready"
     assert readers["models"][1]["status"] == "needs_download"
-    assert not readers["local_judge"]
+    assert readers["local_judge"]
     for name, value in [("team_reader", "local"), ("robot_orientation", True)]:
         assert client.post(
             "/api/settings", json={"name": name, "value": value}
@@ -644,7 +709,8 @@ def test_native_task_and_diagnostic_stream(native_server, tmp_path):
     assert client.post("/api/replays/missing/render").status_code == 404
 
 
-def test_native_calibrated_job_records_and_renders(native_server, tmp_path):
+@pytest.mark.parametrize("native_server", [1, "warm", "exclusive"], indirect=True)
+def test_native_calibrated_job_records_and_renders(native_server, tmp_path, request):
     """Run the real codecs, inference loop, tracker, scorer, WS and database.
 
     Replace only the neural network transport. A calibrated static detection
@@ -728,6 +794,9 @@ while line:=source.readline():
         "hindsight_capture": True,
         "team_reader": "local",
     }
+    mode = request.node.callspec.params["native_server"]
+    if mode in ("warm", "exclusive"):
+        config.update(team_reader="jev", judge_phase_exclusive=mode == "exclusive")
     result = client.post(
         "/api/infer",
         files={"video_file": ("test.mp4", clip.read_bytes())},
@@ -756,6 +825,15 @@ while line:=source.readline():
     assert meta["frames"][0]["robots"][0]["field_pos"] == pytest.approx([3.0, 4.0])
     assert {row["robots"][0]["identity_id"] for row in meta["frames"]} == {0}
     assert meta["summary"]["identity_churn"]["births"] == 1
+    if mode in ("warm", "exclusive"):
+        end = time.monotonic() + 2
+        while (
+            mode == "exclusive"
+            and (tmp_path / "active.pid").exists()
+            and time.monotonic() < end
+        ):
+            time.sleep(0.03)
+        assert (tmp_path / "active.pid").exists() == (mode == "warm")
     assert meta["summary"]["reader_usage"]["requests"] >= 1
     assert meta["summary"]["reader_results"][0]["team_number"] == "3128"
     archive = folder / f"detections_{key}.jsonl"

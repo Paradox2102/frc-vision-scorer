@@ -33,6 +33,14 @@ priv fn selective_frames(n:f64,rate:f64) -> u64 {
     std.num.max(1.0,(n*rate/5.0).round_ties_even()).to_u64()
 }
 
+// The 5 Hz reference is rescaled to the nominal job rate even for a
+// decimated corner view. S4's fine-tuned features have larger cosine gaps
+// than frozen DINO and use the matched operating point from the checkpoint.
+priv fn job_selective_config(s:Map<str,std.json.Value>,fallback:f64) -> SelectiveConfig {
+    let scale=if (s.get("robot_embedder") ?? .Null).as_str()==.Some("s4") {0.181}else{1.0}
+    selective_config(s,number(s,"sam3_track_fps",fallback),scale)
+}
+
 pub fn selective_config(settings:Map<str,std.json.Value>,fps:f64=5.0,app_scale:f64=1.0) -> SelectiveConfig {
     let rate = if enabled(settings,"frame_knobs_fps_relative",true) && fps > 0.0 { fps } else { 5.0 }
     SelectiveConfig{
@@ -96,3 +104,17 @@ pub struct SelectiveEvidence {
 }
 
 pub struct SelectiveResult { box:Box, mask:Option<SelectiveMask> = .None, evidence:SelectiveEvidence }
+
+test "selective costs and frame budgets match the selected embedder and nominal rate on every camera" {
+    let s=std.json.decode<Map<str,std.json.Value>>(r#"{"sam3_track_fps":10,"robot_embedder":"s4","selective_app_weight":0.3}"#)?
+    let corner=job_selective_config(s,10.0/3.0)
+    let main=job_selective_config(s,10.0)
+    assert std.f64.abs(corner.app_weight-0.0543)<1e-12 && main.app_weight==corner.app_weight
+    assert corner.max_missed==60 && corner.gap_trigger==14 && main.min_streak==corner.min_streak
+    s.insert("robot_embedder",.Str("dinov3"))
+    s.insert("frame_knobs_fps_relative",.Bool(false))
+    let dino=job_selective_config(s,4.8)
+    assert dino.app_weight==0.3 && dino.max_missed==30
+    s.insert("selective_app_weight",std.json.Value.from_i64(0))
+    assert job_selective_config(s,5.0).app_weight==0.0
+}

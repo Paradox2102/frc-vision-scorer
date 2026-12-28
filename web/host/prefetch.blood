@@ -29,7 +29,7 @@ priv fn overlap_detectors(s:Map<str,std.json.Value>,free:u64) -> bool {
 
 priv fn should_read_score(i:u64) -> bool {i>=10 && i%5==0}
 
-priv fn scoreboard(frame:vision.Frame,roi:inference.Regions) -> ScoreRead needs {vision.Media,std.sys.Process} {
+priv fn scoreboard(frame:vision.Frame,roi:inference.Regions) -> ScoreRead needs {vision.Media,std.sys.Process,std.sys.Env} {
     ScoreRead{blue:inference.read_number(frame,roi.blue,false),red:inference.read_number(frame,roi.red,false)}
 }
 
@@ -65,7 +65,7 @@ priv fn prefetch_frames(mut cache:Prefetched,stop:std.tasks.CancelSource,queue:s
 
 priv fn prefetch_scores(mut cache:Prefetched,stop:std.tasks.CancelSource,queue:std.sync.Shared<std.sync.Mutex<Jobs>>,
                         job:Job,p:PrefetchPlan)
-    needs {std.sys.Process,vision.Media} {
+    needs {std.sys.Process,std.sys.Env,vision.Media} {
     let r=vision.Reader.open(job.input.video) ?? return
     defer vision.Reader.close(move r)
     for i in 0..p.frames.len() {
@@ -107,7 +107,7 @@ priv fn prefetch(stop:std.tasks.CancelSource,queue:std.sync.Shared<std.sync.Mute
 }
 
 priv fn prefetched_score(mut cache:Prefetched,frame:vision.Frame,roi:inference.Regions,n:u64)
-        -> ScoreRead needs {vision.Media,std.sys.Process} {
+        -> ScoreRead needs {vision.Media,std.sys.Process,std.sys.Env} {
     if cache.scores.remove(n) is .Some(score) {cache.ocr_hits+=2;return score}
     cache.ocr_miss+=2
     scoreboard(frame,roi)

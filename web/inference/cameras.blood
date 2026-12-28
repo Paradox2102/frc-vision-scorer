@@ -109,14 +109,18 @@ pub fn seed_frame(mut worker:Worker,mut inputs:TrackingInputs,s:Map<str,std.json
                   mut prev:Vec<u8>,model:Option<Appearance>)
         needs {std.sys.Env,std.sys.Fs,vision.Media} fails {Error} {
     let path=image_path(inputs.folder,i)
-    let raw=std.sys.Fs.read(path) ?? fail problem("Missing mask frame $i")
-    let image=vision.Frame.decode(raw) ?? fail problem("Cannot decode mask frame $i")
+    let raw=std.sys.Fs.read(path) ?? fail problem("Missing tracking frame $i")
+    let image=vision.Frame.decode(raw) ?? fail problem("Cannot decode tracking frame $i")
     let v=inputs.view.clone()
     let elapsed=seed_elapsed(inputs,i)
     let obj=robot_objects(mut worker,v,image,seed_policy(s,elapsed,!prev.is_empty()))?
     let gray=image.gray() ?? fail problem("Cannot convert camera frame")
     let dets=seed_detections(v,image,obj,prev,gray,inputs.scale,inputs.top,inputs.length,inputs.field_width,s,elapsed,false,inputs.person_limit)
-    if model is .Some(net) {embed_boxes(mut worker,net,image,mut dets)?}
+    if !dets.is_empty() && model is .Some(net) {
+        embed_boxes(mut worker,net,image,mut dets)?
+        inputs.embedded_frames+=1
+        for d in dets {if !d.emb.is_empty() {inputs.embedded_dets+=1}}
+    }
     inputs.people.push(obj.people.clone())
     inputs.seeds.push(move dets)
     let _=inputs.sampled.insert(i)

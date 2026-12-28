@@ -20,7 +20,7 @@ priv struct SeedPolicy {
 priv fn seed_policy(s:Map<str,std.json.Value>,elapsed:f64,previous:bool) -> SeedPolicy {
     let blob_window=number(s,"motion_blob_window_s",6.0)
     let zone_window=number(s,"start_zone_window_s",6.0)
-    let uniform=!enabled(s,"selective_mask_prop",true)
+    let uniform=!detector_only(s) && !enabled(s,"selective_mask_prop",true)
     SeedPolicy{
         motion:previous && enabled(s,"motion_gated_conf",true),
         blobs:uniform && previous && enabled(s,"motion_seed_blobs",false) && (blob_window<=0.0 || elapsed<=blob_window),

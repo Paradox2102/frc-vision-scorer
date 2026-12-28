@@ -146,3 +146,31 @@ test "selective overlapping tracks retain the last pre-kill coast and abandon SA
     assert stats.kills == 2 && stats.no_seed == 0 && events.is_empty()
     assert results.len() == 12
 }
+
+test "detector links every sample without masks or a model worker" {
+    let flags=std.json.decode<Map<str,std.json.Value>>(r#"{"tracking_backend":"detector","selective_mask_prop":false,"selective_app_weight":0.0,"start_zone_seed":true,"motion_seed_blobs":true}"#)?
+    assert detector_only(flags)
+    let policy=seed_policy(flags,0.0,true)
+    assert !policy.zones && !policy.blobs
+    let inputs=uniform_inputs()
+    for i in 0..inputs.frames.len() {
+        let x=20.0+i.to_f64()
+        let box=Box{x1:x,y1:20.0,x2:x+30.0,y2:50.0}
+        inputs.seeds[i].push(TbdDetection{box:box,color:if i==0 {""}else{"red"},conf:.Some(0.91)})
+    }
+    let out=track_by_detection(inputs,flags)?
+    assert (out.colors.get(1) ?? "")=="red"
+    assert out.history.len()==inputs.frames.len()
+    for i in 0..inputs.frames.len() {
+        let row=out.history.get_view(i) ?? {assert false;return}
+        let hit=row.get_view(1) ?? {assert false;return}
+        assert hit.mask.is_none() && hit.evidence.kind=="tbd"
+        assert hit.evidence.det_conf==.Some(0.91) && hit.evidence.tracker_prob.is_none()
+    }
+    assert !out.stats.contains("app")
+    for key in ["windows","sam_frames","episodes","dropped_windows","skipped","renames"] {
+        assert (out.stats.get(key) ?? .Null).as_f64()==.Some(0.0)
+    }
+    inputs.frames.push(12)
+    assert (try track_by_detection(inputs,flags)).is_err()
+}

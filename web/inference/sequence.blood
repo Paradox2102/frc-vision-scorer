@@ -6,6 +6,7 @@ pub struct TrackingInputs {
     scale:f64, top:f64, length:f64, field_width:f64,
     video:str="",mirrors:Vec<vision.CameraLayout>=[],prompt_source:Option<u64>=.None
     reseed_age:u64=24,person_limit:f64=0.6,seeds:Vec<Vec<TbdDetection>>=[],sampled:Set<u64>=Set.new()
+    embedded_frames:u64=0,embedded_dets:u64=0
     people:Vec<Vec<Box>>=[],static_zones:Vec<vision.RectZone>=[],ray_zones:Vec<vision.RectZone>=[]
     user_zones:Vec<vision.RectZone>=[],source_fps:f64=0.0,stride:f64=1.0,reprompt_every:u64=0
 }
@@ -164,9 +165,12 @@ priv fn count_outcome(mut counts:Map<str,u64>,name:str) {
     counts.insert(name.clone(),n+1)
 }
 
-pub fn selective(mut w:Worker,inputs:TrackingInputs,s:Map<str,std.json.Value>) -> TrackingOutput
-    needs {std.sys.Fs,MaskProgress} fails {Error} {
-    let cfg=job_selective_config(s,inputs.fps)
+pub fn detector_only(s:Map<str,std.json.Value>) -> bool {
+    (s.get("tracking_backend") ?? .Null).as_str()==.Some("detector")
+}
+
+priv fn associate_detections(inputs:TrackingInputs,cfg:SelectiveConfig) -> (TbdTracker,Map<u64,str>) fails {Error} {
+    if inputs.seeds.len()!=inputs.frames.len() {fail problem("Incomplete detections for ${inputs.view.view.name}")}
     let tr=TbdTracker.new(cfg)
     let colors:Map<u64,str>=Map.new()
     for i in 0..inputs.seeds.len() {
@@ -177,6 +181,36 @@ pub fn selective(mut w:Worker,inputs:TrackingInputs,s:Map<str,std.json.Value>) -
             colors.insert(id,obs.color.clone())
         }
     }
+    (move tr,move colors)
+}
+
+@derive(std.Json)
+priv struct AppearanceCounts {frames_embedded:u64,dets_embedded:u64}
+
+priv fn merge_tracks(inputs:TrackingInputs,tr:TbdTracker,colors:Map<u64,str>,outcomes:Vec<WindowOutcome>,counts:EpisodeStats)
+        -> TrackingOutput {
+    let (history,swaps)=merge_selective_results(tr.history,outcomes,tr.cfg)
+    let stats=counts.clone()
+    stats.renames=swaps.len()
+    let info=std.json.decode<Map<str,std.json.Value>>(std.json.encode(stats)) ?? Map.new()
+    if tr.cfg.app_weight>0.0 {
+        let app=AppearanceCounts{frames_embedded:inputs.embedded_frames,dets_embedded:inputs.embedded_dets}
+        info.insert("app",std.json.Value.parse(std.json.encode(app)) ?? .Null)
+    }
+    TrackingOutput{history:move history,colors:colors.clone(),stats:move info}
+}
+
+/// The detector-only path ends after the same per-view association as selective
+/// SAM. It runs without a predictor and never schedules a mask or a retry.
+pub fn track_by_detection(inputs:TrackingInputs,s:Map<str,std.json.Value>) -> TrackingOutput fails {Error} {
+    let (tr,colors)=associate_detections(inputs,job_selective_config(s,inputs.fps))?
+    merge_tracks(inputs,tr,colors,[],EpisodeStats{frames:tr.history.len()})
+}
+
+pub fn selective(mut w:Worker,inputs:TrackingInputs,s:Map<str,std.json.Value>) -> TrackingOutput
+    needs {std.sys.Fs,MaskProgress} fails {Error} {
+    let cfg=job_selective_config(s,inputs.fps)
+    let (tr,colors)=associate_detections(inputs,cfg)?
     let n=inputs.frames.len()
     let specs=find_windows(tr.history,tr.gap_reappearances,n,cfg,inputs.width,inputs.height)
     let stats=EpisodeStats{frames:n,windows:specs.len()}
@@ -191,8 +225,5 @@ pub fn selective(mut w:Worker,inputs:TrackingInputs,s:Map<str,std.json.Value>) -
             outcomes.push(outcome.clone())
         }
     }
-    let (history,swaps)=merge_selective_results(tr.history,outcomes,cfg)
-    stats.renames=swaps.len()
-    let info=std.json.decode<Map<str,std.json.Value>>(std.json.encode(stats)) ?? Map.new()
-    TrackingOutput{history:move history,colors:move colors,stats:move info}
+    merge_tracks(inputs,tr,colors,outcomes,stats)
 }

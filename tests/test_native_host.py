@@ -351,7 +351,14 @@ def test_native_model_pickers(native_server, tmp_path):
     trackers = client.get("/api/tracker_models").json()
     assert client.get("/api/sam2_models").json() == trackers
     assert trackers["robot_orientation"] is True
-    assert trackers["default_backend"] == "sam3"
+    assert trackers["default_backend"] == "detector" and trackers["whole_match"] is True
+    assert [b["id"] for b in trackers["backends"]] == ["detector", "sam3", "sam2"]
+    for name, value in [("tracking_backend", "sam3"), ("whole_match", False)]:
+        assert client.post(
+            "/api/settings", json={"name": name, "value": value}
+        ).is_success
+    changed = client.get("/api/tracker_models").json()
+    assert changed["default_backend"] == "sam3" and changed["whole_match"] is False
     assert trackers["vllm_available"] and trackers["vllm_state"] == "on-demand"
     assert [m["size"] for m in trackers["models"] if m["available"]] == ["small"]
 
@@ -719,7 +726,10 @@ def test_native_task_and_diagnostic_stream(native_server, tmp_path):
 
 @pytest.mark.parametrize(
     "native_server",
-    ["zero", "warm", "exclusive", "s4_cpu", "s4_missing", "s4_accelerator", "fallback"],
+    [
+        "zero", "warm", "exclusive", "s4_cpu", "s4_missing", "s4_accelerator",
+        "fallback", "detector", "detector_error",
+    ],
     indirect=True,
 )
 def test_native_calibrated_job_records_and_renders(native_server, tmp_path, request):
@@ -765,7 +775,13 @@ while line:=source.readline():
     w,h=q['width'],q['height']
     pixels=source.read(w*h*3)
     assert len(pixels)==w*h*3
+    if q['op'].startswith('sam_'):
+        with open('sam-ops', 'a') as log:
+            print(q['op'], file=log)
     if q['op']=='detect':
+        if os.path.exists('fail-detect'):
+            print(json.dumps({'error':'Fixture detector failed'}),flush=True)
+            continue
         s=w/640
         print(json.dumps({'names':{'0':'robot','1':'blue_bumper','2':'red_bumper'},
                           'boxes':[[80*s,80*s,160*s,160*s,.94,0],
@@ -800,6 +816,9 @@ while line:=source.readline():
         print('{}',flush=True)
 """)
     mode = request.node.callspec.params["native_server"]
+    detector = mode.startswith("detector")
+    if mode == "detector_error":
+        (tmp_path / "fail-detect").touch()
     fallback = mode == "fallback"
     timing = "rate=30:duration=7" if fallback else "rate=6:duration=1"
     scheduled = list(range(180, 210, 5)) if fallback else list(range(6))
@@ -820,6 +839,8 @@ while line:=source.readline():
         check=True,
     )
     config = {
+        "tracking_backend": "detector" if detector else "sam3",
+        "whole_match": False,
         "window_labels": False,
         "selective_app_weight": 0.0,
         "robot_orientation": False,
@@ -828,6 +849,8 @@ while line:=source.readline():
         "hindsight_capture": True,
         "team_reader": "local",
     }
+    if detector:
+        config.update(selective_mask_prop=False, selective_app_weight=0.3, robot_embedder="dinov3")
     if fallback:
         config.update(auto_period_only=True, sam3_prompt_offset_seconds=0.15)
     if mode in ("s4_cpu", "s4_missing", "s4_accelerator"):
@@ -848,15 +871,22 @@ while line:=source.readline():
         ws.send('{"type":"robot_identifications","blue_teams":["3128","6773"]}')
         while True:
             msg = json.loads(ws.recv(timeout=12))
+            if msg["type"] == "error" and mode == "detector_error":
+                assert "Fixture detector failed" in str(msg), msg
+                assert not (tmp_path / "sam-ops").exists()
+                assert not list(folder.glob("tracking-*"))
+                return
             assert msg["type"] != "error", msg
             if msg["type"] == "degradation_warning":
                 warnings.append(msg)
             if msg["type"] == "frame":
-                assert msg["backend"] == "sam3" and msg["frame_data"]
+                assert msg["backend"] == config["tracking_backend"] and msg["frame_data"]
                 frames.append(msg["frame_num"])
             if msg["type"] == "complete":
                 assert len(msg["robots"]) == 6
                 break
+    assert mode != "detector_error", "Tracking errors must reach the client"
+    assert (tmp_path / "sam-ops").exists() is not detector
     # The preview queue sheds frames when inference outruns the socket.
     assert frames and frames == sorted(set(frames))
     assert set(frames).issubset(scheduled)
@@ -936,6 +966,17 @@ while line:=source.readline():
     assert len(identities[0]["crops"]) == 3
     assert identities[0]["crops"][0].startswith("data:image/jpeg;base64,")
     assert meta["summary"]["selective_stats"]["main"]["sam_frames"] == 0
+    assert meta["summary"]["tracking_backend_used"] == config["tracking_backend"]
+    timings = meta["summary"]["timings"]
+    assert ("detector_tracking" in timings) is detector
+    assert ("sam3_tracking" in timings) is not detector
+    if detector:
+        assert saved["selective_mask_prop"] is False
+        assert meta["summary"]["selective_stats"]["main"] == {
+            "frames": 6, "windows": 0, "sam_frames": 0, "episodes": 0,
+            "skipped": 0, "renames": 0, "outcomes": {}, "dropped_windows": 0,
+            "triggers": {}, "app": {"frames_embedded": 6, "dets_embedded": 6},
+        }
     assert meta["summary"]["timer_gate_fallback"]
     assert not list(folder.glob("tracking-*"))
     stream = client.get("/api/diagnostic/" + key)

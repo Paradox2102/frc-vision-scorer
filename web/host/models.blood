@@ -75,7 +75,7 @@ priv struct Backend { id:str, label:str, detail:str }
 priv struct SamModel { size:str, label:str, detail:str, available:bool }
 @derive(std.Json)
 priv struct Trackers {
-    default:str, default_backend:str, robot_orientation:bool, vllm_available:bool, vllm_state:str,
+    default:str, default_backend:str, robot_orientation:bool, whole_match:bool, vllm_available:bool, vllm_state:str,
     backends:Vec<Backend>, models:Vec<SamModel>
 }
 
@@ -99,16 +99,24 @@ priv fn vllm_up() -> bool needs {std.sys.Env,std.sys.Process} {
     !response.timed_out && response.status==.Code(0)
 }
 
-priv fn tracker_picker(orientation:bool) -> http.Response needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
+priv struct TrackerDefaults {backend:str,orientation:bool,whole:bool}
+
+priv fn tracker_defaults(s:Settings) -> TrackerDefaults {
+    TrackerDefaults{backend:selected(s,"tracking_backend"),orientation:selected(s,"robot_orientation")=="true",
+                    whole:selected(s,"whole_match")=="true"}
+}
+
+priv fn tracker_picker(defaults:TrackerDefaults) -> http.Response needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
     let online = vllm_up()
     let installed = exists("${inference.model_root()}/.venv-vllm/bin/vllm")
     http.Response.json(200,Trackers {
         default:std.text.lower(std.sys.Env.var("SAM2_MODEL_SIZE") ?? "small"),
-        default_backend:std.text.lower(std.sys.Env.var("TRACKING_BACKEND") ?? "sam3"),
-        robot_orientation:orientation, vllm_available:online || installed,
+        default_backend:defaults.backend.clone(), whole_match:defaults.whole,
+        robot_orientation:defaults.orientation, vllm_available:online || installed,
         vllm_state:if online { "online" } else if installed { "on-demand" } else { "unavailable" },
         backends:[
-            Backend {id:"sam3",label:"SAM 3",detail:"instance tracking — best identity, default"},
+            Backend {id:"detector",label:"Detector",detail:"no mask propagation"},
+            Backend {id:"sam3",label:"SAM 3",detail:"mask propagation during tracking"},
             Backend {id:"sam2",label:"SAM 2.1",detail:"Hiera VOS — legacy fallback"}
         ],
         models:[

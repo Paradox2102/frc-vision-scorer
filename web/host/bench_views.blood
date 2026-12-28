@@ -51,11 +51,13 @@ priv fn finish_views(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,a:Analy
         if digest.frames==0 || stats.is_empty() {fail inference.Error{message:"No selective tracking data for $name"}}
     }
     let procs=inference.enabled(job.input.config,"sam3_view_processes",false)
-    if procs && (a.times.get("sam_view_processes") ?? 0.0)==0.0 {
+    let workers=if a.backend=="detector" {"detector_view_processes"}else{"sam_view_processes"}
+    if procs && (a.times.get(workers) ?? 0.0)==0.0 {
         fail inference.Error{message:"Process mode fell back to serial. Check the resource budget."}
     }
     let report=Map.new<str,std.json.Value>()
     cp_field(mut report,"match",job.input.key)
+    cp_field(mut report,"tracking_backend",a.backend)
     cp_field(mut report,"mode",if procs {"procs"}else{"serial"})
     cp_field(mut report,"period",if inference.enabled(job.input.config,"auto_period_only",false) {"auto"}else{"full"})
     cp_field(mut report,"fps",inference.number(job.input.config,"sam3_track_fps",10.0))
@@ -71,9 +73,9 @@ priv fn view_error(msg:str) -> u8 needs {std.sys.Stdio} {std.sys.Stdio.eprintln(
 
 priv fn bench_views(args:Vec<str>) -> u8
     needs {std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Env,std.sys.Fs,vision.Media,storage.SQLite,hud.Draw,scoring.ImageOps,std.tasks.Tasks,std.sys.Stdio} {
-    let usage="bench-views serial|procs --video PATH --out PATH [--match-key KEY] [--fps FPS] [--auto] [--compare PATH]"
+    let usage="bench-views serial|procs --video PATH --out PATH [--match-key KEY] [--backend detector|sam3] [--fps FPS] [--auto] [--compare PATH]"
     if args.len()<2 || (args[1]!="serial" && args[1]!="procs") {return view_error(usage)}
-    let options:Vec<str>=["--video","--match-key","--fps","--out","--compare"]
+    let options:Vec<str>=["--video","--match-key","--fps","--out","--compare","--backend"]
     let opts=Map.new<str,str>()
     let auto=false
     let i:u64=2
@@ -91,20 +93,24 @@ priv fn bench_views(args:Vec<str>) -> u8
     if parts.len()<2 || !h_safe(key,false) {return view_error("Invalid match key")}
     let fps=std.num.parse_f64(opts.get("--fps") ?? "10") ?? return view_error(usage)
     if !fps.is_finite() || fps<=0.0 {return view_error(usage)}
+    let settings=read_settings()
+    let backend=opts.get("--backend") ?? selected(settings,"tracking_backend")
+    if backend!="sam3" && backend!="detector" {return view_error(usage)}
     let before:Option<std.json.Value>=.None
     if opts.contains("--compare") {
         let src=opts.get("--compare") ?? return view_error(usage)
         if (std.sys.Fs.resolve(src) ?? src.clone())==(std.sys.Fs.resolve(path) ?? path.clone()) {return view_error("Choose a separate output path")}
         let text=std.sys.Fs.read_text(src) ?? return view_error("Cannot read baseline")
         let base=std.json.Value.parse(text) ?? return view_error("Cannot parse baseline")
-        if (base.get("mode") ?? .Null)!=cj("serial") || (base.get("match") ?? .Null)!=cj(key) ||
+        if (base.get("tracking_backend") ?? cj("sam3"))!=cj(backend) ||
+           (base.get("mode") ?? .Null)!=cj("serial") || (base.get("match") ?? .Null)!=cj(key) ||
            (base.get("fps") ?? .Null).as_f64()!=.Some(fps) || (base.get("period") ?? .Null)!=cj(if auto {"auto"}else{"full"}) {
-            return view_error("Expected a serial baseline with matching match key, FPS and period")
+            return view_error("Expected a serial baseline with matching backend, match key, FPS and period")
         }
         before=.Some(move base)
     }
     let flags=Map.new<str,std.json.Value>()
-    cp_field(mut flags,"tracking_backend","sam3")
+    cp_field(mut flags,"tracking_backend",backend)
     cp_field(mut flags,"selective_mask_prop",true)
     cp_field(mut flags,"sam3_view_processes",args[1]=="procs")
     cp_field(mut flags,"sam3_track_fps",fps)
@@ -113,7 +119,7 @@ priv fn bench_views(args:Vec<str>) -> u8
                   "gallery_enabled","judge_phase_exclusive","vllm_phase_exclusive","stream_analysis"] {
         cp_field(mut flags,name,false)
     }
-    let config=snapshot(read_settings(),flags) catch { ConfigError{message} => return view_error(message) }
+    let config=snapshot(settings,flags) catch { ConfigError{message} => return view_error(message) }
     let event=Session{data:Map.new()}
     cp_field(mut event.data,"event_key",parts[0])
     let uuid=std.Uuid.v4() ?? return view_error("Cannot allocate job ID")

@@ -4,6 +4,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 
 def make_bench_views(tmp_path, root):
     (tmp_path / "data").mkdir()
@@ -85,7 +87,8 @@ while line:=source.readline():
     return clip
 
 
-def test_compare_camera_workers(tmp_path):
+@pytest.mark.parametrize("backend", ["sam3", "detector"])
+def test_compare_camera_workers(tmp_path, backend):
     root = Path(__file__).resolve().parents[1]
     clip = make_bench_views(tmp_path, root)
     server = os.getenv("PARALLAX_TEST_HOST", root / ".parallax-dev/blood/parallax")
@@ -96,6 +99,8 @@ def test_compare_camera_workers(tmp_path):
                 server,
                 "bench-views",
                 mode,
+                "--backend",
+                backend,
                 "--video",
                 clip,
                 "--match-key",
@@ -127,6 +132,7 @@ def test_compare_camera_workers(tmp_path):
     baseline = run("serial", serial)
     assert baseline.returncode == 0, baseline.stderr
     doc = json.loads(serial.read_text())
+    assert doc["tracking_backend"] == backend
     assert set(doc["views"]) == {"main", "corner_left"}
     assert all(v["frames"] and v["boxes"] for v in doc["views"].values())
 
@@ -138,6 +144,7 @@ def test_compare_camera_workers(tmp_path):
         }
 
     assert len(workers()) == 1
+    assert ("sam_load" in calls.read_text()) is (backend == "sam3")
     calls.unlink()
     compared = run("procs", actual, "--compare", serial)
     if "Process mode fell back to serial" in compared.stderr:
@@ -148,6 +155,15 @@ def test_compare_camera_workers(tmp_path):
         assert len(workers()) >= 2
     assert compared.returncode == 0, compared.stderr
     assert json.loads(actual.read_text())["views"] == doc["views"]
+    if backend == "detector":
+        assert "sam_" not in calls.read_text()
+        assert "detector_tracking" in doc["timings"]
+        assert all(view["masks"] == 0 for view in doc["views"].values())
+        assert all(stat["sam_frames"] == 0 for stat in doc["stats"].values())
+    other = tmp_path / "other.json"
+    other.write_text(json.dumps({**doc, "tracking_backend": "detector" if backend == "sam3" else "sam3"}))
+    rejected = run("serial", actual, "--compare", other)
+    assert rejected.returncode != 0 and "matching backend" in rejected.stderr
     assert run("serial", serial, "--compare", serial).returncode != 0
     doc["views"]["main"]["digest"] = "changed"
     serial.write_text(json.dumps(doc))

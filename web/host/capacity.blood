@@ -62,7 +62,9 @@ priv fn effective_cpus() -> u64 needs {std.sys.Process,std.sys.Fs} {
 
 priv fn view_count(s:Map<str,std.json.Value>,views:u64,free:u64)
         -> u64 needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
-    if free==0 || views<2 || (s.get("tracking_backend") ?? .Null).as_str()!=.Some("sam3") {return 1}
+    if views<2 {return 1}
+    let detector=inference.detector_only(s)
+    if !detector && (free==0 || (s.get("tracking_backend") ?? .Null).as_str()!=.Some("sam3")) {return 1}
     // Isolated interpreter processes always have independent CUDA contexts.
     // Without separate streams the legacy shared-stream mode serializes GPU
     // execution. Use one predictor to enforce that ordering across contexts.
@@ -70,6 +72,9 @@ priv fn view_count(s:Map<str,std.json.Value>,views:u64,free:u64)
         (!inference.enabled(s,"sam3_parallel_views",false) || !inference.enabled(s,"sam3_parallel_streams",true)) {return 1}
     let count=std.num.min(views,inference.number(s,"sam3_parallel_max",3.0).to_u64())
     let cpus=effective_cpus()
+    // Detector workers use no SAM predictor, chunk buffers or CUDA probe.
+    // Parallel views remain opt-in and are bounded by the CPU quota.
+    if detector {return std.num.max(1u64,std.num.min(count,cpus))}
     slots(Budget{cpus:cpus,available:available_memory(),free:free,chunk:inference.number(s,"sam3_chunk_frames",200.0),
         model:env_decimal("SAM3_PARALLEL_MODEL_GIB",3.5),margin:env_decimal("SAM3_PARALLEL_MARGIN_GIB",4.0),
         session:env_decimal("SAM3_PARALLEL_SESSION_OVERHEAD_GIB",2.0),frame:env_decimal("SAM3_PARALLEL_FRAME_MIB",14.0)},count)
@@ -90,7 +95,7 @@ test "parallel masks reserve RAM, CPU and GPU per additional predictor" {
 }
 
 priv fn process_mode(s:Map<str,std.json.Value>) -> bool {
-    inference.enabled(s,"selective_mask_prop",true) && inference.enabled(s,"sam3_view_processes",false)
+    (inference.detector_only(s) || inference.enabled(s,"selective_mask_prop",true)) && inference.enabled(s,"sam3_view_processes",false)
 }
 
 priv fn view_process_env(threads:u64) -> Vec<str> needs {std.sys.Env} {
@@ -115,6 +120,8 @@ test "SAM process mode requires selective propagation and bounds model threads" 
     assert process_mode(settings)
     settings.insert("selective_mask_prop",.Bool(false))
     assert !process_mode(settings)
+    settings.insert("tracking_backend",.Str("detector"))
+    assert process_mode(settings)
     provide {std.sys.Host} {
         let env=view_process_env(1)
         assert env.contains("OMP_NUM_THREADS=1") && env.contains("MKL_NUM_THREADS=1")

@@ -204,6 +204,9 @@ def import_run(name):
             raise
         if (source / "data").is_dir():
             (source / "data").rename(directory / "data")
+        from deploy.runpod.gpu_accuracy import cached_score
+
+        cached_score(ROOT, name, rid, match)
         print(f"Imported replay {rid}. Database backup in {directory}")
         if entry.get("render"):
             print("Local render:", swarm._post_render(rid))

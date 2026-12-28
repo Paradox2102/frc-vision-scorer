@@ -5,6 +5,8 @@ description: Plan GPU compute for training or design a reproducible Parallax tra
 
 Before selecting compute, automatically run `./parallax dev gpu inference --json` for development, `./parallax dev gpu evaluation --json` for evaluation or `./parallax dev gpu training --json` for training. Follow GPU selection in AGENTS.md. Set `--min-vram` for the model and batch. Keep hardware fixed across arms unless hardware is the variable.
 
+Use `--mode production` on the GPU planner for production scouting or accuracy-first evaluation. Check verified correct and wrong IDs, coverage, run counts and warnings alongside cost and time. If production has no comparable evidence, report that gap. Development defaults to cost. Match accuracy does not apply to training.
+
 For training, plan with `--training-profile NAME` for the specific model, dataset, batch and schedule. On authorized compute, automatically time the full workflow from the scorer checkout with `./parallax dev train --device DEVICE --training-profile NAME -- COMMAND ...`. Use the actual device ID and a blocking command that propagates failures. Include setup, transfers and cleanup in the command when estimating the whole job. Replan with the same profile to check the sample count and estimated cost.
 
 Read the relevant row of docs/experiments.md and docs/code-map.md. Find the setting in docs/settings.md. Check the running scorer's /api/settings for effective values and their source.

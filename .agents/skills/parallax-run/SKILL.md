@@ -5,6 +5,8 @@ description: Prepare footage, calibrate cameras and run a real FRC match through
 
 Before selecting a GPU for a match or batch, automatically run `./parallax dev gpu inference --json` under the GPU selection rules in AGENTS.md. Add `--match KEY` for a comparable standard run. Use the evaluation plan instead when generating evaluation replays.
 
+Use `--mode production` on the GPU planner for production scouting or accuracy-first evaluation. Check verified correct and wrong IDs, coverage, run counts and warnings alongside cost and time. If production has no comparable evidence, report that gap. Development defaults to cost. Match accuracy does not apply to training.
+
 Use docs/development.md under First match. Work in the same checkout as the scorer. Default to Curie qualification 8 for a reference run.
 
 1. Run `./parallax dev prepare 2026cur_qm8`, substituting the requested TBA match key. Use `--video /path/to/match.mp4` for supplied footage. This checks the cache before downloading.

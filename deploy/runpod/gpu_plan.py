@@ -1,4 +1,4 @@
-"""Read-only development planner. No job submission or provider mutations."""
+"""Compare offers using local history. No job submission or provider mutations."""
 
 import json
 import math
@@ -8,7 +8,7 @@ import subprocess
 from collections import defaultdict
 from pathlib import Path
 
-from . import lambda_cloud, training_times
+from . import gpu_accuracy, lambda_cloud, training_times
 from .cloud_provider import PROVIDERS
 from .jarvis import ROOT
 
@@ -85,7 +85,7 @@ def history():
             ):
                 continue
             seen.add(identity)
-            yield job, key, end - start
+            yield root, job, key, end - start
 
 
 def timings(args):
@@ -95,10 +95,12 @@ def timings(args):
     if args.training_profile and not training:
         raise ValueError("--training-profile requires training.")
     samples = defaultdict(list)
+    scores = []
     if training:
         for key, seconds in training_times.samples(ROOT, args.training_profile):
             samples[key].append(seconds)
-    for job, key, seconds in history():
+    scored = set()
+    for root, job, key, seconds in history():
         if training:
             if (
                 job.get("workload") != "training"
@@ -117,6 +119,12 @@ def timings(args):
                 or any(config.values())
             ):
                 continue
+            score = gpu_accuracy.cached_score(
+                root, job.get("id"), job.get("replay"), job["match"]
+            )
+            if score and job["replay"] not in scored:
+                scored.add(job["replay"])
+                scores.append((key, score))
         samples[key].append(seconds)
     result = {
         key: (statistics.median(values), len(values)) for key, values in samples.items()
@@ -130,7 +138,65 @@ def timings(args):
         except ValueError:
             raise ValueError("Expected --seconds DEVICE=positive_seconds") from None
         result[key] = (seconds, 0)
-    return result
+    return result, scores
+
+
+def rank(rows, scores, args):
+    production = args.mode == "production"
+    require_score = (
+        production or args.min_correct is not None or args.max_wrong is not None
+    )
+    evidence, warning = gpu_accuracy.comparable(scores, {r["device"] for r in rows})
+    if args.workload == "training":
+        warning = None
+    elif evidence and min(a["runs"] for a in evidence.values()) < 2:
+        warning = "Only one scored run for at least one device. Treat accuracy as provisional."
+    for row in rows:
+        acc = evidence.get(row["device"])
+        row["accuracy"] = acc
+        row["eligible"] = not require_score or bool(
+            acc
+            and (args.min_correct is None or acc["label_correct"] >= args.min_correct)
+            and (args.max_wrong is None or acc["label_wrong"] <= args.max_wrong)
+        )
+    if args.goal == "speed":
+        metric = "seconds"
+    elif any(row["seconds"] for row in rows):
+        metric = "usd"
+    else:
+        metric = "rate"
+
+    def order(row):
+        acc = row["accuracy"]
+        quality = (
+            (
+                -acc["label_correct"],
+                acc["label_wrong"],
+                -acc["coverage"],
+                acc["error_m"],
+                acc["misid_s"],
+            )
+            if acc
+            else (math.inf,)
+        )
+        value = row[metric] if row[metric] is not None else math.inf
+        priority = (quality, value) if production else (value, quality)
+        return (
+            not row["eligible"],
+            priority,
+            row["rate"],
+            row["spot"],
+            row["device"],
+            row["region"],
+        )
+
+    rows.sort(key=order)
+    best = (
+        rows[0]
+        if rows and rows[0]["eligible"] and rows[0][metric] is not None
+        else None
+    )
+    return best, "accuracy" if production else metric, warning
 
 
 def plan(args):
@@ -141,7 +207,16 @@ def plan(args):
         args.max_hourly is not None and not 0 < args.max_hourly < math.inf
     ):
         raise ValueError("Require at least 24 GB and a positive finite hourly limit.")
-    times = timings(args)
+    for threshold in (args.min_correct, args.max_wrong):
+        if threshold is not None and not 0 <= threshold <= 1:
+            raise ValueError("Accuracy limits must be fractions from 0 to 1.")
+    if args.workload == "training" and (
+        args.mode == "production"
+        or args.min_correct is not None
+        or args.max_wrong is not None
+    ):
+        raise ValueError("Match accuracy cannot rank training jobs.")
+    times, scores = timings(args)
     status, rows = {}, []
     for provider, name in NAMES.items():
         if args.provider not in ("auto", provider):
@@ -185,24 +260,11 @@ def plan(args):
                 )
             )
 
-    # Missing measurements must never look like zero runtime or free compute.
-    if args.goal == "speed":
-        basis = "seconds"
-    elif any(row["seconds"] for row in rows):
-        basis = "usd"
-    else:
-        basis = "rate"
-    rows.sort(
-        key=lambda r: (
-            r[basis] if r[basis] is not None else math.inf,
-            r["rate"],
-            r["spot"],
-            r["device"],
-            r["region"],
-        )
-    )
-    best = rows[0] if rows and rows[0][basis] is not None else None
+    best, basis, warning = rank(rows, scores, args)
     return {
+        "mode": args.mode,
+        "goal": args.goal,
+        "accuracy_warning": warning,
         "workload": args.workload,
         "min_vram": minimum,
         "providers": status,
@@ -220,11 +282,14 @@ def display(args):
         for name, message in result["providers"].items():
             print(name, message)
         label = {
+            "accuracy": f"hand-label accuracy, then {args.goal}",
             "seconds": "fastest measured time",
             "usd": "estimated workload cost (measured devices first)",
             "rate": "hourly rate (no eligible timings)",
         }[result["basis"]]
         print(f"{args.workload}, ≥{result['min_vram']} GB, ranked by {label}")
+        if result["accuracy_warning"]:
+            print(result["accuracy_warning"])
         for row in result["offers"]:
             mark = "*" if row is result["recommendation"] else " "
             kind = "spot" if row["spot"] else "on-demand"
@@ -237,10 +302,22 @@ def display(args):
                 estimate += f"  (history n={row['history_samples']})"
             elif row["seconds"]:
                 estimate += "  (manual)"
+            if row["accuracy"]:
+                a = row["accuracy"]
+                estimate += (
+                    f"  ID {a['label_correct']:.2%} correct, {a['label_wrong']:.2%} wrong,"
+                    f" coverage {a['coverage']:.2%} (scored n={a['runs']})"
+                )
+            elif args.workload != "training":
+                estimate += "  no comparable score"
+            if not row["eligible"]:
+                estimate += "  excluded"
             print(
                 f"{mark} {row['device']} {row['region']} {kind} "
                 f"${row['rate']:.2f}/h{estimate}"
             )
         if not result["recommendation"]:
-            print("No eligible recommendation. Check limits, capacity or timings.")
+            print(
+                "No eligible recommendation. Check limits, capacity, timings or accuracy evidence."
+            )
     return 0 if result["recommendation"] else 1

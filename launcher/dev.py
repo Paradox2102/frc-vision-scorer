@@ -55,6 +55,18 @@ def add_commands(parser):
         metavar="DEVICE=SECONDS",
         help="Measured rental time for this workload, repeat per device",
     )
+    plan.add_argument(
+        "--mode",
+        choices=("development", "production"),
+        default="development",
+        help="Production prioritizes comparable hand-label accuracy",
+    )
+    plan.add_argument(
+        "--min-correct", type=float, help="Minimum correct ID fraction (0 to 1)"
+    )
+    plan.add_argument(
+        "--max-wrong", type=float, help="Maximum wrong ID fraction (0 to 1)"
+    )
     plan.add_argument("--goal", choices=("cost", "speed"), default="cost")
     plan.add_argument("--json", action="store_true")
     train = cmds.add_parser(
@@ -342,11 +354,12 @@ def replay_issues(summary):
         yield "Degraded final labels. Check reader access and the replay summary."
 
 
-def verify(job, record):
+def verify(job, record, *, meta=None):
     if job["status"] != "done" or job["match_key"] != record["match"]:
         raise ValueError("No completed job for this match.")
-    meta = ROOT / "web/replays" / job["job_id"] / "meta.json"
-    summary = read(meta)["summary"]
+    if meta is None:
+        meta = read(ROOT / "web/replays" / job["job_id"] / "meta.json")
+    summary = meta["summary"]
     if (
         job["replay"].get("status") != "complete"
         or job["replay"].get("match_key") != record["match"]
@@ -461,7 +474,7 @@ def dispatch(args, argv):
     # Docker-only checkouts have no inference Python on the host.
     packages = ["cv2", "scipy", "pupil_apriltags"]
     if args.task == "gpu":
-        packages = ["httpx"]
+        packages = ["httpx"] if args.workload == "training" else ["httpx", "scipy"]
     if args.task == "prepare" and not args.video:
         packages.extend(("httpx", "yt_dlp"))
     if args.task == "run" and not args.dry_run:

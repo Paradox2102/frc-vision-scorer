@@ -289,3 +289,127 @@ def test_failed_training_is_not_measured(tmp_path, monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         train("jarvis/L4/24", "pass")
     assert not list(training_times.directory(tmp_path).iterdir())
+
+
+def labelled_run(root, name, offer, seconds, *, correct, calibration="same"):
+    match = "2026cur_qm8"
+    save_job(root, name, offer, seconds, id=name, replay=name)
+    run = root / ".parallax-dev/runs" / name
+    run.mkdir(parents=True)
+    settings = {
+        "tracking_backend": "sam3",
+        "window_labels": True,
+        "judge_phase_exclusive": correct,
+    }
+    (run / "input.json").write_text(
+        json.dumps({"match": match, "fingerprint": "same", "settings": settings})
+    )
+    report = {
+        "match_key": match,
+        "job_id": name,
+        "status": "done",
+        "replay": {
+            "match_key": match,
+            "status": "complete",
+            "red_teams": ["1"],
+            "blue_teams": ["2"],
+        },
+    }
+    (run / "job.json").write_text(json.dumps(report))
+    labels = root / "data/eval/ground_truth" / match
+    labels.mkdir(parents=True, exist_ok=True)
+    frames = list(range(0, 61, 15))
+    gt = {
+        "match_key": match,
+        "team": "1",
+        "alliance": "red",
+        "station": 1,
+        "video": {"fps": 60, "fingerprint": "same"},
+        "keyframes": [
+            {"frame": n, "state": "visible", "field_xy": [1, 1]} for n in frames
+        ],
+    }
+    (labels / "1.json").write_text(json.dumps(gt))
+    path = root / "web/replays" / name / "meta.json"
+    path.parent.mkdir(parents=True)
+    meta = {
+        "summary": {
+            "tracking_backend_used": "sam3",
+            "timings": {"sam3_tracking": 10},
+            "calibration_version": calibration,
+            "window_labels": {"request_errors": 0},
+            "fps": 4,
+        },
+        "frames": [
+            {
+                "frame_num": n,
+                "robots": [
+                    {
+                        "slot": "R1",
+                        "team_number": "1" if correct else "2",
+                        "field_pos": [1, 1],
+                    }
+                ],
+            }
+            for n in frames
+        ],
+    }
+    path.write_text(json.dumps(meta))
+    return path
+
+
+def test_accuracy_policies_and_cache(inventory, linked, monkeypatch):
+    source, root = linked
+    monkeypatch.setattr(gpu, "ROOT", root)
+    monkeypatch.setattr(gpu.gpu_accuracy, "ROOT", source)
+    jarvis, cloud = inventory
+    labelled_run(source, "cheap", jarvis[0], 600, correct=False)
+    path = labelled_run(source, "accurate", cloud[0], 900, correct=True)
+    dev_plan = plan("inference")
+    assert dev_plan["recommendation"]["gpu"] == "L4"
+    assert dev_plan["recommendation"]["accuracy"]["label_wrong"] == 1
+    assert "provisional" in dev_plan["accuracy_warning"]
+    cache = source / ".parallax-dev/accuracy/accurate.json"
+    assert set(json.loads(cache.read_text())) == {"signature", "cohort", "score"}
+    monkeypatch.setattr(gpu.gpu_accuracy, "ROOT", root)
+    labels = root / "data/eval/ground_truth/2026cur_qm8/1.json"
+    labels.parent.mkdir(parents=True)
+    labels.write_bytes((source / labels.relative_to(root)).read_bytes())
+    with monkeypatch.context() as m:
+        m.setattr(
+            gpu.gpu_accuracy, "measure", lambda *a: pytest.fail("Expected cached score")
+        )
+        production = plan("evaluation", "--mode", "production")
+        assert production["basis"] == "accuracy"
+        best = production["recommendation"]
+        assert best["gpu"] == "A6000" and best["accuracy"]["label_correct"] == 1
+        assert best["accuracy"]["runs"] == 1 and best["accuracy"]["processed"] == 5
+        assert plan("inference", "--max-wrong", "0.1")["recommendation"] == best
+        assert plan("inference", "--goal", "speed")["recommendation"]["gpu"] == "L4"
+    meta = json.loads(path.read_text())
+    meta["summary"]["window_labels"]["request_errors"] = 1
+    path.write_text(json.dumps(meta))
+    assert not plan("evaluation", "--mode", "production", "--min-correct", "0.5")[
+        "recommendation"
+    ]
+    labels.write_text("{}")
+    assert not plan("inference", "--mode", "production")["recommendation"]
+    assert plan("inference")["recommendation"]["gpu"] == "L4"
+
+
+def test_incompatible_accuracy_and_limits(inventory, tmp_path, monkeypatch):
+    monkeypatch.setattr(gpu.gpu_accuracy, "ROOT", tmp_path)
+    assert not plan("inference", "--mode", "production")["recommendation"]
+    assert not plan("inference", "--min-correct", "0")["recommendation"]
+    labelled_run(tmp_path, "one", inventory[0][0], 300, correct=True)
+    labelled_run(
+        tmp_path, "two", inventory[1][0], 100, correct=True, calibration="different"
+    )
+    assert not plan("inference", "--mode", "production")["recommendation"]
+    assert plan("inference", "--mode", "production", "--provider", "lambda")[
+        "recommendation"
+    ]
+    with pytest.raises(ValueError):
+        plan("training", "--mode", "production")
+    with pytest.raises(ValueError):
+        plan("inference", "--max-wrong", "nan")

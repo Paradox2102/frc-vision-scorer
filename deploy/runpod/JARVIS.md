@@ -12,11 +12,12 @@ rates and capacity without creating an instance.
 
 ## Compare providers before renting
 
-Run from the configured scorer checkout. These commands only check inventory
-and read local measurements. They never submit a job or change a machine.
+Run from the configured scorer checkout. These commands check inventory
+and cache local hand-label scores. They never submit a job or change a machine.
 
 ```bash
-./parallax dev gpu inference
+./parallax dev gpu inference --mode development --match 2026cur_qm8
+./parallax dev gpu inference --mode production --match 2026cur_qm8
 ./parallax dev gpu evaluation --match 2026cur_qm8 --goal speed
 ./parallax dev gpu training --min-vram 48 --max-hourly 2
 ./parallax dev gpu inference --provider lambda --json
@@ -30,6 +31,41 @@ for interruptible work with a restart plan. The single-GPU memory floor is
 to 48 GB as a planning assumption. Set `--min-vram` to the model and batch
 requirement (at least 24 GB). Scoring an existing replay with
 `./parallax dev evaluate` needs no rental.
+
+### Choosing development or production hardware
+
+Development is the default. It minimizes estimated compute cost or, with
+`--goal speed`, elapsed time. Comparable accuracy breaks ties. Production
+requires verified scores and ranks higher correct ID fraction first, then
+lower wrong ID fraction, higher coverage, lower mean position error and
+fewer misidentified robot-seconds. Cost or speed breaks remaining ties.
+These are rankings of observed configurations. Revisions and judge memory
+scheduling may differ across devices. One run is provisional.
+
+For either mode, optional limits such as `--min-correct 0.62 --max-wrong 0.03`
+require scores meeting both fractions. These are examples, not defaults.
+If production or a limit requires evidence and no offer qualifies, the
+planner returns no recommendation and exits 1. Training has no replay IDs
+to score and ignores match results. It rejects production and ID limits.
+
+The importer scores hand-labelled replays locally. Subsequent plans backfill
+older runs from linked worktrees and refresh private, ignored summaries under
+`.parallax-dev/accuracy/` when inputs, labels, replay or scorer change. The
+planner reads the current checkout's ground truth and uses the same scoring
+functions as `dev evaluate`. It skips failed or degraded results, alignment
+warnings, missing final labels, nonstandard runs and unlabelled matches.
+No scores are uploaded to providers.
+
+Only compare like inputs. Each comparison group shares a match, recording
+fingerprint, calibration, roster, processed sample count and settings except
+judge memory scheduling. The planner uses the group covering the most
+available devices. If several groups cover that same set, it takes medians
+within each group and then across groups, giving each input equal weight.
+If equally large groups cover different sets, narrow the plan with
+`--match KEY` or `--provider`. Omitting `--match` uses historical labelled
+matches as a reference for new events. JSON reports `accuracy.runs`,
+`accuracy.processed` and the metrics separately from timing samples.
+A missing score is unknown and never treated as a zero error rate.
 
 ### How the planner estimates cost
 

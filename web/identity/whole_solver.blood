@@ -1,0 +1,174 @@
+namespace identity
+
+@derive(std.Json)
+priv struct WholeRobot {
+    slot:str,alliance:str,field_pos:Vec<f64>,team_number:str,state:str,source:Option<str>
+}
+@derive(std.Json)
+priv struct WholeFrame {frame_num:u64,robots:Vec<WholeRobot>=[]}
+@derive(std.Json)
+priv struct WholeSummary {periods:std.json.Value,processing_ranges:Vec<Vec<u64>>,fps:f64}
+@derive(std.Json)
+priv struct WholeResult {frames:Vec<WholeFrame>,summary:WholeSummary}
+
+// The graph is sparse in time. Every edge joins different analysis frames
+// in the same processing range. The scorer's conflict pass recomputes both
+// prefixes and suffixes when different teams claim the same observation.
+priv fn whole_optimize(data:WholeData,first:u64,end:u64,scores:[f64]) -> Vec<u8> fails {Error} {
+    let windows:Vec<u64>=[]
+    let costs:Vec<f64>=[]
+    let start=data.offsets[first]
+    let lo=start
+    for f in first..end {
+        let a=data.offsets[f]
+        let b=data.offsets[f+1]
+        if a==b {continue}
+        let now=data.nodes[a].time
+        while lo<a && data.nodes[lo].time<now-1.5 {lo+=1}
+        windows.push(lo-start)
+        windows.push(b-start)
+        for i in lo..a {
+            let dt=now-data.nodes[i].time
+            let length=0.22+2.6*dt
+            let penalty=0.33*std.num.max(dt-0.11,0.0)
+            let limit=0.52+5.6*dt
+            for j in a..b {
+                let dx=data.nodes[i].p.x-data.nodes[j].p.x
+                let dy=data.nodes[i].p.y-data.nodes[j].p.y
+                let d=(dx*dx+dy*dy).sqrt()
+                let ratio=d/length
+                costs.push(if d>limit {std.f64.INFINITY}else{0.24*(ratio*ratio)+penalty})
+            }
+        }
+    }
+    let chosen=Vec.filled<u8>(scores.len(),0)
+    let total=Vec.filled<f64>(scores.len(),0.0)
+    if scorer.solve(windows,costs,scores,4.0,6,1,-std.f64.INFINITY,mut chosen,mut total)!=1 {
+        fail whole_error("Whole-match path optimization failed")
+    }
+    chosen
+}
+
+priv fn whole_emit(mut frame:WholeFrame,team:str,side:str,segment:u64,pos:vision.XY,source:Option<str>) {
+    frame.robots.push(WholeRobot{slot:"path/$team/$segment",alliance:side.clone(),field_pos:[pos.x,pos.y],
+        team_number:team.clone(),state:if source.is_some() {"visible"}else{"estimated"},source:source.clone()})
+}
+
+priv fn whole_path(mut frames:Vec<WholeFrame>,data:WholeData,path:[u64],team:str,side:str,period:u64,gap:f64) {
+    let segment=period*frames.len()
+    for n in 0..path.len() {
+        let node=data.nodes[path[n]]
+        let i=node.index
+        let pos=node.p
+        if n>0 {
+            let last=data.nodes[path[n-1]]
+            let dt=node.time-last.time
+            if dt>gap || pos.distance(last.p)>0.45+5.0*dt {
+                segment+=1
+            }else{
+                for h in (last.index+1)..i {
+                    let f=(data.numbers[h]-data.numbers[last.index]).to_f64()/(data.numbers[i]-data.numbers[last.index]).to_f64()
+                    let estimate=vision.xy((1.0-f)*last.p.x+f*pos.x,(1.0-f)*last.p.y+f*pos.y)
+                    whole_emit(mut frames[h],team,side,segment,estimate,.None)
+                }
+            }
+            if n+1<path.len() {
+                let next=data.nodes[path[n+1]]
+                if last.index+1==i && i+1==next.index && pos.distance(last.p)<0.92 && pos.distance(next.p)<0.92 {
+                    pos=vision.xy(0.5*pos.x+0.25*(last.p.x+next.p.x),0.5*pos.y+0.25*(last.p.y+next.p.y))
+                }
+            }
+        }
+        whole_emit(mut frames[i],team,side,segment,pos,.Some(node.source.clone()))
+    }
+}
+
+priv fn whole_clear_overlaps(mut frame:WholeFrame,reads:Vec<std.json.Value>) fails {Error} {
+    let has_estimate=for row in frame.robots {if row.state=="estimated" {break true}}else{false}
+    if !has_estimate {return}
+    let occupied:Vec<vision.XY>=[]
+    for row in frame.robots {
+        if row.state!="visible" {continue}
+        let pos=vision.xy(row.field_pos[0],row.field_pos[1])
+        for read in reads {
+            if whole_flag(read,"exact") && key_of(field(read,"team"))==row.team_number &&
+                pos.distance(whole_xy(field(read,"xy"))?)<0.5 {occupied.push(pos);break}
+        }
+    }
+    if occupied.is_empty() {return}
+    let kept:Vec<WholeRobot>=[]
+    for row in frame.robots {
+        let pos=vision.xy(row.field_pos[0],row.field_pos[1])
+        let overlap=for p in occupied {if p.distance(pos)<=0.45 {break true}}else{false}
+        if row.state!="estimated" || !overlap {kept.push(row.clone())}
+    }
+    frame.robots=move kept
+}
+
+priv fn whole_validate(ranges:Vec<Vec<u64>>) fails {Error} {
+    for i in 0..ranges.len() {
+        let r=ranges[i]
+        if r.len()!=2 || r[0]>r[1] || (i>0 && ranges[i-1][1]>=r[0]) {
+            fail whole_error("Expected ordered disjoint processing ranges")
+        }
+    }
+}
+
+/// Source frames are the sole clock. The input frames and observations
+/// remain untouched. Results carry independent path IDs and uncertainties.
+pub fn solve_whole(frames:[std.json.Value],trace:[std.json.Value],push:std.json.Value,roster:Map<str,str>,
+                   fps:f64,ranges:Vec<Vec<u64>>,vectors:Map<str,Vec<f64>>,projected:Map<u64,Vec<std.json.Value>>,
+                   periods:std.json.Value=.Null,gap:f64=2.0) -> std.json.Value fails {Error} {
+    if fps<=0.0 || !fps.is_finite() || frames.is_empty() || frames.len()!=trace.len() {
+        fail whole_error("Expected matching source clocks")
+    }
+    let teams:Vec<str>=[]
+    for name in roster.keys_view() {teams.push(name.clone())}
+    teams.sort()
+    let sides:Vec<str>=[]
+    let blue=0u64
+    let red=0u64
+    for team in teams {
+        let side=roster.get(team) ?? ""
+        if side=="red" {red+=1}else if side=="blue" {blue+=1}
+        sides.push(move side)
+    }
+    if blue!=3 || red!=3 || teams.len()!=6 {fail whole_error("Expected six roster teams")}
+    whole_validate(ranges)?
+    let data=WholeData{}
+    let result:Vec<WholeFrame>=[]
+    let interval=0u64
+    for i in 0..frames.len() {
+        let t=field(frames[i],"frame_num").as_u64() ?? fail whole_error("Expected matching source clocks")
+        while interval<ranges.len() && t>ranges[interval][1] {interval+=1}
+        if interval>=ranges.len() || t<ranges[interval][0] {fail whole_error("Unprocessed frames in trace")}
+        let panels=projected.get(t) ?? []
+        whole_observations(mut data,frames[i],trace[i],push,panels,fps,vectors)?
+        result.push(WholeFrame{frame_num:t})
+    }
+    if data.embedded.len()!=vectors.len() {fail whole_error("Unknown embedding reference")}
+    let scores=whole_rewards(data,teams,sides)
+    let cursor=0u64
+    for k in 0..ranges.len() {
+        let first=cursor
+        while cursor<frames.len() && data.numbers[cursor]<=ranges[k][1] {cursor+=1}
+        let start=data.offsets[first]
+        let stop=data.offsets[cursor]
+        if start==stop {continue}
+        let chosen=whole_optimize(data,first,cursor,scores[start*6..stop*6])?
+        for j in 0..teams.len() {
+            let path:Vec<u64>=[]
+            for i in start..stop {if chosen[(i-start)*6+j]!=0 {path.push(i)}}
+            whole_path(mut result,data,path,teams[j],sides[j],k,gap)
+        }
+    }
+    if !projected.is_empty() {
+        for i in 0..result.len() {
+            let rows=projected.get_view(data.numbers[i]) ?? continue
+            whole_clear_overlaps(mut result[i],rows)?
+        }
+    }
+    let summary=WholeSummary{periods:periods.clone(),processing_ranges:ranges.clone(),fps:fps}
+    let output=WholeResult{frames:move result,summary:move summary}
+    std.json.Value.parse(std.json.encode(output)) ?? fail whole_error("Could not encode whole-match results")
+}

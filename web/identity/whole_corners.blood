@@ -1,0 +1,58 @@
+namespace identity
+
+// Expanded corner searches are optional offline observations. Weak digits
+// must recur in two other reachable source frames of the same camera epoch.
+priv fn whole_repeated(rows:Map<u64,Vec<WholeRead>>,read:WholeRead,t:u64,lo:u64,hi:u64,fps:f64) -> bool {
+    let radius=(fps*0.4).floor()
+    let votes=0u64
+    for n in rows.keys_view() {
+        if n==t || n<lo || n>hi {continue}
+        let delta=(n.to_f64()-t.to_f64()).abs()
+        if delta>radius {continue}
+        let others=rows.get_view(n) ?? continue
+        for q in others {
+            if q.team==read.team && q.view==read.view && q.epoch==read.epoch && q.p.distance(read.p)<0.5+3.5*delta/fps {
+                votes+=1
+                if votes>=2 {return true}
+                break
+            }
+        }
+    }
+    false
+}
+
+pub fn recover_corners(projected:Map<u64,Vec<std.json.Value>>,standard_count:u64,fps:f64,ranges:Vec<Vec<u64>>)
+    -> Map<u64,Vec<std.json.Value>> fails {Error} {
+    if !fps.is_finite() || fps<=0.0 {fail whole_error("Expected matching source clocks")}
+    whole_validate(ranges)?
+    let parsed=Map.new<u64,Vec<WholeRead>>()
+    for n in projected.keys_view() {
+        let raw=projected.get_view(n) ?? continue
+        let items:Vec<WholeRead>=[]
+        for i in 0..raw.len() {items.push(whole_read(raw[i],i)?)}
+        parsed.insert(n,move items)
+    }
+    let result=Map.new<u64,Vec<std.json.Value>>()
+    for n in projected.keys_view() {
+        let span=for i in 0..ranges.len() {if ranges[i][0]<=n && n<=ranges[i][1] {break i}}
+            else{fail whole_error("Unprocessed frames in trace")}
+        let raw=projected.get_view(n) ?? continue
+        let entries=parsed.get_view(n) ?? continue
+        let keep:Vec<WholeRead>=[]
+        let extra:Vec<WholeRead>=[]
+        for q in entries {
+            if q.ref<standard_count {keep.push(q.clone())}
+            else if !q.team.is_empty() {extra.push(q.clone())}
+        }
+        extra.sort_by(|a,b|whole_order(a,b,false))
+        for q in extra {
+            if !q.exact && !whole_repeated(parsed,q,n,ranges[span][0],ranges[span][1],fps) {continue}
+            let duplicate=for old in keep {if q.view==old.view && q.p.distance(old.p)<0.67 {break true}}else{false}
+            if !duplicate {keep.push(q.clone())}
+        }
+        let values:Vec<std.json.Value>=[]
+        for q in keep {values.push(raw[q.order].clone())}
+        result.insert(n,move values)
+    }
+    result
+}

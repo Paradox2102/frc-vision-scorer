@@ -80,6 +80,13 @@ priv fn select_paths(
 // yielding it. Each pass removes at least one finite choice. This is the
 // original local conflict rule, not a globally optimal joint assignment.
 @export("px_solve")
+pub fn abi_solve(
+    windows: [u64], costs: [f64], scores: [f64], restart: f64,
+    teams: u64, resolve: u32, unavailable: f64, mut chosen: [u8], mut total: [f64]
+) -> u32 {
+    solve(windows,costs,scores,restart,teams,resolve,unavailable,mut chosen,mut total)
+}
+
 pub fn solve(
     windows: [u64], costs: [f64], scores: [f64], restart: f64,
     teams: u64, resolve: u32, unavailable: f64, mut chosen: [u8], mut total: [f64]

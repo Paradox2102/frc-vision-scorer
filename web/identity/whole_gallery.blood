@@ -1,0 +1,103 @@
+namespace identity
+
+// Matrix entries are native S4 float32 features. Accumulate similarity in
+// parallel lanes without materializing a quadratic match-by-match matrix.
+priv fn whole_similarity(a:[f32],b:[f32]) -> f64 {
+    let i=0u64
+    let sums=std.simd.f32x8.splat(0.0)
+    while i+8<=a.len() {
+        let x=std.simd.f32x8.load_slice(a,i)
+        let y=std.simd.f32x8.load_slice(b,i)
+        sums=std.simd.f32x8.add(sums,std.simd.f32x8.mul(x,y))
+        i+=8
+    }
+    let dot=std.simd.f32x8.reduce_add(sums)
+    while i<a.len() {dot+=a[i]*b[i];i+=1}
+    dot.to_f64()
+}
+
+// References are chronological. Each one-second bin supplies its strongest
+// independent comparison. A nearby frame counts as -1, including bins where
+// every reference is too close. Keep only the three highest bin maxima.
+priv fn whole_affinity(data:WholeData,q:u64,refs:[u64]) -> f64 {
+    let time=data.nodes[data.embedded[q]].time
+    let t= -1.0
+    let max= -std.f64.INFINITY
+    let peaks=[-std.f64.INFINITY,-std.f64.INFINITY,-std.f64.INFINITY]
+    for j in 0..=refs.len() {
+        let end=j==refs.len()
+        let stamp=if end {std.f64.INFINITY}else{data.nodes[data.embedded[refs[j]]].time}
+        if stamp.floor()!=t {
+            if max>peaks[2] {
+                peaks[2]=max
+                if peaks[2]>peaks[1] {peaks[2]=peaks[1];peaks[1]=max}
+                if peaks[1]>peaks[0] {peaks[1]=peaks[0];peaks[0]=max}
+            }
+            if end {break}
+            t=stamp.floor()
+            max= -std.f64.INFINITY
+        }
+        let similarity=if (stamp-time).abs()<1.0 {-1.0}else{whole_similarity(data.features[q],data.features[refs[j]])}
+        if similarity>max {max=similarity}
+    }
+    (peaks[2]+peaks[1]+peaks[0])/3.0
+}
+
+priv fn whole_gallery(data:WholeData,teams:[str],mut scores:Vec<f64>) {
+    if data.embedded.len()<3 {return}
+    let affinities=Vec.filled<f64>(data.embedded.len()*teams.len(),0.0)
+    for k in 0..teams.len() {
+        let refs:Vec<u64>=[]
+        let last= -1.0
+        let bins=0u64
+        for i in 0..data.embedded.len() {
+            let ref=data.nodes[data.embedded[i]]
+            if !ref.confirmed || ref.team!=teams[k] {continue}
+            if ref.time.floor()!=last {last=ref.time.floor();bins+=1}
+            refs.push(i)
+        }
+        if bins<3 {continue}
+        for q in 0..data.embedded.len() {affinities[q*teams.len()+k]=whole_affinity(data,q,refs)}
+    }
+    for i in 0..data.embedded.len() {
+        let base=i*teams.len()
+        let best=0.0
+        for k in 0..teams.len() {best=std.num.max(best,affinities[base+k])}
+        let reliability=std.num.clamp((best-0.42)/0.25,0.0,1.0)
+        for k in 0..teams.len() {
+            let affinity=affinities[base+k]
+            if affinity>0.0 {
+                scores[data.embedded[i]*teams.len()+k]+=std.num.clamp((affinity-best+0.09)*6.0,-1.45,0.54)*reliability
+            }
+        }
+    }
+}
+
+priv fn whole_rewards(data:WholeData,teams:[str],sides:[str]) -> Vec<f64> {
+    let scores=Vec.filled<f64>(data.nodes.len()*teams.len(),0.0)
+    for k in 0..teams.len() {
+        let present=false
+        for i in 0..data.nodes.len() {
+            let n=data.nodes[i]
+            let value:f64=if n.source.starts_with("fused") {0.48}else{0.12}
+            if n.color=="red" || n.color=="blue" {value+=if n.color==sides[k] {0.18f64}else{-0.65}}
+            if !n.team.is_empty() {
+                if n.team==teams[k] {present=true;value+=if n.confirmed {1.35f64}else{0.8}}
+                else {value-=1.05}
+            }
+            for read in n.reads {
+                if !read.team.is_empty() {
+                    if read.team!=teams[k] {value-=1.8}
+                    else if read.exact {present=true;value+=3.0}
+                    else {value+=1.2}
+                }else if read.color=="blue" || read.color=="red" {
+                    value+=if read.color==sides[k] {0.14f64}else{-0.65}
+                }
+            }
+            scores[i*teams.len()+k]=value
+        }
+        if !present {for i in 0..data.nodes.len() {scores[i*teams.len()+k]= -std.f64.INFINITY}}
+    }
+    whole_gallery(data,teams,mut scores)
+    scores
+}

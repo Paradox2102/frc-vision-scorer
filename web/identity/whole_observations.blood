@@ -1,0 +1,159 @@
+namespace identity
+
+@derive(Show)
+pub struct Error {message:str}
+
+priv fn whole_error(message:str) -> Error {Error{message:message.clone()}}
+
+priv struct WholeRead {
+    p:vision.XY,team:str,color:str,view:str,exact:bool,confidence:f64,ref:u64,order:u64,epoch:str=""
+}
+
+priv struct WholeNode {
+    p:vision.XY,source:str,color:str,index:u64,time:f64,
+    team:str="",confirmed:bool=false,reads:Vec<WholeRead>=[]
+}
+
+priv struct WholeData {
+    nodes:Vec<WholeNode>=[],numbers:Vec<u64>=[],offsets:Vec<u64>=[0],
+    embedded:Vec<u64>=[],features:Vec<Vec<f32>>=[],width:u64=0
+}
+
+priv fn whole_xy(value:std.json.Value) -> vision.XY fails {Error} {
+    let x=(value.at(0) ?? .Null).as_f64() ?? fail whole_error("Missing field x")
+    let y=(value.at(1) ?? .Null).as_f64() ?? fail whole_error("Missing field y")
+    if !x.is_finite() || !y.is_finite() {fail whole_error("Invalid field position")}
+    vision.xy(x,y)
+}
+
+priv fn whole_flag(row:std.json.Value,name:str) -> bool {
+    let v=field(row,name)
+    if v.is_bool() {return v.as_bool() ?? false}
+    if v.is_number() {return (v.as_f64() ?? 0.0)!=0.0}
+    if v.is_str() {return !(v.as_str() ?? "").is_empty()}
+    v.len()>0
+}
+
+priv fn whole_read(row:std.json.Value,index:u64) -> WholeRead fails {Error} {
+    WholeRead{p:whole_xy(field(row,"xy"))?,team:key_of(field(row,"team")),color:string(row,"color"),
+        view:string(row,"view"),exact:whole_flag(row,"exact"),confidence:field(row,"confidence").as_f64() ?? 0.0,
+        ref:field(row,"ref").as_u64() ?? fail whole_error("Missing panel reference"),order:index,
+        epoch:field(row,"epoch").encode()}
+}
+
+priv fn whole_order(a:WholeRead,b:WholeRead,main:bool) -> Ordering {
+    if a.exact!=b.exact {return if a.exact {.Less}else{.Greater}}
+    if main && (a.view=="main")!=(b.view=="main") {return if a.view=="main" {.Less}else{.Greater}}
+    if a.confidence!=b.confidence {return if a.confidence>b.confidence {.Less}else{.Greater}}
+    if a.order==b.order {.Equal}else if a.order<b.order {.Less}else{.Greater}
+}
+
+priv fn whole_camera(push:std.json.Value,n:u64) -> Option<vision.XY> fails {Error} {
+    let segments=push.get_view("segments") ?? return .None
+    for i in 0..segments.len() {
+        let part=segments.at_view(i) ?? continue
+        let lo=field(part,"from_frame").as_u64() ?? continue
+        let hi=field(part,"until_frame").as_u64() ?? continue
+        if lo<=n && n<=hi {return .Some(whole_xy(field(part,"camera_xy"))?)}
+    }
+    .None
+}
+
+priv fn whole_push(p:vision.XY,camera:Option<vision.XY>,metres:f64) -> vision.XY {
+    let c=camera ?? return p
+    let d=p.distance(c)
+    if d<1e-6 || metres<=0.0 {return p}
+    let factor=metres/d
+    vision.xy(p.x+(p.x-c.x)*factor,p.y+(p.y-c.y)*factor)
+}
+
+priv struct WholeBindings {
+    mapping:Map<str,i64>=Map.new(),counts:Map<i64,u64>=Map.new(),
+    slots:Map<i64,u64>=Map.new(),names:Map<str,u64>=Map.new()
+}
+
+priv fn whole_bindings(rows:std.json.Value,update:std.json.Value) -> WholeBindings fails {Error} {
+    let b=WholeBindings{}
+    b.mapping=std.json.decode<Map<str,i64>>(field(update,"det_to_slot").encode()) ?? fail whole_error("Invalid detection assignments")
+    for sid in b.mapping.values_view() {b.counts.insert(sid,(b.counts.get(sid) ?? 0)+1)}
+    for i in 0..rows.len() {
+        let r=rows.at_view(i) ?? continue
+        if whole_flag(r,"reviewed") || whole_flag(r,"manual_unknown") {fail whole_error("Expected unreviewed machine output")}
+        let sid=hud.slot_id_from_label(string(r,"slot")) ?? -1
+        b.slots.insert(sid,i)
+        let team=key_of(field(r,"team_number"))
+        b.names.insert(team.clone(),(b.names.get(team) ?? 0)+1)
+    }
+    b
+}
+
+// A post-assignment team label can seed a path only on a unique binding to
+// one nearby visible slot. Ambiguous boxes still supply anonymous locations.
+priv fn whole_borrow(mut node:WholeNode,j:u64,b:WholeBindings,rows:std.json.Value) fails {Error} {
+    if b.slots.len()!=rows.len() {return}
+    let sid=b.mapping.get("$j") ?? return
+    if b.counts.lookup(sid)!=.Some(1) {return}
+    let i=b.slots.get(sid) ?? return
+    let r=rows.at_view(i) ?? return
+    let pos=r.get_view("field_pos") ?? return
+    if string(r,"state")!="visible" || pos.len()==0 || node.p.distance(whole_xy(pos)?)>=0.9 {return}
+    if node.color!="blue" && node.color!="red" {node.color=string(r,"alliance")}
+    let name=key_of(field(r,"team_number"))
+    if !name.is_empty() && b.names.lookup(name)==.Some(1) {
+        node.team=move name
+        node.confirmed=whole_flag(r,"confirmed")
+    }
+}
+
+priv fn whole_observations(mut data:WholeData,frame:std.json.Value,update:std.json.Value,push:std.json.Value,
+                           reads:[std.json.Value],fps:f64,vectors:Map<str,Vec<f64>>) fails {Error} {
+    let t=field(frame,"frame_num").as_u64() ?? fail whole_error("Expected matching source clocks")
+    let index=data.numbers.len()
+    if field(update,"frame").as_u64()!=.Some(t) || (index>0 && data.numbers[index-1]>=t) {
+        fail whole_error("Expected matching source clocks")
+    }
+    data.numbers.push(t)
+    let when=t.to_f64()/fps
+    let origin=whole_camera(push,t)?
+    let metres=field(push,"m").as_f64() ?? 0.0
+    let rows=frame.get_view("robots") ?? fail whole_error("Missing replay robots")
+    let bindings=whole_bindings(rows,update)?
+    let fused=update.get_view("fused") ?? fail whole_error("Missing fused observations")
+    let start=data.nodes.len()
+    for j in 0..fused.len() {
+        let d=fused.at_view(j) ?? continue
+        let pos=whole_xy(field(d,"pos"))?
+        if whole_flag(d,"has_main_box") {pos=whole_push(pos,origin,metres)}
+        let node=WholeNode{p:pos,index:index,time:when,source:"fused/$j",color:string(d,"color")}
+        whole_borrow(mut node,j,bindings,rows)?
+        if !vectors.is_empty() && vectors.get_view("$t:$j") is .Some(v) {
+            if data.width==0 {data.width=v.len()}
+            if v.len()!=data.width || v.is_empty() {fail whole_error("Invalid or unordered appearance evidence")}
+            let features:Vec<f32>=[]
+            for x in v {
+                if !x.is_finite() || !x.to_f32().is_finite() {fail whole_error("Invalid or unordered appearance evidence")}
+                features.push(x.to_f32())
+            }
+            data.embedded.push(data.nodes.len())
+            data.features.push(move features)
+        }
+        data.nodes.push(move node)
+    }
+    let ordered:Vec<WholeRead>=[]
+    for i in 0..reads.len() {ordered.push(whole_read(reads[i],i)?)}
+    ordered.sort_by(|a,b|whole_order(a,b,true))
+    for panel in ordered {
+        let best=data.nodes.len()
+        let distance=std.f64.INFINITY
+        for i in start..data.nodes.len() {
+            let gap=data.nodes[i].p.distance(panel.p)
+            if gap<distance {distance=gap;best=i}
+        }
+        if distance>0.67 {
+            best=data.nodes.len()
+            data.nodes.push(WholeNode{p:panel.p,source:"panel/${panel.ref}",color:panel.color.clone(),index:index,time:when})
+        }
+        data.nodes[best].reads.push(panel.clone())
+    }
+    data.offsets.push(data.nodes.len())
+}

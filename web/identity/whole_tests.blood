@@ -1,0 +1,129 @@
+namespace identity
+
+priv fn whole_fixture() -> (Vec<std.json.Value>,Vec<std.json.Value>,Map<str,str>) {
+    let frames:Vec<std.json.Value>=[]
+    let trace:Vec<std.json.Value>=[]
+    let roster=Map.new<str,str>()
+    for t in 1..7u64 {roster.insert("$t",if t<=3 {"blue"}else{"red"})}
+    for n in 0..11u64 {
+        let x=(10+n).to_f64()/10.0
+        let assigned=if n>=8 {r#"{"0":0}"#}else{"{}"}
+        let robot=if n>=8 {"{\"slot\":\"B1\",\"team_number\":\"1\",\"confirmed\":true,\"field_pos\":[$x,1],\"alliance\":\"blue\",\"state\":\"visible\"}"}else{""}
+        let box=if n==4 {""}else{"{\"pos\":[$x,1],\"color\":\"blue\",\"has_main_box\":true}"}
+        frames.push(std.json.Value.parse("{\"frame_num\":$n,\"robots\":[$robot]}") ?? .Null)
+        trace.push(std.json.Value.parse("{\"frame\":$n,\"det_to_slot\":$assigned,\"fused\":[$box]}") ?? .Null)
+    }
+    (move frames,move trace,move roster)
+}
+
+test "whole match recovers anonymous detections and interpolates only across reachable samples" {
+    let (frames,trace,roster)=whole_fixture()
+    let periods=std.json.Value.parse(r#"[{"label":"auto","start_frame":0}]"#)?
+    let result=solve_whole(frames,trace,.Null,roster,10.0,[[0,10]],Map.new(),Map.new(),periods)?
+    assert field(field(result,"summary"),"periods").encode()==periods.encode()
+    let solved=std.json.decode<Vec<WholeFrame>>(field(result,"frames").encode())?
+    assert solved.len()==11
+    for i in 0..solved.len() {
+        assert solved[i].robots.len()==1
+        let row=solved[i].robots[0]
+        assert row.slot=="path/1/0" && row.team_number=="1" && row.alliance=="blue"
+        if i==4 {
+            assert row.source.is_none() && row.state=="estimated"
+            assert (row.field_pos[0]-1.4).abs()<1e-9
+        }else{assert row.source==.Some("fused/0") && row.state=="visible"}
+    }
+    assert field(frames[0],"robots").len()==0
+    let cut=solve_whole(frames,trace,.Null,roster,10.0,[[0,4],[5,10]],Map.new(),Map.new())?
+    let split=std.json.decode<Vec<WholeFrame>>(field(cut,"frames").encode())?
+    assert split[4].robots.is_empty() && split[5].robots[0].slot=="path/1/11"
+    let short=solve_whole(frames,trace,.Null,roster,10.0,[[0,10]],Map.new(),Map.new(),.Null,0.15)?
+    let runs=std.json.decode<Vec<WholeFrame>>(field(short,"frames").encode())?
+    assert runs[4].robots.is_empty() && runs[5].robots[0].slot=="path/1/1"
+}
+
+test "whole paths cannot infer presence from a roster or borrow a duplicated slot" {
+    let (frames,trace,roster)=whole_fixture()
+    for j in 8..11u64 {
+        trace[j]=std.json.Value.parse("{\"frame\":$j,\"fused\":[{\"pos\":[2,1],\"color\":\"blue\"},{\"pos\":[2.2,1],\"color\":\"blue\"}],\"det_to_slot\":{\"0\":0,\"1\":0}}")?
+    }
+    let none=solve_whole(frames,trace,.Null,roster,10.0,[[0,10]],Map.new(),Map.new())?
+    let rows=std.json.decode<Vec<WholeFrame>>(field(none,"frames").encode())?
+    for row in rows {assert row.robots.is_empty()}
+    let vectors=Map.new<str,Vec<f64>>()
+    vectors.insert("4:0",[0.5])
+    assert (try solve_whole(frames,trace,.Null,roster,10.0,[[0,10]],vectors,Map.new())).is_err()
+    assert (try solve_whole(frames,trace,.Null,roster,10.0,[[0,4],[4,10]],Map.new(),Map.new())).is_err()
+    assert (try solve_whole(frames,trace[0..10],.Null,roster,10.0,[[0,10]],Map.new(),Map.new())).is_err()
+    frames[10]=std.json.Value.parse(r#"{"frame_num":10,"robots":[{"manual_unknown":true}]}"#)?
+    assert (try solve_whole(frames,trace,.Null,roster,10.0,[[0,10]],Map.new(),Map.new())).is_err()
+}
+
+test "gallery needs three distant reference bins and excludes the query burst" {
+    let data=WholeData{}
+    for t in [0.0f64,0.2,2.0,3.0,4.0] {
+        let i=data.nodes.len()
+        data.embedded.push(i)
+        data.features.push([1.0f32,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0])
+        data.nodes.push(WholeNode{index:i,time:t,p:vision.xy(2.0,3.0),source:"fused/0",color:"blue",team:"1",confirmed:true})
+    }
+    let scores=Vec.filled<f64>(10,0.0)
+    whole_gallery(data,["1","2"],mut scores)
+    assert scores[0]>0.53 && scores[1]==0.0
+    for n in mut data.nodes {n.time=n.index.to_f64()*0.1}
+    let burst=Vec.filled<f64>(10,0.0)
+    whole_gallery(data,["1","2"],mut burst)
+    for v in burst {assert v==0.0}
+}
+
+test "expanded corner evidence requires two distinct nearby frames within one epoch and period" {
+    let rows=Map.new<u64,Vec<std.json.Value>>()
+    let r=std.json.Value.parse(r#"{"team":"5","view":"corner_left","epoch":"a","exact":false,"ref":4,"xy":[2,3],"confidence":0.15}"#)?
+    rows.insert(0,[r.clone(),r.clone()])
+    rows.insert(3,[r.clone()])
+    rows.insert(6,[r])
+    let near=recover_corners(rows,4,30.0,[[0,12]])?
+    assert near.get(3)?.len()==1
+    let split=recover_corners(rows,4,30.0,[[0,3],[6,12]])?
+    assert split.get(3)?.is_empty()
+    rows.insert(6,[std.json.Value.parse(r#"{"team":"5","view":"corner_left","epoch":"b","exact":true,"ref":5,"xy":[2,3],"confidence":0.9}"#)?])
+    let other=recover_corners(rows,4,30.0,[[0,12]])?
+    assert other.get(3)?.is_empty() && other.get(6)?.len()==1
+}
+
+test "contested measurements give way to the team with no alternative" {
+    let data=WholeData{}
+    let scores:Vec<f64>=[]
+    for i in 0..10u64 {
+        for x in [0.0f64,0.5] {
+            data.nodes.push(WholeNode{index:i,time:i.to_f64()*0.1,p:vision.xy(x,0.0),source:"fused",color:"blue"})
+        }
+        scores.append_copy([2.0,2.0,-10.0,-10.0,-10.0,-10.0,-10.0,1.8,-10.0,-10.0,-10.0,-10.0])
+        data.offsets.push(data.nodes.len())
+    }
+    let chosen=whole_optimize(data,0,10,scores)?
+    for i in 0..10u64 {
+        for k in 0..12u64 {assert (chosen[i*12+k]!=0)==(k==0 || k==7)}
+    }
+}
+
+test "exact panel verification excludes overlapping estimates and preserves other estimates" {
+    let frame=WholeFrame{frame_num:1}
+    whole_emit(mut frame,"5","red",0,vision.xy(2.0,3.0),.Some("fused/0"))
+    whole_emit(mut frame,"6","red",0,vision.xy(2.2,3.0),.None)
+    whole_emit(mut frame,"7","red",0,vision.xy(3.0,3.0),.None)
+    whole_clear_overlaps(mut frame,[std.json.Value.parse(r#"{"team":"5","exact":false,"xy":[2,3.2]}"#)?])?
+    assert frame.robots.len()==3
+    whole_clear_overlaps(mut frame,[std.json.Value.parse(r#"{"team":"5","exact":true,"xy":[2,3.2]}"#)?])?
+    assert frame.robots.len()==2 && frame.robots[1].team_number=="7"
+}
+
+test "camera push is main-only and exact main reads anchor detached panel clusters" {
+    let trace=std.json.Value.parse(r#"{"frame":23,"det_to_slot":{},"fused":[{"has_main_box":true,"pos":[1,0],"color":"unknown"},{"has_main_box":false,"pos":[1,1],"color":"unknown"}]}"#)?
+    let frame=std.json.Value.parse(r#"{"frame_num":23,"robots":[]}"#)?
+    let push=std.json.Value.parse(r#"{"segments":[{"from_frame":20,"until_frame":23,"camera_xy":[0,0]}],"m":0.35}"#)?
+    let reads=std.json.decode<Vec<std.json.Value>>(r#"[{"ref":2,"view":"corner_left","exact":true,"confidence":0.99,"team":"5","xy":[4,3]},{"ref":1,"view":"main","exact":true,"confidence":0.74,"team":"5","xy":[4.2,3]}]"#)?
+    let data=WholeData{}
+    whole_observations(mut data,frame,trace,push,reads,30.0,Map.new())?
+    assert data.nodes.len()==3 && data.nodes[0].p.x==1.35 && data.nodes[1].p.x==1.0
+    assert data.nodes[2].source=="panel/1" && data.nodes[2].reads.len()==2
+}

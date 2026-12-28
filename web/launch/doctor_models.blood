@@ -125,6 +125,21 @@ priv fn doctor_image() -> vision.Frame fails {vision.Error} {
     image
 }
 
+priv fn doctor_detector() -> bool needs {std.sys.Env,std.sys.Process,std.sys.Fs,vision.Media} {
+    let model = inference.Worker.open() ?? return false
+    defer inference.Worker.close(move model)
+    let image = doctor_image() ?? return false
+    let weights = inference.detectors().fuel_hub_model
+    let reply = model.detect(image,weights,0.25,.Some(320)) ?? return false
+    !reply.names.is_empty()
+}
+
+priv fn doctor_masks(mut report:Report,tracker:str,passed:bool) {
+    let status = if passed {"pass"} else if tracker=="sam3" {"fail"} else {"warn"}
+    let detail = if passed {"Tracked a test object across two frames"} else {"Check SAM 3 access, checkpoint and GPU memory."}
+    doctor_item(mut report,"SAM 3",status,detail)
+}
+
 priv fn doctor_sam() -> bool needs {std.sys.Env,std.sys.Process,std.sys.Fs,vision.Media} {
     let model = inference.Worker.open() ?? return false
     defer inference.Worker.close(move model)
@@ -173,7 +188,10 @@ priv fn doctor_runtime(backend:str,arch:str,docker:bool,models:bool,local:bool) 
         let valid = missing_weights(model_root(),local).is_empty()
         doctor_result(mut out,"Model files",valid,"Passed","Fetch missing weights with Install.")
         if !valid {return out}
-        doctor_result(mut out,"SAM 3",doctor_sam(),"Tracked a test object across two frames","Check SAM 3 access, checkpoint and GPU memory.")
+        // Each probe closes its own model worker before loading another.
+        doctor_result(mut out,"Detector",doctor_detector(),"Main-view detector inference passed","Check the main-view detector and GPU.")
+        let tracker = std.sys.Env.var("TRACKING_BACKEND") ?? domain.env_file().get("TRACKING_BACKEND") ?? "detector"
+        doctor_masks(mut out,std.text.lower(tracker.trim()),doctor_sam())
         doctor_result(mut out,"PARSeq",doctor_digits(),"Bumper detector and PARSeq inference passed","Check the detector and digit weights.")
     }
     if local {
@@ -181,4 +199,19 @@ priv fn doctor_runtime(backend:str,arch:str,docker:bool,models:bool,local:bool) 
         doctor_result(mut out,if models {"Local Gemma"} else {"Gemma imports"},ok,"Passed","Check the judge environment, model access and available GPU memory.")
     }
     out
+}
+
+test "doctor warns about optional masks but requires the selected SAM 3 tracker" {
+    for tracker in ["detector","sam2","sam3"] {
+        let out = Report {}
+        doctor_masks(mut out,tracker,false)
+        assert out.ok == (tracker!="sam3")
+        let expected = if tracker=="sam3" {"fail"} else {"warn"}
+        assert out.checks[0].status == expected
+        doctor_result(mut out,"Detector",false,"","Detector unavailable")
+        assert !out.ok
+        let healthy = Report {}
+        doctor_masks(mut healthy,tracker,true)
+        assert healthy.ok && healthy.checks[0].status=="pass"
+    }
 }

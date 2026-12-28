@@ -125,3 +125,29 @@ esac
 """)
     probe.chmod(0o755)
     assert gate(**opted_in).returncode == 0
+
+
+def test_model_environment_no_longer_installs_the_scorer_stack():
+    path = ROOT / "deploy/runpod/requirements-runpod.txt"
+    pins = {line.split("==")[0] for line in path.read_text().splitlines()}
+    retired = {
+        "fastapi",
+        "uvicorn",
+        "websockets",
+        "starlette",
+        "uvloop",
+        "httptools",
+        "python-multipart",
+        "aiosqlite",
+        "anthropic",
+        "pytesseract",
+        "supervision",
+    }
+    assert not retired & pins
+    assert {
+        "torch",
+        "torchvision",
+        "pupil-apriltags",
+        "ultralytics",
+        "transformers",
+    } <= pins

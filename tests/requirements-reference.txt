@@ -1,0 +1,14 @@
+# Additional packages for the archived Python application and optional
+# historical experiments. Install only in a separate comparison environment
+# that already includes the model dependencies. CPU CI uses requirements-ci.txt.
+supervision==0.27.0.post1
+pytesseract==0.3.13
+fastapi==0.135.1
+starlette==0.52.1
+uvicorn==0.41.0
+uvloop==0.22.1
+httptools==0.7.1
+websockets==16.0
+python-multipart==0.0.22
+aiosqlite==0.22.1
+anthropic==0.84.0

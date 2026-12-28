@@ -1,0 +1,85 @@
+namespace insights
+
+priv fn plain_component(s:str) -> bool {
+    !s.is_empty() && s != "." && s != ".." && !s.contains("/") && !s.contains("\\")
+}
+
+priv fn read_json(path:str) -> std.json.Value needs {std.sys.Fs} {
+    if path.is_empty() {return .Null}
+    let encoded = std.sys.Fs.read(path) ?? return .Null
+    if path.ends_with(".gz") {
+        let bytes = std.compress.gzip.decompress(encoded,1073741824) ?? return .Null
+        return std.json.Value.parse_bytes(bytes) ?? .Null
+    }
+    std.json.Value.parse_bytes(encoded) ?? .Null
+}
+
+priv fn modified(path:str) -> i64 needs {std.sys.Fs} {
+    let stat = std.sys.Fs.stat(path) ?? return -1
+    stat.modified.ns
+}
+
+priv fn floor_path(directory:str,leaf:str) -> str needs {std.sys.Fs} {
+    for suffix in [".json.gz",".json"] {
+        let path = std.path.join(directory,"$leaf$suffix")
+        if std.sys.Fs.exists(path) ?? false {return path}
+    }
+    ""
+}
+
+priv fn attribution(doc:std.json.Value) -> bool {
+    for key in ["volleys","point_attribution"] {
+        if doc.get_view(key) is .Some(v) {if v.len() > 0 {return true}}
+    }
+    false
+}
+
+priv fn match_exclusions() -> Map<str,Map<i64,str>> needs {std.sys.Fs} {
+    let result:Map<str,Map<i64,str>> = Map.new()
+    let data = std.sys.Fs.read("web/scouting/defense_exclusions.json") ?? return result
+    let doc = std.json.Doc.parse_bytes(data) ?? return result
+    let root = doc.root()
+    let matches = root.fields()
+    while matches.next(root) is .Some(entry) {
+        let key = entry.key_str()
+        if key.starts_with("_") || !entry.value.is_object() {continue}
+        let reasons:Map<i64,str> = Map.new()
+        let teams = entry.value.fields()
+        while teams.next(entry.value) is .Some(team) {
+            let id = std.num.parse_i64(team.key_str()) ?? continue
+            reasons.insert(id,team.value.as_str().unwrap_or(team.value.encode()))
+        }
+        result.insert(key,move reasons)
+    }
+    result
+}
+
+priv fn sidecars(mut md:Match,req:Request) needs {std.sys.Fs} {
+    let event = md.event.clone()
+    let key = md.source.match_key.clone()
+    if !plain_component(event) || !plain_component(key) {return}
+    let all = req.operation == "export" || req.operation == "match"
+    let metric = req.metric
+    if all || metric == "announcer" {md.announcer = read_json("data/announcer/$event/$key.json")}
+    if all || metric == "archetype" {md.height = read_json("data/robot_height/$event/$key.json")}
+    if !all && req.operation != "fuel" && metric != "archetype" && metric != "floor_fuel" && metric != "fuel_harvest" &&
+            metric != "shooting_passing" && metric != "defense_types" {return}
+    let path = md.replay.meta_path.clone()
+    if !(std.sys.Fs.exists(path) ?? false) && plain_component(md.replay.id) {
+        path = "web/replays/${md.replay.id}/meta.json"
+    }
+    let dir = std.path.parent(path) ?? "."
+    let local = floor_path(dir,"floor_fuel")
+    md.floor_path = if local.is_empty() {floor_path("data/floor_fuel/$event",key)} else {local.clone()}
+    md.floor = read_json(md.floor_path)
+    if req.operation == "fuel" || metric == "floor_fuel" {return}
+    let external = "data/fuel_attribution/$event/matches/$key.json"
+    // Backfill provides floor playback only. Attributed volleys come from
+    // a replay's own sidecar or the newer standalone attribution run.
+    let have = !local.is_empty() && attribution(md.floor)
+    if !have || modified(external) >= modified(local) {
+        let doc = read_json(external)
+        if attribution(doc) {md.fuel = move doc;return}
+    }
+    if have {md.fuel = md.floor.clone()}
+}

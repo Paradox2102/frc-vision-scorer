@@ -1,0 +1,103 @@
+namespace vision
+
+@derive(std.Json)
+pub struct Detection { id:u32, corners:Vec<XY>, hamming:u32=0, margin:f64=100.0 }
+
+pub fn has_apriltag() -> bool needs { Media } { Media.has_apriltag() == 1 }
+
+pub fn Detection.accepted(hit:Detection, family:str) -> bool {
+    family == "tag36h11" || (family == "tag16h5" && hit.hamming == 0 && hit.margin >= 40.0)
+}
+
+pub fn Frame.detect_tags(frame:Frame, family:str) -> Vec<Detection> needs { Media } fails { Error } {
+    if family != "tag36h11" && family != "tag16h5" { fail .InvalidCalibration }
+    let small:i32 = if family == "tag16h5" { 1 } else { 0 }
+    let raw = Vec.filled<f64>(11*32,0.0)
+    let out:Vec<Detection> = []
+    for _ in 0..2u64 {
+        let n = Media.detect(frame.bgr,frame.width,frame.height,small,mut raw)
+        if n == -2 { fail .MissingDetector }
+        if n < 0 || n > 65536 { fail .Decode }
+        let size = n.to_u64()*11
+        if size > raw.len() { raw = Vec.filled<f64>(size,0.0); continue }
+        for i in 0..n.to_u64() {
+            let start = i*11
+            let hit = Detection { id:raw[start].to_u32(), hamming:raw[start+1].to_u32(),
+                                  margin:raw[start+2],corners:[] }
+            if !hit.accepted(family) { continue }
+            for j in 0..4u64 { hit.corners.push(xy(raw[start+3+2*j],raw[start+4+2*j])) }
+            // A repeated ID is one constraint. The last accepted decode wins.
+            let replaced = for k in 0..out.len() {
+                if out[k].id == hit.id { out[k] = hit.clone(); break true }
+            } else { false }
+            if !replaced { out.push(move hit) }
+        }
+        return out
+    }
+    fail .Decode
+}
+
+
+priv fn crop_box(frame:Frame, point:XY, half:u32) -> Option<Rect> {
+    if !point.x.is_finite() || !point.y.is_finite() || point.x.abs() > 1e12 || point.y.abs() > 1e12 { return .None }
+    let x = point.x.round_ties_even()
+    let y = point.y.round_ties_even()
+    let r = half.to_f64()
+    let l = std.num.max(0.0,x-r)
+    let t = std.num.max(0.0,y-r)
+    let right = std.num.min(frame.width.to_f64(),x+r)
+    let bottom = std.num.min(frame.height.to_f64(),y+r)
+    if l >= right || t >= bottom { return .None }
+    .Some(Rect{x:l.to_u32(),y:t.to_u32(),width:(right-l).to_u32(),height:(bottom-t).to_u32()})
+}
+
+pub fn Frame.decode_in_roi(frame:Frame, point:XY, half:u32, upscale:u32, family:str) -> Vec<Detection>
+        needs { Media } fails { Error } {
+    let .Some(rect) = crop_box(frame,point,half) else { return [] }
+    if upscale < 1 || upscale > 32768 || !frame.valid() { fail .Dimensions }
+    let patch = frame.crop(rect)?
+    let up = render(patch,patch.width*upscale,patch.height*upscale,2)?
+    let hits = up.detect_tags(family)?
+    for i in 0..hits.len() {
+        for j in 0..hits[i].corners.len() {
+            let p = hits[i].corners[j]
+            hits[i].corners[j] = xy(p.x/upscale.to_f64()+rect.x.to_f64(),p.y/upscale.to_f64()+rect.y.to_f64())
+        }
+    }
+    hits
+}
+
+pub fn Frame.detect_tags_in_roi(frame:Frame, click:XY, id:u32, family:str) -> Option<Vec<XY>>
+        needs { Media } fails { Error } {
+    let hits = frame.decode_in_roi(click,60,4,family)?
+    for hit in hits { if hit.id == id { return .Some(hit.corners.clone()) } }
+    .None
+}
+
+pub fn FieldModel.correspondences(field:FieldModel, hits:[Detection]) -> Vec<Correspondence> fails { Error } {
+    let out:Vec<Correspondence> = []
+    for hit in hits {
+        if !field.tags.contains(hit.id) || !hit.accepted(field.tag_family) { continue }
+        if hit.corners.len() != 4 { fail .InvalidCalibration }
+        out.push(Correspondence {key:"a${hit.id}",image:hit.corners.clone(),world:field.tag_corners_3d(hit.id)?})
+    }
+    out
+}
+
+@derive(std.Json)
+pub struct Prediction { id:u32, center:XY, corners:Vec<XY>, side_px:f64 }
+
+pub fn Camera.predict_tag(cam:Camera, field:FieldModel, id:u32) -> Option<Prediction> {
+    let tag = field.tags.get(id) ?? return .None
+    if cam.center is .Some(center) { if !tag.faces(center) { return .None } }
+    let .Some(point) = cam.visible_point(tag.position,.Some(0.0)) else { return .None }
+    let corners = field.tag_corners_3d(id) ?? return .None
+    let uv:Vec<XY> = []
+    for p in corners {
+        let .Some(q) = cam.visible_point(p,.None) else { return .None }
+        uv.push(q)
+    }
+    let side:f64 = 0.0
+    for i in 0..4u64 { side += uv[i].distance(uv[(i+1)%4]) }
+    .Some(Prediction{id:id,center:point,corners:move uv,side_px:side/4.0})
+}

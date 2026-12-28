@@ -107,9 +107,9 @@ pub fn correct_replay_identity(db:Database, job_id:str, identity_id:Option<i64>,
     let corrected = team.trim()
     run_script(db,"BEGIN IMMEDIATE")?
     errdefer rollback(db)
-    let mut_id = if identity_id.is_some() { "identity_id" } else { "slot" }
+    let selector = if identity_id.is_some() { "identity_id" } else { "slot" }
     let id = if identity_id.is_some() { identity_id } else { slot }
-    let candidates = query(db,"SELECT * FROM match_robot_identity WHERE job_id=? AND $mut_id=? ORDER BY identity_id LIMIT 1",
+    let candidates = query(db,"SELECT * FROM match_robot_identity WHERE job_id=? AND $selector=? ORDER BY identity_id LIMIT 1",
                            [text(job_id),opt_int(id)])?
     if candidates.is_empty() {
         rollback(db)

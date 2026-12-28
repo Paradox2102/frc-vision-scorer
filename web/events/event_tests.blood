@@ -1,0 +1,43 @@
+namespace events
+
+test "event fixtures load without credentials or a network, including incomplete lineups" {
+    provide { storage.SQLite, std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        let db = storage.open(":memory:")?
+        defer storage.close(move db)
+        storage.init_db(db)?
+        std.sys.Fs.make_dir_all(LOCAL_EVENTS_DIR)?
+        std.sys.write_text("data/local_events/2026sim.json",r#"{
+            "event":{"key":"2026sim","name":"Sim","year":2026,"city":"Calgary","state_prov":"AB","timezone":"America/Edmonton"},
+            "teams":[{"key":"frc3128","team_number":3128,"nickname":"Team 3128"}],
+            "matches":[{"key":"2026sim_qm8","comp_level":"qm","match_number":8,
+                "alliances":{"red":{"team_keys":["frc1","frc2","frc3"],"score":292},
+                             "blue":{"team_keys":["frc3128","frc6773"],"score":330}},
+                "videos":[],"time":null,"score_breakdown":null}]
+        }"#)?
+        let loaded = load_event(db,"https://www.thebluealliance.com/event/2026sim")?
+        let result = load_response(loaded)
+        assert result.get("match_count")?.as_i64() == .Some(1)
+        assert result.get("location")?.as_str() == .Some("Calgary, AB")
+        assert result.get("teams")?.get("3128")?.get("name")?.as_str() == .Some("Team 3128")
+        let item = result.get("matches")?.at(0)?
+        assert item.get("blue_teams")?.encode() == r#"["3128","6773"]"#
+        assert item.get("label")?.as_str() == .Some("Quals 8")
+        assert item.get("time")?.is_null() && item.get("video_key")?.is_null()
+        assert item.get("blue_hub")?.encode() == "{}"
+        let saved = storage.get_match_by_key(db,"2026sim_qm8")?.unwrap_or(Map.new())
+        assert saved.get("robots")?.len() == 5
+        assert saved.get("tba_blue_score")?.as_i64() == .Some(330)
+        assert !result.get("has_hub_positions")?.as_bool().unwrap_or(true)
+        storage.save_hub_positions(db,"2026sim",.Str("hub"))?
+        storage.save_ocr_regions(db,"2026sim",.Str("ocr"))?
+        let again = load_event(db,"2026sim")?
+        assert again.ocr_regions == .Some(.Str("ocr")) && again.hub_positions == .Some(.Str("hub"))
+        let current = current_response(again.data,true,true,.Str("season"))
+        assert current.get("field_season")?.as_str() == .Some("season") && !current.contains("year")
+        for key in ["../evil","..","x.json","x/y","","2026unknown"] { assert load_local_event(key)?.is_none() }
+        std.sys.write_text("data/local_events/new.json","{}")?
+        let empty = load_event_data("new")?
+        assert empty.get("event_name")?.as_str() == .Some("new")
+        assert empty.get("teams")?.len() == 0 && empty.get("matches")?.len() == 0
+    }
+}

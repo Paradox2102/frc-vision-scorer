@@ -93,6 +93,10 @@ priv struct Match {
     unlabelled:[f64;2] = [0.0,0.0]
     off_roster:u64 = 0, duplicates:u64 = 0
     teams:Vec<Team> = [], unknown:Vec<Sample> = [], labels:Vec<Label> = []
+    defense_exclusions:Map<i64,str> = Map.new()
+    fuel:std.json.Value = .Null, floor:std.json.Value = .Null
+    announcer:std.json.Value = .Null, height:std.json.Value = .Null
+    floor_path:str = ""
     excluded:Vec<i64> = []
 }
 

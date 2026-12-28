@@ -1,0 +1,40 @@
+namespace vision
+
+priv fn test_views() -> bool needs { std.sys.Fs,std.sys.Env } fails { Error,std.sys.IoError } {
+    let temp = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let path = temp.join("default.json")?
+    let event = temp.join("composite_layout_2026abc.json")?
+    let dir = temp.join(".")?
+    let default_layout = "{\"cameras\":{\"right\":{\"crop\":[12,20,12,8]},\"main\":{\"crop\":[0,0,24,20]}}}"
+    std.sys.Fs.write_atomic(path,default_layout)?
+    std.sys.Fs.write_atomic(event,"{\"status\":\"rejected\",\"cameras\":{\"main\":{\"crop\":[0,0,12,12]}}}")?
+    let fallback = load_layout(path,dir,"2026abc")?
+    assert fallback.len() == 2 && fallback[0].name == "main" && fallback[0].crop.width == 24
+    assert layout_to_cameras(cameras_to_json(fallback,24,28),false)?.len() == 2
+    std.sys.Fs.write_atomic(event,"{\"status\":\"auto\",\"cameras\":{\"main\":{\"crop\":[1,1,12,12],\"masks\":[[0,0,1,1]]}}}")?
+    let r = "{\"image_size\":[12,12],\"masks\":[[3,4,2,2]]}"
+    let epoch = "{\"calibration\":$r,\"version_id\":\"normal\",\"created_at\":\"2026-03-03\"}"
+    let segment = "{\"calibration\":$r,\"version_id\":\"moved\",\"created_at\":\"2026-03-04\",\"source\":{\"method\":\"auto_segment\"}}"
+    let rejected = "{\"calibration\":$r,\"version_id\":\"no\",\"rejected\":true,\"created_at\":\"2026-03-05\"}"
+    std.sys.Fs.write_atomic(temp.join("calibration_2026abc_main.json")?,r)?
+    std.sys.Fs.write_atomic(temp.join("calibration_2026abc_main__a.json")?,epoch)?
+    std.sys.Fs.write_atomic(temp.join("calibration_2026abc_main__b.json")?,segment)?
+    std.sys.Fs.write_atomic(temp.join("calibration_2026abc_main__c.json")?,rejected)?
+    let versions = load_versions(dir,"2026abc","main",false)?
+    assert versions.len() == 3 && versions[0].version_id == "legacy"
+    let .Some(latest) = select_version(versions,.None) else { return false }
+    let .Some(chosen) = select_version(versions,.Some("moved")) else { return false }
+    assert latest.version_id == "normal" && chosen.segment()
+    let views = load_views(path,dir,"2026abc",Map.new())?
+    assert views.len() == 1 && views[0].crop.width == 12 && views[0].masks[0].x == 3
+    views[0].name = slice_name(views[0].name,2)
+    views[0].active_from_frame = .Some(5)
+    views[0].active_until_frame = .Some(10)
+    is_main_camera(views[0].name) && views[0].physical_camera() == "main" && !views[0].active_at(4) &&
+    views[0].active_at(5) && !views[0].active_at(10)
+}
+
+test "event crops, masks, version selection and half-open camera slices" {
+    provide { std.sys.Host } { assert test_views() ?? false }
+}

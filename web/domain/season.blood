@@ -1,7 +1,7 @@
 namespace domain
 
 @derive(std.Json)
-priv struct Season {
+pub struct Season {
     year: i64, name: str, tag_layout: Option<str> = .None,
     tag_layout_andymark: Option<str> = .None, wireframe: Option<str> = .None,
     auto_s: f64 = 15.0, teleop_s: f64 = 135.0, endgame_s: f64 = 30.0,
@@ -11,7 +11,7 @@ priv struct Season {
     tag_family: str = "tag36h11", tag_size_m: f64 = 0.1651
 }
 
-priv fn season(year: i64, andymark: bool) -> Season {
+pub fn season(year: i64, andymark: bool) -> Season {
     match year {
         2026 => Season {
             year: year, name: "2026 REBUILT",
@@ -56,7 +56,7 @@ priv struct SeasonQuery {
     year: Option<i64>, event: str, layout: bool, variant: str, override_set: bool, seasons: Vec<Season>
 }
 
-priv fn year_of(key: str) -> Option<i64> {
+pub fn year_of(key: str) -> Option<i64> {
     if key.len() < 4 { return .None }
     let y: i64 = 0
     for i in 0..4u64 {
@@ -108,4 +108,13 @@ test "only known fields may pick a second layout" {
     assert season(2025,true).variant == "andymark"
     assert !season(2020,true).known
     assert season(2026,true).variant == "welded"
+}
+
+pub fn Season.public_fields(s:Season) -> std.json.Value {
+    let fields = std.json.decode<Map<str,std.json.Value>>(std.json.encode(s)) ?? Map.new()
+    fields.remove("field_m")
+    fields.remove("tag_layout_andymark")
+    fields.insert("has_andymark",.Bool(s.tag_layout_andymark.is_some()))
+    fields.insert("has_tags",.Bool(s.tag_layout.is_some()))
+    std.json.Value.parse(std.json.encode(fields)) ?? .Null
 }

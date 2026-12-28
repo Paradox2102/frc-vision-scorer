@@ -1,0 +1,48 @@
+namespace vision
+
+// Exact dictionary grids for marker 3 from each family.
+priv fn marker(grid:[str], size:u64) -> Frame fails { Error } {
+    let out = Frame.black(200,200)?
+    std.slice.fill(mut out.bgr,255)
+    let off = 100 - grid.len()*size/2
+    for y in 0..grid.len() {
+        for x in 0..grid.len() {
+            if grid[y].byte(x) == 48 {
+                out.mask(Rect{x:(off+x*size).to_u32(),y:(off+y*size).to_u32(),width:size.to_u32(),height:size.to_u32()})?
+            }
+        }
+    }
+    out
+}
+
+priv fn verify_marker(grid:[str], family:str) -> bool needs { Media } fails { Error } {
+    let frame = marker(grid,120/grid.len())?
+    if !has_apriltag() { return (try frame.detect_tags(family)).is_err() }
+    let hits = frame.detect_tags(family)?
+    assert hits.len() == 1 && hits[0].id == 3 && hits[0].hamming == 0 && hits[0].margin > 80.0
+    let expected = [xy(159.875,39.875),xy(39.875,39.875),xy(39.875,159.875),xy(159.875,159.875)]
+    for j in 0..4u64 { assert hits[0].corners[j].distance(expected[j]) < 0.6 }
+    let tiny = marker(grid,4)?
+    let point = xy(102.5,99.5)
+    let .Some(hit) = tiny.detect_tags_in_roi(point,3,family)? else { return false }
+    assert tiny.detect_tags_in_roi(point,4,family)?.is_none()
+    hit[0].distance(xy(100.0+2.0*grid.len().to_f64(),100.0-2.0*grid.len().to_f64())) < 1.0
+}
+
+test "native 36h11 detection preserves the pupil corner order and click identity" {
+    provide { Media } {
+        assert verify_marker(["00000000","00001100","00100110","01001010","01110010","01110000","01001110","00000000"],"tag36h11") ?? false
+    }
+}
+test "16h5 requires zero errors and rejects low confidence decodes" {
+    let hit = Detection{id:3,hamming:1,margin:80.0,corners:[]}
+    assert !hit.accepted("tag16h5") && hit.accepted("tag36h11")
+    hit.hamming = 0
+    hit.margin = 39.9
+    assert !hit.accepted("tag16h5")
+    hit.margin = 40.0
+    assert hit.accepted("tag16h5")
+    provide { Media } {
+        assert verify_marker(["000000","010010","011010","010100","000100","000000"],"tag16h5") ?? false
+    }
+}

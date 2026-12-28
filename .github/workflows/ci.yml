@@ -39,6 +39,8 @@ jobs:
       - run: python -m pip install -r tests/requirements-ci.txt
       - name: Build the Blood scorer
         run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev libopencv-dev libapriltag3 ffmpeg
           compiler="$RUNNER_TEMP/blood-0.0.25"
           mkdir -p "$compiler"
           curl --fail --location --retry 3 --output "$compiler/release.tgz" \
@@ -47,7 +49,11 @@ jobs:
           tar -xzf "$compiler/release.tgz" -C "$compiler"
           echo "$compiler" >> "$GITHUB_PATH"
           echo "BLOOD_CC=clang-18" >> "$GITHUB_ENV"
-          PATH="$compiler:$PATH" BLOOD_CC=clang-18 bash web/blood/build.sh
+          export PATH="$compiler:$PATH" BLOOD_CC=clang-18
+          (cd web && blood pkg fetch && blood check && blood test && blood lint)
+          bash web/blood/build.sh
+          bash web/host/build.sh
+          python -m pytest -q tests/test_native_host.py
       - name: Install headless Chromium for launcher tests
         run: python -m playwright install --only-shell chromium
       - name: Check launcher and deployment files

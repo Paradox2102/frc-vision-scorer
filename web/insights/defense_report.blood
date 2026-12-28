@@ -1,0 +1,335 @@
+namespace insights
+
+priv fn type_name(code:u64) -> str {
+    if code == 0 {"crossing"} else if code == 1 {"zone"} else {"neutral"}
+}
+
+priv fn episode_row(e:Episode,team:Team,f:Field) -> Map<str,std.json.Value> {
+    let gave = team.id == e.defender
+    let (dx,dy) = project(f,e.dx,e.dy,team.red)
+    let (tx,ty) = project(f,e.tx,e.ty,team.red)
+    let row:Map<str,std.json.Value> = Map.new()
+    put(mut row,"role",if gave {"gave"} else {"got"})
+    put(mut row,"type",type_name(e.kind))
+    put(mut row,"team",if gave {e.target} else {e.defender})
+    num(mut row,"t0",e.t0,1)
+    num(mut row,"t1",e.t1,1)
+    num(mut row,"s",e.seconds,1)
+    put(mut row,"hidden",e.hidden)
+    num(mut row,"x",if gave {dx} else {tx},2)
+    num(mut row,"y",if gave {dy} else {ty},2)
+    num(mut row,"ox",if gave {tx} else {dx},2)
+    num(mut row,"oy",if gave {ty} else {dy},2)
+    row
+}
+
+priv fn episode_order(a:Map<str,std.json.Value>,b:Map<str,std.json.Value>) -> std.Ordering {
+    if score(a,"t0") != score(b,"t0") {return compare_float(score(a,"t0"),score(b,"t0"))}
+    let ar = (a.get("role") ?? .Null).as_str().unwrap_or("")
+    let br = (b.get("role") ?? .Null).as_str().unwrap_or("")
+    if ar < br {return .Less}
+    if ar > br {return .Greater}
+    compare_float(score(a,"team"),score(b,"team"))
+}
+
+priv fn crossing_row(a:Attempt) -> Map<str,std.json.Value> {
+    let row:Map<str,std.json.Value> = Map.new()
+    num(mut row,"t0",a.t0,1)
+    num(mut row,"dur",a.duration,1)
+    put(mut row,"outcome",if a.success {"success"} else {"abort"})
+    put(mut row,"lane",a.lane)
+    put(mut row,"blocked",a.blocked)
+    put(mut row,"clean",a.clean)
+    num(mut row,"stuck",a.stuck,1)
+    put(mut row,"blockers",a.blockers)
+    row
+}
+
+priv fn add_seconds(mut totals:Map<i64,f64>, id:i64, seconds:f64) {
+    let previous = totals.get(id) ?? 0.0
+    totals.insert(id,previous+seconds)
+}
+
+priv fn targets(totals:Map<i64,f64>) -> Map<str,std.json.Value> {
+    let out:Map<str,std.json.Value> = Map.new()
+    for id in totals.keys_view() {num(mut out,std.text.show(id),totals.get(id) ?? 0.0,1)}
+    out
+}
+
+@derive(std.Json)
+priv struct Exclusion {match_key:str, team:i64, reason:str}
+
+priv struct CrossStats {
+    clean:u64 = 0, blocked:u64 = 0, clean_times:Vec<f64> = [], blocked_times:Vec<f64> = []
+    clean_stalls:u64 = 0, blocked_stalls:u64 = 0
+}
+
+priv fn add_crossing(mut c:CrossStats, at:Attempt) {
+    if at.clean {
+        c.clean += 1
+        if at.success {c.clean_times.push(at.duration)}
+        if at.stuck >= 1.0 {c.clean_stalls += 1}
+    }
+    if at.blocked {
+        c.blocked += 1
+        if at.success {c.blocked_times.push(at.duration)}
+        if at.stuck >= 1.0 {c.blocked_stalls += 1}
+    }
+}
+
+@derive(Copy)
+priv struct Credit {target:i64, delay:f64, stalled:bool}
+
+priv struct DefenseTeam {
+    id:i64, rows:Vec<Map<str,std.json.Value>> = [], n:u64 = 0, tele:f64 = 0.0, tracked:f64 = 0.0
+    gave:[f64;3] = [0.0,0.0,0.0], got:[f64;3] = [0.0,0.0,0.0]
+    hold:f64 = 0.0, held:f64 = 0.0, defending:u64 = 0
+    blocks:Vec<Credit> = [], stats:CrossStats = CrossStats {}
+}
+
+priv struct DefenseEvent {
+    locations:Map<u64,f64> = Map.new()
+    excluded:Vec<Exclusion> = []
+    stats:CrossStats = CrossStats {}
+    delays:Vec<f64> = []
+    n:u64 = 0, defending:u64 = 0
+    gave:[f64;3] = [0.0,0.0,0.0], hold:f64 = 0.0
+}
+
+priv fn total_defense(a:[f64]) -> f64 {a[0]+a[1]+a[2]}
+
+priv fn defense_record(md:Match,team:Team,robot:RobotGrid,episodes:Vec<Episode>,ats:Vec<Vec<Attempt>>,robots:Vec<RobotGrid>,idx:u64,step:f64,p:Map<str,std.json.Value>,mut acc:DefenseTeam,mut event:DefenseEvent) {
+    let reason = md.defense_exclusions.get_cloned(team.id)
+    let counted = robot.seen && robot.tele >= param(p,"min_tracked_s") && reason.is_none()
+    let row = match_head(md,team)
+    let eps:Vec<Map<str,std.json.Value>> = []
+    let crossings:Vec<Map<str,std.json.Value>> = []
+    let gave:Map<i64,f64> = Map.new()
+    let got:Map<i64,f64> = Map.new()
+    let match_stats = DefenseTeam {id:team.id}
+    for e in episodes {
+        if e.defender != team.id && e.target != team.id {continue}
+        eps.push(episode_row(e,team,md.field))
+        if e.defender == team.id {
+            add_seconds(mut gave,e.target,e.seconds)
+            match_stats.gave[e.kind] += e.seconds
+            if e.kind == 0 {match_stats.hold += e.hold}
+            if counted {
+                for cell in e.locations {
+                    let seconds = event.locations.get(cell) ?? 0.0
+                    event.locations.insert(cell,seconds+step)
+                }
+            }
+        } else {
+            add_seconds(mut got,e.defender,e.seconds)
+            match_stats.got[e.kind] += e.seconds
+            if e.kind == 0 {match_stats.held += e.hold}
+        }
+    }
+    eps.sort_by(episode_order)
+    for a in ats[idx] {crossings.push(crossing_row(a))}
+    let seconds = total_defense(match_stats.gave)
+    num(mut row,"teleop_tracked_s",robot.tele,1)
+    num(mut row,"coverage",robot.tele/140.0,3)
+    put(mut row,"counted",counted)
+    num(mut row,"def_s",seconds,1)
+    for k in 0..3u64 {num(mut row,"${type_name(k)}_s",match_stats.gave[k],1)}
+    num(mut row,"hold_s",match_stats.hold,1)
+    num(mut row,"defended_s",total_defense(match_stats.got),1)
+    num(mut row,"held_s",match_stats.held,1)
+    put(mut row,"targets",targets(gave))
+    put(mut row,"defended_by",targets(got))
+    put(mut row,"episodes",eps)
+    put(mut row,"crossings",crossings)
+    if reason is .Some(why) {
+        put(mut row,"excluded",why)
+        event.excluded.push(Exclusion {match_key:md.source.match_key.clone(),team:team.id,reason:why.clone()})
+    }
+    acc.tracked += score(row,"teleop_tracked_s")
+    acc.rows.push(move row)
+    if !counted {return}
+    acc.n += 1
+    acc.tele += robot.tele
+    for k in 0..3u64 {
+        acc.gave[k] += match_stats.gave[k]
+        acc.got[k] += match_stats.got[k]
+    }
+    acc.hold += match_stats.hold
+    acc.held += match_stats.held
+    if seconds+1e-9 >= param(p,"defending_match_s") {acc.defending += 1}
+    for a in ats[idx] {
+        add_crossing(mut acc.stats,a)
+        add_crossing(mut event.stats,a)
+    }
+    for i in 0..ats.len() {
+        for at in ats[i] {
+            if at.blockers.contains(team.id) {
+                acc.blocks.push(Credit {target:robots[i].id,delay:if at.success {at.duration} else {std.f64.NAN},stalled:at.stuck>=1.0})
+            }
+        }
+    }
+}
+
+priv fn defense_team(acc:DefenseTeam,base:Map<i64,f64>,p:Map<str,std.json.Value>,mut event:DefenseEvent) -> Ranked {
+    event.n += acc.n
+    event.defending += acc.defending
+    for k in 0..3u64 {event.gave[k] += acc.gave[k]}
+    event.hold += acc.hold
+    let row = team_head(acc.id,acc.rows,acc.n,p)
+    let n = acc.n.to_f64()
+    let total = total_defense(acc.gave)
+    let per_match = ratio(total,n)
+    num(mut row,"teleop_tracked_s_per_match",ratio(acc.tele,n),1)
+    num(mut row,"coverage",ratio(acc.tracked,140.0*acc.rows.len().to_f64()),3)
+    num(mut row,"def_s_per_match",per_match,1)
+    num(mut row,"defended_s_per_match",ratio(total_defense(acc.got),n),1)
+    let top:u64 = 0
+    for k in 0..3u64 {
+        let name = type_name(k)
+        if acc.gave[k] > acc.gave[top] {top = k}
+        num(mut row,"${name}_s_per_match",ratio(acc.gave[k],n),1)
+        num(mut row,"defended_${name}_s_per_match",ratio(acc.got[k],n),1)
+    }
+    num(mut row,"hold_s_per_match",ratio(acc.hold,n),1)
+    num(mut row,"held_s_per_match",ratio(acc.held,n),1)
+    num(mut row,"def_share",ratio(total,acc.tele),3)
+    put(mut row,"matches_defending",acc.defending)
+    let main_type:Option<str> = .None
+    if per_match >= 3.0 {main_type = .Some(if acc.gave[top] >= 0.6*total {type_name(top)} else {"mixed"})}
+    put(mut row,"main_type",main_type)
+    let deltas:Vec<f64> = []
+    let stalls:u64 = 0
+    for b in acc.blocks {
+        if b.stalled {stalls += 1}
+        if !b.delay.is_finite() {continue}
+        let typical = base.get(b.target) ?? continue
+        deltas.push(b.delay-typical)
+    }
+    put(mut row,"blocks",acc.blocks.len())
+    num(mut row,"block_delay_s",if deltas.len() >= 3 {quantile(deltas,0.5)} else {std.f64.NAN},1)
+    num(mut row,"block_stall_rate",if acc.blocks.len() >= 3 {stalls.to_f64()/acc.blocks.len().to_f64()} else {std.f64.NAN},3)
+    let c = acc.stats
+    let clean = quantile(c.clean_times,0.5)
+    let blocked = quantile(c.blocked_times,0.5)
+    let delay = std.f64.NAN
+    if c.blocked >= 3 && c.blocked_times.len() > 0 && c.clean_times.len() >= 5 {
+        delay = blocked-clean
+        event.delays.push(delay)
+    }
+    put(mut row,"cross_clean_n",c.clean)
+    put(mut row,"cross_blocked_n",c.blocked)
+    num(mut row,"cross_clean_s",clean,1)
+    num(mut row,"cross_blocked_s",blocked,1)
+    num(mut row,"cross_delay_s",delay,1)
+    Ranked {id:acc.id,score:score(row,"def_s_per_match"),secondary:param(row,"def_share"),row:move row}
+}
+
+priv fn defense_locations(event:DefenseEvent) -> Map<str,std.json.Value> {
+    let out:Map<str,std.json.Value> = Map.new()
+    put(mut out,"cell_m",0.5f64)
+    let field:Vec<f64> = [FIELD_2026,8.069]
+    put(mut out,"field_m",field)
+    let keys = event.locations.keys()
+    keys.sort()
+    for i in 0..2u64 {
+        let row:Map<str,std.json.Value> = Map.new()
+        for k in 0..3u64 {
+            let cells:Vec<Vec<f64>> = []
+            for key in keys {
+                if key/100000 != i*3+k {continue}
+                let seconds = rounded(event.locations.get(key) ?? 0.0,1)
+                if seconds > 0.0 {cells.push([((key%100000)/1000).to_f64(),(key%1000).to_f64(),seconds])}
+            }
+            put(mut row,type_name(k),cells)
+        }
+        put(mut out,if i == 0 {"defender"} else {"target"},row)
+    }
+    out
+}
+
+priv fn defense_summary(mut event:DefenseEvent) -> Map<str,std.json.Value> {
+    let out:Map<str,std.json.Value> = Map.new()
+    put(mut out,"robot_matches",event.n)
+    put(mut out,"defending_robot_matches",event.defending)
+    let seconds:Map<str,std.json.Value> = Map.new()
+    for k in 0..3u64 {num(mut seconds,type_name(k),event.gave[k],1)}
+    num(mut seconds,"hold",event.hold,1)
+    put(mut out,"seconds_by_type",seconds)
+    let c = event.stats
+    let crossing:Map<str,std.json.Value> = Map.new()
+    put(mut crossing,"clean_n",c.clean)
+    put(mut crossing,"blocked_n",c.blocked)
+    num(mut crossing,"clean_median_s",quantile(c.clean_times,0.5),2)
+    num(mut crossing,"blocked_median_s",quantile(c.blocked_times,0.5),2)
+    num(mut crossing,"stuck_clean",ratio(c.clean_stalls.to_f64(),c.clean.to_f64()),3)
+    num(mut crossing,"stuck_blocked",ratio(c.blocked_stalls.to_f64(),c.blocked.to_f64()),3)
+    num(mut crossing,"paired_delay_s",quantile(event.delays,0.5),2)
+    put(mut crossing,"paired_teams",event.delays.len())
+    put(mut out,"crossing",crossing)
+    put(mut out,"where",defense_locations(event))
+    let zones:Map<str,std.json.Value> = Map.new()
+    put(mut zones,"alliance_zone_x",HUB_NEAR)
+    put(mut zones,"barrier_far_x",HUB_FAR)
+    put(mut out,"zones",zones)
+    let clock:Map<str,std.json.Value> = Map.new()
+    put(mut clock,"auto_s",20.0f64)
+    put(mut clock,"teleop_s",140.0f64)
+    put(mut out,"clock",clock)
+    event.excluded.sort_by {a,b =>
+        if a.match_key < b.match_key { return .Less }
+        if a.match_key > b.match_key { return .Greater }
+        compare_float(a.team.to_f64(),b.team.to_f64())
+    }
+    put(mut out,"excluded",event.excluded)
+    out
+}
+
+priv fn defense_legend(p:Map<str,std.json.Value>,n:u64) -> str {
+    let press = decimal(param(p,"press_m"))
+    let hold = decimal(param(p,"hold_min_gap_s"))
+    let contact = decimal(param(p,"contact_m"))
+    let gap = decimal(param(p,"merge_gap_s"))
+    let episode = decimal(param(p,"min_episode_s"))
+    let defending = decimal(param(p,"defending_match_s"))
+    let text = "Defense is read from where both robots are, every teleop moment both are tracked. CROSSING: blocking a robot on its way home across its own barrier (bump or trench), by pressing it (within $press m) or standing in its lane ahead of it; this includes a robot that vanishes from tracking at its barrier for $hold s or more while an opponent guards the exit (a robot held on the bump is often hidden behind the hub), shown as a hold. ZONE: contact (within $contact m) with a robot settled in its own alliance zone. NEUTRAL: contact on the home side of a robot in its own half of the neutral zone. Moments closer than $gap s join into one episode; episodes under $episode s are dropped. Seconds are a lower bound: both robots must be tracked at that moment. The split between types is provisional (it only loosely matches what human scouts wrote down). Resource defense (standing between a robot and the fuel on the floor) is not detected. A crossing home counts as BLOCKED when a defender was on it for 0.4 s of its first 1 s, CLEAN when no opponent was on that side of the field at all; delay = median time home blocked minus clean (needs 3 blocked and 5 clean crossings). A defending match has >= $defending s of labelled defense. "
+    if n > 0 {
+        let suffix = if n == 1 {" is"} else {"es are"}
+        text.push("$n robot-match$suffix left out by hand (the robot was not playing, for example it died on the field) and shown dimmed. ")
+    }
+    text.push(motion_legend(p))
+    text
+}
+
+priv fn defense_types(matches:Vec<Match>,p:Map<str,std.json.Value>) -> Map<str,std.json.Value> {
+    let event = DefenseEvent {}
+    let indices:Map<i64,u64> = Map.new()
+    let teams:Vec<DefenseTeam> = []
+    for id in team_ids(matches) {
+        indices.insert(id,teams.len())
+        teams.push(DefenseTeam {id:id})
+    }
+    for md in matches {
+        let step = grid_step(md.dt)
+        let robots = grid_robots(md,step,p)
+        let episodes = identify_episodes(robots,md,step,p)
+        let ats:Vec<Vec<Attempt>> = []
+        for r in robots {ats.push(judged_crossings(r,robots,episodes,step))}
+        for team in md.teams {
+            if md.excluded.contains(team.id) {continue}
+            let j = indices.get(team.id) ?? continue
+            for i in 0..robots.len() {
+                if robots[i].id != team.id {continue}
+                defense_record(md,team,robots[i],episodes,ats,robots,i,step,p,mut teams[j],mut event)
+            }
+        }
+    }
+    let baseline:Map<i64,f64> = Map.new()
+    for t in teams {
+        if t.stats.clean_times.len() >= 5 {baseline.insert(t.id,quantile(t.stats.clean_times,0.5))}
+    }
+    let ranking:Vec<Ranked> = []
+    for t in teams {ranking.push(defense_team(t,baseline,p,mut event))}
+    let out = ranked(move ranking,"def_s_per_match",defense_legend(p,event.excluded.len()))
+    put(mut out,"event_summary",defense_summary(mut event))
+    out
+}

@@ -59,3 +59,24 @@ test "histogram interpolation and JSON missing values" {
     num(mut row,"missing",ratio(0.0,0.0),2)
     assert std.json.encode(row) == r#"{"count":2,"avg":1.5,"missing":null}"#
 }
+
+priv fn jstr(row:std.json.Value,key:str) -> str {
+    let v = row.get(key) ?? return ""
+    v.as_str().unwrap_or("")
+}
+
+priv fn jnum(row:std.json.Value,key:str) -> f64 {
+    let v = row.get(key) ?? return std.f64.NAN
+    if v.as_f64() is .Some(x) {return x}
+    if v.as_str() is .Some(s) {return std.num.parse_f64(s.trim()) ?? std.f64.NAN}
+    std.f64.NAN
+}
+
+priv fn jint(row:std.json.Value,key:str) -> i64 {
+    let v = row.get(key) ?? return 0
+    if v.as_i64() is .Some(x) {return x}
+    if v.as_str() is .Some(s) {return std.num.parse_i64(s.trim()) ?? 0}
+    0
+}
+
+priv fn flag(v:bool) -> f64 { if v {1.0} else {0.0} }

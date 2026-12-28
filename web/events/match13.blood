@@ -1,0 +1,193 @@
+namespace events
+
+pub const MATCH13_CACHE_DIR:str = "data/match13_cache"
+pub const MATCH13_LEGACY_DIR:str = "docs/blog/cmp/data"
+
+// Keep memoization local to the owner of the event session. A failed lookup
+// is memoized too. Refresh bypasses both this table and on-disk snapshots.
+pub struct Match13 {
+    allow_network:bool = true,
+    cache_dir:str = MATCH13_CACHE_DIR,
+    timeout_s:f64 = 10.0,
+    priv memo:Map<str,Option<std.json.Value>> = Map.new()
+}
+
+pub fn match13() -> Match13 { Match13 {} }
+
+pub fn clear_cache(mut cache:Match13) { cache.memo = Map.new() }
+
+pub fn get_base_url() -> str needs { std.sys.Env } {
+    let raw = (std.sys.Env.var("MATCH13_BASE_URL") ?? "").trim()
+    let end = raw.len()
+    while end > 0 && raw.byte(end-1) == '/' { end -= 1 }
+    if end == 0 { return MATCH13_BASE_URL }
+    raw[0..end].clone()
+}
+
+priv fn has_matches(doc:std.json.Value) -> bool {
+    let .Some(matches) = doc.get_view("matches") else { return false }
+    matches.is_array()
+}
+
+priv fn read_snapshot(path:str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) ?? return .None
+    let doc = std.json.Value.parse_bytes(bytes) ?? return .None
+    if !has_matches(doc) { return .None }
+    .Some(move doc)
+}
+
+priv fn remote_matches(event_key:str, cache:Match13, path:str) -> Option<std.json.Value>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !cache.allow_network { return .None }
+    let key = match13_api_key()
+    if key.is_empty() { return .None }
+    let url = "${get_base_url()}/events/$event_key/matches"
+    let doc = fetch_json(url,"Authorization: Bearer $key",cache.timeout_s) ?? return .None
+    if !has_matches(doc) { return .None }
+    // A read-only volume can still use the current response.
+    std.sys.Fs.make_dir_all(cache.cache_dir) ?? ()
+    std.sys.Fs.write_atomic(path,doc.encode()) ?? ()
+    .Some(move doc)
+}
+
+pub fn load_event_matches(mut cache:Match13, event_key:str, refresh:bool) -> Option<std.json.Value>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let key = event_key.trim()
+    if !valid_key(key) { return .None }
+    let name = "match13_${key}_matches.json"
+    let path = std.path.join(cache.cache_dir,name)
+    if !refresh {
+        if cache.memo.lookup(path) is .Some(saved) { return saved.clone() }
+        for candidate in [path.clone(),std.path.join(MATCH13_LEGACY_DIR,name)] {
+            if read_snapshot(candidate) is .Some(doc) {
+                cache.memo.insert(path.clone(),.Some(doc.clone()))
+                return .Some(doc.clone())
+            }
+        }
+    }
+    let fetched = remote_matches(key,cache,path)
+    cache.memo.insert(move path,fetched.clone())
+    fetched
+}
+
+@derive(std.Json)
+pub struct ExpectedPoints {
+    teleop_xp:Option<f64> = .None, auto_xp:Option<f64> = .None,
+    endgame_xp:Option<f64> = .None, total_xp:Option<f64> = .None,
+    source:str = "post"
+}
+
+priv fn rating(raw:std.json.Value, name:str) -> Option<f64> {
+    let item = raw.get(name) ?? return .None
+    if item.as_str() is .Some(s) {
+        let n = std.num.parse_f64(s.trim()) ?? return .None
+        if n.is_finite() { return .Some(n) }
+        return .None
+    }
+    item.as_f64()
+}
+
+priv fn pick(raw:std.json.Value, field:str, prefer_pre:bool) -> Option<f64> {
+    let pre = "${field}Pre"
+    let post = "${field}Post"
+    let first = if prefer_pre { pre.clone() } else { post.clone() }
+    if rating(raw,first) is .Some(n) { return .Some(n) }
+    rating(raw,if prefer_pre { post } else { pre })
+}
+
+priv fn team_entry(raw:std.json.Value, prefer_pre:bool) -> ExpectedPoints {
+    let source = if prefer_pre && !(raw.get("xTelePre") ?? .Null).is_null() { "pre" } else { "post" }
+    ExpectedPoints {
+        teleop_xp:pick(raw,"xTele",prefer_pre),auto_xp:pick(raw,"xAuto",prefer_pre),
+        endgame_xp:pick(raw,"xEnd",prefer_pre),total_xp:pick(raw,"xp",prefer_pre),source:move source
+    }
+}
+
+// Match13 also supplies short keys with no event prefix. A bare playoff
+// round means set 1. Equal keys preserve the feed's order.
+priv fn match_order(key:str) -> Vec<i64> {
+    let start = (key.find("_") ?? key.len())
+    let tail = if start < key.len() { key[start+1..key.len()].clone() } else { key.clone() }
+    if tail.starts_with("qm") { return [0,1,std.num.parse_i64(tail[2..tail.len()]) ?? 0] }
+    let levels:Vec<str> = ["ef","qf","sf","f"]
+    for i in 0..levels.len() {
+        if !tail.starts_with(levels[i]) { continue }
+        let rank = i.to_i64()+1
+        let rest = tail[levels[i].len()..tail.len()].clone()
+        let parts = rest.split("m")
+        if parts.len() > 2 { return [rank,0,0] }
+        let first = std.num.parse_i64(parts[0]) ?? return [rank,0,0]
+        if parts.len() == 1 { return [rank,1,first] }
+        let second = std.num.parse_i64(parts[1]) ?? return [rank,0,0]
+        return [rank,first,second]
+    }
+    [9,0,0]
+}
+
+priv struct RatingMatch { key:str, pos:u64, order:Vec<i64> }
+
+priv fn rating_order(a:RatingMatch,b:RatingMatch) -> Ordering {
+    for i in 0..3u64 {
+        if a.order[i] < b.order[i] { return .Less }
+        if a.order[i] > b.order[i] { return .Greater }
+    }
+    if a.pos < b.pos { return .Less }
+    if a.pos > b.pos { return .Greater }
+    .Equal
+}
+
+pub fn team_xp(doc:std.json.Value, match_key:Option<str>, prefer_pre:bool) -> Map<str,ExpectedPoints> {
+    let result = Map.new<str,ExpectedPoints>()
+    let .Some(matches) = doc.get_view("matches") else { return result }
+    let ordered:Vec<RatingMatch> = []
+    for i in 0..matches.len() {
+        let .Some(m) = matches.at_view(i) else { continue }
+        let key = (m.get("key") ?? .Null).as_str() ?? ""
+        ordered.push(RatingMatch {order:match_order(key),key:move key,pos:i})
+    }
+    ordered.sort_by(rating_order)
+    let found = Set.new<str>()
+    for item in ordered {
+        let .Some(m) = matches.at_view(item.pos) else { continue }
+        let .Some(teams) = m.get_view("teams") else { continue }
+        let target = item.key != "" && match_key == .Some(item.key.clone())
+        if teams is .Object {keys,values} {
+            for i in 0..keys.len() {
+                let name = keys.get(i).trim()
+                if !values.get(i).is_object() || (!target && found.contains(name)) { continue }
+                if target { let _ = found.insert(name.clone()) }
+                result.insert(move name,team_entry(values.get(i),target && prefer_pre))
+            }
+        }
+    }
+    result
+}
+
+pub fn get_match_team_xp(mut cache:Match13, event_key:str, match_key:Option<str>, prefer_pre:bool)
+    -> Map<str,ExpectedPoints> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(doc) = load_event_matches(mut cache,event_key,false) else { return Map.new() }
+    team_xp(doc,match_key,prefer_pre)
+}
+
+pub fn xp_inputs(teams:Vec<str>, xp:Map<str,ExpectedPoints>) -> Vec<f64> {
+    let data:Vec<f64> = []
+    for team in teams {
+        let value = xp.get(team) ?? ExpectedPoints {}
+        data.push(if xp.contains(team) { 1.0 } else { 0.0 })
+        data.push(value.auto_xp.unwrap_or(std.f64.NAN))
+        data.push(value.teleop_xp.unwrap_or(std.f64.NAN))
+        data.push(value.total_xp.unwrap_or(std.f64.NAN))
+    }
+    data
+}
+
+pub fn xp_ratios(teams:Vec<str>, xp:Map<str,ExpectedPoints>, period:str, min_xp:f64) -> (Map<str,f64>,bool) {
+    let unique:Vec<str> = []
+    for team in teams { if !unique.contains(team) { unique.push(team.clone()) } }
+    let inputs = xp_inputs(unique,xp)
+    let weights = Vec.filled<f64>(unique.len(),0.0)
+    let used = scorer.expected_prior(period == "auto",min_xp,inputs,mut weights)
+    let result = Map.new<str,f64>()
+    for i in 0..unique.len() { result.insert(unique[i].clone(),weights[i]) }
+    (move result,used)
+}

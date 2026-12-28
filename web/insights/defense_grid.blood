@@ -1,0 +1,240 @@
+namespace insights
+
+priv fn lane(y:f64) -> str {
+    let trench = 49.82*0.0254
+    if y < trench || y > 8.069-trench { return "trench" }
+    if (y >= 1.5772 && y <= 3.4312) || (y >= 4.638 && y <= 6.492) { return "bump" }
+    "other"
+}
+
+priv struct Attempt {
+    start:u64, end:u64, lane:Option<str>, success:bool
+    t0:f64, duration:f64, stuck:f64
+    blocked:bool = false, clean:bool = false, blockers:Vec<i64> = []
+}
+
+priv struct GridPoint {
+    x:f64 = std.f64.NAN, y:f64 = std.f64.NAN, ax:f64 = std.f64.NAN, ay:f64 = std.f64.NAN
+    hx:f64 = std.f64.NAN, hy:f64 = std.f64.NAN, speed:f64 = std.f64.NAN
+    teleop:bool = false, side:bool = false
+    attempting:bool = false, shooting:bool = false, gap_end:u64 = 0
+}
+
+priv struct RobotGrid {
+    id:i64, red:bool, tele:f64, seen:bool
+    samples:Vec<GridPoint>, attempts:Vec<Attempt> = []
+}
+
+priv fn grid_step(dt:f64) -> f64 {
+    let step = rounded((dt/0.05).round_ties_even()*0.05,2)
+    if step >= 0.05 {step} else {0.2}
+}
+
+// A robot may be hidden behind a hub during a defended crossing. Gap
+// endpoints and the first post-crossing seconds stay on the same time grid.
+priv fn attempts(mut robot:RobotGrid,step:f64,p:Map<str,std.json.Value>) {
+    let data:Vec<f64> = [HUB_NEAR,HUB_FAR,step,param(p,"gap_reset_s"),param(p,"approach_m"),param(p,"settle_m"),param(p,"abort_m")]
+    let gaps:Vec<f64> = [HUB_NEAR,HUB_FAR,step,param(p,"hold_min_gap_s"),param(p,"hold_max_gap_s")]
+    let n = robot.samples.len()
+    for i in 0..n {
+        let s = robot.samples[i]
+        for x in [i.to_f64()*step,flag(s.x.is_finite()),s.ax,s.speed] {data.push(x)}
+        gaps.push(flag(s.teleop))
+        gaps.push(s.ax)
+    }
+    let starts = Vec.filled<f64>(n,0.0)
+    let result = Vec.filled<f64>(4*n,0.0)
+    assert scouting.attempts(data,mut result) == 1
+    assert scouting.gaps(gaps,mut starts) == 1
+    let post = (param(p,"post_s")/step+1e-9).to_u64()
+    for i in 0..n {
+        if starts[i] != 0.0 {robot.samples[starts[i].to_u64()-1].gap_end = i}
+        if result[4*i] == 0.0 {continue}
+        let success = result[4*i] == 1.0
+        let start = result[4*i+1].to_u64()
+        let band = result[4*i+2]
+        let end = if success {std.num.min(i+post,n-1)} else {i}
+        for j in start..(end+1) { robot.samples[j].attempting = true }
+        if !robot.samples[start].teleop {continue}
+        let t0 = step*start.to_f64()
+        let l:Option<str> = if band < 0.0 {.None} else {.Some(lane(robot.samples[band.to_u64()].y))}
+        robot.attempts.push(Attempt {start:start,end:i,t0:t0,duration:i.to_f64()*step-t0,lane:move l,success:success,stuck:result[4*i+3]})
+    }
+}
+
+priv fn shot_mask(mut robot:RobotGrid,step:f64,fuel:std.json.Value,pad:f64) {
+    let .Some(volleys) = fuel.get_view("volleys") else {return}
+    for i in 0..volleys.len() {
+        let .Some(v) = volleys.at_view(i) else {continue}
+        if jint(v,"robot") != robot.id || jstr(v,"action") != "shooting" {continue}
+        let a = jnum(v,"t_start")-pad
+        let b = jnum(v,"t_end")+pad
+        for j in 0..robot.samples.len() {
+            let t = j.to_f64()*step
+            if t >= a && t <= b {robot.samples[j].shooting = true}
+        }
+    }
+}
+
+priv fn grid_robots(md:Match,step:f64,p:Map<str,std.json.Value>) -> Vec<RobotGrid> {
+    let traces:Vec<Trace> = []
+    let n:u64 = 0
+    for team in md.teams {
+        let tr = trace(team,md,p)
+        if tr.points.len() > 0 {
+            let tmax = tr.points[tr.points.len()-1].time.t
+            n = std.num.max(n,(tmax/step).round_ties_even().to_u64()+1)
+        }
+        traces.push(move tr)
+    }
+    let robots:Vec<RobotGrid> = []
+    let side_x = HUB_FAR+param(p,"side_margin_m")
+    for i in 0..traces.len() {
+        let tr = traces[i]
+        let team = md.teams[i]
+        let samples = Vec.filled<GridPoint>(n,GridPoint {})
+        for a in tr.points {
+            if a.segment < 0.0 || !a.x.is_finite() || a.time.t < 0.0 {continue}
+            let index = (a.time.t/step).round_ties_even().to_u64()
+            if index >= n {continue}
+            let (hx,hy) = project(md.field,a.x,a.y,!team.red)
+            samples[index] = GridPoint {x:a.x,y:a.y,ax:a.ax,ay:a.ay,hx:hx,hy:hy,speed:a.speed,
+                teleop:a.time.teleop,side:a.time.teleop && hx <= side_x}
+        }
+        let robot = RobotGrid {id:team.id, red:team.red, samples:move samples,tele:tr.tele_s,seen:tr.points.len()>0}
+        if robot.seen {
+            attempts(mut robot,step,p)
+            shot_mask(mut robot,step,md.fuel,param(p,"shoot_pad_s"))
+        }
+        robots.push(move robot)
+    }
+    robots.sort_by_key {r => r.id}
+    robots
+}
+
+@derive(Copy)
+priv struct Contest { target:u64 = 0, code:u64 = 0, hidden:bool = false, priority:f64 = 9e9 }
+
+priv fn pair_contest(d:RobotGrid,t:RobotGrid,index:u64,step:f64,p:Map<str,std.json.Value>,mut labels:Vec<Contest>) {
+    let data:Vec<f64> = [HUB_NEAR,HUB_FAR,FIELD_2026,step,param(p,"guard_reach_m"),param(p,"guard_dy_m"),param(p,"press_m"),
+        param(p,"contact_m"),param(p,"approach_m"),param(p,"nz_contact_m"),param(p,"hold_dy_m"),param(p,"hold_min_s")]
+    for i in 0..labels.len() {
+        let a = d.samples[i]
+        let b = t.samples[i]
+        let dist = (a.x-b.x).hypot(a.y-b.y)
+        for x in [flag(a.teleop),a.hx,a.hy,flag(b.x.is_finite()),b.ax,b.ay,dist,
+                  flag(b.attempting),flag(b.shooting),b.gap_end.to_f64(),b.ay] {data.push(x)}
+    }
+    let result = Vec.filled<f64>(3*labels.len(),0.0)
+    assert scouting.contest(data,mut result) == 1
+    for i in 0..labels.len() {
+        if result[3*i] > 0.0 && result[3*i+2] < labels[i].priority {
+            labels[i] = Contest {target:index,code:result[3*i].to_u64(),hidden:result[3*i+1]>0.0,priority:result[3*i+2]}
+        }
+    }
+}
+
+priv struct Episode {
+    defender:i64, target:i64, kind:u64, start:u64, end:u64
+    t0:f64, t1:f64, seconds:f64, hidden:bool, hold:f64
+    dx:f64, dy:f64, tx:f64, ty:f64
+    locations:Vec<u64> = []
+}
+
+priv fn cell_key(x:f64,y:f64) -> u64 {
+    let ix = std.num.min(33.0,std.num.max(0.0,(x*2.0).floor())).to_u64()
+    let iy = std.num.min(16.0,std.num.max(0.0,(y*2.0).floor())).to_u64()
+    ix*1000+iy
+}
+
+priv fn collect_episode(d:RobotGrid,t:RobotGrid,step:f64,labels:Vec<Contest>,idx:Vec<u64>,minimum:f64,mut episodes:Vec<Episode>) {
+    let seconds = idx.len().to_f64()*step
+    if idx.len() == 0 || seconds+1e-9 < minimum {return}
+    let a = idx[0]
+    let b = idx[idx.len()-1]
+    let kind = labels[a].code - 1
+    let hidden:u64 = 0
+    let dx:Vec<f64> = []
+    let dy:Vec<f64> = []
+    let tx:Vec<f64> = []
+    let ty:Vec<f64> = []
+    let cells:Vec<u64> = []
+    for i in idx {
+        let ds = d.samples[i]
+        let ts = t.samples[i]
+        if labels[i].hidden {hidden += 1}
+        if ds.x.is_finite() {
+            dx.push(ds.x)
+            dy.push(ds.y)
+            cells.push(kind*100000+cell_key(ds.hx,ds.hy))
+        }
+        if ts.x.is_finite() {
+            tx.push(ts.x)
+            ty.push(ts.y)
+            cells.push((3+kind)*100000+cell_key(ts.ax,ts.ay))
+        }
+    }
+    episodes.push(Episode {defender:d.id,target:t.id,kind:kind,start:a,end:b,
+        t0:a.to_f64()*step,t1:b.to_f64()*step,seconds:seconds,hidden:2*hidden>idx.len(),hold:hidden.to_f64()*step,
+        dx:mean(dx),dy:mean(dy),tx:mean(tx),ty:mean(ty),locations:move cells})
+}
+
+priv fn identify_episodes(robots:Vec<RobotGrid>,md:Match,step:f64,p:Map<str,std.json.Value>) -> Vec<Episode> {
+    let result:Vec<Episode> = []
+    let gap = param(p,"merge_gap_s")
+    let minimum = param(p,"min_episode_s")
+    for d in robots {
+        if !d.seen || md.defense_exclusions.contains(d.id) {continue}
+        let labels = Vec.filled<Contest>(d.samples.len(),Contest {})
+        for k in 0..robots.len() {
+            let t = robots[k]
+            if t.seen && d.red != t.red {pair_contest(d,t,k,step,p,mut labels)}
+        }
+        for k in 0..robots.len() {
+            let t = robots[k]
+            if !t.seen || d.red == t.red {continue}
+            for code in 1..4u64 {
+                let idx:Vec<u64> = []
+                for i in 0..labels.len() {
+                    if labels[i].target != k || labels[i].code != code {continue}
+                    if idx.len() > 0 && (i-idx[idx.len()-1]).to_f64()*step > gap+1e-9 {
+                        collect_episode(d,t,step,labels,idx,minimum,mut result)
+                        idx.clear()
+                    }
+                    idx.push(i)
+                }
+                collect_episode(d,t,step,labels,idx,minimum,mut result)
+            }
+        }
+    }
+    result.sort_by {a,b =>
+        if a.start != b.start {return compare_float(a.t0,b.t0)}
+        compare_float(a.target.to_f64(),b.target.to_f64())
+    }
+    result
+}
+
+priv fn judged_crossings(target:RobotGrid,robots:Vec<RobotGrid>,episodes:Vec<Episode>,step:f64) -> Vec<Attempt> {
+    let w = (1.0/step).round_ties_even().to_u64()
+    let results:Vec<Attempt> = []
+    for at in target.attempts {
+        let a = at.clone()
+        let span = Vec.filled<bool>(target.samples.len(),false)
+        for e in episodes {
+            if e.kind != 0 || e.target != target.id || e.end < a.start {continue}
+            if e.start <= a.start+w && !a.blockers.contains(e.defender) {a.blockers.push(e.defender)}
+            for i in e.start..(e.end+1) {span[i] = true}
+        }
+        let first:u64 = 0
+        for j in a.start..std.num.min(span.len(),a.start+w+1) {if span[j] {first += 1}}
+        a.blocked = first.to_f64()*step+1e-9 >= 0.4
+        if !a.blocked {a.blockers.clear()} else {a.blockers.sort()}
+        a.clean = true
+        for i in a.start..(a.end+1) {
+            if span[i] {a.clean = false;break}
+            for r in robots { if r.red != target.red && r.samples[i].side {a.clean = false;break} }
+        }
+        results.push(move a)
+    }
+    results
+}

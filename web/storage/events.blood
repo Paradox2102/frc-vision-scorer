@@ -249,3 +249,32 @@ pub fn save_match_results(db:Database, key:str, patch:Map<str,std.json.Value>) -
     run_script(db,"COMMIT")?
     result
 }
+
+// Event imports persist the whole schedule under a single writer lock.
+// The event_id on each match is resolved here from the event being loaded.
+pub struct ScheduledMatch {
+    details:Match,
+    blue:Vec<str>,
+    red:Vec<str>
+}
+
+priv fn assign_roster(db:Database, id:i64, alliance:str, teams:Vec<str>) needs { SQLite } fails { Error } {
+    for i in 0..teams.len() {
+        let _ = upsert_match_robot(db,id,alliance,i.to_i64()+1,teams[i])?
+    }
+}
+
+pub fn save_schedule(db:Database, event:Event, schedule:Vec<ScheduledMatch>) -> i64 needs { SQLite } fails { Error } {
+    run_script(db,"BEGIN IMMEDIATE")?
+    errdefer rollback(db)
+    let event_id = upsert_event(db,event)?
+    for item in schedule {
+        let details = item.details.clone()
+        details.event_id = event_id
+        let mid = upsert_match(db,details)?
+        assign_roster(db,mid,"blue",item.blue)?
+        assign_roster(db,mid,"red",item.red)?
+    }
+    run_script(db,"COMMIT")?
+    event_id
+}

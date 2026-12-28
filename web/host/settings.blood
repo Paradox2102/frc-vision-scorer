@@ -203,3 +203,14 @@ test "snapshots preserve precedence, canonical keys and the job's original value
     values.insert(name.clone(),std.json.Value.from_i64(-10))
     assert (try snapshot(s,values)).is_err()
 }
+
+priv fn selected(s:Settings,name:str) -> str {
+    let inputs = layers(s,Map.new())
+    for k in s.entries {
+        if k.name == name {
+            let value = description(s,inputs,k).effective
+            return value.as_str() ?? value.encode()
+        }
+    }
+    ""
+}

@@ -1,0 +1,121 @@
+namespace host
+
+priv fn exists(path:str) -> bool needs {std.sys.Fs} {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn gallery_model(backend:str) -> str needs { std.sys.Fs,std.sys.Env } {
+    let fallback = storage.active_model()
+    if backend != "s4" || !(exists("/dev/nvidiactl") || exists("/dev/kfd") || exists("/System/Library/Frameworks/Metal.framework")) {
+        return fallback
+    }
+    let root = std.sys.Env.var("PARALLAX_MODEL_ROOT") ?? "."
+    let path = "$root/data/teacher/models/s4_embedder.pt"
+    let data = std.sys.Fs.read(path) ?? return fallback
+    let sha = std.crypto.sha256(data)
+    let tag = "s4:s4_embedder:"
+    std.enc.push_hex(mut tag,sha,5)
+    tag
+}
+
+@derive(std.Json)
+priv struct Reader {
+    key:str, label:str, hf_repo:str, status:str, notes:str, approx_gb:f64
+}
+
+@derive(std.Json)
+priv struct Readers {
+    default:str, models:Vec<Reader>, local_judge:bool, default_reader:str
+}
+
+priv fn hf_cache() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let cache = std.sys.Env.var("XDG_CACHE_HOME") ?? "$home/.cache"
+    let hf_home = std.sys.Env.var("HF_HOME") ?? "$cache/huggingface"
+    std.sys.Env.var("HF_HUB_CACHE") ?? (std.sys.Env.var("HUGGINGFACE_HUB_CACHE") ?? "$hf_home/hub")
+}
+
+priv fn cached(root:str,repo:str) -> bool needs { std.sys.Fs } {
+    let slug = std.text.replace(repo,"/","--")
+    let path = "$root/models--$slug/snapshots"
+    let entries = std.sys.Fs.list(path) ?? return false
+    for entry in entries {
+        if entry.kind != .Dir { continue }
+        let files = std.sys.Fs.list(std.path.join(path,entry.name)) ?? continue
+        if !files.is_empty() { return true }
+    }
+    false
+}
+
+priv fn local_judge() -> bool needs { std.sys.Env } {
+    let url = std.sys.Env.var("JEV_URL") ?? return false
+    let parts = std.url.parse(url.trim()) ?? return false
+    parts.scheme == "http" && (parts.host == "localhost" || parts.host == "127.0.0.1")
+}
+
+priv fn reader_picker(reader:str) -> http.Response needs { std.sys.Env,std.sys.Fs } {
+    let root = hf_cache()
+    let choices = domain.readers()
+    let models:Vec<Reader> = []
+    for row in choices {
+        models.push(Reader {
+            key:row.key.clone(), label:row.label.clone(), hf_repo:row.hf_repo.clone(),
+            notes:row.notes.clone(), approx_gb:row.approx_gb,
+            status:if cached(root,row.hf_repo) { "ready" } else { "needs_download" }
+        })
+    }
+    http.Response.json(200,Readers {
+        default:choices[0].key.clone(), models:move models, local_judge:local_judge(), default_reader:reader.clone()
+    })
+}
+
+@derive(std.Json)
+priv struct Backend { id:str, label:str, detail:str }
+@derive(std.Json)
+priv struct SamModel { size:str, label:str, detail:str, available:bool }
+@derive(std.Json)
+priv struct Trackers {
+    default:str, default_backend:str, robot_orientation:bool, vllm_available:bool, vllm_state:str,
+    backends:Vec<Backend>, models:Vec<SamModel>
+}
+
+priv fn sam2_present(size:str) -> bool needs {std.sys.Fs} {
+    (size == "tiny" || size == "small" || size == "base_plus" || size == "large") &&
+        exists("checkpoints/sam2.1_hiera_$size.pt")
+}
+
+priv fn sam2(size:str,label:str,detail:str) -> SamModel needs {std.sys.Fs} {
+    SamModel {size:size.clone(),label:label.clone(),detail:detail.clone(),available:sam2_present(size)}
+}
+
+priv fn vllm_up() -> bool needs {std.sys.Env,std.sys.Process} {
+    let base = std.sys.Env.var("VLM_SERVER_URL") ?? "http://127.0.0.1:8006/v1"
+    let cmd = std.sys.Command {
+        program:"curl", cwd:".", timeout_ns:2000000000,
+        args:["--disable","--proto","=http,https","--max-time","1.5","--fail","--silent","--","$base/models"],
+        stdout:.Null,stderr:.Null
+    }
+    let response = std.sys.Process.run(cmd) ?? return false
+    !response.timed_out
+}
+
+priv fn tracker_picker(orientation:bool) -> http.Response needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
+    let online = vllm_up()
+    let installed = exists(".venv-vllm/bin/vllm")
+    http.Response.json(200,Trackers {
+        default:std.text.lower(std.sys.Env.var("SAM2_MODEL_SIZE") ?? "small"),
+        default_backend:std.text.lower(std.sys.Env.var("TRACKING_BACKEND") ?? "sam3"),
+        robot_orientation:orientation, vllm_available:online || installed,
+        vllm_state:if online { "online" } else if installed { "on-demand" } else { "unavailable" },
+        backends:[
+            Backend {id:"sam3",label:"SAM 3",detail:"instance tracking — best identity, default"},
+            Backend {id:"sam2",label:"SAM 2.1",detail:"Hiera VOS — legacy fallback"}
+        ],
+        models:[
+            sam2("tiny","Tiny","~39M params · fastest, coarsest masks"),
+            sam2("small","Small","~46M params · default, fast"),
+            sam2("base_plus","Base+","~81M params · balanced"),
+            sam2("large","Large","~224M params · slowest, finest masks")
+        ]
+    })
+}

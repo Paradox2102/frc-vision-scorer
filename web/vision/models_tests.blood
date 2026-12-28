@@ -1,0 +1,31 @@
+namespace vision
+
+priv fn models_test() -> bool needs { Media } fails { Error } {
+    let k = Matrix.intrinsics(1350.0,1320.0,866.0,380.0)
+    let lens = Lens.new(k,[-0.04,0.001,0.0,0.0,0.0],false)?
+    let target = Target {width:1920,height:1080,check_plausible:false}
+    let pose = Pose {rvec:xyz(2.8,0.1,0.3),tvec:xyz(-8.0,3.0,10.0)}
+    let rows = tag_samples(Camera.projective(lens,pose,target.width,target.height)?)
+    let models = ["pp_k0","pp_k1","k0","k1","full","f_lens","pose"]
+    // OpenCV reference values from the seven legacy tag_locator.solve_model fits.
+    let residuals:Vec<f64> = [5.336984687,2.015835769,0.188357278,0.000202028,0.596617767,0.596617767,0.596621699]
+    let prior:Option<CameraCalibration> = .None
+    for i in 0..models.len() {
+        let solution = solve_model(rows,target,models[i],.None,prior)?
+        assert (solution.rms_error-residuals[i]).abs() < 1e-5
+        if models[i]=="full" { prior = .Some(move solution) }
+    }
+    let warm = solve_model(rows,target,"full",prior,.None)?
+    assert warm.rms_error <= residuals[4]+1e-5
+    let fixed = solve_model_fixed_k1(rows,target,-0.04)?
+    assert (fixed.rms_error-4.694225244716).abs() < 1e-5
+    assert (fixed.lens()?.d[0]+0.04).abs() < 1e-9
+    assert (try solve_model(rows,target,"pose",.None,.None)).is_err()
+    let folded = Lens.new(k,[-1.0,0.0,0.0,0.0],false)?
+    assert !folded.monotonic(target.width,target.height,[])
+    folded.monotonic(target.width,target.height,[xy(860.0,390.0)])
+}
+
+test "model ladder and slider preserve prior focal, radial and monotonicity constraints" {
+    provide { Media } { assert models_test() ?? false }
+}

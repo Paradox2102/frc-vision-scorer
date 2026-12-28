@@ -6,11 +6,15 @@ priv fn hold_settings(move initial:Settings) -> std.sync.Shared<std.sync.Mutex<S
 
 priv fn own_path(move path:str) -> str { path }
 
-priv layer Server(move initial:Settings, move db_path:str): http.App needs { std.sys.Fs, storage.SQLite } {
+priv layer Server(move initial:Settings, move db_path:str): http.App needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, storage.SQLite } {
     let path:str = own_path(move db_path)
+    let session:std.sync.Shared<std.sync.Mutex<Session>> = hold_event()
     let settings:std.sync.Shared<std.sync.Mutex<Settings>> = hold_settings(move initial)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         db_routes(mut b)?
+        session_routes(mut b)?
+        b.add(.Get,"/api/event/field-season",48)?
+        b.add(.Post,"/api/event/field-season",49)?
         b.add(.Get, "/", 1)?
         b.add(.Get, "/calibrate", 2)?
         b.add(.Get, "/scouting", 3)?
@@ -19,6 +23,9 @@ priv layer Server(move initial:Settings, move db_path:str): http.App needs { std
         b.add(.Get, "/api/settings", 6)?
         b.add(.Post, "/api/settings", 7)?
         b.add(.Post, "/api/settings/reset", 8)?
+        b.add(.Get, "/api/vlm_models", 9)?
+        b.add(.Get, "/api/tracker_models", 10)?
+        b.add(.Get, "/api/sam2_models", 11)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -35,7 +42,24 @@ priv layer Server(move initial:Settings, move db_path:str): http.App needs { std
                 s.runtime = Map.new()
                 http.Response.json(200,Success {})
             }
-            _ => data_request(req,path) ?? http.Response.status_json(500)
+            9 => reader_picker(settings.with_mutex { mut s => selected(s,"team_reader") })
+            10 | 11 => tracker_picker(settings.with_mutex { mut s => selected(s,"robot_orientation") == "true" })
+            40 => session.with_mutex { mut s => score_regions(s) }
+            41 | 43 => session.with_mutex { mut s =>
+                set_coordinates(req,mut s,path,req.route_id() == 41) ?? http.Response.status_json(500)
+            }
+            42 => session.with_mutex { mut s =>
+                http.Response.json(200,Hubs {positions:s.positions.clone(),has_positions:s.positions.is_some()})
+            }
+            44 | 45 => zones(req,session.with_mutex { mut s => text_field(s.data,"event_key") })
+            46 => open_event(req,path,session) ?? http.Response.status_json(500)
+            47 => session.with_mutex { mut s => current_event(s) }
+            48 | 49 => field_choice(req)
+            34 => {
+                let backend = settings.with_mutex { mut s => selected(s,"robot_embedder") }
+                data_request(req,path,gallery_model(backend)) ?? http.Response.status_json(500)
+            }
+            _ => data_request(req,path,"") ?? http.Response.status_json(500)
         }
     }
 }

@@ -1,0 +1,9 @@
+Package {
+    name: "events"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "storage", allow_ffi: true }
+        Dep { name: "domain", allow_ffi: true }
+        Dep { name: "scorer", allow_ffi: true }
+    ]
+}

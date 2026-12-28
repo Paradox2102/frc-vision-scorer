@@ -93,15 +93,18 @@ priv struct MatchLabel { level: str, number: str, set_number: i64 }
 @export("px_match_label")
 pub fn match_label(data: [u8], mut buf: [u8]) -> u64 {
     let r = decode<MatchLabel>(data) ?? return 0
-    let level = match r.level {
+    write_json(format_match_label(r.level,r.number,r.set_number),mut buf)
+}
+
+pub fn format_match_label(level:str, number:str, set_number:i64) -> str {
+    let label = match level {
         "qm" => "Quals", "sf" => "Semis", "ef" => "Eighths",
-        "f" => "Finals", "qf" => "Quarters", _ => std.text.upper(r.level)
+        "f" => "Finals", "qf" => "Quarters", _ => std.text.upper(level)
     }
-    if r.number == "" { return write_json(level,mut buf) }
-    let playoff = r.level == "sf" || r.level == "f" || r.level == "qf" || r.level == "ef"
-    let desc = if playoff && r.set_number > 1 { "$level ${r.set_number}-${r.number}" }
-        else { "$level ${r.number}" }
-    write_json(desc,mut buf)
+    if number == "" { return label }
+    let playoff = level == "sf" || level == "f" || level == "qf" || level == "ef"
+    if playoff && set_number > 1 { "$label $set_number-$number" }
+    else { "$label $number" }
 }
 
 test "qualification and playoff order" {

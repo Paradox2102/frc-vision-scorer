@@ -1,0 +1,188 @@
+namespace vision
+
+pub fn slice_name(camera:str, index:u64) -> str {
+    if index == 0 { camera.clone() } else { "$camera~$index" }
+}
+
+pub fn camera_of(name:str) -> str {
+    let parts = name.split("~")
+    if parts.is_empty() { "" } else { parts[0].clone() }
+}
+
+pub fn is_main_camera(name:str) -> bool { camera_of(name) == "main" }
+
+@derive(std.Json)
+pub struct CameraLayout { name:str, crop:Rect, masks:Vec<Rect> }
+
+@derive(std.Json)
+priv struct Spec { crop:Vec<u32>, masks:Vec<Vec<u32>> = [] }
+
+@derive(std.Json)
+priv struct Composite { cameras:Map<str,Spec>, status:str = "" }
+
+pub fn Rect.from_array(array:[u32]) -> Rect fails { Error } {
+    if array.len() != 4 || array[2] == 0 || array[3] == 0 { fail .Dimensions }
+    Rect{x:array[0],y:array[1],width:array[2],height:array[3]}
+}
+
+pub fn Rect.as_vec(rect:Rect) -> Vec<u32> { [rect.x,rect.y,rect.width,rect.height] }
+
+priv fn mask_rects(raw:[Vec<u32>]) -> Vec<Rect> fails { Error } {
+    let out:Vec<Rect> = []
+    for rect in raw { out.push(Rect.from_array(rect)?) }
+    out
+}
+
+priv fn usable_key(s:str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(b >= 65 && b <= 90 || b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 45 || b == 95) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn layout_to_cameras(text:str, event:bool) -> Vec<CameraLayout> fails { Error } {
+    let data = std.json.decode<Composite>(text) ?? fail .InvalidCalibration
+    if event && ((data.status != "auto" && data.status != "confirmed") || !data.cameras.contains("main")) {
+        fail .InvalidCalibration
+    }
+    let names = data.cameras.keys()
+    names.sort()
+    let out:Vec<CameraLayout> = []
+    for main in [true,false] {
+        for name in names {
+            if (name == "main") != main { continue }
+            if !usable_key(name) { fail .InvalidCalibration }
+            let spec = data.cameras.get(name) ?? fail .InvalidCalibration
+            out.push(CameraLayout {name:name.clone(),crop:Rect.from_array(spec.crop)?,masks:mask_rects(spec.masks)?})
+        }
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct OutLayout { frame_size:Vec<u32>, cameras:Map<str,Spec> }
+
+pub fn cameras_to_json(layout:[CameraLayout],width:u32,height:u32) -> str {
+    let cameras:Map<str,Spec> = Map.new()
+    for c in layout {
+        let masks:Vec<Vec<u32>> = []
+        for r in c.masks { masks.push(r.as_vec()) }
+        cameras.insert(c.name.clone(),Spec{crop:c.crop.as_vec(),masks:move masks})
+    }
+    let size:Vec<u32> = [width,height]
+    std.json.encode(OutLayout {frame_size:move size,cameras:move cameras})
+}
+
+pub fn load_layout(default_path:str,uploads:str,event:str) -> Vec<CameraLayout>
+        needs { std.sys.Fs } fails { Error } {
+    if usable_key(event) {
+        let path = std.path.join(uploads,"composite_layout_$event.json")
+        let record = std.sys.Fs.read_text(path) ?? ""
+        if (try layout_to_cameras(record,true)) is .Ok(cams) { return move cams }
+    }
+    let text = std.sys.Fs.read_text(default_path) ?? fail .Open
+    layout_to_cameras(text,false)?
+}
+
+@derive(std.Json)
+pub struct Version {
+    calibration:CameraCalibration
+    version_id:str
+    created_at:str = ""
+    start_match:Option<str> = .None
+    label:Option<str> = .None
+    source:Option<std.json.Value> = .None
+    rejected:bool = false
+}
+
+pub fn Version.segment(v:Version) -> bool {
+    let .Some(source) = v.source else { return false }
+    let method = source.get("method") ?? return false
+    let .Some(value) = method.as_str() else { return false }
+    value == "auto_segment"
+}
+
+pub fn load_versions(uploads:str,event:str,camera:str,include_rejected:bool) -> Vec<Version>
+        needs { std.sys.Fs } fails { Error } {
+    if !usable_key(event) || !usable_key(camera) { fail .InvalidCalibration }
+    let files = std.sys.Fs.list(uploads) ?? return []
+    let base = "calibration_${event}_$camera"
+    let out:Vec<Version> = []
+    for file in files {
+        let legacy = file.name == "$base.json"
+        if !legacy && (!file.name.starts_with("${base}__") || !file.name.ends_with(".json")) { continue }
+        let data = std.sys.Fs.read_text(std.path.join(uploads,file.name)) ?? continue
+        if legacy {
+            let cal = CameraCalibration.from_json(data)?
+            out.push(Version { calibration:move cal,version_id:"legacy",label:.Some("legacy") })
+        } else {
+            let version = std.json.decode<Version>(data) ?? continue
+            if !include_rejected && version.rejected { continue }
+            out.push(move version)
+        }
+    }
+    out.sort_by_key { v => v.created_at.clone() }
+    out
+}
+
+pub fn select_version(versions:[Version],selection:Option<str>) -> Option<Version> {
+    let best:Option<u64> = .None
+    for i in 0..versions.len() {
+        let v = versions[i]
+        if v.rejected { continue }
+        if selection is .Some(id) { if v.version_id == id { return .Some(v.clone()) } }
+        if best is .Some(j) {
+            let previous = versions[j]
+            if previous.segment() != v.segment() {
+                if v.segment() { continue }
+            } else if v.created_at < previous.created_at ||
+                      (v.created_at == previous.created_at && v.version_id <= previous.version_id) { continue }
+        }
+        best = .Some(i)
+    }
+    if best is .Some(i) { return .Some(versions[i].clone()) }
+    .None
+}
+
+@derive(std.Json)
+pub struct CameraView {
+    name:str
+    crop:Rect
+    masks:Vec<Rect>
+    calibration:Option<CameraCalibration> = .None
+    active_until_frame:Option<u64> = .None
+    active_from_frame:Option<u64> = .None
+    camera:Option<str> = .None
+}
+
+pub fn CameraView.active_at(v:CameraView,frame:u64) -> bool {
+    if v.active_from_frame is .Some(lo) { if frame < lo { return false } }
+    if v.active_until_frame is .Some(hi) { if frame >= hi { return false } }
+    true
+}
+
+pub fn CameraView.physical_camera(v:CameraView) -> str {
+    if v.camera is .Some(name) { if !name.is_empty() { return name.clone() } }
+    camera_of(v.name)
+}
+
+pub fn CameraView.extract(v:CameraView,frame:Frame) -> Frame fails { Error } {
+    frame.extract(v.crop,v.masks)?
+}
+
+pub fn load_views(default_path:str,uploads:str,event:str,selection:Map<str,str>) -> Vec<CameraView>
+        needs { std.sys.Fs } fails { Error } {
+    let layout = load_layout(default_path,uploads,event)?
+    let out:Vec<CameraView> = []
+    for c in layout {
+        let versions = load_versions(uploads,event,c.name,false)?
+        let .Some(chosen) = select_version(versions,selection.lookup(c.name)) else { continue }
+        let masks = if chosen.calibration.masks.is_empty() { c.masks.clone() } else { mask_rects(chosen.calibration.masks)? }
+        out.push(CameraView {name:c.name.clone(),crop:c.crop,masks:move masks,calibration:.Some(chosen.calibration.clone())})
+    }
+    out
+}

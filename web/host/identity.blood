@@ -1,0 +1,76 @@
+namespace host
+
+@derive(std.Json)
+priv struct GalleryUpdate { status:str, id:i64 }
+@derive(std.Json)
+priv struct Cleared { status:str = "cleared", event_key:str, removed:i64 }
+@derive(std.Json)
+priv struct Removed { status:str = "deleted", id:str }
+
+priv fn optional_text(body:Map<str,std.json.Value>, name:str) -> Option<str> {
+    let value = body.get(name) ?? return .None
+    if value.is_null() { return .None }
+    let text = value.as_str() ?? value.encode()
+    .Some(text.trim())
+}
+
+priv fn correct_robot(req:http.Request,db:storage.Database,job:str) -> http.Response
+    needs { storage.SQLite, std.sys.Fs } fails { storage.Error } {
+    let body = std.json.decode_bytes<Map<str,std.json.Value>>(req.body_bytes()) ?? return bad("Invalid identity")
+    let team = optional_text(body,"team_number") ?? return bad("team_number is required")
+    let id:Option<i64> = .None
+    let slot:Option<i64> = .None
+    if optional_text(body,"identity_id") is .Some(value) {
+        id = .Some(std.num.parse_i64(value) ?? return bad("Invalid identity_id"))
+    }
+    if optional_text(body,"slot") is .Some(value) {
+        slot = .Some(std.num.parse_i64(value) ?? return bad("Invalid slot"))
+    }
+    let result = storage.correct_replay_identity(db,job,id,slot,team)? ?? return not_found("identity not found")
+    http.Response.json(200,result)
+}
+
+priv fn change_gallery(req:http.Request,db:storage.Database,id:i64) -> http.Response
+    needs { storage.SQLite } fails { storage.Error } {
+    let body = std.json.decode_bytes<Map<str,std.json.Value>>(req.body_bytes()) ?? return bad("Invalid gallery entry")
+    let color = optional_text(body,"alliance_color")
+    if color is .Some(c) {
+        if c != "red" && c != "blue" { return bad("alliance_color must be 'red' or 'blue'") }
+    }
+    let verified:Option<bool> = .None
+    if body.lookup("verified") is .Some(value) {
+        if !value.is_null() {
+            let yes = value.as_bool() ?? if value.is_number() { (value.as_f64() ?? 0.0) != 0.0 }
+                                         else { (value.as_str() ?? value.encode()) != "" }
+            verified = .Some(yes)
+        }
+    }
+    storage.update_gallery_exemplar(db,id,optional_text(body,"team"),color,verified)?
+    http.Response.json(200,GalleryUpdate {status:"ok",id:id})
+}
+
+// A legacy database can contain absolute paths from a different installation.
+// Only remove the local replay's own directory, never an arbitrary DB path.
+priv fn remove_replay(db:storage.Database,key:str) -> http.Response
+    needs { storage.SQLite, std.sys.Fs } fails { storage.Error } {
+    let row = storage.get_replay(db,key)? ?? return not_found("not found")
+    if key != "." && key != ".." && !key.is_empty() && !key.contains("/") && !key.contains("\\") {
+        let directory = "web/replays/$key"
+        if file_info(directory) is .Some(info) {
+            if info.kind == .Dir {
+                let from_db = std.path.parent(text_field(row,"video_path")) ?? ""
+                if file_info(from_db) is .Some(original) {
+                    if original.dev == info.dev && original.inode == info.inode {
+                        std.sys.Fs.remove_tree(directory) ?? return http.Response.status_json(500)
+                    }
+                }
+            }
+        }
+    }
+    storage.delete_replay(db,key)?
+    http.Response.json(200,Removed {id:key.clone()})
+}
+
+priv fn file_info(path:str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    .Some(std.sys.Fs.lstat(path) ?? return .None)
+}

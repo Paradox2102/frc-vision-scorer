@@ -1,0 +1,90 @@
+namespace host
+
+priv fn safe_key(key:str) -> str {
+    let name = ""
+    let i:u64 = 0
+    while i < key.len() {
+        let token = std.text.decode_char(key,i)
+        if key.byte(i) == '-' || key.byte(i) == '_' || std.text.is_alphanumeric(token.c) {
+            std.text.push_char(mut name,token.c)
+        }
+        i += token.len
+    }
+    name
+}
+
+priv fn save_local(path:str,data:str) needs { std.sys.Fs } fails {std.sys.IoError} {
+    std.sys.Fs.make_dir_all("web/uploads")?
+    std.sys.Fs.write_atomic(path,std.bytes.of_str(data))?
+}
+
+priv fn override_path(event:str) -> str {
+    let name = safe_key(event)
+    "web/uploads/field_season_$name.json"
+}
+
+priv fn season_override(event:str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    if safe_key(event).is_empty() { return .None }
+    load_object(override_path(event))
+}
+
+priv fn event_season(event:str) -> domain.Season needs { std.sys.Fs } {
+    let record = season_override(event) ?? .Null
+    let variant = record.get("variant") ?? .Null
+    let year = record.get("year") ?? .Null
+    let inferred = domain.year_of(event)
+    let resolved = year.as_i64() ?? (inferred ?? 2026i64)
+    let season = domain.season(resolved,(variant.as_str() ?? "") == "andymark")
+    if inferred.is_none() && year.is_null() { season.source = "default" }
+    else if !record.is_null() { season.source = "override" }
+    season
+}
+
+@derive(std.Json)
+priv struct OverrideRecord { event_key:str, year:Option<i64>, variant:str, saved_at:str }
+
+@derive(std.Json)
+priv struct FieldChoice { event:str, season:std.json.Value, override:Option<std.json.Value> }
+
+priv fn now() -> str needs { std.sys.Clock } {
+    let stamp = std.time.format_rfc3339(std.sys.Clock.wall())
+    let date = stamp.split(".")
+    let local = std.text.replace(date[0],"Z","")
+    "$local+00:00"
+}
+
+priv fn field_choice(req:http.Request) -> http.Response needs { std.sys.Clock,std.sys.Fs } {
+    let event = param(req,"event")
+    if req.route_id() == 49 {
+        let body = std.json.decode_bytes<Map<str,std.json.Value>>(req.body_bytes()) ?? return bad("Invalid field")
+        event = text_field(body,"event")
+        if event.is_empty() { return bad("event is required") }
+        if safe_key(event).is_empty() { return bad("bad event key '$event'") }
+        let path = override_path(event)
+        let clear = body.get("clear") ?? .Null
+        if clear.as_bool() ?? false {
+            if exists(path) { std.sys.Fs.remove(path) ?? return http.Response.status_json(500) }
+        } else {
+            let variant = text_field(body,"variant")
+            if variant.is_empty() { variant = "welded" }
+            if variant != "andymark" && variant != "welded" {
+                return bad("variant must be one of ('welded', 'andymark'), got '$variant'")
+            }
+            let year:Option<i64> = .None
+            if optional_text(body,"year") is .Some(raw) {
+                let y = std.num.parse_i64(raw) ?? return bad("Invalid season year")
+                let season = domain.season(y,false)
+                if !season.known { return bad("no field data for $y; known: [2023, 2024, 2025, 2026]") }
+                if variant == "andymark" && season.tag_layout_andymark.is_none() {
+                    return bad("$y has no AndyMark layout")
+                }
+                year = .Some(y)
+            }
+            let record = OverrideRecord { event_key:event.clone(),year:year,variant:move variant,saved_at:now() }
+            save_local(path,std.json.encode(record)) ?? return http.Response.status_json(500)
+        }
+    }
+    if event.is_empty() { return http.Response.status_json(422) }
+    let season = event_season(event)
+    http.Response.json(200,FieldChoice {event:event.clone(),season:season.public_fields(),override:season_override(event)})
+}

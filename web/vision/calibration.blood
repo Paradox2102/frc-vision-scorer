@@ -87,13 +87,11 @@ pub fn solve_camera_from_tags(rows:[Correspondence], target:Target) -> CameraCal
         needs { Media } fails { Error } {
     let all = pack(rows)?
     if all.image.len() < 16 { fail .InvalidCalibration }
-    let w = target.width.to_f64()
-    let h = target.height.to_f64()
-    let result = Matrix.intrinsics(w,w,w*0.5,h*0.5).flat()
-    for _ in 0..12u64 { result.push(0.0) }
-    // Supply the focal length and principal point as initial guesses, fix
-    // tangential distortion and k3. The optical center is not the crop center.
-    let flags:i32 = 1 + 8 + 128
+    pinhole_fit(rows,target,all,"full",.None,.None,.None)?
+}
+
+priv fn finish_fit(rows:[Correspondence],target:Target,all:PackedPoints,flags:i32,move result:Vec<f64>) -> CameraCalibration
+        needs { Media } fails { Error } {
     if Media.pinhole(all.world,all.image,target.width,target.height,flags,mut result) == 0 {
         fail .NoSolution
     }

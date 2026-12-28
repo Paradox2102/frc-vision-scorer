@@ -1,0 +1,109 @@
+namespace events
+
+pub const TBA_BASE_URL:str = "https://www.thebluealliance.com/api/v3"
+pub const MATCH13_BASE_URL:str = "https://actions.match13.com/v1"
+
+priv fn problem(message:str) -> Error { Error {message:message.clone()} }
+
+priv fn plain(c:u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn valid_key(key:str) -> bool {
+    if key.is_empty() { return false }
+    for i in 0..key.len() {
+        if !plain(key.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn parse_event_key(input:str) -> str {
+    let marker = "thebluealliance.com/event/"
+    let pos = input.find(marker) ?? input.len()
+    if pos < input.len() {
+        let start = pos+marker.len()
+        let end = start
+        while end < input.len() && plain(input.byte(end)) { end += 1 }
+        if end > start { return input[start..end].clone() }
+    }
+    let raw = input.trim()
+    let a:u64 = 0
+    let b = raw.len()
+    while a < b && raw.byte(a) == '/' { a += 1 }
+    while b > a && raw.byte(b-1) == '/' { b -= 1 }
+    raw[a..b].clone()
+}
+
+priv fn configured(name:str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let direct = (std.sys.Env.var(name) ?? "").trim()
+    if !direct.is_empty() { return direct }
+    let file = std.sys.Fs.read_text(".env") ?? return ""
+    for raw in file.lines() {
+        let line = raw.trim()
+        if line.starts_with("export ") { line = line[7..line.len()].trim() }
+        let pos = line.find("=") ?? continue
+        if line[0..pos].trim() != name { continue }
+        let value = line[pos+1..line.len()].trim()
+        for quote in ["'","\""] {
+            if value.starts_with(quote) {
+                let end = value.find_from(quote,1) ?? return ""
+                return value[1..end].trim()
+            }
+        }
+        let end = value.find(" #") ?? value.len()
+        return value[0..end].trim()
+    }
+    ""
+}
+
+pub fn get_api_key() -> str needs { std.sys.Env, std.sys.Fs } { configured("TBA_API_KEY") }
+pub fn match13_api_key() -> str needs { std.sys.Env, std.sys.Fs } { configured("MATCH13_API_KEY") }
+
+// Credentials travel through the child's stdin. They never enter argv,
+// the URL, a temporary file, or the error returned to the request handler.
+priv fn fetch_json(url:str, header:str, timeout_s:f64) -> std.json.Value needs { std.sys.Process } fails { Error } {
+    if header.is_empty() || header.len() > 4096 { fail problem("Invalid API key") }
+    for c in header.chars() {
+        if c < 32 || c == 127 { fail problem("Invalid API key") }
+    }
+    if !timeout_s.is_finite() || timeout_s <= 0.0 || timeout_s > 3600.0 { fail problem("Invalid request timeout") }
+    let cmd = std.sys.argv_command(["curl","--disable","--silent","--fail","--globoff",
+        "--proto","=http,https","--max-time","$timeout_s","--header","@-","--url",url.clone()])
+    std.sys.timeout(mut cmd,((timeout_s+1.0)*1e9).to_u64())
+    let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped()) ?? fail problem("Unable to start curl")
+    let sent = try child.write_all("$header\n")
+    if sent.is_err() {
+        std.sys.IoChild.abort(move child)
+        fail problem("Unable to send request header")
+    }
+    let output = std.sys.IoChild.close(move child) ?? fail problem("Event data request failed")
+    if output.status != .Code(0) || output.timed_out { fail problem("Event data request failed") }
+    std.json.Value.parse(output.stdout) ?? fail problem("Invalid event response")
+}
+
+pub fn tba_get(endpoint:str) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    if !endpoint.starts_with("/") { fail problem("Invalid TBA endpoint") }
+    let key = get_api_key()
+    if key.is_empty() { fail problem("TBA_API_KEY not configured. Add it to .env file.") }
+    fetch_json("$TBA_BASE_URL$endpoint","X-TBA-Auth-Key: $key",15.0)?
+}
+
+pub fn get_event(key:str) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    if !valid_key(key) { fail problem("Invalid event key") }
+    tba_get("/event/$key")?
+}
+
+pub fn get_event_teams(key:str) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    if !valid_key(key) { fail problem("Invalid event key") }
+    tba_get("/event/$key/teams")?
+}
+
+pub fn get_event_matches(key:str) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    if !valid_key(key) { fail problem("Invalid event key") }
+    tba_get("/event/$key/matches")?
+}
+
+pub fn get_match(key:str) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    if !valid_key(key) { fail problem("Invalid match key") }
+    tba_get("/match/$key")?
+}

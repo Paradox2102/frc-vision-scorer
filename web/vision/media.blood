@@ -13,6 +13,8 @@ pub extern service Media {
     fn resize(src: [u8], w: u32, h: u32, mut dst: [u8], width: u32, height: u32, area: i32) -> i32 = "pxcv_resize"
     fn encode(src: [u8], w: u32, h: u32, quality: i32, mut dst: [u8]) -> u64 = "pxcv_encode"
     fn decode(src: [u8], mut dst: [u8], mut shape: [u32]) -> i32 = "pxcv_decode"
+    fn has_apriltag() -> i32 = "pxcv_has_apriltag"
+    fn detect(src:[u8], w:u32, h:u32, small:i32, mut out:[f64]) -> i32 = "pxcv_detect"
     fn homography(image:[f64], field:[f64], mut out:[f64]) -> i32 = "pxcv_homography"
     fn pnp(obj:[f64], image:[f64], k:[f64], method:i32, mut out:[f64]) -> i32 = "pxcv_pnp"
     fn refine(obj:[f64], image:[f64], k:[f64], d:[f64], mut pose:[f64]) -> i32 = "pxcv_refine"
@@ -21,7 +23,7 @@ pub extern service Media {
 }
 
 @derive(Copy)
-pub enum Error { Dimensions, Open, Seek, Decode, Encode, Write, InvalidImage, InvalidCalibration, NoSolution, Implausible }
+pub enum Error { Dimensions, Open, Seek, Decode, Encode, Write, InvalidImage, InvalidCalibration, NoSolution, Implausible, MissingDetector }
 
 pub struct Frame {
     width: u32

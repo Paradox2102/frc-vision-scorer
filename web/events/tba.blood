@@ -1,0 +1,234 @@
+namespace events
+
+pub const LOCAL_EVENTS_DIR:str = "data/local_events"
+
+priv fn list_of(items:Vec<str>) -> std.json.Value {
+    let rows = std.buf.new<std.json.Value>()
+    for item in items { rows.push(.Str(item.clone())) }
+    .List(move rows)
+}
+
+priv fn as_object(data:Map<str,std.json.Value>) -> std.json.Value {
+    let output = std.json.object()
+    for k in data.keys_view() { output.push(k,data.get(k) ?? .Null) }
+    std.json.ObjectBuilder.finish(move output)
+}
+
+priv fn label(data:std.json.Value, key:str) -> str fails { Error } {
+    (data.get(key) ?? .Null).as_str() ?? fail problem("Missing $key in event data")
+}
+
+priv fn integer(data:std.json.Value, key:str, fallback:i64) -> i64 {
+    (data.get(key) ?? .Null).as_i64() ?? fallback
+}
+
+pub fn format_comp_level(level:str) -> str { domain.format_match_label(level,"",1) }
+
+pub fn format_match_label(item:std.json.Value) -> str {
+    let level = (item.get("comp_level") ?? .Null).as_str() ?? ""
+    let number = integer(item,"match_number",0)
+    domain.format_match_label(level,"$number",integer(item,"set_number",1))
+}
+
+pub fn extract_hub_scores(breakdown:std.json.Value, alliance:str) -> std.json.Value {
+    let result = std.json.object()
+    if breakdown.get_view(alliance) is .Some(side) {
+        let scores = side.get("hubScore") ?? .Null
+        for name in ["total","auto","teleop","transition","shift1","shift2","shift3","shift4","endgame"] {
+            result.push(name,scores.get("${name}Count") ?? std.json.Value.from_i64(0))
+        }
+    }
+    std.json.ObjectBuilder.finish(move result)
+}
+
+pub fn load_local_event(key:str) -> Option<std.json.Value> needs { std.sys.Fs } fails { Error } {
+    if !valid_key(key) { return .None }
+    let path = std.path.join(LOCAL_EVENTS_DIR,"$key.json")
+    if !(std.sys.Fs.exists(path) ?? fail problem("Unable to check local event data")) { return .None }
+    let bytes = std.sys.Fs.read(path) ?? fail problem("Unable to read local event data")
+    let raw = std.json.Value.parse_bytes(bytes) ?? fail problem("Invalid local event JSON")
+    if !raw.is_object() { fail problem("Invalid local event") }
+    let result = std.json.object()
+    let info = raw.get("event") ?? .Null
+    if info.is_null() || info.len() == 0 {
+        let defaults = std.json.object()
+        defaults.push("key",.Str(key.clone()))
+        defaults.push("name",.Str(key.clone()))
+        info = std.json.ObjectBuilder.finish(move defaults)
+    }
+    result.push("event",info)
+    for name in ["matches","teams"] {
+        let rows = raw.get(name) ?? .Null
+        result.push(name,if rows.is_null() { list_of([]) } else { move rows })
+    }
+    .Some(std.json.ObjectBuilder.finish(move result))
+}
+
+priv fn roster(raw:std.json.Value) -> std.json.Value fails { Error } {
+    let teams = Map.new<str,std.json.Value>()
+    if !raw.is_array() { fail problem("Invalid team list") }
+    for i in 0..raw.len() {
+        let team = raw.at(i) ?? continue
+        let id = team.get("team_number") ?? fail problem("Missing team number")
+        let num = id.as_str() ?? id.encode()
+        let row = std.json.object()
+        row.push("number",.Str(num.clone()))
+        row.push("name",team.get("nickname") ?? team.get("name") ?? .Str("Team $num"))
+        row.push("key",.Str(label(team,"key")?))
+        teams.insert(move num,std.json.ObjectBuilder.finish(move row))
+    }
+    as_object(teams)
+}
+
+priv fn match_teams(side:std.json.Value) -> Vec<str> fails { Error } {
+    let keys = side.get("team_keys") ?? .Null
+    if !keys.is_array() { fail problem("Missing alliance team keys") }
+    let out:Vec<str> = []
+    for i in 0..keys.len() {
+        let key = (keys.at(i) ?? .Null).as_str() ?? fail problem("Invalid team key")
+        out.push(key.replace("frc",""))
+    }
+    out
+}
+
+priv fn youtube(item:std.json.Value) -> Option<str> {
+    let videos = item.get("videos") ?? return .None
+    for i in 0..videos.len() {
+        let video = videos.at(i) ?? continue
+        if (video.get("type") ?? .Null).as_str() == .Some("youtube") {
+            return (video.get("key") ?? .Null).as_str()
+        }
+    }
+    .None
+}
+
+priv fn epoch(item:std.json.Value) -> std.json.Value {
+    for key in ["actual_time","time"] {
+        let n = integer(item,key,0)
+        if n != 0 { return std.json.Value.from_i64(n) }
+    }
+    item.get("predicted_time") ?? .Null
+}
+
+// Build one API entry and its database write from the same normalized match.
+// Keep the original order for ties at the same level, set and match number.
+priv struct Entry {
+    body:std.json.Value, schedule:storage.ScheduledMatch, rank:i64, pos:u64
+}
+
+priv fn schedule_order(a:Entry,b:Entry) -> Ordering {
+    if a.rank < b.rank { return .Less }
+    if a.rank > b.rank { return .Greater }
+    if a.schedule.details.set_number < b.schedule.details.set_number { return .Less }
+    if a.schedule.details.set_number > b.schedule.details.set_number { return .Greater }
+    if a.schedule.details.match_number < b.schedule.details.match_number { return .Less }
+    if a.schedule.details.match_number > b.schedule.details.match_number { return .Greater }
+    if a.pos < b.pos { return .Less }
+    if a.pos > b.pos { return .Greater }
+    .Equal
+}
+
+priv fn score(item:std.json.Value, key:str) -> Option<i64> { (item.get(key) ?? .Null).as_i64() }
+
+priv fn entry(item:std.json.Value, pos:u64) -> Entry fails { Error } {
+    let key = label(item,"key")?
+    let level = label(item,"comp_level")?
+    let rank:i64 = match level { "qm" => 0, "sf" => 1, "f" => 2, _ => 3 }
+    let n = score(item,"match_number") ?? fail problem("Missing match number")
+    let set_number = integer(item,"set_number",1)
+    let alliances = item.get("alliances") ?? fail problem("Missing alliances")
+    let blue = alliances.get("blue") ?? fail problem("Missing blue alliance")
+    let red = alliances.get("red") ?? fail problem("Missing red alliance")
+    let blue_teams = match_teams(blue)?
+    let red_teams = match_teams(red)?
+    let breakdown = item.get("score_breakdown") ?? .Null
+    let blue_hub = extract_hub_scores(breakdown,"blue")
+    let red_hub = extract_hub_scores(breakdown,"red")
+    let video = youtube(item)
+    let details = storage.Match {
+        event_id:0,tba_match_key:key.clone(),comp_level:level.clone(),match_number:n,set_number:set_number,
+        tba_blue_score:score(blue,"score"),tba_red_score:score(red,"score"),
+        tba_blue_hub_total:score(blue_hub,"total"),tba_red_hub_total:score(red_hub,"total"),
+        tba_blue_hub_auto:score(blue_hub,"auto"),tba_red_hub_auto:score(red_hub,"auto"),
+        tba_blue_hub_teleop:score(blue_hub,"teleop"),tba_red_hub_teleop:score(red_hub,"teleop"),
+        tba_video_key:video.clone()
+    }
+    let body = std.json.object()
+    body.push("key",.Str(move key))
+    body.push("comp_level",.Str(move level))
+    body.push("time",epoch(item))
+    body.push("match_number",std.json.Value.from_i64(n))
+    body.push("set_number",std.json.Value.from_i64(set_number))
+    body.push("label",.Str(format_match_label(item)))
+    body.push("blue_teams",list_of(blue_teams))
+    body.push("red_teams",list_of(red_teams))
+    body.push("blue_score",blue.get("score") ?? .Null)
+    body.push("red_score",red.get("score") ?? .Null)
+    body.push("blue_hub",blue_hub)
+    body.push("red_hub",red_hub)
+    body.push("video_key",if video is .Some(s) { .Str(s.clone()) } else { .Null })
+    let schedule = storage.ScheduledMatch {details:move details,blue:move blue_teams,red:move red_teams}
+    Entry {body:std.json.ObjectBuilder.finish(move body),schedule:move schedule,rank:rank,pos:pos}
+}
+
+priv struct Prepared {
+    data:Map<str,std.json.Value>, event:storage.Event, schedule:Vec<storage.ScheduledMatch>
+}
+
+priv fn location_for(info:std.json.Value) -> str {
+    let city = (info.get("city") ?? .Null).as_str() ?? ""
+    let state = (info.get("state_prov") ?? .Null).as_str() ?? ""
+    let text = "$city, $state"
+    let a:u64 = 0
+    let b = text.len()
+    while a < b && (text.byte(a) == ',' || text.byte(a) == ' ') { a += 1 }
+    while b > a && (text.byte(b-1) == ',' || text.byte(b-1) == ' ') { b -= 1 }
+    text[a..b].clone()
+}
+
+priv fn prepare(key:str, info:std.json.Value, matches:std.json.Value, teams:std.json.Value) -> Prepared fails { Error } {
+    if !info.is_object() || !matches.is_array() { fail problem("Invalid event data") }
+    let name = (info.get("name") ?? .Null).as_str() ?? key.clone()
+    let year = integer(info,"year",2026)
+    let location = location_for(info)
+    let event = storage.Event {
+        event_key:key.clone(),event_name:name.clone(),year:year,location:.Some(location.clone()),
+        start_date:(info.get("start_date") ?? .Null).as_str(),end_date:(info.get("end_date") ?? .Null).as_str()
+    }
+    let entries:Vec<Entry> = []
+    for i in 0..matches.len() {
+        let .Some(item) = matches.at_view(i) else { continue }
+        entries.push(entry(item,i)?)
+    }
+    entries.sort_by(schedule_order)
+    let list = std.buf.new<std.json.Value>()
+    let schedule:Vec<storage.ScheduledMatch> = []
+    for e in move entries {
+        list.push(move e.body)
+        schedule.push(move e.schedule)
+    }
+    let data = Map.new<str,std.json.Value>()
+    data.insert("event_key",.Str(key.clone()))
+    data.insert("event_name",.Str(move name))
+    data.insert("year",std.json.Value.from_i64(year))
+    data.insert("location",.Str(move location))
+    for field in ["start_date","end_date","timezone"] { data.insert(field.clone(),info.get(field) ?? .Null) }
+    data.insert("teams",roster(teams)?)
+    data.insert("matches",.List(move list))
+    Prepared {data:move data,event:move event,schedule:move schedule}
+}
+
+priv fn read_event(url_or_key:str) -> Prepared needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let key = parse_event_key(url_or_key)
+    if !valid_key(key) { fail problem("Invalid event key") }
+    if load_local_event(key)? is .Some(local) {
+        return prepare(key,local.get("event") ?? .Null,local.get("matches") ?? .Null,local.get("teams") ?? .Null)?
+    }
+    prepare(key,get_event(key)?,get_event_matches(key)?,get_event_teams(key)?)?
+}
+
+pub fn load_event_data(url_or_key:str) -> Map<str,std.json.Value>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let loaded = read_event(url_or_key)?
+    move loaded.data
+}

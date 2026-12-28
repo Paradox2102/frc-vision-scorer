@@ -1,0 +1,46 @@
+namespace events
+
+@derive(Show)
+pub struct Error { message:str }
+
+pub struct Loaded {
+    data:Map<str,std.json.Value>,
+    ocr_regions:Option<std.json.Value>,
+    hub_positions:Option<std.json.Value>
+}
+
+pub fn load_event(db:storage.Database, url_or_key:str) -> Loaded
+    needs { storage.SQLite, std.sys.Env, std.sys.Fs, std.sys.Process } fails { storage.Error, Error } {
+    let loaded = read_event(url_or_key)?
+    let _ = storage.save_schedule(db,loaded.event,loaded.schedule)?
+    Loaded {
+        data:move loaded.data,
+        ocr_regions:storage.get_ocr_regions(db,loaded.event.event_key)?,
+        hub_positions:storage.get_hub_positions(db,loaded.event.event_key)?
+    }
+}
+
+priv fn summary(data:Map<str,std.json.Value>, has_regions:bool, has_hubs:bool) -> Map<str,std.json.Value> {
+    let out = Map.new<str,std.json.Value>()
+    for key in ["event_key","event_name","matches","teams","timezone"] {
+        out.insert(key.clone(),data.get(key) ?? .Null)
+    }
+    out.insert("has_ocr_regions",.Bool(has_regions))
+    out.insert("has_hub_positions",.Bool(has_hubs))
+    out
+}
+
+pub fn load_response(loaded:Loaded) -> Map<str,std.json.Value> {
+    let out = summary(loaded.data,loaded.ocr_regions.is_some(),loaded.hub_positions.is_some())
+    for key in ["year","location"] { out.insert(key.clone(),loaded.data.get(key) ?? .Null) }
+    out.insert("team_count",std.json.Value.from_u64((loaded.data.get("teams") ?? .Null).len()))
+    out.insert("match_count",std.json.Value.from_u64((loaded.data.get("matches") ?? .Null).len()))
+    out
+}
+
+pub fn current_response(data:Map<str,std.json.Value>, has_regions:bool, has_hubs:bool, season:std.json.Value)
+    -> Map<str,std.json.Value> {
+    let out = summary(data,has_regions,has_hubs)
+    out.insert("field_season",season.clone())
+    out
+}

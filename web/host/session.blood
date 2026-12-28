@@ -1,0 +1,156 @@
+namespace host
+
+// Replace the event and both per-event configuration objects together.
+// Snapshot the current values before submitting a job to a worker.
+priv struct Session {
+    data:Map<str,std.json.Value>
+    regions:Option<std.json.Value> = .None
+    positions:Option<std.json.Value> = .None
+}
+
+priv fn hold_event() -> std.sync.Shared<std.sync.Mutex<Session>> {
+    std.sync.Shared.new_mutex<Session>(Session {data:Map.new()})
+}
+
+priv fn session_routes(mut b:http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get,"/api/ocr-regions",40)?
+    b.add(.Post,"/api/ocr-regions",41)?
+    b.add(.Get,"/api/hub-positions",42)?
+    b.add(.Post,"/api/hub-positions",43)?
+    b.add(.Get,"/api/calibration/zones",44)?
+    b.add(.Post,"/api/calibration/zones",45)?
+    b.add(.Post,"/api/event/load",46)?
+    b.add(.Get,"/api/event/current",47)?
+}
+
+@derive(std.Json)
+priv struct Scores { regions:Map<str,Vec<i64>>, custom:bool }
+@derive(std.Json)
+priv struct SavedRegions { status:str = "ok", regions:std.json.Value }
+@derive(std.Json)
+priv struct Hubs { positions:Option<std.json.Value>, has_positions:bool }
+@derive(std.Json)
+priv struct SavedHubs { status:str = "ok", positions:std.json.Value }
+
+priv fn score_regions(s:Session) -> http.Response {
+    let regions:Map<str,Vec<i64>> = Map.new()
+    regions.insert("blue_center",[775,63,120,66])
+    regions.insert("red_center",[1015,59,124,68])
+    regions.insert("match_clock",[905,68,118,56])
+    if s.regions is .Some(overrides) {
+        let saved = std.json.decode<Map<str,Vec<i64>>>(overrides.encode()) ?? Map.new()
+        for key in saved.keys_view() { regions.insert(key.clone(),saved.get(key) ?? continue) }
+    }
+    http.Response.json(200,Scores {regions:move regions,custom:s.regions.is_some()})
+}
+
+priv fn set_coordinates(req:http.Request,mut s:Session,path:str,ocr:bool)
+    -> http.Response needs {storage.SQLite} fails {storage.Error} {
+    let body = std.json.decode_bytes<Map<str,std.json.Value>>(req.body_bytes()) ?? return bad("Invalid coordinates")
+    let fields:Map<str,Vec<i64>> = Map.new()
+    let names:Vec<str> = if ocr { ["blue_center","red_center","match_clock"] } else { ["blue","red"] }
+    let count:u64 = if ocr { 4 } else { 2 }
+    for key in names {
+        let values = body.get(key) ?? continue
+        if !ocr && (values.is_null() || values.len() == 0) { continue }
+        if !values.is_array() || values.len() < count { return bad("Invalid coordinates for $key") }
+        let coords:Vec<i64> = []
+        for i in 0..count {
+            let raw = values.at(i) ?? return bad("Missing coordinate")
+            let number = convert("int",raw) ?? return bad("Invalid coordinate")
+            coords.push(number.as_i64() ?? return bad("Invalid coordinate"))
+        }
+        fields.insert(key.clone(),move coords)
+    }
+    let value = std.json.Value.parse(std.json.encode(fields)) ?? return http.Response.status_json(500)
+    let event = text_field(s.data,"event_key")
+    if !event.is_empty() {
+        let db = storage.open(path)?
+        defer storage.close(move db)
+        if ocr { storage.save_ocr_regions(db,event,value)? }
+        else { storage.save_hub_positions(db,event,value)? }
+    }
+    if ocr {
+        s.regions = .Some(value.clone())
+        return http.Response.json(200,SavedRegions {regions:move value})
+    }
+    s.positions = .Some(value.clone())
+    http.Response.json(200,SavedHubs {positions:move value})
+}
+
+@derive(std.Json)
+priv struct ZoneFile { zones:Vec<Vec<f64>> }
+@derive(std.Json)
+priv struct Zones { event:str, zones:Vec<Vec<f64>> }
+@derive(std.Json)
+priv struct SavedZones { status:str = "ok", event:str, zones:Vec<Vec<f64>> }
+
+priv fn zones_path(key:str) -> str {
+    let name = safe_key(key)
+    "web/uploads/zones_$name.json"
+}
+
+priv fn read_zones(event:str) -> Vec<Vec<f64>> needs {std.sys.Fs} {
+    let data = std.sys.Fs.read(zones_path(event)) ?? return []
+    let record = std.json.decode_bytes<ZoneFile>(data) ?? return []
+    record.zones
+}
+
+priv fn zones(req:http.Request,current:str) -> http.Response needs {std.sys.Fs} {
+    if req.route_id() == 44 {
+        let event = param(req,"event")
+        if event.is_empty() { event = current.clone() }
+        if event.is_empty() { return http.Response.json(200,ZoneFile {zones:[]}) }
+        return http.Response.json(200,Zones {event:event.clone(),zones:read_zones(event)})
+    }
+    let body = std.json.decode_bytes<Map<str,std.json.Value>>(req.body_bytes()) ?? return bad("Invalid zones")
+    let event = text_field(body,"event")
+    if event.is_empty() { event = current.clone() }
+    if safe_key(event).is_empty() { return bad("No event — load an event or pass 'event'.") }
+    let rects:Vec<Vec<f64>> = []
+    if body.lookup("zones") is .Some(rows) {
+        if !rows.is_array() { return bad("zones must be a list") }
+        for i in 0..rows.len() {
+            let row = rows.at(i) ?? return bad("Invalid zone")
+            if !row.is_array() || row.len() != 4 { return bad("each zone must be [xmin, ymin, xmax, ymax]") }
+            let rect:Vec<f64> = []
+            for j in 0..4u64 {
+                let item = row.at(j) ?? return bad("Invalid coordinate")
+                let numeric = convert("float",item) ?? return bad("Invalid coordinate")
+                rect.push(numeric.as_f64() ?? return bad("Invalid coordinate"))
+            }
+            rects.push(move rect)
+        }
+    }
+    let doc = std.json.encode(ZoneFile {zones:rects.clone()})
+    save_local(zones_path(event),doc) ?? return http.Response.status_json(500)
+    http.Response.json(200,SavedZones {event:move event,zones:move rects})
+}
+
+priv fn current_event(s:Session) -> http.Response needs {std.sys.Fs} {
+    let event = text_field(s.data,"event_key")
+    if event.is_empty() { return not_found("No event loaded") }
+    let season = event_season(event)
+    http.Response.json(200,events.current_response(s.data,s.regions.is_some(),s.positions.is_some(),season.public_fields()))
+}
+
+priv fn open_event(req:http.Request,path:str,session:std.sync.Shared<std.sync.Mutex<Session>>)
+    -> http.Response needs {std.sys.Fs,std.sys.Env,std.sys.Process,storage.SQLite} fails {storage.Error} {
+    let body = std.json.decode_bytes<Map<str,std.json.Value>>(req.body_bytes()) ?? return bad("Invalid event")
+    let key = text_field(body,"url")
+    if key.is_empty() { key = text_field(body,"event_key") }
+    if key.is_empty() { return bad("Provide a TBA event URL or event key") }
+    let db = storage.open(path)?
+    defer storage.close(move db)
+    let loaded = events.load_event(db,key) catch {
+        events.Error {message} => return http.Response.json(500,BadRequest {error:message.clone()})
+        storage.Error {stage,code} => fail storage.Error {stage:stage.clone(),code:code}
+    }
+    let result = events.load_response(loaded)
+    session.with_mutex { mut s =>
+        s.data = loaded.data.clone()
+        s.regions = loaded.ocr_regions.clone()
+        s.positions = loaded.hub_positions.clone()
+    }
+    http.Response.json(200,result)
+}

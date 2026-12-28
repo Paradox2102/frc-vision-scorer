@@ -1,0 +1,199 @@
+namespace vision
+
+pub fn CameraCalibration.lens(cal:CameraCalibration) -> Lens fails { Error } {
+    let .Some(k) = cal.k else { fail .InvalidCalibration }
+    let .Some(d) = cal.d else { fail .InvalidCalibration }
+    Lens.new(Matrix.from_rows(k)?, d, cal.mode == "camera")?
+}
+
+pub fn CameraCalibration.pose(cal:CameraCalibration) -> Option<Pose> {
+    let .Some(rvec) = cal.rvec else { return .None }
+    let .Some(tvec) = cal.tvec else { return .None }
+    let r = XYZ.from_vec(rvec) ?? return .None
+    let t = XYZ.from_vec(tvec) ?? return .None
+    .Some(Pose { rvec:r,tvec:t })
+}
+
+@derive(Copy)
+priv struct Model { flags:i32, extra:u64, minimum:u64 }
+
+// CALIB_USE_INTRINSIC_GUESS, ZERO_TANGENT_DIST and FIX_K3 are common.
+// The constrained models also hold one or both radial terms, the principal
+// point and aspect ratio at values chosen below.
+priv fn constraints(name:str) -> Model fails { Error } {
+    let base:i32 = 1 + 8 + 128
+    if name == "pose" { return Model{flags:0,extra:0,minimum:2} }
+    if name == "f_lens" || name == "pp_k0" { return Model{flags:base+2+4+32+64,extra:1,minimum:3} }
+    if name == "pp_k1" { return Model{flags:base+2+4+64,extra:2,minimum:3} }
+    if name == "k0" { return Model{flags:base+32+64,extra:4,minimum:4} }
+    if name == "k1" { return Model{flags:base+64,extra:5,minimum:6} }
+    if name == "full" { return Model{flags:base,extra:6,minimum:8} }
+    fail .InvalidCalibration
+}
+
+pub fn model_min_tags(name:str) -> u64 fails { Error } { constraints(name)?.minimum }
+
+priv fn pinhole_fit(rows:[Correspondence],target:Target,all:PackedPoints,model:str,
+                    previous:Option<CameraCalibration>,prior:Option<CameraCalibration>,fixed_k1:Option<f64>)
+        -> CameraCalibration needs { Media } fails { Error } {
+    let cfg = constraints(model)?
+    if all.image.len() < 8+cfg.extra { fail .InvalidCalibration }
+    let w = target.width.to_f64()
+    let h = target.height.to_f64()
+    let k = Matrix.intrinsics(w,w,w*0.5,h*0.5)
+    let d = Vec.filled<f64>(5,0.0)
+    if previous is .Some(prev) {
+        let old = prev.lens()?
+        let f = (old.k.a.x*old.k.b.y).sqrt()
+        if model.starts_with("pp_") {
+            k.a.x = f
+            k.b.y = f
+        } else {
+            k = old.k.clone()
+        }
+        if model == "pp_k1" || model == "k1" || model == "full" { d[0] = old.d[0] }
+    }
+    if fixed_k1 is .Some(value) {
+        if !value.is_finite() { fail .InvalidCalibration }
+        d[0] = value
+    }
+    if model == "f_lens" {
+        let .Some(p) = prior else { fail .InvalidCalibration }
+        if p.mode != "pinhole" { fail .InvalidCalibration }
+        let saved = p.lens()?
+        let scale = if previous.is_some() { (k.a.x*k.b.y/(saved.k.a.x*saved.k.b.y)).sqrt() } else { 1.0 }
+        k = saved.k.clone()
+        k.a.x *= scale
+        k.b.y *= scale
+        for i in 0..5u64 { d[i] = saved.d[i] }
+    }
+    let result = k.flat()
+    for coeff in d { result.push(coeff) }
+    for _ in 0..7u64 { result.push(0.0) }
+    finish_fit(rows,target,all,cfg.flags,move result)?
+}
+
+pub fn solve_model_fixed_k1(rows:[Correspondence],target:Target,k1:f64) -> CameraCalibration
+        needs { Media } fails { Error } {
+    pinhole_fit(rows,target,pack(rows)?,"pp_k0",.None,.None,.Some(k1))?
+}
+
+pub fn solve_model(rows:[Correspondence],target:Target,model:str,
+                    previous:Option<CameraCalibration>,prior:Option<CameraCalibration>) -> CameraCalibration
+        needs { Media } fails { Error } {
+    if model == "pose" {
+        let .Some(p) = prior else { fail .InvalidCalibration }
+        if p.mode != "pinhole" { fail .InvalidCalibration }
+        let init = p.pose()
+        if previous is .Some(prev) { if prev.rvec.is_some() { init = prev.pose() } }
+        let cal = solve_pose(rows,p.lens()?,target,init)?
+        cal.crop_region = .Some([0,0,target.width,target.height])
+        return cal
+    }
+    let all = pack(rows)?
+    if model == "f_lens" || previous.is_none() {
+        return pinhole_fit(rows,target,all,model,previous,prior,.None)?
+    }
+    let warm = try pinhole_fit(rows,target,all,model,previous,.None,.None)
+    let cold = pinhole_fit(rows,target,all,model,.None,.None,.None) ?? return warm?
+    if warm is .Ok(c) { if c.rms_error < cold.rms_error { return c.clone() } }
+    cold
+}
+
+pub fn Lens.monotonic(lens:Lens,w:u32,h:u32,points:[XY]) -> bool {
+    let limit:f64 = 0.0
+    if points.is_empty() {
+        for x in [0.0f64,w.to_f64()] {
+            for y in [0.0f64,h.to_f64()] {
+                let p = lens.normal(xy(x,y))
+                limit = std.num.max(limit,p.x.hypot(p.y))
+            }
+        }
+    } else {
+        for pixel in points {
+            let p = lens.normal(pixel)
+            if !p.x.is_finite() || !p.y.is_finite() { return false }
+            limit = std.num.max(limit,p.x.hypot(p.y))
+        }
+        limit *= 1.05
+    }
+    let previous:f64 = -1.0
+    for i in 0..4000u64 {
+        let r = (4.0*limit+1.0)*i.to_f64()/3999.0
+        let value = r*poly(r*r,lens.d[0],lens.d[1],lens.d[4])
+        if !(value > previous) { return false }
+        if value >= limit { return true }
+        previous = value
+    }
+    false
+}
+
+pub fn Camera.monotonic(cam:Camera,rows:[Correspondence],field:Option<FieldModel>) -> bool {
+    let .Some(lens) = cam.lens else { return true }
+    let points:Vec<XY> = []
+    for row in rows { for pixel in row.image { points.push(pixel) } }
+    if field is .Some(fm) {
+        if fm.length_m > 10000.0 || fm.width_m > 10000.0 { return false }
+        let l = fm.length_m
+        let w = fm.width_m
+        for horizontal in [true,false] {
+            let length = if horizontal { l } else { w }
+            let span = if horizontal { w } else { l }
+            for i in 0..(length+1.000001).to_u64() {
+                for end in [0.0f64,span] {
+                    let p = if horizontal { xyz(i.to_f64(),end,0.0) } else { xyz(end,i.to_f64(),0.0) }
+                    if cam.to_camera(p).z <= 0.0 { continue }
+                    let q = cam.field_to_image(p)
+                    if q.x >= 0.0 && q.y >= 0.0 && q.x < cam.width.to_f64() && q.y < cam.height.to_f64() {
+                        points.push(q)
+                    }
+                }
+            }
+        }
+    }
+    lens.monotonic(cam.width,cam.height,points)
+}
+
+pub fn FieldModel.spread_m(field:FieldModel, rows:[Correspondence]) -> f64 {
+    let points:Vec<XY> = []
+    let largest:f64 = 0.0
+    for row in rows {
+        let .Some(id) = row.tag_id() else { continue }
+        let tag = field.tags.get(id) ?? continue
+        let p = xy(tag.position.x,tag.position.y)
+        for q in points { largest = std.num.max(largest,p.distance(q)) }
+        points.push(p)
+    }
+    largest
+}
+
+@derive(std.Json)
+pub struct Fit { calibration:CameraCalibration, model:str, spread_m:f64 }
+
+pub fn Fit.relax(move fit:Fit, rows:[Correspondence],target:Target) -> Fit needs { Media } {
+    let tags:Set<str> = Set.new()
+    for row in rows { tags.insert(row.key.clone()) }
+    if tags.len() < 8 { return fit }
+    for model in ["k1","full"] {
+        let cal = solve_model(rows,target,model,.Some(fit.calibration.clone()),.None) ?? continue
+        if cal.rms_error >= 0.8*fit.calibration.rms_error { continue }
+        let cam = cal.prepare() ?? continue
+        if !cam.monotonic(rows,target.field) { continue }
+        fit.calibration = move cal
+        fit.model = model.clone()
+    }
+    fit
+}
+
+pub fn solve_fresh_lens(rows:[Correspondence],target:Target,min_spread_m:f64,init_model:str) -> Fit
+        needs { Media } fails { Error } {
+    let .Some(field) = target.field else { fail .InvalidCalibration }
+    let spread = field.spread_m(rows)
+    for model in [init_model.clone(),"pp_k0"] {
+        let calibration = solve_model(rows,target,model,.None,.None) ?? continue
+        let fit = Fit {calibration:move calibration,model:model.clone(),spread_m:spread}
+        if spread >= min_spread_m { return Fit.relax(move fit,rows,target) }
+        return fit
+    }
+    fail .NoSolution
+}

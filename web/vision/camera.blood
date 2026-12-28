@@ -67,8 +67,12 @@ pub fn CameraCalibration.prepare(cal: CameraCalibration) -> Camera fails { Error
     Camera.projective(lens,pose,w,h)?
 }
 
+pub fn CameraCalibration.from_json(text:str) -> CameraCalibration fails { Error } {
+    std.json.decode<CameraCalibration>(text) ?? fail .InvalidCalibration
+}
+
 pub fn Camera.from_json(text:str) -> Camera fails { Error } {
-    let data = std.json.decode<CameraCalibration>(text) ?? fail .InvalidCalibration
+    let data = CameraCalibration.from_json(text)?
     data.prepare()?
 }
 

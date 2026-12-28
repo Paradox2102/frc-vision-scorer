@@ -1,0 +1,60 @@
+namespace events
+
+priv const RATINGS:str = r#"{
+    "eventKey":"2026test",
+    "matches":[
+        {"key":"2026test_qm10","teams":{"254":{"xTelePost":650},"900":{"xTelePost":57}}},
+        {"key":"2026test_qm1","teams":{
+            "254":{"xTelePre":240,"xTelePost":260,"xAutoPre":"70","xpPre":310},
+            "3128":{"xTelePre":80,"xTelePost":90,"xAutoPre":30,"xpPre":110,"xEndPost":7}}},
+        {"key":"2026test_qm2","teams":{"900":{"xTelePost":42}," 23 ":{"xAutoPost":"bad","xAutoPre":16}}}
+    ]
+}"#
+
+test "Match13 uses exact pre-match ratings and the latest team-specific fallback" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        let cache = Match13 {allow_network:false,cache_dir:"tmp"}
+        std.sys.Fs.make_dir_all("tmp")?
+        std.sys.write_text("tmp/match13_2026test_matches.json",RATINGS)?
+        let xp = get_match_team_xp(mut cache,"2026test",.Some("2026test_qm1"),true)
+        assert xp.get("254")?.teleop_xp == .Some(240.0) && xp.get("254")?.source == "pre"
+        assert xp.get("3128")?.teleop_xp == .Some(80.0) && xp.get("3128")?.endgame_xp == .Some(7.0)
+        assert xp.get("900")?.teleop_xp == .Some(57.0) && xp.get("900")?.source == "post"
+        assert xp.get("23")?.auto_xp == .Some(16.0)
+        let (teleop,used) = xp_ratios(["254","3128","254"],xp,"teleop",5.0)
+        assert used && teleop.len() == 2
+        assert teleop.get("254")? == 0.75 && teleop.get("3128")? == 0.25
+        let (auto,has_auto) = xp_ratios(["254","3128"],xp,"auto",5.0)
+        assert has_auto && auto.get("254")? == 0.70
+        let (uniform,has_xp) = xp_ratios(["254","3128"],Map.new(),"teleop",5.0)
+        assert !has_xp && uniform.get("254")? == 0.5
+        std.sys.Fs.remove("tmp/match13_2026test_matches.json")?
+        let post = get_match_team_xp(mut cache,"2026test",.Some("2026test_qm1"),false)
+        assert post.get("254")?.teleop_xp == .Some(260.0)
+        let latest = get_match_team_xp(mut cache,"2026test",.None,true)
+        assert latest.get("254")?.teleop_xp == .Some(650.0)
+        clear_cache(mut cache)
+        assert load_event_matches(mut cache,"2026test",false).is_none()
+        std.sys.Fs.make_dir_all(MATCH13_LEGACY_DIR)?
+        std.sys.write_text("$MATCH13_LEGACY_DIR/match13_2026test_matches.json",RATINGS)?
+        assert load_event_matches(mut cache,"2026test",false).is_none()
+        clear_cache(mut cache)
+        assert load_event_matches(mut cache,"2026test",false).is_some()
+        assert load_event_matches(mut cache,"2026test",true).is_none()
+    }
+}
+
+test "unavailable and malformed Match13 data yields empty priors" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        let cache = match13()
+        std.sys.Fs.make_dir_all(MATCH13_CACHE_DIR)?
+        std.sys.write_text("$MATCH13_CACHE_DIR/match13_test_matches.json",r#"{"matches":{}}"#)?
+        assert get_match_team_xp(mut cache,"test",.None,true).len() == 0
+        assert load_event_matches(mut cache,"../test",false).is_none()
+        assert get_base_url() == MATCH13_BASE_URL
+        std.sys.Env.Test.set("MATCH13_BASE_URL","https://example.invalid/v1//")
+        assert get_base_url() == "https://example.invalid/v1"
+        std.sys.Env.Test.set("MATCH13_API_KEY","offline")
+        assert load_event_matches(mut cache,"test",true).is_none()
+    }
+}

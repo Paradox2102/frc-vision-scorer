@@ -1,9 +1,11 @@
 namespace storage
 
 @repr(transparent)
+@derive(Copy)
 pub struct Connection { priv raw:u64 }
 
 @repr(transparent)
+@derive(Copy)
 pub struct Statement { priv raw:u64 }
 
 pub extern service SQLite {

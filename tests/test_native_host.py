@@ -1,5 +1,6 @@
 """Black-box checks of the standalone Blood server in a disposable working directory."""
 
+import json
 import os
 import socket
 import sqlite3
@@ -31,6 +32,7 @@ def native_server(tmp_path):
         "HOME": str(tmp_path),
         "FRC_PORT": str(port),
         "FRC_HOST": "127.0.0.1",
+        "VLM_SERVER_URL": "http://127.0.0.1:1/v1",
         "SAM3_TRACK_FPS": "6",
         "PARALLAX_DB_PATH": str(db),
     }
@@ -197,3 +199,185 @@ def test_native_replay_download_and_seek(native_server, tmp_path):
     (tmp_path / "hud.orientation.mp4").write_bytes(b"orientation")
     assert client.get(url + "/download/orientation").json() == {"poses": []}
     assert client.get(url + "/video?orientation=true").content == b"orientation"
+
+
+def test_native_corrections_and_gallery(native_server, tmp_path):
+    client, db = native_server
+    replay = tmp_path / "web/replays/one"
+    replay.mkdir(parents=True)
+    (replay / "video.mp4").write_bytes(b"video")
+    meta = replay / "meta.json"
+    meta.write_text('{"summary":{"slot_labels":[{"slot":0,"team_number":"111"}]}}')
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            """
+            INSERT INTO replays (id,video_path,meta_path,event_key,match_key,blue_teams,red_teams)
+            VALUES ('one',?,?,'2026cur','2026cur_qm8','[111,100]','[]')
+        """,
+            (str(replay / "video.mp4"), str(meta)),
+        )
+        conn.execute("""
+            INSERT INTO match_robot_identity (job_id,identity_id,slot,alliance,team_number)
+            VALUES ('one',7,0,'blue','111')
+        """)
+        conn.execute("""
+            INSERT INTO match_robot_crop (job_id,identity_id,embedding,image,embed_model)
+            VALUES ('one',7,X'0001',X'0002','timm/vit_small_patch16_dinov3.lvd1689m')
+        """)
+    api = "/api/replays/one"
+    identities = client.get(api + "/identities")
+    assert identities.json()["robots"][0]["team_number"] == "111"
+    assert "embedding" not in identities.text
+    result = client.post(api + "/correct", json={"slot": 0, "team_number": 222})
+    assert result.json()["verified_exemplars"] == 1
+    assert (
+        client.post(api + "/correct", json={"slot": 3, "team_number": 222}).status_code
+        == 404
+    )
+    gallery = "/api/gallery?event_key=2026cur"
+    response = client.get(gallery)
+    assert "embedding" not in response.text
+    entry = response.json()["exemplars"][0]
+    assert entry["verified"] and entry["team"] == "222"
+    assert entry["match_teams"] == ["222", "100"]
+    card = f"/api/gallery/{entry['id']}"
+    assert client.post(card, json={"alliance_color": "green"}).status_code == 400
+    assert client.post(card, json={"team": 333, "verified": False}).status_code == 200
+    updated = client.get(gallery).json()["exemplars"][0]
+    assert updated["team"] == "333" and not updated["verified"]
+    assert client.delete(card).json()["status"] == "deleted"
+    assert client.get(gallery).json()["exemplars"] == []
+    client.post(api + "/correct", json={"identity_id": 7, "team_number": "11"})
+    assert client.delete(gallery).json()["removed"] == 1
+    assert client.delete(api).json()["status"] == "deleted"
+    assert not replay.exists()
+    assert client.delete(api).status_code == 404
+
+
+def test_native_model_pickers(native_server, tmp_path):
+    client, _ = native_server
+    snapshot = (
+        tmp_path
+        / ".cache/huggingface/hub/models--Qwen--Qwen3-VL-4B-Instruct/snapshots/abc"
+    )
+    snapshot.mkdir(parents=True)
+    (snapshot / "config.json").write_text("{}")
+    readers = client.get("/api/vlm_models").json()
+    assert readers["default_reader"] == "jev"
+    assert readers["default"] == readers["models"][0]["key"] == "qwen3-vl-4b"
+    assert readers["models"][0]["status"] == "ready"
+    assert readers["models"][1]["status"] == "needs_download"
+    assert not readers["local_judge"]
+    for name, value in [("team_reader", "local"), ("robot_orientation", True)]:
+        assert client.post(
+            "/api/settings", json={"name": name, "value": value}
+        ).is_success
+    assert client.get("/api/vlm_models").json()["default_reader"] == "local"
+    (tmp_path / "checkpoints").mkdir()
+    (tmp_path / "checkpoints/sam2.1_hiera_small.pt").touch()
+    (tmp_path / ".venv-vllm/bin").mkdir(parents=True)
+    (tmp_path / ".venv-vllm/bin/vllm").touch()
+    trackers = client.get("/api/tracker_models").json()
+    assert client.get("/api/sam2_models").json() == trackers
+    assert trackers["robot_orientation"] is True
+    assert trackers["default_backend"] == "sam3"
+    assert trackers["vllm_available"] and trackers["vllm_state"] == "on-demand"
+    assert [m["size"] for m in trackers["models"] if m["available"]] == ["small"]
+
+
+def load_fixture(client, root, key="2026sim"):
+    directory = root / "data/local_events"
+    directory.mkdir(exist_ok=True, parents=True)
+    (directory / f"{key}.json").write_text(
+        json.dumps(
+            {
+                "event": {
+                    "key": key,
+                    "name": "Sim",
+                    "year": 2026,
+                    "city": "Calgary",
+                    "state_prov": "AB",
+                },
+                "teams": [
+                    {"key": "frc3128", "team_number": 3128, "nickname": "Team 3128"}
+                ],
+                "matches": [
+                    {
+                        "key": f"{key}_qm8",
+                        "comp_level": "qm",
+                        "match_number": 8,
+                        "alliances": {
+                            "red": {
+                                "team_keys": ["frc1", "frc2", "frc3"],
+                                "score": 292,
+                            },
+                            "blue": {"team_keys": ["frc3128", "frc6773"], "score": 330},
+                        },
+                        "videos": [],
+                        "time": None,
+                        "score_breakdown": None,
+                    }
+                ],
+            }
+        )
+    )
+    event = client.post(
+        "/api/event/load", json={"url": f"https://www.thebluealliance.com/event/{key}"}
+    )
+    assert event.status_code == 200, event.text
+    return event.json()
+
+
+def test_native_event_calibration_settings(native_server, tmp_path):
+    client, _ = native_server
+    current = "/api/event/current"
+    ocr = "/api/ocr-regions"
+    hubs = "/api/hub-positions"
+    zones = "/api/calibration/zones"
+    assert client.get(current).status_code == 404
+    assert client.get(zones).json() == {"zones": []}
+    assert client.post(zones, json={"zones": []}).status_code == 400
+    assert client.get(hubs).json() == {"positions": None, "has_positions": False}
+    assert client.get(ocr).json()["regions"]["match_clock"] == [905, 68, 118, 56]
+    result = load_fixture(client, tmp_path)
+    assert result["location"] == "Calgary, AB"
+    assert result["matches"][0]["blue_teams"] == ["3128", "6773"]
+    assert not result["has_ocr_regions"]
+    assert len(client.get("/api/event/match/2026sim_qm8").json()["robots"]) == 5
+    assert client.post(ocr, json={"blue_center": [2, 3, 4]}).status_code == 400
+    assert client.post(ocr, json={"blue_center": [20.5, "3", 4, 5]}).json()[
+        "regions"
+    ] == {"blue_center": [20, 3, 4, 5]}
+    assert client.post(hubs, json={"red": [100, 120]}).json()["positions"] == {
+        "red": [100, 120]
+    }
+    rects = [[0.0, 0.2, 2.8, 3.4]]
+    assert client.post(zones, json={"zones": rects}).json()["zones"] == rects
+    assert client.post(zones, json={"zones": [[0, 1]]}).status_code == 400
+    assert client.get(zones).json() == {"zones": rects, "event": "2026sim"}
+    assert client.get(current).json()["has_hub_positions"]
+    assert not load_fixture(client, tmp_path, "2026demo")["has_ocr_regions"]
+    assert not client.get(ocr).json()["custom"]
+    assert client.get(hubs).json()["positions"] is None
+    assert client.get(zones).json()["zones"] == []
+    assert load_fixture(client, tmp_path)["has_ocr_regions"]
+    assert client.get(ocr).json()["regions"]["blue_center"] == [20, 3, 4, 5]
+    assert client.get(hubs).json()["positions"] == {"red": [100, 120]}
+
+
+def test_native_field_override(native_server, tmp_path):
+    client, _ = native_server
+    url = "/api/event/field-season"
+    before = client.get(url + "?event=2026sim").json()
+    assert before["season"]["year"] == 2026 and before["override"] is None
+    assert before["season"]["has_tags"] and not before["season"]["has_andymark"]
+    invalid = {"event": "2026sim", "year": 2026, "variant": "andymark"}
+    assert client.post(url, json=invalid).status_code == 400
+    data = client.post(url, json={**invalid, "year": 2025}).json()
+    assert data["season"]["tag_layout"] == "2025-reefscape-andymark"
+    assert data["season"]["source"] == "override"
+    assert data["override"]["saved_at"].endswith("+00:00")
+    assert data == client.get(url + "?event=2026sim").json()
+    load_fixture(client, tmp_path)
+    assert data["season"] == client.get("/api/event/current").json()["field_season"]
+    assert client.post(url, json={"event": "2026sim", "clear": True}).json() == before

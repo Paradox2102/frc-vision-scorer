@@ -1,0 +1,88 @@
+namespace insights
+
+@derive(Copy)
+priv struct SideStats { count:u64 = 0, opp:f64 = 0.0, tele:f64 = 0.0 }
+
+priv fn station_name(team:Team) -> str {
+    let name = side(team.red)
+    if team.station is .Some(n) { return "$name$n" }
+    name
+}
+
+priv fn station_summary(totals:Map<str,SideStats>) -> Map<str,std.json.Value> {
+    let out:Map<str,std.json.Value> = Map.new()
+    for key in totals.keys_view() {
+        let stat = totals.get(key) ?? continue
+        let row:Map<str,std.json.Value> = Map.new()
+        put(mut row,"n_counted",stat.count)
+        num(mut row,"opp_side_s_per_match",stat.opp/stat.count.to_f64(),1)
+        num(mut row,"opp_side_frac",ratio(stat.opp,stat.tele),3)
+        put(mut out,key,row)
+    }
+    out
+}
+
+priv fn defense(matches:Vec<Match>, p:Map<str,std.json.Value>) -> Map<str,std.json.Value> {
+    let threshold = FIELD_2026 - HUB_NEAR - param(p,"near_m")
+    let duration = param(p,"long_visit_s")
+    let list:Vec<Ranked> = []
+    for id in team_ids(matches) {
+        let rows:Vec<Map<str,std.json.Value>> = []
+        let totals = SideStats {}
+        let split:Map<str,SideStats> = Map.new()
+        let nlong:u64 = 0
+        let tracked:f64 = 0.0
+        for md in matches {
+            if md.excluded.contains(id) {continue}
+            for team in md.teams {
+                if team.id != id { continue }
+                let tr = trace(team,md,p)
+                let count:u64 = 0
+                for pt in tr.points {
+                    if pt.segment >= 0.0 && pt.time.teleop && pt.ax >= threshold { count += 1 }
+                }
+                let tele = tr.tele_s
+                let opp = count.to_f64()*md.dt
+                let counted = tr.points.len() > 0 && tele >= param(p,"min_tracked_s")
+                let row = match_head(md,team)
+                num(mut row,"teleop_tracked_s",tele,1)
+                num(mut row,"coverage",tele/140.0,3)
+                put(mut row,"counted",counted)
+                num(mut row,"opp_side_s",opp,1)
+                num(mut row,"opp_side_frac",ratio(opp,tele),3)
+                tracked += score(row,"teleop_tracked_s")
+                rows.push(row)
+                if !counted {continue}
+                totals.count += 1
+                totals.tele += tele
+                totals.opp += opp
+                if opp >= duration { nlong += 1 }
+                let name = station_name(team)
+                let stat = split.get(name) ?? SideStats {}
+                stat.count += 1
+                stat.tele += tele
+                stat.opp += opp
+                split.insert(name,stat)
+            }
+        }
+        let row = team_head(id,rows,totals.count,p)
+        let fraction = ratio(totals.opp,totals.tele)
+        num(mut row,"opp_side_frac",fraction,3)
+        num(mut row,"opp_side_s_per_match",ratio(totals.opp,totals.count.to_f64()),1)
+        num(mut row,"opp_side_s_norm",fraction*140.0,1)
+        put(mut row,"matches_long",nlong)
+        num(mut row,"teleop_tracked_s_per_match",ratio(totals.tele,totals.count.to_f64()),1)
+        num(mut row,"coverage",ratio(tracked,140.0*rows.len().to_f64()),3)
+        put(mut row,"by_station",station_summary(split))
+        list.push(Ranked {id:id,score:score(row,"opp_side_frac"),secondary:score(row,"opp_side_s_per_match"),row:move row})
+    }
+    let x = std.text.fmt_f64_fixed_ties_even(threshold,2)
+    let near = decimal(param(p,"near_m"))
+    let long = decimal(duration)
+    let legend = "Teleop time with smoothed alliance-perspective x >= $x m: inside the opponent's alliance zone or within $near m of it. Ranked on the share of tracked teleop time (pooled over counted matches); s/match is raw, 'per 140 s' = share × 140 s (what a fully tracked match would show). Long = matches with >= $long s there. Being there is not proof of defense (a robot can also feed or get pushed). ${motion_legend(p)}"
+    let out = ranked(move list,"opp_side_frac",legend)
+    let zones:Map<str,std.json.Value> = Map.new()
+    num(mut zones,"opp_min_x",threshold,3)
+    put(mut out,"zones",zones)
+    out
+}

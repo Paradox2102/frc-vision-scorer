@@ -85,6 +85,7 @@ priv fn read_meta(source:Source) -> Option<Vec<u8>> needs {std.sys.Fs} {
 
 priv fn load_event(req:Request) -> Event needs {std.sys.Fs} {
     let out = Event {}
+    let exclusions = match_exclusions()
     let keys:Vec<str> = []
     let sources = req.sources.clone()
     sources.sort_by(newest)
@@ -115,7 +116,12 @@ priv fn load_event(req:Request) -> Event needs {std.sys.Fs} {
         }
         let source = sources[index]
         match picked {
-            .Ok(data) => out.matches.push(move data),
+            .Ok(data) => {
+                let md = move data
+                md.defense_exclusions = exclusions.get(key) ?? Map.new()
+                sidecars(mut md,req)
+                out.matches.push(move md)
+            },
             .Err(msg) => out.skipped.push(skip(key,source.id,msg))
         }
     }
@@ -225,6 +231,8 @@ pub fn handle(request:Request) -> Reply needs {std.sys.Fs} {
 priv fn compute(matches:Vec<Match>, key:str, p:Map<str,std.json.Value>) -> Option<Map<str,std.json.Value>> {
     if key == "auto_paths" {return .Some(auto_paths(matches,p))}
     if key == "shift_heatmap" {return .Some(heatmap(matches,p))}
+    if key == "defense" {return .Some(defense(matches,p))}
+    if key == "defense_types" {return .Some(defense_types(matches,p))}
     if key == "cycles" {return .Some(cycles(matches,p))}
     if key == "movement" {return .Some(movement(matches,p))}
     .None

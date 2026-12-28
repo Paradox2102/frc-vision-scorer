@@ -63,7 +63,7 @@ extern "C" int pxcv_resize(const uint8_t *src, size_t n, uint32_t w, uint32_t h,
     if (!size_ok(w,h,n) || !size_ok(width,height,m)) return 0;
     try {
         auto out = bgr(dst,width,height);
-        cv::resize(bgr(src,w,h), out, out.size(), 0, 0, area ? cv::INTER_AREA : cv::INTER_LINEAR);
+        cv::resize(bgr(src,w,h), out, out.size(), 0, 0, area == 2 ? cv::INTER_CUBIC : area ? cv::INTER_AREA : cv::INTER_LINEAR);
         return out.data == dst;
     } catch (...) { return 0; }
 }

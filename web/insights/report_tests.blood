@@ -15,3 +15,22 @@ test "frame loader deduplicates labels and rejects off-roster teams" {
     assert md.teams[0].samples[0].x == 2.0 && md.unknown.len() == 1
     assert md.source.comp_level == "sf" && md.source.set_number == 2
 }
+
+test "blocking uses the first second and includes joined crossing gaps" {
+    let points = Vec.filled<GridPoint>(12,GridPoint {})
+    let target = RobotGrid {id:4,red:true,seen:true,tele:2.4,samples:points.clone(),attempts:[
+        Attempt {start:1,end:6,t0:0.2,duration:1.0,lane:.Some("bump"),success:true,stuck:0.0},
+        Attempt {start:7,end:11,t0:1.4,duration:0.8,lane:.Some("trench"),success:true,stuck:0.0}
+    ]}
+    let opponent = RobotGrid {id:2,red:false,seen:true,tele:2.4,samples:points}
+    let episodes:Vec<Episode> = [Episode {defender:2,target:4,kind:0,start:0,end:2,t0:0.0,t1:0.4,seconds:0.6,
+        hidden:false,hold:0.0,dx:1.0,dy:1.0,tx:2.0,ty:2.0}]
+    let judged = judged_crossings(target,[target.clone(),opponent],episodes,0.2)
+    assert judged.len() == 2 && judged[0].blocked && judged[0].blockers[0] == 2
+    assert judged[1].clean && !judged[1].blocked
+}
+
+test "sidecar keys must stay inside one directory" {
+    assert !plain_component("..") && !plain_component("a/b") && !plain_component("a\\b")
+    assert plain_component("2026test_qm1")
+}

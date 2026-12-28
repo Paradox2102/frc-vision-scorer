@@ -97,3 +97,28 @@ test "history views and saving a match atomically" {
         assert scored.len() == 1 && number(scored[0],"frame_num")? == 145
     }
 }
+
+test "schedule imports roll back every earlier match if a roster insert fails" {
+    provide { SQLite } {
+        let db = open(":memory:")?
+        defer close(move db)
+        init_db(db)?
+        run_script(db,r#"
+            CREATE TRIGGER block_robot BEFORE INSERT ON match_robots
+            WHEN new.team_number='99' BEGIN SELECT RAISE(ABORT,'bad row'); END
+        "#)?
+        let event = Event {event_key:"2026cur",event_name:"Curie",year:2026}
+        let schedule:Vec<ScheduledMatch> = [
+            ScheduledMatch {details:Match {event_id:0,tba_match_key:"2026cur_qm1",comp_level:"qm",match_number:1},
+                            blue:["1"],red:[]},
+            ScheduledMatch {details:Match {event_id:0,tba_match_key:"2026cur_qm2",comp_level:"qm",match_number:2},
+                            blue:[],red:["99"]}
+        ]
+        assert (try save_schedule(db,event,schedule)).is_err()
+        assert get_all_events(db)?.is_empty()
+        assert get_match_by_key(db,"2026cur_qm1")?.is_none()
+        run_script(db,"DROP TRIGGER block_robot")?
+        let id = save_schedule(db,event,schedule)?
+        assert get_event_matches(db,id)?.len() == 2
+    }
+}

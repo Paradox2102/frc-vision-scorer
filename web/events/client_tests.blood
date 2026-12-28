@@ -1,0 +1,20 @@
+namespace events
+
+test "TBA URL keys, environment precedence and credential handling" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
+        assert parse_event_key(" https://www.thebluealliance.com/event/2026cur#matches ") == "2026cur"
+        assert parse_event_key("thebluealliance.com/event/2026sim_a/teams") == "2026sim_a"
+        assert parse_event_key(" /2026cur/ ") == "2026cur"
+        assert (try get_event("2026cur")).is_err()
+        assert (try get_match("../other")).is_err()
+        std.sys.write_text(".env","export TBA_API_KEY = 'file-key' # comment\nMATCH13_API_KEY=match-key # note\n")?
+        assert get_api_key() == "file-key" && match13_api_key() == "match-key"
+        std.sys.Env.Test.set("TBA_API_KEY","override")
+        assert get_api_key() == "override"
+        std.sys.Env.Test.set("TBA_API_KEY","bad\nheader")
+        let error = (try get_event("2026cur")).err() ?? problem("")
+        assert error.message == "Invalid API key"
+        assert (try get_event_matches("2026cur")).is_err()
+        assert (try get_event_teams("2026cur")).is_err()
+    }
+}

@@ -19,6 +19,8 @@ jobs:
         with:
           persist-credentials: false
           lfs: false
+          # Offline parity tests read the pinned pre-retirement revision.
+          fetch-depth: 0
           sparse-checkout: |
             .agents/skills
             .claude/skills

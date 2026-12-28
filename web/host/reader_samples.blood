@@ -1,0 +1,123 @@
+namespace host
+
+priv struct Band {
+    n:i64,cam:str,quality:f64,weight:f64,position:vision.XY,image:vision.Frame,sent:bool=false
+}
+@derive(std.Json)
+priv struct SampleFrame {frame:i64,cam:str}
+priv struct ReadRequest {
+    identity_id:u64,slot:u64,generation:u64,n:i64,time:f64,priority:f64,trigger:str,
+    cam:str,quality:f64,weight:f64,point:vision.XY,prob:Option<f64>,item:identity.LiveItem,
+    frames:Vec<SampleFrame>=[]
+}
+
+priv fn bumper_band(image:vision.Frame) -> vision.Frame {
+    let w=image.width
+    let h=image.height
+    let x=w*8/100
+    let a=h*45/100
+    let b=h*96/100
+    if b<=a {return image.clone()}
+    let dx=std.num.min(x,(w-2*x)*15/100)
+    let dy=(b-a)*15/100
+    let start=a-std.num.min(a,dy)
+    let end=std.num.min(h,b+dy)
+    image.crop(vision.Rect{x:x-dx,y:start,width:w-2*(x-dx),height:end-start}) ?? image.clone()
+}
+
+priv fn encode_band(band:vision.Frame,comb:bool) -> Option<vision.Frame> needs {vision.Media} {
+    if !band.valid() {return .None}
+    let image=if comb {vision.deinterlace_crop(band)}else{band.clone()}
+    if image.height<384 {
+        let factor=(383+image.height)/image.height
+        let width=image.width.to_u64()*factor.to_u64()
+        if width>32768 {return .None}
+        return .Some(image.resize(width.to_u32(),image.height*factor) ?? return .None)
+    }
+    .Some(move image)
+}
+
+priv fn fresh_rank(pool:[Band],i:u64) -> f64 {
+    let count:u64=0
+    let same:u64=0
+    if pool[i].quality<=0.0 {return 0.0}
+    for b in pool {
+        if b.cam!=pool[i].cam {continue}
+        same+=1
+        if b.quality<=pool[i].quality {count+=1}
+    }
+    count.to_f64()/std.num.max(same,1u64).to_f64()
+}
+
+priv fn better_band(pool:[Band],ranks:[f64],i:u64,j:u64) -> bool {
+    if ranks[i]!=ranks[j] {return ranks[i]>ranks[j]}
+    let a=pool[i].image.bgr.len()
+    let b=pool[j].image.bgr.len()
+    if a!=b {return a>b}
+    pool[i].n>pool[j].n
+}
+
+priv fn older_frames(pool:[Band],newest:i64,p:ReaderPolicy) -> Vec<u64> {
+    let result:Vec<u64>=[]
+    if p.frames<2 || p.window<=0.0 {return result}
+    let k=p.frames-1
+    let segments=Vec.filled<u64>(k,pool.len())
+    let ranks:Vec<f64>=[]
+    let order:Vec<u64>=[]
+    let lo=newest.to_f64()-p.window
+    for i in 0..pool.len() {
+        let b=pool[i]
+        ranks.push(fresh_rank(pool,i))
+        if b.sent || b.n>=newest || b.n.to_f64()<lo || b.quality<=0.0 {continue}
+        let seg=std.num.min(k-1,((b.n.to_f64()-lo)*k.to_f64()/p.window).to_u64())
+        if segments[seg]==pool.len() || better_band(pool,ranks,i,segments[seg]) {segments[seg]=i}
+        let at=order.len()
+        while at>0 && better_band(pool,ranks,i,order[at-1]) {at-=1}
+        order.insert(at,i) ?? continue
+    }
+    let used=Set.new<i64>()
+    segments.append_copy(order)
+    for i in segments {
+        if i>=pool.len() || !used.insert(pool[i].n) {continue}
+        let at=result.len()
+        while at>0 && pool[result[at-1]].n<pool[i].n {at-=1}
+        result.insert(at,i) ?? continue
+        if result.len()==k {break}
+    }
+    result
+}
+
+priv fn add_history(mut state:ReaderState,mut req:ReadRequest,fps:f64) needs {vision.Media} {
+    if !state.policy.multi || req.item.classify {return}
+    let pool=state.crops.remove(req.identity_id) ?? return
+    let sent=Set.new<i64>()
+    let _=sent.insert(req.n)
+    req.frames.push(SampleFrame{frame:req.n,cam:req.cam.clone()})
+    for i in older_frames(pool,req.n,state.policy) {
+        let frame=encode_band(pool[i].image,state.policy.deinterlace) ?? continue
+        req.item.images.push(move frame)
+        req.frames.push(SampleFrame{frame:pool[i].n,cam:pool[i].cam.clone()})
+        let _=sent.insert(pool[i].n)
+        req.item.span=announce_seconds((req.n-pool[i].n).to_f64()/fps)
+    }
+    for band in mut pool {if sent.contains(band.n) {band.sent=true}}
+    if req.frames.len()==1 {live_count(mut state,"clef.mf_single_fallbacks")}
+    state.crops.insert(req.identity_id,move pool)
+}
+
+priv fn buffer_band(mut state:ReaderState,id:u64,band:Band) {
+    if !state.policy.multi {return}
+    let pool=state.crops.remove(id) ?? Vec.new<Band>()
+    if !pool.is_empty() {
+        let n=pool.len()-1
+        if pool[n].n>band.n || pool[n].position.distance(band.position)>state.policy.jump {
+            pool=[]
+            live_count(mut state,"clef.buffer_flush")
+        }
+    }
+    while !pool.is_empty() && ((band.n-pool[0].n).to_f64()>state.policy.window || pool.len()>=state.policy.capacity) {
+        let _=pool.remove(0) ?? break
+    }
+    pool.push(band.clone())
+    state.crops.insert(id,move pool)
+}

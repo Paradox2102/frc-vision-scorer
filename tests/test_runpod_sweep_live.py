@@ -109,7 +109,7 @@ def test_cmd_evalset_writes_editable_json(tmp_path, capsys):
 # ----------------------------------------------------------------- configs
 def test_config_validation_against_the_knob_registry(tmp_path):
     reg = sweep.knob_registry()
-    assert reg[2], "web.job_config should import under the app venv"
+    assert reg[2], "build the Blood launcher before running sweep tests"
     ok = sweep.load_configs(RUNPOD / "sweep_configs.example.json")
     assert [c["id"] for c in ok["configs"]][:2] == ["Q0a", "Q0b"] and ok["baselines"] == ["Q0a", "Q0b"]
     assert ok["base"]["corner_track_stride"] == 2
@@ -130,15 +130,9 @@ def test_config_validation_against_the_knob_registry(tmp_path):
     assert sweep.validate_knobs({"sam2_track_fps": 8}, "x", reg) == []
 
 
-def test_validation_falls_back_to_source_names_without_the_app(monkeypatch):
-    import builtins
-    real = builtins.__import__
-
-    def fake(name, *a, **k):
-        if name == "web" or name.startswith("web."):
-            raise ImportError("no app deps")
-        return real(name, *a, **k)
-    monkeypatch.setattr(builtins, "__import__", fake)
+def test_validation_falls_back_to_source_names_without_the_app(monkeypatch, tmp_path):
+    (tmp_path / "web").symlink_to(sweep.cli.REPO / "web", target_is_directory=True)
+    monkeypatch.setattr(sweep.cli, "REPO", tmp_path)
     names, check, full = sweep.knob_registry()
     assert not full and "sam3_track_fps" in names and check("sam3_track_fps", 1e9) is None
 

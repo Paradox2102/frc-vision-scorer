@@ -1,0 +1,117 @@
+namespace host
+
+// Resolve reference images lazily. Steady segments use their own time range.
+// A panel swap uses the other corner's saved frame at its original crop.
+priv struct CornerReference {
+    label:str,calibration:vision.CameraCalibration
+    lo:u64=0,hi:u64=0
+    swapped:Option<vision.CameraView>=.None,source:Option<vision.Version>=.None
+}
+
+priv fn panel_swap(req:CornerRequest,panel:vision.CameraView,corners:[vision.CameraView])
+        -> Option<CornerReference> needs {std.sys.Fs} {
+    if corners.len()!=2 || !inference.enabled(req.config,"calib_auto_on_move",false) ||
+            !inference.enabled(req.config,"corner_same_view_fallback",true) {return .None}
+    for other in corners {
+        if other.name==panel.name {continue}
+        let name=other.name
+        let epoch=vision.select_epoch(c_versions(req.event,name),req.key,true) ?? continue
+        let log=c_read("${per_prefix(req.event,name)}.json")
+        if text_field(c_map(c_item(log,req.key)),"status")=="rejected" {continue}
+        let cam=epoch.calibration.prepare() ?? continue
+        let w=panel.crop.width
+        let h=panel.crop.height
+        if cam.center.is_none() || (cam.width.to_f64()-w.to_f64()).abs()>0.05*w.to_f64() ||
+                (cam.height.to_f64()-h.to_f64()).abs()>0.05*h.to_f64() {continue}
+        let cal=epoch.calibration.clone()
+        cal.image_size=[w,h]
+        cal.crop_region=.Some(panel.crop.as_vec())
+        return .Some(CornerReference{label:"$name epoch ${epoch.version_id} (panel swap)",calibration:move cal,
+            swapped:.Some(other.clone()),source:.Some(move epoch)})
+    }
+    .None
+}
+
+priv fn transfer_reference(req:CornerRequest,panel:vision.CameraView,epoch:vision.Version,field:vision.FieldModel)
+        -> Option<(str,vision.CameraCalibration,vision.Frame)> needs {std.sys.Fs,vision.Media} {
+    let unused=Map.new<str,std.json.Value>()
+    if req.reference is .Some(ref) {
+        if ref.swapped is .Some(other) {
+            let source=ref.source ?? return .None
+            let image=epoch_image(req,other,source,field,mut unused) ?? return .None
+            if image.width!=other.crop.width || image.height!=other.crop.height {return .None}
+            let w=panel.crop.width
+            let h=panel.crop.height
+            let dst=vision.Frame.black(w,h) ?? return .None
+            let part=image.crop(vision.Rect{x:0,y:0,width:std.num.min(w,image.width),height:std.num.min(h,image.height)}) ?? return .None
+            dst.paste(part,0,0) ?? return .None
+            return .Some((ref.label.clone(),ref.calibration.clone(),move dst))
+        }
+        let cfg=corner_config(req)
+        cfg.t_lo=ref.lo.to_f64()/req.fps
+        cfg.t_hi=ref.hi.to_f64()/req.fps
+        let image=vision.median_crop(req.video,panel.crop,cfg) ?? return .None
+        return .Some((ref.label.clone(),ref.calibration.clone(),move image))
+    }
+    let image=epoch_image(req,panel,epoch,field,mut unused) ?? return .None
+    .Some(("epoch ${epoch.version_id}",epoch.calibration.clone(),move image))
+}
+
+priv fn transfer_problem(mut review:CornerReview,reason:str) -> bool {
+    cp_field(mut review.metrics,"transfer_reason",reason)
+    false
+}
+
+priv fn transfer_corner(req:CornerRequest,panel:inference.View,field:vision.FieldModel,epoch:vision.Version,
+                        median:Option<vision.Frame>,mut out:CornerReview) -> bool
+        needs {std.sys.Fs,std.sys.Clock,vision.Media,hud.Draw} {
+    let ref=transfer_reference(req,panel.view,epoch,field) ?? return transfer_problem(mut out,"Reference view unavailable.")
+    let (label,base,image)=ref
+    let cfg=corner_config(req)
+    let target=median ?? (vision.median_crop(req.video,panel.view.crop,cfg) ?? return transfer_problem(mut out,"No median camera view."))
+    cp_field(mut out.metrics,"transfer_ref",label)
+    let reg=vision.register_views(image,target)
+    cp_field(mut out.metrics,"transfer_matches",reg.matches)
+    cp_field(mut out.metrics,"transfer_inliers",reg.inliers)
+    cp_field(mut out.metrics,"transfer_disp_px",reg.disp_px)
+    if !reg.ok {return transfer_problem(mut out,"Registration failed. ${reg.reason}")}
+    let result=vision.transfer_calibration(base,reg,field.length_m,field.width_m)
+    let details=c_map(cj(result.metrics))
+    for key in details.keys_view() {
+        let v=c_item(details,key)
+        if !v.is_null() {out.metrics.insert("transfer_$key",move v)}
+    }
+    let cal=result.calibration ?? return transfer_problem(mut out,result.reason)
+    preserve_settings(mut cal,.Some(epoch.clone()))
+    let cam=cal.prepare() ?? return transfer_problem(mut out,"Invalid transferred pose.")
+    let limits=vision.Target{width:panel.view.crop.width,height:panel.view.crop.height,
+        field_season:field.season.clone(),field:.Some(field.clone())}
+    if cam.plausibility([],limits) is .Some(bad) {return transfer_problem(mut out,"Implausible transfer. $bad")}
+    let next=panel.clone()
+    next.calibration=.Some(move cam)
+    next.view.calibration=.Some(cal.clone())
+    let mirrors:Vec<vision.CameraLayout>=[]
+    if req.flip is .Some(layout) {mirrors.push(layout.clone())}
+    let checks=vision.inspect_cameras(req.video,req.lo,req.hi,[next.view.clone()],mirrors,field,false) ??
+        return transfer_problem(mut out,"Could not verify transferred pose.")
+    let found=checks.get(next.view.name) ?? return transfer_problem(mut out,"Verification missing.")
+    let check=found.check
+    cp_field(mut out.metrics,"transfer_check_m",check.best_m)
+    cp_field(mut out.metrics,"transfer_check_tags",check.n_tags)
+    if check.best_m is .Some(error) {
+        if error>cfg.drift_max_m {return transfer_problem(mut out,"Tags disagree by $error m.")}
+    }
+    let zoom=result.metrics.zoom ?? 1.0
+    let angle=result.metrics.rotation_deg ?? 0.0
+    let fit=result.metrics.fit_p90_px ?? 0.0
+    let used=result.metrics.match_inliers ?? 0
+    out.reason="${out.reason} Transferred from $label with zoom $zoom, rotation $angle degrees, 90th percentile error $fit px over $used matches."
+    out.status="adopted"
+    out.metrics.insert("method",.Str("registration_transfer"))
+    out.metrics.insert("transfer_reason",.Null)
+    out.record=.Some(vision.AutoRecord{status:"ready",method:"registration_transfer",reason:out.reason.clone(),
+        match_key:req.key.clone(),created_at:now(),timestamp:.Some(cfg.t_hi),calibration:.Some(move cal),
+        metrics:vision.AutoMetrics{n_tags:check.n_tags},per_tag:Map.new(),auto_tags:Map.new()})
+    out.preview=corner_overlay(target,next,field)
+    true
+}

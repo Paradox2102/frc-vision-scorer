@@ -1,0 +1,124 @@
+namespace host
+
+test "sampling respects source time, capped failure backoff, census and immediate priorities" {
+    provide {std.sys.Env.Test} {
+        let clock=Vec.filled<f64>(1,0.0)
+        assert scorer.read_time([0.0,1.0,90.0,3.0,30.0],mut clock)==1
+        assert clock[0]==3.0
+        let cfg=Map.new<str,std.json.Value>()
+        let s=ReaderState{policy:reader_policy(cfg,30.0,3,2)}
+        let r=inference.RobotIdentity{id:0,slot:.Some(2),alliance:"blue",pos:vision.xy(3.0,1.0),last:0,born:0}
+        let a=Attempt{}
+        record_attempt(mut s,mut a,2,0.0,r.pos)
+        failed_attempt(mut a,0.0,s.policy)
+        assert a.until==3.0
+        let (_,due)=read_due(s,a,r,2,2.1,6)
+        assert due=="census"
+        s.policy.honor=true
+        let (_,skipped)=read_due(s,a,r,2,2.1,6)
+        assert skipped.is_empty()
+        failed_attempt(mut a,3.0,s.policy)
+        assert a.until==7.0
+        for_reread(mut a,3.1,s.policy,"reattached")
+        let (priority,why)=read_due(s,a,r,2,3.2,6)
+        assert priority==10.0 && why=="reattached"
+    }
+}
+
+test "detection archive prefers the earlier sample and distinguishes stale and empty frames" {
+    let ns:Vec<u64>=[0,15,45,100]
+    assert near_sample(ns,30,15.0)==.Some(15)
+    assert near_sample(ns,31,15.0)==.Some(45)
+    assert near_sample(ns,30,14.0).is_none()
+    assert near_sample([],12,90.0).is_none()
+    assert near_sample(ns,100,0.0)==.Some(100)
+    provide {std.sys.MemFs} {
+        let row=inference.DetectionRow{view:"main",local_idx:7,source_frame:45,
+            dets:[inference.ArchivedDetection{box:[0.0,1.0,42.0,40.0],color:"blue",corrob_only:true}]}
+        let path="samples.jsonl"
+        detection_log(path,[row])
+        let body=std.sys.Fs.read_text(path)?
+        let data=std.json.Value.parse(body)?
+        assert data.get("local_idx")?.as_u64()==.Some(7)
+        assert data.get("dets")?.at(0)?.get("corrob_only")?.as_bool()==.Some(true)
+    }
+}
+
+test "adjudication requires a full still interval and resets on motion" {
+    let p=ReaderPolicy{adjudicate:true}
+    let a=Attempt{}
+    let origin=vision.xy(3.0,2.0)
+    assert !stationary(mut a,p,0.0,origin)
+    assert stationary(mut a,p,6.0,origin)
+    a.last_adjudicate=6.0
+    assert !stationary(mut a,p,15.0,origin)
+    assert !stationary(mut a,p,16.0,vision.xy(5.0,2.0))
+    assert !stationary(mut a,p,0.0,origin)
+}
+
+test "a strong exact contradiction unlocks the old team but a weak or fuzzy reply cannot" {
+    let r=inference.RobotIdentity{id:0,slot:.Some(2),alliance:"blue",pos:vision.xy(3.0,1.0),last:0,born:0,
+        team:.Some("254"),confirmed:true}
+    r.votes.insert("254",6.0)
+    let g=identity.LiveGuess{team_number:.Some("1678"),raw_read:.Some("678"),confidence:0.96}
+    assert !unlock_contradiction(mut r,g,"1678")
+    g.raw_read=.Some("1678")
+    g.tentative=true
+    assert !unlock_contradiction(mut r,g,"1678")
+    g.tentative=false
+    assert unlock_contradiction(mut r,g,"1678")
+    assert !r.confirmed && r.team.is_none() && r.confidence==0.4
+    assert r.votes.lookup("254").is_none() && r.votes.get("1678")?==3.0
+}
+
+priv fn fixture_request(img:vision.Frame) -> ReadRequest {
+    ReadRequest{identity_id:8,slot:0,generation:3,n:90,time:3.0,priority:4.0,trigger:"census",
+        cam:"main",quality:0.9,weight:0.7,point:vision.xy(3.0,1.0),prob:.Some(1.0),
+        item:identity.LiveItem{images:[img.clone()],expected:"blue"}}
+}
+
+test "multiframe sends one band per source frame, newest first, then flushes on displacement" {
+    provide {vision.Media} {
+        let img=vision.Frame.black(96,48)?
+        let req=fixture_request(img)
+        let state=ReaderState{policy:ReaderPolicy{multi:true,window:90.0}}
+        for n in [0i64,10,31,55,69,80,89,89,90] {
+            buffer_band(mut state,8,Band{n:n,cam:"main",quality:n.to_f64()+1.0,weight:1.0,
+                position:req.point,image:img.clone()})
+        }
+        add_history(mut state,mut req,30.0)
+        assert req.frames.len()==4 && req.frames[0].frame==90 && req.frames[1].frame==89
+        assert req.frames[2].frame==55 && req.frames[3].frame==10
+        assert req.item.images[1].height>=384
+        buffer_band(mut state,8,Band{n:91,cam:"main",quality:1.0,weight:1.0,
+            position:vision.xy(10.0,1.0),image:img.clone()})
+        assert state.crops.get(8)?.len()==1
+    }
+}
+
+test "duplicate claims apply only to the strongest weighted read with stable ties" {
+    let img=vision.Frame.black(48,24)?
+    let req=fixture_request(img)
+    let high=req.clone()
+    high.weight=1.0
+    let g=identity.LiveGuess{team_number:.Some("254"),confidence:0.8}
+    let wave=ReadWave{requests:[req,high.clone(),high],guesses:[g.clone(),g.clone(),g],stats:.Null}
+    let wins=winning_claims(wave)
+    assert wins==[0.0,1.0,0.0]
+}
+
+test "hard negatives emit a matched image, marked preview and training manifest" {
+    provide {std.sys.MemFs,vision.Media,hud.Draw} {
+        let img=vision.Frame.black(180,100)?
+        let reject=inference.RejectedDetection{view:"main",frame:12,reason:"static_structure",
+            box:inference.Box{x1:30.0,y1:25.0,x2:85.0,y2:56.0}}
+        assert !negative_files("mine",img,"../bad",12,[reject.clone()])
+        assert negative_files("mine",img,"main",12,[reject])
+        let body=std.sys.Fs.read_text("mine/main_00000012.json")?
+        let data=std.json.Value.parse(body)?
+        assert data.get("frame_shape")?.at(1)?.as_i64()==.Some(180)
+        assert data.get("rejected")?.at(0)?.get("reason")?.as_str()==.Some("static_structure")
+        assert std.sys.Fs.exists("mine/main_00000012.jpg")?
+        assert std.sys.Fs.exists("mine/main_00000012_preview.jpg")?
+    }
+}

@@ -1,0 +1,19 @@
+namespace launch
+
+// The registry is available before loading credentials, detecting hardware or
+// contacting a scorer. Offline sweep and documentation tools use the same rules.
+priv fn catalog_cli(args:Vec<str>) -> u8 needs {std.sys.Stdio} fails {Error} {
+    let rows=domain.registry(domain.model_defaults())
+    if args.len()==1 {emit(std.json.encode(rows));return 0}
+    if args.len()!=4 || args[1]!="--validate" {fail problem("Use settings [--validate KEY JSON_VALUE]")}
+    let raw=std.json.Value.parse(args[3]) ?? fail problem("Invalid JSON setting")
+    for row in rows {
+        if row.name!=args[2] && !row.aliases.contains(args[2]) {continue}
+        let value=domain.coerce_setting(row.kind,raw) ?? fail problem("Expected ${row.kind} for ${row.name}")
+        let issue=domain.validation_error(row,value)
+        if !issue.is_empty() {fail problem(issue)}
+        emit(value.encode())
+        return 0
+    }
+    fail problem("Unknown setting: ${args[2]}")
+}

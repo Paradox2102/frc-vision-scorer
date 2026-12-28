@@ -53,7 +53,7 @@ priv fn labels(key:str,dir:str) -> Vec<std.json.Value> needs {std.sys.Fs} {
     let path = std.path.join(dir,key)
     let files = std.sys.Fs.list(path) ?? return []
     let names:Vec<str> = []
-    for file in files {if file.name.ends_with(".json") {names.push(file.name.clone())}}
+    for file in files {if file.name.ends_with(".json") && !file.name.starts_with(".") {names.push(file.name.clone())}}
     names.sort()
     let out:Vec<std.json.Value> = []
     for name in names {

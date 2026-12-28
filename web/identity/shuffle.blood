@@ -5,7 +5,7 @@ namespace identity
 // the corresponding letter answers reproducible across runtimes.
 priv struct Twister { words:Vec<u32>,cursor:u64 = 624 }
 
-priv fn twister(seed:u32) -> Twister {
+priv fn twister(seed:u32,upper:u32=0) -> Twister {
     let mt = Vec.filled<u32>(624,0)
     mt[0] = 19650218
     for i in 1..624u64 {
@@ -16,7 +16,8 @@ priv fn twister(seed:u32) -> Twister {
     for step in 0..1247u64 {
         let n = mt[i-1]
         let mixed = mt[i] ^ std.u32.wrapping_mul(n ^ (n >> 30),if step < 624 {1664525u32} else {1566083941u32})
-        mt[i] = if step < 624 { std.u32.wrapping_add(mixed,seed) } else { std.u32.wrapping_sub(mixed,i.to_u32()) }
+        let value=if upper!=0 && step%2==1 {std.u32.wrapping_add(upper,1)}else{seed}
+        mt[i] = if step < 624 { std.u32.wrapping_add(mixed,value) } else { std.u32.wrapping_sub(mixed,i.to_u32()) }
         i += 1
         if i == 624 {mt[0] = mt[623]; i = 1}
     }
@@ -42,7 +43,10 @@ priv fn next_word(mut rng:Twister) -> u32 {
 }
 
 priv fn shuffled(id:str,teams:[str]) -> Vec<str> {
-    let rng = twister(std.hash.crc32(id))
+    shuffle_words(twister(std.hash.crc32(id)),teams)
+}
+
+priv fn shuffle_words(move rng:Twister,teams:[str]) -> Vec<str> {
     let order:Vec<str> = []
     for team in teams {order.push(team.clone())}
     let n = order.len()

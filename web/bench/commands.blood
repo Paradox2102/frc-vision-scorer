@@ -59,13 +59,32 @@ priv fn exclusive(path:str,value:std.json.Value) needs {std.sys.Fs} fails {Error
 
 pub fn benchmark(args:Vec<str>,plan:std.json.Value,inputs:Map<str,str>) -> std.json.Value
     needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,vision.Media,hud.Draw,std.sys.Random,std.tasks.Tasks} fails {Error} {
-    let presets = args.contains("--presets")
+    prepare_benchmark(args)?
+    let result = measure(plan,inputs,args.contains("--presets"))?
+    finish_benchmark(args,plan,result)?
+    result
+}
+
+pub fn prepare_benchmark(args:Vec<str>) needs {std.sys.Fs} fails {Error} {
     let export_path = arg(args,"--export")
     if export_path is .Some(path) && (std.sys.Fs.exists(path) ?? true) {fail err("Report already exists: $path")}
     let provider = arg(args,"--provider") ?? "local"
     let options:Vec<str> = ["local","vast","runpod","colab","other"]
     if !options.contains(provider) {fail err("Unknown benchmark provider.")}
-    let result = measure(plan,inputs,presets)?
+}
+
+// File creation stays on the host even if the model ran inside Docker.
+// Reject stale, empty or incomplete measurements before tuning or exporting.
+pub fn finish_benchmark(args:Vec<str>,plan:std.json.Value,result:std.json.Value)
+    needs {std.sys.Fs,std.sys.Clock} fails {Error} {
+    let presets = args.contains("--presets")
+    let tracking = child(result,"tracking")
+    if !jbool(result,"ok") || !validate_micro(child(result,"benchmark")) ||
+       presets == tracking.is_null() || !validate_tracking(tracking,jstr(plan,"backend") == "MPS") {
+        fail err("Benchmark returned no usable results.")
+    }
+    let provider = arg(args,"--provider") ?? "local"
+    let export_path = arg(args,"--export")
     if export_path is .Some(path) {
         let adjusted = std.json.decode<Map<str,std.json.Value>>(std.json.encode(plan)) ?? fail err("Invalid launcher plan.")
         if presets {
@@ -77,7 +96,6 @@ pub fn benchmark(args:Vec<str>,plan:std.json.Value,inputs:Map<str,str>) -> std.j
         let record = report(json(adjusted),provider,child(result,"benchmark"),child(result,"tracking"))?
         exclusive(path,record)?
     }
-    result
 }
 
 pub fn run(args:Vec<str>,plan:std.json.Value,inputs:Map<str,str>) -> u8

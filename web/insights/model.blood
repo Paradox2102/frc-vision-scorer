@@ -24,7 +24,7 @@ priv fn project(field:Field, x:f64, y:f64, red:bool) -> (f64,f64) {
 priv fn side(red:bool) -> str { if red { "red" } else { "blue" } }
 
 @derive(Copy)
-priv struct Period {
+pub struct Period {
     start:i64, end:i64, first:f64, last:f64, true_start:Option<i64>
 }
 
@@ -32,12 +32,12 @@ priv fn period_fps(p:Period) -> f64 {
     (p.end.to_f64()-p.start.to_f64())/(p.first-p.last)
 }
 
-priv struct Clock {
+pub struct Clock {
     auto:Option<Period> = .None, teleop:Option<Period> = .None
 }
 
 @derive(Copy)
-priv struct Instant {
+pub struct Instant {
     frame:i64, t:f64, remaining:f64, teleop:bool
 }
 
@@ -47,7 +47,7 @@ priv fn clock_fps(c:Clock) -> f64 {
     0.0
 }
 
-priv fn clock_at(c:Clock, frame:i64) -> Option<Instant> {
+pub fn clock_at(c:Clock, frame:i64) -> Option<Instant> {
     let offset:f64 = 0.0
     for teleop in [false,true] {
         let .Some(p) = if teleop { c.teleop } else { c.auto } else { continue }

@@ -1,0 +1,65 @@
+namespace vision
+
+priv fn transfer_source(fish:bool) -> CameraCalibration {
+    CameraCalibration{image_size:[1280,720],mode:if fish {"camera"}else{"pinhole"},
+        k:.Some(Matrix.intrinsics(590.0,600.0,640.0,360.0).rows()),
+        d:.Some(if fish {[0.05,0.015,0.0,0.0]}else{[0.0,0.0,0.0,0.0]}),
+        rvec:.Some([2.0*HALF_PI,0.0,0.0]),tvec:.Some([-8.25,4.0,9.0]),
+        masks:[[20,10,15,15]],robot_track_top_crop:0.2}
+}
+
+test "registration transfers zoom and crop offsets on pinhole and fisheye cameras" {
+    for fish in [false,true] {
+        let old=transfer_source(fish)
+        let reg=Registration{ok:true,h:.Some(Matrix.intrinsics(1.12,1.12,-73.0,-48.0))}
+        let result=transfer_calibration(old,reg,16.5,8.0)
+        let next=result.calibration ?? fail std.NotFound{}
+        assert next.masks==old.masks && next.robot_track_top_crop==0.2 && result.metrics.n_points>2000
+        assert (result.metrics.fit_p90_px ?? 10.0)<1e-5 && result.metrics.zoom==.Some(1.12)
+        let a=old.prepare()?
+        let b=next.prepare()?
+        for x in [0.0f64,8.0,16.5] {
+            let field=xyz(x,2.5,0.4)
+            let uv=a.field_to_image(field)
+            let transformed=xy(uv.x*1.12-73.0,uv.y*1.12-48.0)
+            assert b.field_to_image(field).distance(transformed)<1e-7
+        }
+    }
+}
+
+test "an off-axis pan requires broad rotational agreement and preserves camera centre" {
+    let old=transfer_source(false)
+    let a=old.prepare()?
+    let lens=a.lens ?? fail std.NotFound{}
+    let change=Matrix.rodrigues(xyz(0.08,-0.05,0.02))
+    let dest=Matrix.intrinsics(613.6,624.0,644.0,362.0)
+    let h=lens.k.inverse()?.then(change).then(dest)
+    let reg=Registration{ok:true,h:.Some(h.clone())}
+    for i in 0..90u64 {
+        let uv=xy(160.0+(i%10).to_f64()*95.0,80.0+(i/10).to_f64()*60.0)
+        reg.src.push(uv)
+        reg.dst.push(if i<75 {h.transform(uv)}else{xy(0.0,500.0)})
+        reg.mask.push(if i<75 {1u8}else{0u8})
+    }
+    let result=transfer_calibration(old,reg,16.5,8.0)
+    let next=result.calibration ?? fail std.NotFound{}
+    assert result.metrics.match_inliers==.Some(75) && result.metrics.zoom==.Some(1.04)
+    let b=next.prepare()?
+    let u=a.center ?? fail std.NotFound{}
+    let v=b.center ?? fail std.NotFound{}
+    let diff=u.sub(v)
+    assert diff.dot(diff)<1e-10
+    assert next.rms_error<1e-5
+    reg.src.truncate(30)
+    reg.dst.truncate(30)
+    assert transfer_calibration(old,reg,16.5,8.0).calibration.is_none()
+}
+
+test "cuts and large changes cannot silently install a new camera" {
+    let old=transfer_source(false)
+    assert transfer_calibration(old,Registration{},16.5,8.0).calibration.is_none()
+    let jump=Registration{ok:true,h:.Some(Matrix.intrinsics(1.0,1.0,2000.0,0.0))}
+    assert transfer_calibration(old,jump,16.5,8.0).calibration.is_none()
+    let zoom=Registration{ok:true,h:.Some(Matrix.intrinsics(2.1,2.1,-704.0,-396.0))}
+    assert transfer_calibration(old,zoom,16.5,8.0).calibration.is_none()
+}

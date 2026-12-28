@@ -1,0 +1,133 @@
+namespace host
+
+priv struct Attempt {
+    equipment_streak:u64=0
+    last:f64= -999.0,success:f64= -999.0,until:f64= -999.0,failures:u64=0,
+    at:Option<vision.XY>=.None,queue_time:f64= -999.0,immediate:str="",
+    slot:Option<u64>=.None,generation:u64=0,seen:Option<u64>=.None,
+    last_adjudicate:f64= -999.0,history:Vec<Visit>=[]
+}
+priv struct Visit {at:f64,point:vision.XY}
+priv struct ReaderPolicy {
+    provider:str="jev",census:bool=true,period:f64=2.0,honor:bool=false,clock_fix:bool=true,
+    multi:bool=false,frames:u64=4,window:f64=3.0,capacity:u64=96,jump:f64=2.0,
+    deinterlace:bool=true,keep_evicted:bool=true,occlusion:bool=true,novel:bool=true,
+    move_min:f64=0.5,novel_wait:f64=8.0,cooldown:f64=1.0,max_backoff:f64=4.0,
+    adjudicate:bool=false,static_s:f64=6.0,static_move:f64=0.5,static_wait:f64=10.0,
+    gate:bool=false,max_gap:f64=4.0
+}
+@derive(std.Json)
+priv struct ReaderStatus {
+    provider:str="jev", calls:u64=0,last_frame:Option<i64>=.None,last_candidates:u64=0,last_sent:u64=0,
+    last_interval_sec:Option<f64>=.None,unconfirmed:u32=0,due_count:u64=0,
+    last_results:Vec<Map<str,std.json.Value>>=[],last_error:Option<str>=.None
+}
+
+priv struct ReaderState {
+    status:ReaderStatus=ReaderStatus{},payload:std.json.Value=.Null
+    samples:Map<str,Vec<u64>>=Map.new()
+    policy:ReaderPolicy=ReaderPolicy{},attempts:Map<u64,Attempt>=Map.new()
+    slot_time:Map<u64,f64>=Map.new(),votes:Map<u64,Map<str,f64>>=Map.new()
+    crops:Map<u64,Vec<Band>>=Map.new(),zones:Vec<vision.RectZone>=[]
+    counts:Map<str,u64>=Map.new(),start:f64= -1.0,last:f64=0.0,
+    usage:std.json.Value=.Null, latest:std.json.Value=.Null, warning:Option<str>=.None
+}
+
+priv fn reader_flag(key:str) -> bool needs {std.sys.Env} {
+    let v=std.text.lower(std.sys.Env.var(key) ?? "1")
+    v!="false" && v!="0"
+}
+
+priv fn reader_policy(s:Map<str,std.json.Value>,fps:f64,stride:u64,cameras:u64) -> ReaderPolicy needs {std.sys.Env} {
+    let provider=optional_text(s,"team_reader") ?? "jev"
+    let window=inference.number(s,"clef_mf_window_s",3.0)
+    let cap=std.num.max(32u64,(window*fps*cameras.to_f64()*1.25/std.num.max(1u64,stride).to_f64()).ceil().to_u64())
+    ReaderPolicy{
+        census:inference.enabled(s,"read_census",true),period:inference.number(s,"read_census_interval_s",2.0),
+        honor:inference.enabled(s,"read_census_honor_backoff",false),clock_fix:reader_flag("VLM_READ_CLOCK_FIX"),
+        multi:provider=="clef" && inference.enabled(s,"clef_multiframe",false),provider:provider.clone(),
+        frames:std.num.clamp(inference.number(s,"clef_mf_frames",4.0).to_u64(),1u64,4u64),
+        window:window*fps,capacity:cap,jump:inference.number(s,"vote_stale_max_m",2.0),
+        deinterlace:inference.enabled(s,"bumper_deinterlace",true),keep_evicted:inference.enabled(s,"read_keep_evicted",true),
+        occlusion:reader_flag("VLM_OCCLUSION_GATE"),novel:reader_flag("VLM_NOVELTY_GATE"),
+        move_min:env_decimal("VLM_NOVELTY_MIN_MOVE_M",0.5),novel_wait:env_decimal("VLM_NOVELTY_SKIP_MAX_SEC",8.0),
+        cooldown:env_decimal("VLM_IMMEDIATE_COOLDOWN_SEC",1.0),max_backoff:env_decimal("VLM_READ_BACKOFF_MAX_S",4.0),
+        adjudicate:inference.enabled(s,"equipment_adjudicate",false),static_s:inference.number(s,"adjudicate_static_sec",6.0),
+        static_move:inference.number(s,"adjudicate_static_move_m",0.5),static_wait:inference.number(s,"adjudicate_cooldown_sec",10.0),
+        gate:inference.enabled(s,"det_gated_vlm_reads",false),max_gap:inference.number(s,"det_gate_max_age_s",4.0)*fps
+    }
+}
+
+priv fn live_count(mut state:ReaderState,key:str) {state.counts.insert(key.clone(),(state.counts.get(key) ?? 0)+1)}
+
+priv fn reader_float(flag:bool) -> f64 {if flag {1.0}else{0.0}}
+priv fn reader_bit(flag:bool) -> u32 {if flag {1}else{0}}
+
+priv fn margin_votes(votes:Map<str,f64>) -> f64 {
+    let first=0.0
+    let second=0.0
+    for v in votes.values_view() {
+        if v>first {second=first;first=v}
+        else if v>second {second=v}
+    }
+    first-second
+}
+
+priv fn failed_attempt(mut attempt:Attempt,time:f64,p:ReaderPolicy) {
+    attempt.failures+=1
+    let out=Vec.filled<f64>(1,0.0)
+    let failures=std.num.min(attempt.failures,128u64).to_f64()
+    if scorer.read_time([1.0,reader_float(p.clock_fix),2.0,failures,p.max_backoff],mut out)==1 {
+        attempt.until=time+out[0]
+    }
+}
+
+priv fn for_reread(mut attempt:Attempt,time:f64,p:ReaderPolicy,reason:str) {
+    let out=Vec.filled<f64>(1,0.0)
+    if scorer.immediate([time,attempt.last,attempt.queue_time,p.cooldown],mut out)==1 && out[0]>0.0 {
+        attempt.immediate=reason.clone()
+        attempt.queue_time=time
+    }
+}
+
+priv fn read_due(state:ReaderState,a:Attempt,r:inference.RobotIdentity,slot:u64,t:f64,
+                 unconfirmed:u32) -> (f64,str) {
+    let p=state.policy
+    let moved=if a.at is .Some(pt) {pt.distance(r.pos)>=p.move_min}else{true}
+    let q=scorer.Query{
+        now:t,last:a.last,success:a.success,until:a.until,confidence:r.confidence,
+        audit:30.0,wait:p.novel_wait,fast:0.75,medium:1.25,slow:2.0,
+        confirmed:reader_bit(r.confirmed),immediate:reader_bit(!a.immediate.is_empty()),
+        failed:reader_bit(a.last>a.success),moved:reader_bit(moved),gate:reader_bit(p.novel),count:unconfirmed
+    }
+    let d=scorer.read_decision(q)
+    let why=match d.reason {1=>a.immediate.clone(),4=>"audit_due",6=>"unconfirmed_retry",_=>""}
+    let priority=d.priority
+    if p.census {
+        let latest=std.num.max(a.last,state.slot_time.get(slot) ?? -999.0)
+        let margin=margin_votes(state.votes.get(slot) ?? Map.new())
+        let out=Vec.filled<f64>(1,0.0)
+        if scorer.census([t,latest,a.until,p.period,margin,reader_float(p.honor)],mut out)==1 && out[0]>0.0 {
+            if d.due==0 {why="census"}
+            priority=std.num.max(out[0],priority)
+        }
+    }
+    (priority,move why)
+}
+
+priv fn record_attempt(mut state:ReaderState,mut a:Attempt,slot:u64,time:f64,point:vision.XY) {
+    a.last=time
+    a.at=.Some(point)
+    if !state.policy.clock_fix || a.queue_time<=time+1e-9 {a.immediate=""}
+    state.slot_time.insert(slot,std.num.max(time,state.slot_time.get(slot) ?? -999.0))
+}
+
+priv fn stationary(mut a:Attempt,p:ReaderPolicy,t:f64,point:vision.XY) -> bool {
+    if !p.adjudicate {return false}
+    if !a.history.is_empty() && a.history[a.history.len()-1].at>t {a.history=[]}
+    a.history.push(Visit{at:t,point:point})
+    while a.history.len()>1 && a.history[1].at<=t-p.static_s {let _=a.history.remove(0) ?? break}
+    if a.history.len()<2 || a.history[0].at>t-p.static_s || t-a.last_adjudicate<p.static_wait {return false}
+    for v in a.history {if v.point.distance(a.history[0].point)>p.static_move {return false}}
+    true
+}

@@ -144,6 +144,7 @@ test "two plausible names leave a window anonymous" {
 // Same-frame duplicates and tentative HUD claims both prefer the first
 // equally strong read. A negative key represents an unnamed read.
 @export("px_claims")
+pub fn abi_claims(p:[f64],mut out:[f64]) -> u32 { claims(p,mut out) }
 pub fn claims(p: [f64], mut out: [f64]) -> u32 {
     let n = out.len()
     if p.len() != 3*n { return 0 }

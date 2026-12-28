@@ -1,0 +1,40 @@
+namespace bench
+
+priv fn list_label_keys(dir:str) -> Vec<str> needs {std.sys.Fs} {
+    let keys:Vec<str> = []
+    for folder in (std.sys.Fs.list(dir) ?? []) {
+        let path = std.path.join(dir,folder.name)
+        for entry in (std.sys.Fs.list(path) ?? []) {
+            if entry.name.ends_with(".json") && !entry.name.starts_with(".") {
+                keys.push(folder.name.clone())
+                break
+            }
+        }
+    }
+    keys.sort()
+    keys
+}
+
+priv fn tool(args:Vec<str>) -> std.json.Value needs {std.sys.Env,std.sys.Process,std.sys.Fs} fails {Error} {
+    if args.len()==3 && args[1]=="fingerprint" {return .Str(fingerprint(args[2])?)}
+    if args.len()==3 && args[1]=="matches" {return json(list_label_keys(args[2]))}
+    if args.len()==4 && args[1]=="labels" {
+        if !match_key(args[3]) {fail err("Invalid match key.")}
+        return json(labels(args[3],args[2]))
+    }
+    if args.len()==4 && args[1]=="download" {
+        let id=args[2]
+        if id.is_empty() || !allowed(id,"_-",128) {fail err("Invalid video ID.")}
+        let path=args[3]
+        events.download_video("https://www.youtube.com/watch?v=$id",path) ?? fail err("Video download failed.")
+        return .Str(path.clone())
+    }
+    fail err("Usage: parallax evaluate fingerprint VIDEO | matches DIRECTORY | labels DIRECTORY MATCH | download ID PATH")
+}
+
+pub fn tools(args:Vec<str>) -> u8 needs {std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Fs} {
+    match try tool(args) {
+        .Ok(result)=>{emit(result.encode());0}
+        .Err(error)=>{error_line(error.message);1}
+    }
+}

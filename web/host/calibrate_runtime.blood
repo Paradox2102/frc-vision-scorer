@@ -1,6 +1,7 @@
 namespace host
 
 priv struct CornerRequest {
+    reference:Option<CornerReference>=.None
     event:str,key:str,video:str,config:Map<str,std.json.Value>
     lo:u64,hi:u64,fps:f64,flip:Option<vision.CameraLayout> = .None
     prior:Map<str,std.json.Value> = Map.new()
@@ -205,7 +206,15 @@ priv fn assess_corner(req:CornerRequest,panel:inference.View,field:vision.FieldM
             } else if text_field(req.prior,"status") == "rejected" {
                 out.reason = "${out.reason} The operator rejected the per-match calibration. Calibrate manually."
             } else {
+                let transfer = if req.segment {inference.enabled(req.config,"camera_segments_transfer",true)}
+                               else {req.reference.is_some()}
+                // A measured drift favours fresh tags. If no tag validates,
+                // test the registered camera before asking for a new solve.
+                if transfer && check.best_m.is_none() && transfer_corner(req,panel,field,epoch,median,mut out) {return out}
                 corner_solve(req,panel,field,epoch,mut out)
+                if transfer && check.best_m.is_some() && out.status!="adopted" {
+                    let _=transfer_corner(req,panel,field,epoch,median,mut out)
+                }
             }
         }
     }
@@ -340,6 +349,7 @@ priv fn corner_checks(job:Job,info:vision.VideoInfo,plan:inference.Windows,field
         let req = CornerRequest{event:event.clone(),key:job.input.key.clone(),video:job.input.video.clone(),
             config:job.input.config.clone(),lo:lo,hi:hi,fps:info.fps,prior:c_map(c_item(log,job.input.key))}
         for layout in out.mirrors { if layout.name == name { req.flip = .Some(layout.clone()) } }
+        req.reference = panel_swap(req,panel.view,corners)
         let start = std.sys.Clock.now()-share
         let review = if checks.lookup(name) is .Some(found) { assess_corner(req,panel,field,epoch,found) } else {
             CornerReview{status:if inference.enabled(req.config,"corner_drop_on_fail",true) { "dropped" } else { "failed_kept" },

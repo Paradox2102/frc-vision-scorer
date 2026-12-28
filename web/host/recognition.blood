@@ -28,85 +28,187 @@ priv fn claimed(ids:inference.Registry) -> Vec<str> {
     teams
 }
 
-priv fn read_robots(mut a:Analysis,mut worker:inference.Worker,job:Job,scene:inference.Scene,
-        crops:Map<str,vision.Frame>,fused:Vec<inference.Fused>,index:i64,fps:f64)
-    needs {vision.Media,std.sys.Env,std.sys.Fs} fails {inference.Error} {
-    let scans:Vec<u64>=[]
-    let digits:Vec<vision.Frame>=[]
-    let sides:Vec<Option<str>>=[]
-    for t in a.tr.slots {
+priv fn observed_band(scene:inference.Scene,view:vision.Frame,camera:str,box:inference.Box,img:vision.Frame)
+    -> vision.Frame {
+    let score:f64=0.0
+    let band:Option<inference.Box>=.None
+    if scene.bands.get_view(camera) is .Some(items) {
+        for b in items {
+            let overlap=b.box.intersection(box)/std.num.max(1.0,b.box.area())
+            if overlap<0.55 || b.confidence*overlap<=score {continue}
+            band=.Some(b.box)
+            score=overlap*b.confidence
+        }
+    }
+    if band is .Some(b) {
+        if robot_crop(view,b) is .Some(crop) {return crop.clone()}
+    }
+    bumper_band(img)
+}
+
+priv struct Panels {
+    best:Option<Band>=.None,example:Option<vision.Frame>=.None,quality:f64= -1.0,camera:str="",
+    visible:bool=false,reason:str="missing-crop"
+}
+
+priv fn select_panels(mut a:Analysis,job:Job,t:inference.Track,scene:inference.Scene,
+    crops:Map<str,vision.Frame>,ob:inference.Fused,index:i64,id:u64,reading:bool) -> Panels needs {vision.Media} {
+    let choice=Panels{}
+    for d in ob.members {
+        let blocked=d.occluded || (t.occluded && (d.camera=="main" || d.camera.starts_with("main~")))
+        if !blocked {choice.visible=true}
+        let view=crops.get_view(d.camera) ?? continue
+        let box=d.box ?? continue
+        let image=robot_crop(view,box) ?? continue
+        let strip=observed_band(scene,view,d.camera,box,image)
+        let quality=inference.legibility(strip)
+        if quality>choice.quality {
+            choice.quality=quality
+            choice.camera=d.camera.clone()
+            choice.example=.Some(move image)
+        }
+        if !reading && !a.live.policy.multi {continue}
+        if blocked && a.live.policy.occlusion {choice.reason="occluded";continue}
+        if !corroborated(a,d.camera,index.to_u64(),box) {choice.reason="no-detection";continue}
+        let vote=inference.vote_decision(inference.VoteInput{center:d.center,detection:.Some(d.point),crop:.Some(ob.point)},
+                                          [],job.input.config)
+        if !vote.permitted {choice.reason=vote.reason.clone();continue}
+        let band=Band{n:index,cam:d.camera.clone(),quality:quality,weight:d.weight,position:ob.point,image:move strip}
+        buffer_band(mut a.live,id,band)
+        if choice.best is .Some(b) {
+            if band.weight<b.weight || (band.weight==b.weight && quality<=b.quality) {continue}
+        }
+        choice.best=.Some(move band)
+    }
+    choice
+}
+
+priv fn sync_attempt(mut state:ReaderState,mut at:Attempt,t:inference.Track,ob:inference.Fused,
+                      id:u64,time:f64,cut:bool) {
+    let change=at.slot.is_some() && (at.slot!=.Some(t.id) || at.generation!=t.generation ||
+        (at.seen.is_some() && ob.track_id.is_some() && at.seen!=ob.track_id) || cut)
+    if change {
+        let _=state.crops.remove(id)
+        at.history=[]
+        at.equipment_streak=0
+        for_reread(mut at,time,state.policy,"reattached")
+    }
+    at.slot=.Some(t.id)
+    at.generation=t.generation
+    at.seen=ob.track_id
+}
+
+priv fn trace_read(mut log:DecisionLog,event:str,slot:u64,id:u64,fused:Option<u64>,reason:str,
+                  priority:f64,camera:str) {
+    let info=Map.new<str,std.json.Value>()
+    cp_field(mut info,"reason",reason)
+    cp_field(mut info,"priority",priority)
+    if !camera.is_empty() {cp_field(mut info,"camera",camera)}
+    trace_event(mut log,event,.Some(slot),.Some(id),fused,info)
+}
+
+priv fn propose(mut a:Analysis,job:Job,t:inference.Track,j:u64,scene:inference.Scene,crops:Map<str,vision.Frame>,
+                ob:inference.Fused,index:i64,time:f64,free:bool,unconfirmed:u32,mut requests:Vec<ReadRequest>)
+    needs {vision.Media} {
+    let p=a.live.policy
+    let id=a.ids.live[j].id
+    let attempt=a.live.attempts.remove(id) ?? Attempt{}
+    sync_attempt(mut a.live,mut attempt,t,ob,id,time,a.decisions.cuts.contains(t.id))
+    let adjudicate=stationary(mut attempt,p,time,ob.point) && free
+    let (priority,why)=read_due(a.live,attempt,a.ids.live[j],t.id,time,unconfirmed)
+    let due=priority>0.0 && free && !job.roster.all.is_empty()
+    let panels=select_panels(mut a,job,t,scene,crops,ob,index,id,due)
+    if panels.example is .Some(image) {
+        retain_example(mut a.ids.live[j],image,panels.quality,index,panels.camera)
+        if adjudicate {
+            let item=identity.LiveItem{images:[image.clone()],classify:true}
+            requests.push(ReadRequest{identity_id:id,slot:t.id,generation:t.generation,n:index,time:time,
+                priority:0.0,trigger:"adjudication",cam:panels.camera.clone(),quality:panels.quality,
+                weight:0.0,point:ob.point,prob:t.probability,item:move item})
+            attempt.last_adjudicate=time
+        }
+    }
+    if due {
+        a.live.status.due_count+=1
+        let locked=claimed(a.ids)
+        gallery_vote(a.gallery,mut a.ids.live[j],locked)
+        if !panels.visible && p.occlusion {
+            trace_read(mut a.decisions,"vlm.deferred",t.id,id,ob.track_id,"occluded",priority,"")
+            live_count(mut a.live,"reads.occluded_skip")
+        }else if panels.best is .Some(band) {
+            let item=identity.LiveItem{images:[band.image.clone()],expected:t.alliance.clone()}
+            requests.push(ReadRequest{identity_id:id,slot:t.id,generation:t.generation,n:index,time:time,
+                priority:priority,trigger:why.clone(),cam:band.cam.clone(),quality:band.quality,
+                weight:band.weight,point:ob.point,prob:t.probability,item:move item})
+        }else{
+            record_attempt(mut a.live,mut attempt,t.id,time,ob.point)
+            failed_attempt(mut attempt,time,p)
+            trace_read(mut a.decisions,"vlm.deferred",t.id,id,ob.track_id,panels.reason,priority,"")
+            live_count(mut a.live,"reads.missing_crop")
+        }
+    }
+    a.live.attempts.insert(id,move attempt)
+}
+
+priv fn read_robots(mut a:Analysis,bus:std.sync.Shared<std.sync.Mutex<ReaderBus>>,
+        queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,scene:inference.Scene,crops:Map<str,vision.Frame>,
+        fused:Vec<inference.Fused>,index:i64,fps:f64) needs {vision.Media,std.sys.Fs,std.sys.Clock} {
+    let clock=Vec.filled<f64>(1,0.0)
+    let p=a.live.policy
+    if scorer.read_time([0.0,reader_float(p.clock_fix),index.to_f64(),a.done.to_f64(),fps],mut clock)!=1 {return}
+    a.live.last=clock[0]
+    let free=collect_reads(queue,job,mut a,bus)
+    let unconfirmed:u32=0
+    let active=Set.new<u64>()
+    for r in a.ids.live {
+        if !r.slot.is_some() {continue}
+        let _=active.insert(r.id)
+        if !r.confirmed {unconfirmed+=1}
+    }
+    a.live.status.unconfirmed=unconfirmed
+    a.live.status.due_count=0
+    let expired:Vec<u64>=[]
+    for id in a.live.attempts.keys_view() {if !active.contains(id) {expired.push(id)}}
+    for id in expired {
+        let _=a.live.attempts.remove(id)
+        let _=a.live.crops.remove(id)
+    }
+    let proposed:Vec<ReadRequest>=[]
+    for s in 0..a.tr.slots.len() {
+        let t=a.tr.slots[s].clone()
         let j=a.ids.canonical.get(t.id) ?? continue
         let k=t.detection ?? continue
         if t.missed!=0 || a.ids.live[j].slot!=.Some(t.id) {continue}
-        let scan=index>=a.ids.live[j].next_read && !a.ids.live[j].confirmed
-        let best:f64= -1.0
-        let panel=""
-        let full:Option<vision.Frame>=.None
-        let band:Option<vision.Frame>=.None
-        for d in fused[k].members {
-            let view=crops.get_view(d.camera) ?? continue
-            let box=d.box ?? continue
-            let image=robot_crop(view,box) ?? continue
-            let selected:Option<inference.Box>=.None
-            let score:f64=0.0
-            if scene.bands.get_view(d.camera) is .Some(items) {
-                for b in items {
-                    let overlap=b.box.intersection(box)/std.num.max(1.0,b.box.area())
-                    if overlap<0.55 || b.confidence*overlap<=score {continue}
-                    selected=.Some(b.box)
-                    score=overlap*b.confidence
-                }
-            }
-            let strip:Option<vision.Frame>=.None
-            if selected is .Some(b) {strip=robot_crop(view,b)}
-            let quality=if strip is .Some(c) {inference.legibility(c)}else{inference.legibility(image)}
-            if quality<=best {continue}
-            best=quality
-            panel=d.camera.clone()
-            full=.Some(move image)
-            band=move strip
-        }
-        if full is .Some(image) {retain_example(mut a.ids.live[j],image,best,index,panel)}
-        if !scan {continue}
-        let locked=claimed(a.ids)
-        gallery_vote(a.gallery,mut a.ids.live[j],locked)
-        if a.ids.live[j].confirmed {continue}
-        if job.roster.all.is_empty() {
-            a.ids.live[j].next_read=index+std.num.max(1i64,fps.round().to_i64())
-            continue
-        }
-        let strip=band ?? continue
-        a.ids.live[j].next_read=index+std.num.max(1i64,(fps*0.75).round().to_i64())
-        sides.push(.Some(t.alliance.clone()))
-        scans.push(j)
-        digits.push(vision.deinterlace_crop(strip))
+        propose(mut a,job,t,j,scene,crops,fused[k],index,clock[0],free,unconfirmed,mut proposed)
     }
-    if scans.is_empty() {return}
-    let student=std.path.join(inference.model_root(),"data/teacher/models/s1_digits.pt")
-    if std.sys.Fs.exists(student) ?? false {
-        let rows=inference.student_read(mut worker,digits,job.roster.red,job.roster.blue,sides)?
-        if rows.len()!=scans.len() {fail inference.Error{message:"Invalid team reader result count"}}
-        for i in 0..rows.len() {
-            let team=rows[i].team ?? continue
-            let j=scans[i]
-            let allowed=if a.ids.live[j].alliance=="blue" {job.roster.blue.contains(team)}else{job.roster.red.contains(team)}
-            if !allowed {continue}
-            let locked=claimed(a.ids)
-            let weight=rows[i].probs.get(team) ?? 1.0
-            a.evidence.reads.push(SlotRead{n:index,slot:a.ids.live[j].slot ?? continue,team:team.clone(),weight:weight})
-            vote_for(mut a.ids.live[j],team,weight,true,"student",locked)
+    if proposed.is_empty() {return}
+    proposed.sort_by(|x,y|
+        if x.priority>y.priority || (x.priority==y.priority && x.weight>y.weight) {.Less}
+        else if x.priority<y.priority || (x.priority==y.priority && x.weight<y.weight) {.Greater}
+        else {.Equal})
+    let batch:Vec<ReadRequest>=[]
+    for req in mut proposed {
+        if !req.item.classify {
+            if batch.len()>=6 {continue}
+            let attempt=a.live.attempts.remove(req.identity_id) ?? Attempt{}
+            record_attempt(mut a.live,mut attempt,req.slot,req.time,req.point)
+            let image=encode_band(req.item.images[0],p.deinterlace)
+            if image.is_none() {failed_attempt(mut attempt,req.time,p)}
+            a.live.attempts.insert(req.identity_id,move attempt)
+            req.item.images=[image ?? continue]
+            add_history(mut a.live,mut req,fps)
         }
-    }else{
-        for i in 0..digits.len() {
-            let j=scans[i]
-            let raw=inference.bumper_digits(mut worker,digits[i])?
-            let teams=if a.ids.live[j].alliance=="blue" {job.roster.blue.clone()}else{job.roster.red.clone()}
-            let (team,score)=inference.ocr_match(raw,teams)
-            let locked=claimed(a.ids)
-            let name=team ?? continue
-            a.evidence.reads.push(SlotRead{n:index,slot:a.ids.live[j].slot ?? continue,team:name.clone(),weight:score})
-            vote_for(mut a.ids.live[j],name,score,score>=0.85,"ocr",locked)
-        }
+        trace_read(mut a.decisions,"vlm.scheduled",req.slot,req.identity_id,.None,req.trigger,req.priority,req.cam)
+        batch.push(req.clone())
+    }
+    if !batch.is_empty() {
+        if a.live.status.last_frame is .Some(last) {a.live.status.last_interval_sec=.Some((index-last).to_f64()/fps)}
+        a.live.status.last_frame=.Some(index)
+        a.live.status.last_candidates=proposed.len()
+        a.live.status.last_sent=batch.len()
+        a.live.status.calls+=1
+        a.live.status.last_error=.None
+        bus.with_mutex {mut lane=>dispatch_reads(mut lane,move batch)}
     }
 }
 

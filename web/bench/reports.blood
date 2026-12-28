@@ -179,6 +179,34 @@ priv fn summary(row:std.json.Value) -> std.json.Value {
 
 priv struct Report {name:str,data:std.json.Value}
 
+// Duplicate submissions compare by content, including objects nested in
+// sample arrays. JSON key order is not part of a measurement.
+priv fn same_record(a:std.json.Value,b:std.json.Value) -> bool {
+    if a is .Object {keys,values} {
+        if !b.is_object() || keys.len()!=b.len() {return false}
+        for i in 0..keys.len() {
+            let key=keys.get(i)
+            let .Some(v)=b.get_view(key) else {return false}
+            if !same_record(values.get(i),v) {return false}
+        }
+        return true
+    }
+    if a.is_array() {
+        if !b.is_array() || a.len()!=b.len() {return false}
+        for i in 0..a.len() {if !same_record(a.at(i) ?? .Null,b.at(i) ?? .Null) {return false}}
+        return true
+    }
+    a==b
+}
+
+test "report de-duplication compares nested fields irrespective of key order" {
+    let a=std.json.Value.parse(r#"{"r":[{"a":0,"b":1}],"p":"ok"}"#)?
+    let b=std.json.Value.parse(r#"{"p":"ok","r":[{"b":1,"a":0}]}"#)?
+    let c=std.json.Value.parse(r#"{"p":"ok","r":[{"b":1,"a":1}]}"#)?
+    assert same_record(a,b)
+    assert !same_record(a,c)
+}
+
 priv fn records(root:str) -> Vec<Report> needs {std.sys.Fs} fails {Error} {
     let dir = std.path.join(root,"benchmarks/results")
     let files = std.sys.Fs.list(dir) ?? []
@@ -194,7 +222,7 @@ priv fn records(root:str) -> Vec<Report> needs {std.sys.Fs} fails {Error} {
         let raw = std.sys.Fs.read_regular_bounded_nofollow(path,16384) ?? fail err("Invalid benchmark file $name.")
         let row = std.json.Value.parse_bytes(raw.view_of()) ?? fail err("Malformed JSON in benchmark file $name.")
         if !validate(row) {fail err("Invalid benchmark fields in $name.")}
-        for previous in records {if previous.data == row {fail err("Duplicate benchmark record in $name.")}}
+        for previous in records {if same_record(previous.data,row) {fail err("Duplicate benchmark record in $name.")}}
         records.push(Report {name:name.clone(),data:row})
     }
     records

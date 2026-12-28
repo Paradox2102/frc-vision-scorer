@@ -1,0 +1,179 @@
+namespace identity
+
+priv fn live_flag(key:str) -> bool needs {std.sys.Env} {
+    let value=std.text.lower(std.sys.Env.var(key) ?? "1")
+    value!="0" && value!="false"
+}
+
+priv fn current_model(cfg:Map<str,std.json.Value>) -> domain.ReaderModel {
+    let key=str_at(cfg,"vlm_model")
+    let models=domain.readers()
+    for item in models {if item.key==key {return item.clone()}}
+    models[0].clone()
+}
+
+priv fn vlm_prompt(roster:Roster,item:LiveItem,escape:bool) -> str {
+    if item.classify {return LIVE_CLASSIFY_PROMPT}
+    if escape {return LIVE_ESCAPE.replace("%%HINT%%",roster_hint(roster,item.expected,true))}
+    let side=item.expected
+    let hint=""
+    if side=="blue" || side=="red" {
+        let names=if side=="blue" {std.text.join(roster.blue,", ")}else{std.text.join(roster.red,", ")}
+        hint="Computer vision sees ${std.text.upper(side)} bumper pixels, so partial or uncertain reads should be matched only against these $side alliance teams: $names.\n"
+    }else{
+        let teams=std.text.join(roster.teams(),", ")
+        hint="Possible current-match teams are: $teams.\n"
+    }
+    LIVE_BASIC.replace("%%HINT%%",hint)
+}
+
+priv fn vlm_frame(item:LiveItem) -> vision.Frame needs {vision.Media} fails {vision.Error} {
+    if item.images.is_empty() || !item.images[0].valid() {fail .InvalidImage}
+    let source=item.images[0]
+    let factor=512.0/std.num.min(source.width,source.height).to_f64()
+    if factor<=1.0 {return source.clone()}
+    let w=(source.width.to_f64()*factor).to_u32()
+    let h=(source.height.to_f64()*factor).to_u32()
+    source.resize_cubic(w,h)?
+}
+
+priv fn packed_generate(mut worker:inference.Worker,items:[LiveItem],roster:Roster) -> Option<Vec<LiveGuess>>
+        needs {std.sys.Env,vision.Media} {
+    if items.is_empty() {return .Some([])}
+    let prompts:Vec<str>=[]
+    let images:Vec<vision.Frame>=[]
+    let shapes:Vec<Vec<u32>>=[]
+    let width:u32=0
+    let height:u32=0
+    for item in items {
+        let image=vlm_frame(item) ?? return .None
+        width=std.num.max(width,image.width)
+        height+=image.height
+        shapes.push([image.width,image.height])
+        prompts.push(vlm_prompt(roster,item,false))
+        images.push(move image)
+    }
+    if width.to_u64()*height.to_u64()>64000000 {return .None}
+    let tensor=vision.Frame.black(width,height) ?? return .None
+    let at:u32=0
+    for image in images {
+        tensor.paste(image,0,at) ?? return .None
+        at+=image.height
+    }
+    let opts=Map.new<str,std.json.Value>()
+    opts.insert("shapes",model_json(std.json.encode(shapes)))
+    opts.insert("prompts",model_json(std.json.encode(prompts)))
+    opts.insert("scores",.Bool(live_flag("VLM_LOGPROB_CONFIDENCE")))
+    opts.insert("max_new_tokens",num(64))
+    let model=std.sys.Env.var_non_empty("VLM_MODEL_NAME") ?? "Qwen/Qwen3-VL-4B-Instruct"
+    let data=worker.request(tensor,"vlm",model,move opts) ?? return .None
+    if data.generations.len()!=items.len() {return .None}
+    let out:Vec<LiveGuess>=[]
+    for i in 0..items.len() {out.push(generated_guess(data.generations[i],roster,items[i],false))}
+    .Some(move out)
+}
+
+priv fn local_generation(mut worker:inference.Worker,items:[LiveItem],roster:Roster) -> Vec<LiveGuess>
+        needs {std.sys.Env,vision.Media} {
+    if items.len()>1 && live_flag("VLM_BATCH_READS") {
+        if packed_generate(mut worker,items,roster) is .Some(results) {return results.clone()}
+    }
+    let out:Vec<LiveGuess>=[]
+    for i in 0..items.len() {
+        let one=packed_generate(mut worker,items[i..i+1],roster)
+        if one is .Some(row) {out.push(row[0].clone())}
+        else {out.push(rejected("Local vision-language model unavailable"))}
+    }
+    out
+}
+
+priv fn text_message(role:str,content:std.json.Value) -> std.json.Value {
+    let value=std.json.object()
+    value.push("role",.Str(role.clone()))
+    value.push("content",content)
+    std.json.ObjectBuilder.finish(move value)
+}
+
+priv fn deepseek_payload(model:str,digits:str,side:str,roster:Roster) -> str {
+    let red=std.text.join(roster.red,", ")
+    let blue=std.text.join(roster.blue,", ")
+    let all=std.text.join(roster.teams(),", ")
+    let read=if digits.is_empty() {"none"}else{digits.clone()}
+    let prompt="An OCR pass read digits from one FRC robot bumper crop.\nOCR digits: $read\nObserved bumper alliance: $side\nAll match teams: $all\nBlue alliance teams: $blue\nRed alliance teams: $red\n\n"
+    prompt.push("If the OCR digits exactly or partially identify one current-match team, return it. Use observed bumper alliance to disambiguate partial reads, but an exact current-match team number is authoritative. If no team is supported, return null.\n")
+    prompt.push(r#"JSON schema: {"team": string|null, "confidence": number, "reason": string}"#)
+    let messages=std.buf.new<std.json.Value>()
+    messages.push(text_message("system",.Str("Return only compact JSON. Do not include markdown.")))
+    messages.push(text_message("user",.Str(move prompt)))
+    let value=std.json.object()
+    value.push("model",.Str(model.clone()))
+    value.push("messages",.List(move messages))
+    value.push("temperature",num(0))
+    value.push("max_tokens",num(80))
+    value.push("response_format",model_json(r#"{"type":"json_object"}"#))
+    std.json.ObjectBuilder.finish(move value).encode()
+}
+
+priv fn vlm_payload(model:domain.ReaderModel,item:LiveItem,roster:Roster) -> str needs {std.sys.Env,vision.Media} {
+    let image=vlm_frame(item) ?? return ""
+    let jpeg=image.jpeg(92) ?? return ""
+    let data=std.enc.base64_str(jpeg,.Standard)
+    let part=std.json.object()
+    part.push("type",.Str("image_url"))
+    let wrapper=std.json.object()
+    wrapper.push("url",.Str("data:image/jpeg;base64,$data"))
+    part.push("image_url",std.json.ObjectBuilder.finish(move wrapper))
+    let content=std.buf.new<std.json.Value>()
+    content.push(std.json.ObjectBuilder.finish(move part))
+    let escape=model.read_prompt=="escape"
+    let prompt=std.json.object()
+    prompt.push("type",.Str("text"))
+    prompt.push("text",.Str(vlm_prompt(roster,item,escape)))
+    content.push(std.json.ObjectBuilder.finish(move prompt))
+    let messages=std.buf.new<std.json.Value>()
+    messages.push(text_message("user",.List(move content)))
+    let opts=std.json.decode<Map<str,std.json.Value>>(model.extra_body_json) ?? Map.new()
+    opts.insert("model",.Str(model.hf_repo.clone()))
+    opts.insert("messages",.List(move messages))
+    opts.insert("temperature",num(0))
+    opts.insert("max_tokens",num(if item.classify {32}else{64}))
+    if !item.classify && live_flag("VLM_LOGPROB_CONFIDENCE") {opts.insert("logprobs",.Bool(true))}
+    if live_flag("VLM_GUIDED_JSON") {
+        let schema=if item.classify {LIVE_OBJECT_CLASS_SCHEMA}else if escape {LIVE_BUMPER_READ_ESCAPE_SCHEMA}else{LIVE_BUMPER_READ_SCHEMA}
+        let name=if item.classify {"object_class"}else if escape {"bumper_read_escape"}else{"bumper_read"}
+        let entry=std.json.object()
+        entry.push("name",.Str(move name));entry.push("schema",model_json(schema))
+        let format=std.json.object()
+        format.push("type",.Str("json_schema"));format.push("json_schema",std.json.ObjectBuilder.finish(move entry))
+        opts.insert("response_format",std.json.ObjectBuilder.finish(move format))
+    }
+    std.json.encode(opts)
+}
+
+priv fn chat_output(body:std.json.Value) -> inference.Generation {
+    let choice=field(body,"choices").at(0) ?? .Null
+    let out=inference.Generation{text:string(field(choice,"message"),"content")}
+    let entries=field(field(choice,"logprobs"),"content")
+    for i in 0..entries.len() {
+        let item=entries.at(i) ?? continue
+        let p=field(item,"logprob").as_f64() ?? continue
+        out.tokens.push(string(item,"token"))
+        out.probs.push(p.exp())
+    }
+    out
+}
+
+priv fn deepseek_guess(text:str,raw:str,item:LiveItem,roster:Roster) -> LiveGuess {
+    let a=text.find("{") ?? return rejected("Invalid text reader response")
+    let b=text.rfind("}") ?? return rejected("Invalid text reader response")
+    if b<=a {return rejected("Invalid text reader response")}
+    let obj=model_json(text[a..b+1])
+    if !obj.is_object() {return rejected("Invalid text reader response")}
+    let team=key_of(field(obj,"team"))
+    let result=match_live_digits(if team.is_empty(){raw.clone()}else{team.clone()},"unknown",item.expected,roster)
+    result.raw_read=.Some(raw.clone())
+    if result.team_number.is_some() {
+        result.confidence=std.num.max(result.confidence,std.num.min(0.95,field(obj,"confidence").as_f64() ?? result.confidence))
+    }
+    result
+}

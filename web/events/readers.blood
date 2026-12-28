@@ -1,0 +1,7 @@
+namespace events
+
+pub fn clef_credentials() -> (str,str) needs {std.sys.Env,std.sys.Fs} {
+    (configured("CLOUDFLARE_ACCOUNT_ID"),configured("CLOUDFLARE_API_TOKEN"))
+}
+
+pub fn deepseek_key() -> str needs {std.sys.Env,std.sys.Fs} {configured("DEEPSEEK_API")}

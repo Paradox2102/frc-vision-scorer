@@ -3,6 +3,12 @@ Package {
     version: "0.1.0"
     ffi: Ffi {
         symbols: ["pximage_*"]
+        macos: Link {
+            c_sources: ["image.cpp"]
+            c_flags: ["-std=c++17", "-I/opt/homebrew/include/opencv4", "-I/opt/homebrew/include"]
+            libs: ["opencv_core", "opencv_imgproc", "opencv_photo", "c++"]
+            ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
+        }
         linux: Link {
             c_sources: ["image.cpp"]
             c_flags: ["-I/usr/include/opencv4"]

@@ -8,6 +8,12 @@ Package {
     ]
     ffi: Ffi {
         symbols: ["pxhud_*"]
+        macos: Link {
+            c_sources: ["draw.cpp"]
+            c_flags: ["-std=c++17", "-I/opt/homebrew/include/opencv4", "-I/opt/homebrew/include"]
+            libs: ["opencv_core","opencv_imgproc","opencv_video","c++"]
+            ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
+        }
         linux: Link {
             c_sources: ["draw.cpp"]
             c_flags: ["-I/usr/include/opencv4"]

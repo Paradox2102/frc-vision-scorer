@@ -3,6 +3,7 @@
 #include <opencv2/imgproc.hpp>
 #include <dlfcn.h>
 #include <cstring>
+#include <cstdlib>
 #include <memory>
 
 namespace {
@@ -25,8 +26,28 @@ struct Detection {
 };
 struct Array { size_t el_sz; int size, alloc; char *data; };
 
+void *tag_library() {
+#ifdef __APPLE__
+    // Finder starts the app with a filtered dynamic-loader environment.
+    // Prefer the versioned Homebrew library, then the model environment's
+    // native dylib. No Python interpreter is required to use either.
+    const char *wheel = std::getenv("PARALLAX_APRILTAG_LIBRARY");
+    for (const char *name : {"/opt/homebrew/lib/libapriltag.3.dylib",
+                             "/opt/homebrew/lib/libapriltag.dylib",
+                             wheel && *wheel == '/' ? wheel : "",
+                             "libapriltag.3.dylib"}) {
+        if (*name) {
+            if (void *lib = dlopen(name, RTLD_NOW | RTLD_LOCAL)) return lib;
+        }
+    }
+    return nullptr;
+#else
+    return dlopen("libapriltag.so.3", RTLD_NOW | RTLD_LOCAL);
+#endif
+}
+
 struct Library {
-    void *handle = dlopen("libapriltag.so.3", RTLD_NOW | RTLD_LOCAL);
+    void *handle = tag_library();
     template<class T> T load(const char *name) {
         return handle ? reinterpret_cast<T>(dlsym(handle,name)) : nullptr;
     }

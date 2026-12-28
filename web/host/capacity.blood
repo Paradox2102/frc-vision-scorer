@@ -42,10 +42,21 @@ priv fn available_memory() -> u64 needs {std.sys.Fs} {
 priv fn effective_cpus() -> u64 needs {std.sys.Process,std.sys.Fs} {
     let cmd=std.sys.argv_command(["nproc"])
     cmd.stdout=.Capture
-    let result=std.sys.Process.run(cmd) ?? return 1
-    let cpus=std.num.parse_u64(result.stdout.trim()) ?? return 1
+    cmd.stderr=.Null
+    let cpus=1u64
+    for argv in [["nproc",""],["sysctl","hw.logicalcpu"]] {
+        if argv[0]=="sysctl" {cmd=std.sys.argv_command(["sysctl","-n",argv[1].clone()]);cmd.stdout=.Capture;cmd.stderr=.Null}
+        let result=std.sys.Process.run(cmd) ?? continue
+        cpus=std.num.parse_u64(result.stdout.trim()) ?? continue
+        break
+    }
     let (quota,period)=std.sys.parse_cgroup_cpu_max(std.sys.Fs.read_text("/sys/fs/cgroup/cpu.max") ?? "")
     if quota>0 && period>0 {cpus=std.num.min(cpus,1+(quota-1)/period)}
+    else {
+        let q=memory_file("/sys/fs/cgroup/cpu/cpu.cfs_quota_us") ?? 0
+        let d=memory_file("/sys/fs/cgroup/cpu/cpu.cfs_period_us") ?? 0
+        if q>0 && d>0 {cpus=std.num.min(cpus,1+(q-1)/d)}
+    }
     std.num.max(1u64,cpus)
 }
 

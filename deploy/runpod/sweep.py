@@ -42,7 +42,7 @@ VETO_FLOORS = {"cov": 0.03, "err": 0.05, "manta": 0.10}
 # metric -> +1 higher is better, -1 lower is better
 METRICS = {"primary": 1, "right": 1, "wrong": -1, "unl": -1, "misid_s": -1, "cov": 1, "err": -1,
            "manta": -1, "audit_misid": -1}
-_KNOB_RE = re.compile(r'Knob\(\s*"([A-Za-z0-9_]+)"')
+_KNOB_RE = re.compile(r'\bname:\s*"([A-Za-z0-9_]+)"\s*,\s*env:')
 
 
 def sweep_dir(name: str) -> Path:
@@ -194,25 +194,20 @@ def cmd_evalset(args) -> int:
 # Configs
 # --------------------------------------------------------------------------
 def knob_registry():
-    """(names, check(name, value) -> error or None). The app's Knob registry
-    (web/job_config.py); without the app's deps importable, the knob names
-    are parsed from its source and values are not checked."""
-    try:
-        _repo_on_path()
-        from web import job_config as jc
-    except Exception:
-        src = (cli.REPO / "web" / "job_config.py").read_text()
-        names = set(_KNOB_RE.findall(src))
+    """Check with the native launcher. A source-only checkout still detects typos."""
+    binary = cli.REPO / ".parallax-dev/blood/launcher"
+    if not binary.is_file():
+        sources = (cli.REPO / "web/domain").glob("catalog_*.blood")
+        names = {name for path in sources for name in _KNOB_RE.findall(path.read_text())}
         return names, (lambda n, v: None), False
-    names = set(jc._BY_NAME) | set(jc._ALIASES)
+    rows = json.loads(subprocess.check_output([binary, "settings"], cwd=cli.REPO))
+    names = {name for row in rows for name in [row["name"], *row["aliases"]]}
 
     def check(n, v):
-        knob = jc._BY_NAME[jc.canonical_knob_name(n)]
-        try:
-            jc._validate(knob, jc._coerce(knob, v))
-        except ValueError as e:
-            return str(e)
-        return None
+        result = subprocess.run([binary, "settings", "--validate", n, json.dumps(v)],
+                                cwd=cli.REPO, capture_output=True, text=True)
+        return (result.stderr.strip() or "Invalid setting") if result.returncode else None
+
     return names, check, True
 
 

@@ -12,7 +12,10 @@ def tensor_probe(models, op, options):
 
     device = best_device()
     if op == "bench_device":
-        return {"device": device, "torch": str(torch.__version__)}
+        backend = device.upper()
+        if device == "cuda" and torch.version.hip:
+            backend = "ROCm"
+        return {"backend": backend, "torch": str(torch.__version__)}
     if op == "bench_load":
         if sys.platform == "darwin":
             from web.field import sam3_mps

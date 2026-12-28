@@ -7,7 +7,7 @@ priv fn check(mut checks:Vec<Check>,name:str,detail:str) {checks.push(Check {nam
 priv fn environment(inputs:Map<str,str>) -> Vec<str> needs {std.sys.Env} {
     let vars:Vec<str> = []
     for (key,value) in std.sys.Env.vars() {
-        if !inputs.contains(key) && key != "JEV_TYPESAFE_API_TOKEN" {vars.push("$key=$value")}
+        if !inputs.contains(key) && key != "JEV_TYPESAFE_API_TOKEN" && key != "TBA_API_KEY" {vars.push("$key=$value")}
     }
     for key in inputs.keys_view() {
         if key == "JEV_TYPESAFE_API_TOKEN" || key == "TBA_API_KEY" {continue}
@@ -26,8 +26,8 @@ priv fn probe(mut w:inference.Worker,op:str,options:Map<str,std.json.Value>) -> 
 
 priv fn device(mut w:inference.Worker,backend:str,mut checks:Vec<Check>) -> str fails {Error} {
     let v = probe(mut w,"bench_device",Map.new())?
-    let name = jstr(v,"device")
-    if (name != "cuda" && name != "mps") || (backend == "Metal" && name != "mps") {fail err("No compatible accelerator available for $backend.")}
+    let name = jstr(v,"backend")
+    if name == "CPU" || name != backend {fail err("No compatible accelerator available for $backend.")}
     let torch = jstr(v,"torch")
     check(mut checks,"Accelerator","$backend · torch $torch")
     torch

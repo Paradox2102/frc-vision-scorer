@@ -1,0 +1,211 @@
+namespace vision
+
+// Registration can transfer a camera through a pan, tilt or optical zoom,
+// provided enough keypoints still agree with a fixed optical centre.
+@derive(std.Json)
+pub struct TransferMetrics {
+    n_points:u64=0
+    grid_fit_median_px:Option<f64>=.None,grid_fit_p90_px:Option<f64>=.None
+    match_n:Option<u64>=.None,match_inliers:Option<u64>=.None,h_inliers:Option<u64>=.None
+    fit_median_px:Option<f64>=.None,fit_p90_px:Option<f64>=.None,fit_max_px:Option<f64>=.None
+    zoom:Option<f64>=.None,rotation_deg:Option<f64>=.None,principal_point_shift_px:Option<f64>=.None
+}
+
+pub struct Transfer {
+    calibration:Option<CameraCalibration>=.None,reason:str="",metrics:TransferMetrics=TransferMetrics{}
+}
+
+@derive(Copy)
+priv struct TransferRay { q:XYZ, pixel:XY }
+
+priv fn rigid_grid(cam:Camera,h:Matrix,length:f64,width:f64) -> Vec<TransferRay> {
+    let rays:Vec<TransferRay>=[]
+    for z in [0.0f64,0.25,0.6] {
+        for i in 0..41u64 {
+            for j in 0..21u64 {
+                let p=xyz(length*i.to_f64()/40.0,width*j.to_f64()/20.0,z)
+                let start=cam.visible_point(p,.Some(0.0)) ?? continue
+                let dest=h.transform(start)
+                if dest.x>=0.0 && dest.y>=0.0 && dest.x<cam.width.to_f64() && dest.y<cam.height.to_f64() {
+                    rays.push(TransferRay{q:cam.to_camera(p),pixel:dest})
+                }
+            }
+        }
+    }
+    rays
+}
+
+priv fn transfer_delta(p:[f64]) -> XYZ {xyz(p[3],p[4],p[5])}
+
+priv fn transfer_errors(lens:Lens,rays:[TransferRay],p:[f64]) -> Vec<f64> {
+    let rot=Matrix.rodrigues(transfer_delta(p))
+    let fx=lens.k.a.x*p[0].exp()
+    let fy=lens.k.b.y*p[0].exp()
+    let errors=Vec.with_capacity<f64>(2*rays.len())
+    for row in rays {
+        let q=rot.apply(row.q)
+        let z=if q.z==0.0 {1.0}else{q.z}
+        let normal=lens.distort(xy(q.x/z,q.y/z))
+        errors.push(normal.x*fx+p[1]-row.pixel.x)
+        errors.push(normal.y*fy+p[2]-row.pixel.y)
+    }
+    errors
+}
+
+priv fn transfer_norms(lens:Lens,rays:[TransferRay],p:[f64]) -> Vec<f64> {
+    let errors=transfer_errors(lens,rays,p)
+    let out=Vec.with_capacity<f64>(rays.len())
+    for i in 0..rays.len() {out.push(errors[2*i].hypot(errors[2*i+1]))}
+    out
+}
+
+// Six-parameter soft-L1 least squares. The rays already live in the old
+// camera coordinates, so the residual needs only the relative rotation.
+priv fn transfer_fit(lens:Lens,rays:[TransferRay],move x:Vec<f64>,scale:f64,steps:u64) -> Vec<f64> {
+    let residual=transfer_errors(lens,rays,x)
+    let cost=robust_cost(residual,false,scale)
+    let lambda=0.001
+    let jac=Vec.filled<f64>(6*residual.len(),0.0)
+    for _ in 0..steps {
+        if !cost.is_finite() || cost<1e-20 {break}
+        for j in 0..6u64 {
+            let old=x[j]
+            let dx=1e-7*std.num.max(1.0,old.abs())
+            x[j]=old+dx
+            let perturbed=transfer_errors(lens,rays,x)
+            x[j]=old
+            for i in 0..residual.len() {jac[i*6+j]=(perturbed[i]-residual[i])/dx}
+        }
+        let h=Vec.filled<f64>(36,0.0)
+        let g=Vec.filled<f64>(6,0.0)
+        for i in 0..residual.len() {
+            let e=residual[i]
+            let weight=1.0/(1.0+e*e/(scale*scale)).sqrt()
+            for j in 0..6u64 {
+                let d=weight*jac[i*6+j]
+                g[j]+=d*e
+                for k in 0..(j+1) {h[j*6+k]+=d*jac[i*6+k]}
+            }
+        }
+        let before=cost
+        for _ in 0..12u64 {
+            let delta=joint_step(h,g,lambda)
+            lambda*=10.0
+            let step=delta ?? continue
+            let trial=x.clone()
+            for j in 0..6u64 {trial[j]+=step[j]}
+            let next=transfer_errors(lens,rays,trial)
+            let value=robust_cost(next,false,scale)
+            if !value.is_finite() || value>=before {continue}
+            x=move trial
+            residual=move next
+            cost=value
+            lambda=std.num.max(1e-14,lambda/30.0)
+            break
+        }
+        if before-cost<=1e-11*std.num.max(1.0,before) {break}
+    }
+    x
+}
+
+priv fn rotation_vector(rot:Matrix) -> XYZ {
+    let skew=xyz(rot.c.y-rot.b.z,rot.a.z-rot.c.x,rot.b.x-rot.a.y)
+    let l=skew.dot(skew).sqrt()
+    let c=((rot.a.x+rot.b.y+rot.c.z-1.0)*0.5).clamp(-1.0,1.0)
+    let theta=(l*0.5).atan2(c)
+    if l>1e-7 {return skew.scale(theta/l)}
+    if c>=0.0 {return skew.scale(0.5)}
+    // At pi the skew part vanishes. Recover the axis from the largest
+    // column of I + R without dividing by sin(theta).
+    let axis=if rot.a.x>=rot.b.y && rot.a.x>=rot.c.z {xyz(1.0+rot.a.x,rot.b.x,rot.c.x)}
+             else if rot.b.y>=rot.c.z {xyz(rot.a.y,1.0+rot.b.y,rot.c.y)}
+             else {xyz(rot.a.z,rot.b.z,1.0+rot.c.z)}
+    axis.scale((if axis.dot(skew)<0.0 {-theta}else{theta})/axis.dot(axis).sqrt())
+}
+
+priv fn transfer_failed(move result:Transfer,reason:str) -> Transfer {
+    result.reason=reason.clone()
+    result
+}
+
+pub fn transfer_calibration(cal:CameraCalibration,r:Registration,length:f64,width:f64) -> Transfer {
+    let result=Transfer{}
+    let cam=cal.prepare() ?? return transfer_failed(move result,"Invalid camera calibration.")
+    let lens=cam.lens ?? return transfer_failed(move result,"Only pinhole and fisheye cameras can be transferred.")
+    let center=cam.center ?? return transfer_failed(move result,"No camera centre.")
+    let h=r.h ?? return transfer_failed(move result,"No usable homography.")
+    if !h.a.valid() || !h.b.valid() || !h.c.valid() {return transfer_failed(move result,"Invalid homography.")}
+    let grid=rigid_grid(cam,h,length,width)
+    result.metrics.n_points=grid.len()
+    if grid.len()<40 {return transfer_failed(move result,"Fewer than 40 field points remain visible.")}
+    let principal=xy(lens.k.a.z,lens.k.b.z)
+    let target=h.transform(principal)
+    let det=h.a.x*h.b.y-h.a.y*h.b.x
+    let scale=det.abs().sqrt()/(if h.c.z==0.0 {1.0}else{h.c.z.abs()})
+    let init=if scale.is_finite() && scale>0.0 {scale.ln()}else{0.0}
+    let x=transfer_fit(lens,grid,[init,target.x,target.y,0.0,0.0,0.0],2.0,400)
+    let fit=transfer_norms(lens,grid,x)
+    for e in fit {if !e.is_finite() {return transfer_failed(move result,"Nonfinite reprojection error.")}}
+    result.metrics.grid_fit_median_px=rounded_number(median_number(mut fit),100.0)
+    result.metrics.grid_fit_p90_px=rounded_number(percentile90(mut fit),100.0)
+    let matched=!r.src.is_empty() || !r.dst.is_empty()
+    if matched {
+        if r.src.len()!=r.dst.len() {return transfer_failed(move result,"Mismatched keypoint arrays.")}
+        let rays:Vec<TransferRay>=[]
+        let inliers:u64=0
+        for i in 0..r.src.len() {
+            let p=invert_distortion(lens,r.src[i],100,1e-10)
+            let q=xyz(p.x,p.y,1.0)
+            if !q.valid() || !r.dst[i].x.is_finite() || !r.dst[i].y.is_finite() {continue}
+            if i<r.mask.len() && r.mask[i]!=0 {inliers+=1}
+            rays.push(TransferRay{q:q,pixel:r.dst[i]})
+        }
+        for _ in 0..3u64 {
+            let errors=transfer_norms(lens,rays,x)
+            let keep:Vec<TransferRay>=[]
+            for i in 0..rays.len() {if errors[i]<=3.0 {keep.push(rays[i])}}
+            if keep.len()<40 {break}
+            x=transfer_fit(lens,keep,move x,1.0,200)
+        }
+        fit.clear()
+        for err in transfer_norms(lens,rays,x) {if err<=3.0 {fit.push(err)}}
+        result.metrics.match_n=.Some(rays.len())
+        result.metrics.match_inliers=.Some(fit.len())
+        if !r.mask.is_empty() {result.metrics.h_inliers=.Some(inliers)}
+        let need=std.num.max(40u64,(inliers+1)/2)
+        if fit.len()<need {
+            return transfer_failed(move result,"Only ${fit.len()} keypoint matches agree within 3 px. Need $need inliers.")
+        }
+    }
+    let rot=transfer_delta(x)
+    let deg=rot.dot(rot).sqrt()*90.0/HALF_PI
+    let zoom=x[0].exp()
+    let median=median_number(mut fit)
+    let p90=percentile90(mut fit)
+    result.metrics.fit_median_px=rounded_number(median,100.0)
+    result.metrics.fit_p90_px=rounded_number(p90,100.0)
+    result.metrics.fit_max_px=rounded_number(fit[fit.len()-1],100.0)
+    result.metrics.zoom=rounded_number(zoom,10000.0)
+    result.metrics.rotation_deg=rounded_number(deg,100.0)
+    result.metrics.principal_point_shift_px=rounded_number(principal.distance(xy(x[1],x[2])),10.0)
+    let gate=if matched {result.metrics.fit_median_px}else{result.metrics.fit_p90_px}
+    if (gate ?? std.f64.INFINITY)>2.0 {return transfer_failed(move result,"Residual exceeds the 2 px acceptance threshold.")}
+    if deg>25.0 || zoom<0.5 || zoom>2.0 {return transfer_failed(move result,"Rotation exceeds 25 degrees or zoom outside 0.5–2.0.")}
+    let k=lens.k.clone()
+    k.a.x*=zoom
+    k.a.y*=zoom
+    k.b.y*=zoom
+    k.a.z=x[1]
+    k.b.z=x[2]
+    let rotation=cam.forward.then(Matrix.rodrigues(rot))
+    let next=cal.clone()
+    next.k=.Some(k.rows())
+    next.rvec=.Some(rotation_vector(rotation).as_vec())
+    next.tvec=.Some(rotation.apply(center).scale(-1.0).as_vec())
+    let sum=0.0
+    for e in fit {sum+=e*e}
+    next.rms_error=(sum/fit.len().to_f64()).sqrt()
+    if (try next.prepare()).is_err() {return transfer_failed(move result,"Invalid transferred calibration.")}
+    result.calibration=.Some(move next)
+    result
+}

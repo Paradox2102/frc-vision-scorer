@@ -1,0 +1,123 @@
+namespace host
+
+priv fn detection_log(path:str,rows:[inference.DetectionRow]) needs {std.sys.Fs} {
+    if rows.is_empty() {return}
+    let fd=std.sys.Fs.open(path,.Append) ?? return
+    defer std.sys.Fs.close_quiet(move fd)
+    for row in rows {
+        let line=std.json.encode(row)
+        std.sys.Fs.write_all(fd,std.bytes.of_str("$line\n")) ?? return
+    }
+}
+
+priv fn index_detections(mut a:Analysis,job:Job) needs {std.sys.Fs} {
+    if inference.enabled(job.input.config,"detection_archive",true) {
+        detection_log("web/uploads/detections_${job.id}.jsonl",a.capture.archive)
+    }
+    a.capture.archive=[]
+    if !a.live.policy.gate {return}
+    for camera in a.capture.detections.keys_view() {
+        let rows=a.capture.detections.get_view(camera) ?? continue
+        let ns:Vec<u64>=[]
+        for n in rows.keys_view() {ns.push(n)}
+        ns.sort_by(|x,y| if x<y {.Less}else if x>y {.Greater}else{.Equal})
+        a.live.samples.insert(camera.clone(),move ns)
+    }
+}
+
+// Equal distance prefers the earlier sample. Missing or stale data fails open,
+// whereas a sampled frame with zero boxes rejects the tracking proposal.
+priv fn near_sample(ns:[u64],n:u64,gap:f64) -> Option<u64> {
+    let lo:u64=0
+    let hi=ns.len()
+    while lo<hi {
+        let mid=lo+(hi-lo)/2
+        if ns[mid]<=n {lo=mid+1}else{hi=mid}
+    }
+    if ns.is_empty() {return .None}
+    if lo==ns.len() || (lo>0 && n-ns[lo-1]<=ns[lo]-n) {lo-=1}
+    if (n.to_f64()-ns[lo].to_f64()).abs()>gap {.None}else{.Some(ns[lo])}
+}
+
+priv fn corroborated(a:Analysis,camera:str,n:u64,box:inference.Box) -> bool {
+    if !a.live.policy.gate {return true}
+    let ns=a.live.samples.get_view(camera) ?? return true
+    let nearest=near_sample(ns[0..ns.len()],n,a.live.policy.max_gap) ?? return true
+    let rows=a.capture.detections.get_view(camera) ?? return true
+    let dets=rows.get_view(nearest) ?? return true
+    for d in dets {
+        let small=std.num.min(box.area(),d.area())
+        if small>0.0 && d.intersection(box)>=small*0.3 {return true}
+    }
+    false
+}
+
+@derive(std.Json)
+priv struct Negative {
+    box:Vec<f64>, reason:str, field_xy:Option<Vec<f64>>=.None
+}
+@derive(std.Json)
+priv struct NegativeSample {
+    view:str,frame_num:u64,frame_shape:Vec<u32>,accepted:Vec<Vec<f64>>=[],rejected:Vec<Negative>=[]
+}
+
+priv fn negative_files(dir:str,img:vision.Frame,name:str,n:u64,rows:[inference.RejectedDetection]) -> bool
+    needs {std.sys.Fs,vision.Media,hud.Draw} {
+    if name.is_empty() || rows.is_empty() {return false}
+    for i in 0..name.len() {
+        let c=name.byte(i)
+        if !std.text.is_ascii_alnum(c) && c!=45 && c!=95 {return false}
+    }
+    let sample=NegativeSample{view:name.clone(),frame_num:n,frame_shape:[img.height,img.width,3]}
+    let preview=img.clone()
+    for row in rows {
+        let b=row.box
+        let x=b.x1.to_i32()
+        let y=b.y1.to_i32()
+        hud.rect(mut preview,hud.box(x,y,b.x2.to_i32(),b.y2.to_i32()),16711680,2)
+        hud.text(mut preview,row.reason,hud.pt(x,std.num.max(10i32,y-4)),0.5,16711680,1,8)
+        sample.rejected.push(Negative{box:[b.x1,b.y1,b.x2,b.y2],reason:row.reason.clone()})
+    }
+    let digits="$n"
+    let pad=if digits.len()<8 {std.text.repeat("0",8-digits.len())}else{""}
+    let stem="$dir/${name}_$pad$digits"
+    let jpg=img.jpeg(95) ?? return false
+    let annotated=preview.jpeg(95) ?? return false
+    std.sys.Fs.make_dir_all(dir) ?? return false
+    std.sys.Fs.write_atomic("$stem.jpg",jpg) ?? return false
+    std.sys.Fs.write_atomic("${stem}_preview.jpg",annotated) ?? return false
+    let serialized=std.json.encode(sample)
+    std.sys.Fs.write_atomic("$stem.json",std.bytes.of_str(serialized)) ?? return false
+    true
+}
+
+priv fn mine_negatives(a:Analysis,job:Job) -> u64 needs {std.sys.Fs,vision.Media,hud.Draw} {
+    if !inference.enabled(job.input.config,"hardneg_mine",false) || a.capture.rejected.is_empty() {return 0}
+    let rows:Vec<inference.RejectedDetection>=[]
+    for row in a.capture.rejected {
+        if row.reason=="size_prior_violation" || row.reason=="person_overlap" ||
+           row.reason=="static_structure" || row.reason=="implausible_seed_box" {rows.push(row.clone())}
+    }
+    if rows.is_empty() {return 0}
+    rows.sort_by(|x,y| if x.frame<y.frame {.Less}else if x.frame>y.frame {.Greater}else{.Equal})
+    let source=vision.Reader.open(job.input.video) ?? return 0
+    defer vision.Reader.close(move source)
+    let i:u64=0
+    let count:u64=0
+    while i<rows.len() && count<200 {
+        let n=rows[i].frame
+        let j=i
+        while i<rows.len() && rows[i].frame==n {i+=1}
+        let image=source.at(n) ?? continue
+        orient_job(mut image,a.mirrors) ?? continue
+        for v in a.views {
+            let rejects:Vec<inference.RejectedDetection>=[]
+            for row in rows[j..i] {if row.view==v.view.name {rejects.push(row.clone())}}
+            if rejects.is_empty() {continue}
+            let crop=v.view.extract(image) ?? continue
+            if negative_files("web/uploads/hard_negatives_${job.id}",crop,v.view.name,n,rejects) {count+=1}
+            if count>=200 {break}
+        }
+    }
+    count
+}

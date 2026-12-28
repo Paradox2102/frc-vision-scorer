@@ -1,0 +1,87 @@
+namespace host
+
+// Only the analysis loop owns the registry. The worker reads a snapshot of
+// cropped panels and returns their original identity, slot and sample time.
+priv struct ReadWave {
+    requests:Vec<ReadRequest>, guesses:Vec<identity.LiveGuess>,
+    stats:std.json.Value, warning:str=""
+}
+priv struct ReaderBus {
+    pending:Vec<ReadRequest>=[], busy:bool=false,
+    done:Option<ReadWave>=.None, stop:bool=false
+}
+
+priv fn next_reads(mut lane:ReaderBus) -> (Vec<ReadRequest>,bool) {
+    (std.mem.take(mut lane.pending),lane.stop)
+}
+priv fn dispatch_reads(mut lane:ReaderBus,move requests:Vec<ReadRequest>) {
+    lane.busy=true
+    lane.pending=move requests
+}
+priv fn finish_reads(mut lane:ReaderBus,move wave:ReadWave) {
+    lane.done=.Some(move wave)
+}
+priv fn take_reads(mut lane:ReaderBus) -> (Option<ReadWave>,bool) {
+    if lane.done.is_some() {lane.busy=false}
+    (lane.done.take(),lane.busy)
+}
+
+priv fn await_batch(bus:std.sync.Shared<std.sync.Mutex<ReaderBus>>) -> Option<Vec<ReadRequest>>
+    needs {std.sys.Clock} {
+    loop {
+        let (requests,stop)=bus.with_mutex {mut lane=>next_reads(mut lane)}
+        if !requests.is_empty() {return .Some(move requests)}
+        if stop {return .None}
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+priv fn model_reads(bus:std.sync.Shared<std.sync.Mutex<ReaderBus>>,mut cfg:identity.LiveReader,
+                    roster:identity.Roster,move requests:Vec<ReadRequest>)
+    needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock,std.tasks.Tasks,vision.Media} {
+    let worker=inference.Worker.open() ?? {
+        let wave=ReadWave{requests:move requests,guesses:[],stats:cfg.stats(),warning:"Live reader worker failed to start"}
+        bus.with_mutex {mut lane=>finish_reads(mut lane,move wave)}
+        return
+    }
+    defer inference.Worker.close(move worker)
+    let batch=move requests
+    loop {
+        let items:Vec<identity.LiveItem>=[]
+        for req in batch {items.push(req.item.clone())}
+        let guesses=identity.model_batch(mut cfg,mut worker,items,roster)
+        let wave=ReadWave{requests:move batch,guesses:move guesses,stats:cfg.stats(),warning:cfg.message.clone()}
+        bus.with_mutex {mut lane=>finish_reads(mut lane,move wave)}
+        batch=await_batch(bus) ?? return
+    }
+}
+
+priv fn read_worker(bus:std.sync.Shared<std.sync.Mutex<ReaderBus>>,job:Job) -> identity.ReaderSession
+    needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock,std.tasks.Tasks,vision.Media} {
+    let session=identity.reader_session()
+    let cfg=identity.live_reader(job.input.config,session)
+    defer cfg.release()
+    let roster=identity.Roster{blue:job.roster.blue.clone(),red:job.roster.red.clone()}
+    loop {
+        let batch=await_batch(bus) ?? break
+        cfg.prepare(mut session)
+        if cfg.requires_tensors() {
+            model_reads(bus,mut cfg,roster,move batch)
+            continue
+        }
+        let items:Vec<identity.LiveItem>=[]
+        for req in batch {items.push(req.item.clone())}
+        let guesses=identity.live_batch(mut cfg,items,roster,[])
+        let wave=ReadWave{requests:move batch,guesses:move guesses,stats:cfg.stats(),warning:cfg.message.clone()}
+        bus.with_mutex {mut lane=>finish_reads(mut lane,move wave)}
+    }
+    move session
+}
+
+priv fn collect_reads(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Analysis,
+                       bus:std.sync.Shared<std.sync.Mutex<ReaderBus>>) -> bool
+    needs {std.sys.Fs,std.sys.Clock,vision.Media} {
+    let (wave,busy)=bus.with_mutex {mut lane=>take_reads(mut lane)}
+    if wave is .Some(result) {apply_wave(queue,job,mut a,result)}
+    !busy
+}

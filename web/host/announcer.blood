@@ -157,11 +157,9 @@ priv fn apply_announcement(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,m
 // Release the student process and its accelerator allocations before decoding
 // audio. The local judge stays warm between the last lineup and Whisper.
 priv fn read_and_announce(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut replay:vision.Replay,
-                          mut a:Analysis,fps:f64,db_path:str,before:u64)
+                          mut a:Analysis,fps:f64,db_path:str,before:u64,mut session:identity.ReaderSession)
         needs {std.sys.Clock,std.sys.Process,std.sys.Env,std.sys.Fs,vision.Media,storage.SQLite,hud.Draw,std.tasks.Tasks}
         fails {inference.Error} {
-    let session=identity.reader_session()
-    defer identity.ReaderSession.close(move session)
     let reader=inference.Worker.open()?
     let roster=identity.Roster{red:job.roster.red.clone(),blue:job.roster.blue.clone()}
     session.capture.enabled=a.hindsight.active

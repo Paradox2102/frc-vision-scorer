@@ -3,8 +3,11 @@
 import base64
 import hashlib
 import json
+import shutil
 import socket
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,7 +16,7 @@ import cv2
 import numpy as np
 import pytest
 
-from tests.test_native_launcher import machine, run  # noqa: F401
+from tests.test_native_launcher import BIN, ROOT, machine, run  # noqa: F401
 
 MATCH = "2026abc_qm1"
 
@@ -247,3 +250,228 @@ def test_run_through_final_labels_and_compare(dev, tmp_path):
     record["fingerprint"] = "different"
     write_json(runs / "candidate/input.json", record)
     dev("compare", "baseline", "candidate", code=1)
+
+
+def test_benchmark_table_regeneration_and_validation(tmp_path, machine):
+    directory = tmp_path / "benchmarks"
+    shutil.copytree(ROOT / "benchmarks/results", directory / "results")
+    trials = directory / "concurrency.csv"
+    shutil.copy(ROOT / "benchmarks/concurrency.csv", trials)
+    result = directory / "RESULTS.md"
+    reference = (ROOT / "benchmarks/RESULTS.md").read_bytes()
+
+    def tables(*args, code=0):
+        run(tmp_path, machine, "benchmarks", *args, code=code)
+
+    tables("--check", code=1)
+    assert not result.exists()
+    tables()
+    assert result.read_bytes() == reference
+    tables("--check")
+    result.write_text("stale")
+    tables("--check", code=1)
+    assert result.read_text() == "stale"
+
+    source = next((directory / "results").glob("*.json"))
+    duplicate = directory / "results/duplicate.json"
+    existing = json.loads(source.read_text())
+    duplicate.write_text(json.dumps(dict(reversed(existing.items()))))
+    tables(code=1)
+    duplicate.unlink()
+    backup = tmp_path / "example.json"
+    source.rename(backup)
+    source.symlink_to(backup)
+    tables(code=1)
+    source.unlink()
+    backup.rename(source)
+    tables()
+    rows = trials.read_text().splitlines()
+    fields = rows[1].split(",")
+    fields[rows[0].split(",").index("errors")] = "1"
+    rows[1] = ",".join(fields)
+    trials.write_text("\n".join(rows) + "\n")
+    tables(code=1)
+    assert result.read_bytes() == reference
+
+
+def test_docker_measurement_and_exclusive_host_export(tmp_path, machine):
+    docker = tmp_path / "tools/docker"
+    docker.write_text(
+        """#!/bin/sh
+set -eu
+test "$1" = compose
+test -z "${JEV_TYPESAFE_API_TOKEN:-}"
+test -z "${TBA_API_KEY:-}"
+test "$HF_TOKEN" = hf-nonsecret-placeholder
+printf '%s\\n' "$@" > args.txt
+echo 'unrelated stdout'
+printf 'PARALLAX_RESULT '
+cat simulated.json
+"""
+    )
+    docker.chmod(0o755)
+    machine.update(
+        HF_TOKEN="hf-nonsecret-placeholder",
+        TBA_API_KEY="unused-placeholder",
+        PARALLAX_GPU_ACCESS="toolkit",
+    )
+    plan = json.loads(run(tmp_path, machine, "config", "--runtime=docker"))
+    cpu = plan["hardware"]["cpus"]
+    measured = {
+        "ok": True,
+        "checks": [{"name": "Accelerator", "status": "pass", "detail": "CUDA"}],
+        "message": "Measurement complete.",
+        "benchmark": {
+            "frame_workers": 1,
+            "parallel_analysis": False,
+            "cpus": cpu,
+            "detector_ms": 8,
+            "load_ms": {"1": 123},
+            "hud_ms": {"serial": 45.6},
+        },
+        "tracking": None,
+    }
+    write_json(tmp_path / "simulated.json", measured)
+    args = ["benchmark", "--runtime=docker", "--json"]
+    state = json.loads(run(tmp_path, machine, *args, "--apply"))
+    assert state["ok"] and state["benchmark"] == measured["benchmark"]
+    saved = tmp_path / "config/benchmark.json"
+    before = saved.read_bytes()
+    argv = (tmp_path / "args.txt").read_text().splitlines()
+    assert argv[-7:] == [
+        "bash", "deploy/docker/native.sh", "launcher", "__benchmark",
+        "CUDA", str(cpu), "micro",
+    ]
+    assert "HF_TOKEN" in argv
+    assert "-p" not in argv and "TBA_API_KEY" not in argv
+    assert all("dummy" not in a and "placeholder" not in a for a in argv)
+    measured["tracking"] = {
+        "loaders": 1,
+        "torch": "2.9.0",
+        "samples": {
+            name: [{"seconds": 1.5, "peak_mib": 17}] * 3
+            for name in ("speed", "balanced", "detail")
+        },
+    }
+    write_json(tmp_path / "simulated.json", measured)
+    report = tmp_path / "result.json"
+    options = [*args, "--presets", "--provider=other", "--export", str(report)]
+    state = json.loads(run(tmp_path, machine, *options))
+    assert state == measured
+    raw = report.read_text()
+    assert "dummy" not in raw and "placeholder" not in raw and str(tmp_path) not in raw
+    record = json.loads(raw)
+    assert record["runtime"] == "docker" and record["provider"] == "other"
+    assert record["cameras"] == record["jobs"] == 1
+    assert record["tracking"] == measured["tracking"]
+    arg_file = tmp_path / "args.txt"
+    assert arg_file.read_text().splitlines()[-1] == "presets"
+    assert str(report) not in arg_file.read_text()
+    arg_file.unlink()
+    run(tmp_path, machine, *options, code=1)
+    assert report.read_text() == raw and not arg_file.exists()
+    write_json(tmp_path / "simulated.json", {"ok": True})
+    run(tmp_path, machine, *args, "--apply", code=1)
+    assert saved.read_bytes() == before
+
+
+def test_container_entrypoint_with_native_benchmark_probe(tmp_path, machine):
+    """Exercise the container script, IPC, generated JPEGs and native HUD on CPU."""
+    shutil.copytree(ROOT / "deploy/docker", tmp_path / "image/deploy/docker")
+    root = tmp_path / "image"
+    (root / "web").mkdir()
+    (root / "web/package.lock").write_text("test")
+    tools = tmp_path / "tools"
+    # Simulate the container build cache. Use the real native launcher for
+    # the worker protocol and replace only the model process in this test.
+    (tools / "pkg-config").write_text("#!/bin/sh\necho 1.2.3\n")
+    (tools / "blood").write_text(
+        """#!/bin/sh
+set -eu
+case "$1" in
+    --version) echo test ;;
+    pkg) test "$2" = fetch ;;
+    build)
+        test "$2" = launch.main
+        test "$3" = --frozen
+        test "$4" = -o
+        echo "$2" >>"$HOME/builds"
+        cat >"$5" <<'SCRIPT'
+#!/bin/sh
+set -eu
+test "$PARALLAX_MODEL_PYTHON" = /opt/parallax/bin/python
+export PARALLAX_MODEL_PYTHON="$HOME/tools/model"
+exec "$TEST_EXE" "$@"
+SCRIPT
+        chmod +x "$5" ;;
+    *) exit 2 ;;
+esac
+"""
+    )
+    (tools / "model").write_text(
+        f"#!{sys.executable}\n"
+        + """import json, os, pathlib, sys
+assert 'JEV_TYPESAFE_API_TOKEN' not in os.environ
+assert 'TBA_API_KEY' not in os.environ
+assert sys.argv[1:] == ['-u', '-B', '-m', 'web.model_worker']
+stream = sys.stdin.buffer
+while line := stream.readline():
+    row = json.loads(line)
+    count = 3 * row['width'] * row['height']
+    assert len(stream.read(count)) == count
+    op = row['op']
+    with open('ops', 'a') as calls:
+        print(op, file=calls)
+    if op == 'bench_device':
+        reply = {'backend': 'CUDA', 'torch': '2.9.0'}
+    elif op == 'bench_load':
+        frames = list(pathlib.Path(row['options']['path']).glob('*.jpg'))
+        assert all(f.read_bytes().startswith(bytes([255, 216])) for f in frames)
+        reply = len(frames)
+    elif op == 'bench_equal':
+        reply = True
+    else:
+        assert op == 'detect' and (row['width'], row['height']) == (960, 540)
+        assert row['options']['imgsz'] == 640
+        reply = None
+    print(json.dumps({'benchmark': reply}), flush=True)
+"""
+    )
+    for name in ("pkg-config", "blood", "model"):
+        (tools / name).chmod(0o755)
+    machine.update(
+        PARALLAX_MODEL_ROOT=str(tmp_path),
+        TBA_API_KEY="dummy-must-not-leak",
+        TEST_EXE=str(BIN),
+        TMPDIR=str(tmp_path / "scratch"),
+    )
+    args = [
+        "bash",
+        "deploy/docker/native.sh",
+        "launcher",
+        "__benchmark",
+        "CUDA",
+        "4",
+        "micro",
+    ]
+    result = subprocess.run(
+        args, cwd=root, env=machine, capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == 0, result.stderr
+    assert "dummy-must-not-leak" not in result.stdout + result.stderr
+    record = json.loads(result.stdout.removeprefix("PARALLAX_RESULT "))
+    assert record["ok"] and record["tracking"] is None
+    assert record["benchmark"]["cpus"] == 4
+    assert set(record["benchmark"]["hud_ms"]) == {"serial", "parallel"}
+    calls = (root / "ops").read_text().splitlines()
+    assert calls.count("detect") == 6
+    assert calls.count("bench_load") == 12
+    assert calls.count("bench_equal") == 2
+    assert not list((tmp_path / "scratch").iterdir())
+    # Invalid probes avoid any model work, still checking the build cache.
+    args[-1] = "unknown"
+    result = subprocess.run(
+        args, cwd=root, env=machine, capture_output=True, text=True, timeout=10
+    )
+    assert result.returncode == 2
+    assert (tmp_path / "builds").read_text().splitlines() == ["launch.main"]

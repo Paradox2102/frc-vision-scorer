@@ -7,7 +7,8 @@ priv fn measurement(args:Vec<str>,plan:Plan,secrets:Map<str,str>) -> std.json.Va
         clear_tuning()?
         return json(Report{message:"Saved benchmark cleared."})
     }
-    let raw=bench.benchmark(args,json(plan),overrides(plan,secrets)) catch {bench.Error{message,..}=>fail problem(message)}
+    let raw=if plan.runtime=="docker" {container_measure(args,plan,secrets)?}
+        else {bench.benchmark(args,json(plan),overrides(plan,secrets)) catch {bench.Error{message,..}=>fail problem(message)}}
     if !args.contains("--apply") {return raw}
     let candidate=Map.new<str,std.json.Value>()
     candidate.insert("context",tuning_context(plan))
@@ -59,4 +60,53 @@ priv fn benchmark_cli(args:Vec<str>,plan:Plan,secrets:Map<str,str>) -> u8
         if ok {emit(message)}else{std.sys.Stdio.eprintln(message)}
     }
     if ok {0}else{1}
+}
+
+// Only non-sensitive inputs specific to the workload cross the command line.
+// The container inherits model weights, device selection and runtime settings
+// from Compose. It has no access to the user's host reporting destination.
+priv fn benchmark_probe() -> u8
+    needs {std.sys.Stdio,std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Random,std.tasks.Tasks,vision.Media,hud.Draw} {
+    let backend = std.sys.Env.arg(1) ?? return 2
+    let cpus = std.num.parse_i64(std.sys.Env.arg(2) ?? "") ?? return 2
+    let mode = std.sys.Env.arg(3) ?? return 2
+    if (backend != "CUDA" && backend != "ROCm") || cpus < 1 || cpus > 10000000 ||
+       (mode != "presets" && mode != "micro") {return 2}
+    let env:Map<str,str> = Map.new()
+    for key in ["SAM3_PARALLEL_MAX","MAX_CONCURRENT_JOBS"] {
+        let n = std.num.parse_u64(std.sys.Env.var(key) ?? "1") ?? return 2
+        if n == 0 || n > 4 {return 2}
+        env.insert(key.clone(),"$n")
+    }
+    let plan:Map<str,std.json.Value> = Map.new()
+    plan.insert("backend",.Str(backend.clone()))
+    plan.insert("hardware",json(Hardware{system:"Linux",arch:"",cpus:cpus}))
+    plan.insert("env",json(env))
+    let measured = bench.measure(json(plan),Map.new(),mode == "presets") catch {
+        bench.Error{message} => {
+            std.sys.Stdio.eprintln(message)
+            return 1
+        }
+    }
+    emit("PARALLAX_RESULT ${measured.encode()}")
+    0
+}
+
+priv fn container_measure(args:Vec<str>,plan:Plan,secrets:Map<str,str>) -> std.json.Value
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock} fails {Error} {
+    bench.prepare_benchmark(args) catch {bench.Error{message}=>fail problem(message)}
+    if !plan.benchmark_issue.is_empty() {fail problem(plan.benchmark_issue)}
+    let flags:Vec<str>=["__benchmark",plan.backend.clone(),"${plan.hardware.cpus}",if args.contains("--presets") {"presets"}else{"micro"}]
+    let cmd=probe_command(plan,secrets,flags)?
+    let output=std.sys.Process.run_status(cmd) ?? fail problem("Could not start Docker benchmark.")
+    if output.status != .Code(0) {fail problem("Docker benchmark failed. Check the launcher log.")}
+    let marker="PARALLAX_RESULT "
+    let measured=std.json.Value.Null
+    for line in output.stdout.lines() {
+        if !line.starts_with(marker) {continue}
+        if !measured.is_null() {fail problem("Ambiguous Docker benchmark results.")}
+        measured=std.json.Value.parse(line[marker.len()..line.len()]) ?? fail problem("Invalid Docker benchmark response.")
+    }
+    bench.finish_benchmark(args,json(plan),measured) catch {bench.Error{message}=>fail problem(message)}
+    measured
 }

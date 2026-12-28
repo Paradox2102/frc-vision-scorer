@@ -89,12 +89,14 @@ priv fn slice_views(job:Job,info:vision.VideoInfo,panel:inference.View,field:vis
     let ids:Vec<std.json.Value> = []
     let previous = panel.clone()
     let prior = epoch.clone()
+    let reference:Option<CornerReference>=.None
     for i in 0..report.segments.len() {
         let start = std.sys.Clock.now()
         let seg = report.segments[i]
         let window = windows.windows[i]
         let request = camera_request(job,panel,mirrors,seg[0],seg[1],info.fps)
         request.segment = true
+        request.reference = reference.clone()
         request.last = i == last
         request.retile = retile.contains(i)
         let review = inspect_segment(request,previous,field,prior,mirrors,i,report.movement_after(i,true))
@@ -108,6 +110,9 @@ priv fn slice_views(job:Job,info:vision.VideoInfo,panel:inference.View,field:vis
         rows.push(cj(row))
         if review.status == "dropped" { continue }
         slices.push(active_panel(candidate,i,window))
+        if !main && !request.retile && candidate.view.calibration is .Some(cal) {
+            reference=.Some(CornerReference{label:"segment $i (${seg[0]}-${seg[1]})",lo:seg[0],hi:seg[1],calibration:cal.clone()})
+        }
         if main {
             let interval:Map<str,std.json.Value> = Map.new()
             for k in ["from_frame","until_frame","version_id"] { interval.insert(k.clone(),c_item(row,k)) }

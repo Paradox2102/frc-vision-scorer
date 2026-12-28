@@ -1,0 +1,262 @@
+namespace identity
+
+priv struct Endpoint {
+    url:str="",token:str="",executable:str="",local:bool=false,jev:bool=false,
+    retries:u64=0,timeout:f64=15.0,concurrency:u64=1
+}
+priv struct Reply {
+    status:i64=0,data:std.json.Value=.Null,quota:bool=false,seconds:f64=0.0
+}
+
+pub struct LiveReader {
+    provider:str, priv started:bool=false, priv exclusive:bool=true,
+    priv model:str="",priv endpoint:Endpoint=Endpoint{},priv threshold:f64=0.5
+    priv same:f64=0.5,priv tentative:f64=0.17,priv usd:f64=0.0
+    priv counters:Map<str,std.json.Value>=Map.new(),priv times:Vec<f64>=[]
+    priv vllm:domain.ReaderModel, priv disabled:str="", message:str=""
+}
+
+priv fn clean_secret(value:str) -> bool {
+    if value.is_empty() {return false}
+    for c in value.chars() {if c<=32 || c==127 {return false}}
+    true
+}
+
+priv fn disable(mut cfg:LiveReader,kind:str,message:str) {
+    if !cfg.disabled.is_empty() {return}
+    cfg.disabled=kind.clone()
+    cfg.message=message.clone()
+}
+
+pub fn live_reader(settings:Map<str,std.json.Value>,session:ReaderSession) -> LiveReader needs {std.sys.Env,std.sys.Fs} {
+    let provider=(settings.get("team_reader") ?? .Null).as_str() ?? "jev"
+    let cfg=LiveReader{provider:provider.clone(),vllm:current_model(settings)}
+    for name in ["requests","ok","errors","skipped","input_tokens","output_tokens","estimated_token_responses",
+                 "auth_errors","quota_errors","retries","mf_reads","mf_images","inconsistent"] {
+        cfg.counters.insert(name.clone(),num(0))
+    }
+    cfg.threshold=env_number("CLEF_MIN_TEAM_PROB",0.5)
+    cfg.same=inference.number(settings,"clef_mf_same_robot_min",0.5)
+    cfg.tentative=inference.number(settings,"jev_tentative_min_p",0.17)
+    let j=session.judge
+    cfg.endpoint=Endpoint{executable:j.curl.clone(),timeout:j.timeout,retries:j.retries,concurrency:j.concurrency}
+    if provider=="jev" {
+        cfg.model=(settings.get("jev_model") ?? .Null).as_str() ?? "jev-1.14.0"
+        if cfg.model!="jev-1.14.0" && cfg.model!="jev-latest" {disable(mut cfg,"model","Unsupported Jev model")}
+        cfg.endpoint.jev=true
+        cfg.endpoint.url=j.url.clone()
+        cfg.endpoint.token=j.token.clone()
+        cfg.endpoint.local=session.local()
+        if !session.local() {cfg.usd=0.042}
+        if !j.disabled.is_empty() {disable(mut cfg,"credentials",j.disabled)}
+    } else if provider=="clef" {
+        let (account,token)=events.clef_credentials()
+        cfg.model=(settings.get("clef_model") ?? .Null).as_str() ?? "clef-flash"
+        cfg.usd=match cfg.model {"clef-flash"=>0.038,"clef"=>0.24,"clef-omni"=>0.15,_=>0.0}
+        if cfg.usd==0.0 {disable(mut cfg,"model","Unsupported Clef model")}
+        if !clean_secret(token) || account.is_empty() {disable(mut cfg,"credentials","Missing Cloudflare credentials")}
+        for i in 0..account.len() {
+            let c=account.byte(i)
+            if !std.text.is_ascii_alnum(c) && c!=45 && c!=95 {disable(mut cfg,"credentials","Invalid Cloudflare account");break}
+        }
+        cfg.endpoint.url="https://api.cloudflare.com/client/v4/accounts/$account/ai/run/@cf/cloudflare/${cfg.model}"
+        cfg.endpoint.token=move token
+        cfg.endpoint.concurrency=std.num.clamp(env_number("CLEF_CONCURRENCY",8.0),1.0,32.0).to_u64()
+    } else if provider=="deepseek" {
+        cfg.model=std.sys.Env.var_non_empty("DEEPSEEK_TEAM_READER_MODEL") ?? "deepseek-v4-flash"
+        cfg.endpoint.url="https://api.deepseek.com/chat/completions"
+        cfg.endpoint.token=events.deepseek_key()
+        cfg.endpoint.timeout=20.0
+        cfg.endpoint.retries=0
+        if !clean_secret(cfg.endpoint.token) {disable(mut cfg,"credentials","DEEPSEEK_API not configured")}
+    } else if provider=="vllm" {
+        cfg.model=cfg.vllm.hf_repo.clone()
+        cfg.exclusive=inference.enabled(settings,"vllm_phase_exclusive",true)
+        let port=std.sys.Env.var_non_empty("VLM_SERVER_PORT") ?? "8006"
+        let base=(std.sys.Env.var_non_empty("VLM_SERVER_URL") ?? "http://127.0.0.1:$port/v1").trim()
+        if base.ends_with("/") {base=base[0..base.len()-1].clone()}
+        cfg.endpoint.local=local_address(base).is_some()
+        cfg.endpoint.url="$base/chat/completions"
+        cfg.endpoint.timeout=60.0
+        cfg.endpoint.retries=0
+        cfg.endpoint.concurrency=6
+        if !cfg.endpoint.local && !base.starts_with("https://") {disable(mut cfg,"configuration","A remote vLLM reader requires HTTPS")}
+    } else if provider=="local" {
+        cfg.model=std.sys.Env.var_non_empty("VLM_MODEL_NAME") ?? "Qwen/Qwen3-VL-4B-Instruct"
+    } else {disable(mut cfg,"configuration","Unknown live bumper reader")}
+    if provider!="local" && cfg.endpoint.executable.is_empty() {disable(mut cfg,"transport","curl not found")}
+    cfg
+}
+
+pub fn LiveReader.stats(cfg:LiveReader) -> std.json.Value {
+    let out=cfg.counters.clone()
+    out.insert("provider",.Str(cfg.provider.clone()))
+    out.insert("model",.Str(cfg.model.clone()))
+    out.insert("disabled",opt(cfg.disabled))
+    out.insert("cost_usd",real(cfg.usd*count(out,"input_tokens").to_f64()/1e6))
+    let times=cfg.times.clone()
+    let median=std.json.Value.Null
+    if !times.is_empty() {
+        times.sort_by(|a,b| if a<b {.Less}else if a>b {.Greater}else{.Equal})
+        let m=times.len()/2
+        median=real(rounded((times[m]+times[(times.len()-1)/2])*0.5,3))
+    }
+    out.insert("latency_p50_s",move median)
+    json_map(out)
+}
+
+priv fn post_live(s:Endpoint,body:str) -> Reply needs {std.sys.Process} {
+    if body.is_empty() {return Reply{}}
+    let cap=s.timeout*(s.retries+1).to_f64()+30.0
+    let cmd=std.sys.argv_command([s.executable.clone(),"--disable","--silent","--globoff","--proto","=https,http",
+        "--max-time","${s.timeout}","--retry","${s.retries}","--retry-max-time","${cap.ceil().to_u64()}","--retry-connrefused",
+        "--header","Content-Type: application/json","--data-binary","@-","--write-out","\n%{http_code}","--url",s.url.clone()])
+    if s.jev {std.sys.arg(mut cmd,"--header");std.sys.arg(mut cmd,"TypeSafe-Danger-Zone-Images: true")}
+    if !s.token.is_empty() {
+        std.sys.arg(mut cmd,"--variable");std.sys.arg(mut cmd,"%PARALLAX_AUTH")
+        std.sys.arg(mut cmd,"--expand-header");std.sys.arg(mut cmd,"Authorization: Bearer {{PARALLAX_AUTH}}")
+        cmd.env=.Some(["PARALLAX_AUTH=${s.token}"])
+    }
+    if s.local {std.sys.arg(mut cmd,"--noproxy");std.sys.arg(mut cmd,"*")}
+    std.sys.timeout(mut cmd,(cap*1e9).ceil().to_u64())
+    let raw=events.pipe_input(cmd,body) ?? return Reply{}
+    let n=raw.stdout.len()
+    if raw.status!=.Code(0) || raw.timed_out || n<4 || raw.stdout.byte(n-4)!=10 {return Reply{}}
+    let code=std.num.parse_i64(raw.stdout[n-3..n]) ?? return Reply{}
+    let result=Reply{status:code,seconds:raw.elapsed_ms.to_f64()/1000.0}
+    if code==200 {result.data=model_json(raw.stdout[0..n-4])}
+    else {
+        let detail=std.text.lower(raw.stdout)
+        result.quota=code==402 || detail.contains("4006") || detail.contains("daily free allocation") ||
+            detail.contains("upgrade to cloudflare's workers paid")
+    }
+    result
+}
+
+priv fn live_error(mut cfg:LiveReader,message:str) -> LiveGuess {
+    add(mut cfg.counters,"errors",1)
+    rejected(message)
+}
+
+priv fn read_reply(mut cfg:LiveReader,reply:Reply,item:LiveItem,roster:Roster,raw:str,estimate:u64=0) -> LiveGuess {
+    add(mut cfg.counters,"requests",1)
+    let code=reply.status
+    if reply.quota || code==401 || code==403 {
+        let reason=if reply.quota {"quota"}else{"auth"}
+        add(mut cfg.counters,"${reason}_errors",1)
+        disable(mut cfg,reason,"Live reader rejected a request (HTTP $code)")
+    }
+    if code!=200 {return live_error(mut cfg,"Live reader request failed (HTTP $code)")}
+    let data=reply.data.get("result") ?? reply.data.clone()
+    if field(reply.data,"success").as_bool()==.Some(false) {return live_error(mut cfg,"Incomplete live reader response")}
+    let usage=data.get("usage") ?? field(reply.data,"usage")
+    let tokens=field(usage,"input_tokens").as_u64() ?? field(usage,"prompt_tokens").as_u64() ?? {
+        if estimate>0 {add(mut cfg.counters,"estimated_token_responses",1)}
+        estimate
+    }
+    add(mut cfg.counters,"input_tokens",tokens)
+    add(mut cfg.counters,"output_tokens",field(usage,"output_tokens").as_u64() ?? field(usage,"completion_tokens").as_u64() ?? 0)
+    cfg.times.push(reply.seconds)
+    let result=if cfg.provider=="deepseek" {
+        deepseek_guess(chat_output(data).text,raw,item,roster)
+    }else if cfg.provider=="vllm" {
+        generated_guess(chat_output(data),roster,item,cfg.vllm.read_prompt=="escape")
+    }else{
+        let multi=cfg.provider=="clef" && item.images.len()>1
+        if multi {add(mut cfg.counters,"mf_reads",1);add(mut cfg.counters,"mf_images",item.images.len())}
+        cloud_guess(field(data,"answers"),roster,item.expected,if item.classify {"object"}else{"team"},
+                    cfg.provider=="clef",cfg.threshold,cfg.tentative,cfg.same,multi)
+    }
+    if result.error==.Some("tracklet_inconsistent") {add(mut cfg.counters,"inconsistent",1)}
+    if result.error.is_some() {add(mut cfg.counters,"errors",1)}else{add(mut cfg.counters,"ok",1)}
+    result
+}
+
+pub fn LiveReader.prepare(mut cfg:LiveReader,mut session:ReaderSession)
+        needs {std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Fs} {
+    if cfg.provider=="vllm" && !cfg.started && cfg.disabled.is_empty() {
+        match try inference.vllm_ready(cfg.vllm.key,180.0) {
+            .Ok(name)=>{
+                cfg.vllm.hf_repo=name.clone()
+                cfg.model=name.clone()
+                cfg.started=true
+            }
+            .Err(_) => {
+                cfg.provider="local"
+                cfg.model=std.sys.Env.var_non_empty("VLM_MODEL_NAME") ?? "Qwen/Qwen3-VL-4B-Instruct"
+                cfg.message="The vLLM endpoint was unavailable. Using the local Qwen reader."
+            }
+        }
+    }
+    if !cfg.disabled.is_empty() || !cfg.endpoint.jev || !session.local() {return}
+    ensure_judge(mut session.judge) ?? disable(mut cfg,"startup","Local judge failed to start")
+}
+
+pub fn LiveReader.requires_tensors(cfg:LiveReader) -> bool {
+    cfg.disabled.is_empty() && (cfg.provider=="local" || cfg.provider=="deepseek")
+}
+
+// Local generation and initial OCR are the only live reads that require an
+// inference worker. Remote decision models and the judge use only native I/O.
+pub fn model_batch(mut cfg:LiveReader,mut worker:inference.Worker,items:[LiveItem],roster:Roster) -> Vec<LiveGuess>
+        needs {vision.Media,std.sys.Env,std.sys.Process,std.tasks.Tasks} {
+    if cfg.provider=="local" {
+        let results=local_generation(mut worker,items,roster)
+        for r in results {
+            add(mut cfg.counters,"requests",1)
+            if r.error.is_some() {add(mut cfg.counters,"errors",1)}else{add(mut cfg.counters,"ok",1)}
+        }
+        return results
+    }
+    let digits:Vec<str>=[]
+    for item in items {
+        if item.images.is_empty() || item.classify {digits.push("")}
+        else{digits.push(inference.bumper_digits(mut worker,item.images[0]) ?? "")}
+    }
+    live_batch(mut cfg,items,roster,digits)
+}
+
+pub fn live_batch(mut cfg:LiveReader,items:[LiveItem],roster:Roster,ocr:[str]) -> Vec<LiveGuess>
+        needs {vision.Media,std.sys.Env,std.sys.Process,std.tasks.Tasks} {
+    let out:Vec<LiveGuess>=[]
+    let i:u64=0
+    while i<items.len() {
+        if !cfg.disabled.is_empty() {
+            out.push(rejected(cfg.message))
+            add(mut cfg.counters,"skipped",1)
+            i+=1
+            continue
+        }
+        let end=std.num.min(i+cfg.endpoint.concurrency,items.len())
+        let bodies:Vec<str>=[]
+        let estimates:Vec<u64>=[]
+        let reads:Vec<str>=[]
+        for item in items[i..end] {
+            let digits=""
+            let estimate:u64=0
+            let body=if cfg.provider=="vllm" {vlm_payload(cfg.vllm,item,roster)}
+                else if cfg.provider=="deepseek" {
+                    if item.images.is_empty() || item.classify {""}else{
+                        let j=i+bodies.len()
+                        if j<ocr.len() {digits=ocr[j].clone()}
+                        deepseek_payload(cfg.model,digits,item.expected,roster)
+                    }
+                } else {live_payload(cfg.model,cfg.provider=="clef",item,roster,mut estimate)}
+            estimates.push(estimate)
+            bodies.push(move body)
+            reads.push(move digits)
+        }
+        let target=cfg.endpoint.clone()
+        let replies=std.tasks.par_map<str,Reply>(bodies){body=>post_live(target,body)}
+        for j in 0..replies.len() {
+            let guess=read_reply(mut cfg,replies[j],items[i+j],roster,reads[j],estimates[j])
+            out.push(move guess)
+        }
+        i=end
+    }
+    out
+}
+
+pub fn LiveReader.release(cfg:LiveReader) needs {std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Fs} {
+    if cfg.started && cfg.exclusive {inference.vllm_release(false)}
+}

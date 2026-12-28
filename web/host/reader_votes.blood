@@ -1,0 +1,250 @@
+namespace host
+
+priv fn winning_claims(wave:ReadWave) -> Vec<f64> {
+    let args:Vec<f64>=[]
+    let ids:Map<str,u64>=Map.new()
+    for i in 0..wave.requests.len() {
+        let g=if i<wave.guesses.len() {wave.guesses[i].clone()}else{identity.LiveGuess{}}
+        let key:f64= -1.0
+        if !wave.requests[i].item.classify && g.team_number is .Some(team) {
+            let id=ids.get(team) ?? ids.len()
+            ids.insert(team.clone(),id)
+            key=id.to_f64()
+        }
+        args.append_copy([key,g.confidence,wave.requests[i].weight])
+    }
+    let out=Vec.filled<f64>(wave.requests.len(),0.0)
+    let _=scorer.claims(args,mut out)
+    out
+}
+
+priv fn diagnostic_line(job:Job,move data:Map<str,std.json.Value>) needs {std.sys.Fs,std.sys.Clock} {
+    cp_field(mut data,"t_ms",(std.sys.Clock.wall().ns.to_f64()/1e6-job.started_at*1000.0).to_i64())
+    let fd=std.sys.Fs.open("web/uploads/diagnostic_${job.id}.jsonl",.Append) ?? return
+    defer std.sys.Fs.close_quiet(move fd)
+    let row=std.json.encode(data)
+    std.sys.Fs.write_all(fd,std.bytes.of_str("$row\n")) ?? ()
+}
+
+priv fn observe_verdict(mut state:ReaderState,job:Job,req:ReadRequest,g:identity.LiveGuess)
+    needs {std.sys.Fs,std.sys.Clock} {
+    if g.error.is_some() {return}
+    let attempt=state.attempts.remove(req.identity_id) ?? return
+    if g.object=="robot" {attempt.equipment_streak=0}
+    else if g.object=="equipment" || g.object=="person" {attempt.equipment_streak+=1}
+    let row=Map.new<str,std.json.Value>()
+    cp_field(mut row,"frame",req.n)
+    cp_field(mut row,"robot_id",req.slot)
+    cp_field(mut row,"type","adjudication")
+    cp_field(mut row,"verdict",g.object)
+    cp_field(mut row,"streak",attempt.equipment_streak)
+    state.attempts.insert(req.identity_id,move attempt)
+    live_count(mut state,"reads.adjudications")
+    diagnostic_line(job,move row)
+}
+
+priv fn read_diag(job:Job,req:ReadRequest,g:identity.LiveGuess,provider:str,weight:f64,evicted:bool)
+    -> Map<str,std.json.Value> needs {std.sys.Clock,std.sys.Fs,vision.Media} {
+    let row=Map.new<str,std.json.Value>()
+    let crop=""
+    if !req.item.images.is_empty() {
+        if (try req.item.images[0].jpeg(95)) is .Ok(jpg) {crop=std.enc.base64_str(jpg,.Standard)}
+    }
+    cp_field(mut row,"type","vlm_read")
+    cp_field(mut row,"frame",req.n)
+    cp_field(mut row,"robot_id",req.identity_id)
+    cp_field(mut row,"crop_b64",crop)
+    cp_field(mut row,"legibility",req.quality)
+    cp_field(mut row,"raw_read",g.raw_read)
+    cp_field(mut row,"matched_team",g.team_number)
+    cp_field(mut row,"alliance_read",g.alliance)
+    cp_field(mut row,"confidence",g.confidence)
+    cp_field(mut row,"vote_weight",weight)
+    cp_field(mut row,"surface",g.surface)
+    cp_field(mut row,"trigger",req.trigger)
+    if g.subject.is_some() {cp_field(mut row,"subject",g.subject)}
+    if g.tentative {cp_field(mut row,"tentative",true)}
+    if g.runner_up.is_some() {cp_field(mut row,"runner_up",g.runner_up)}
+    if g.runner_up_p.is_some() {cp_field(mut row,"runner_up_p",g.runner_up_p)}
+    if evicted {cp_field(mut row,"evicted",true)}
+    if !g.probs.is_empty() && (provider=="jev" || provider=="clef") {cp_field(mut row,"${provider}_probs",g.probs)}
+    if !req.frames.is_empty() {cp_field(mut row,"clef_frames",req.frames)}
+    if g.clef_same_robot.is_some() {cp_field(mut row,"clef_same_robot",g.clef_same_robot)}
+    diagnostic_line(job,move row)
+    let item=Map.new<str,std.json.Value>()
+    cp_field(mut item,"robot_id",req.identity_id)
+    cp_field(mut item,"slot",hud.slot_label(req.slot.to_i64()))
+    cp_field(mut item,"source",req.cam)
+    cp_field(mut item,"alliance",g.alliance)
+    cp_field(mut item,"crop",crop)
+    cp_field(mut item,"raw_read",g.raw_read)
+    cp_field(mut item,"matched",g.team_number)
+    cp_field(mut item,"confidence",g.confidence)
+    cp_field(mut item,"error",g.error)
+    cp_field(mut item,"legibility",req.quality)
+    cp_field(mut item,"via","ocr")
+    cp_field(mut item,"surface",g.surface)
+    item
+}
+
+priv fn unlock_contradiction(mut r:inference.RobotIdentity,g:identity.LiveGuess,team:str) -> bool {
+    if !r.confirmed || g.confidence<0.9 || g.tentative {return false}
+    let previous=r.team ?? return false
+    if previous==team {return false}
+    let raw=g.raw_read ?? ""
+    let digits=""
+    for i in 0..raw.len() {
+        if std.text.is_ascii_digit(raw.byte(i)) {digits.push(raw[i..i+1])}
+    }
+    if digits!=team {return false}
+    let _=r.votes.remove(previous)
+    r.votes.insert(team.clone(),std.num.max(r.votes.get(team) ?? 0.0,3.0))
+    r.team=.None
+    r.confirmed=false
+    r.confidence=0.4
+    r.streak=1
+    r.last_vote=.Some(team.clone())
+    true
+}
+
+priv fn live_vote(mut a:Analysis,job:Job,j:u64,req:ReadRequest,g:identity.LiveGuess,weight:f64,strong:bool,won:bool)
+    -> str needs {std.sys.Fs,std.sys.Clock} {
+    let p=a.live.policy
+    let attempt=a.live.attempts.remove(req.identity_id) ?? Attempt{}
+    if g.team_number.is_none() || g.tentative || g.error.is_some() {
+        failed_attempt(mut attempt,req.time,p)
+        if g.error==.Some("tracklet_inconsistent") {
+            let _=a.live.crops.remove(req.identity_id)
+            for_reread(mut attempt,a.live.last,p,"tracklet_inconsistent")
+        }
+    }else{
+        attempt.success=req.time
+        attempt.failures=0
+        attempt.until= -999.0
+    }
+    a.live.attempts.insert(req.identity_id,move attempt)
+    let team=g.team_number ?? return "unreadable"
+    if !won {return "batch-dup"}
+    let d=inference.vote_decision(inference.VoteInput{live:.Some(a.ids.live[j].pos),crop:.Some(req.point),
+        surface:g.surface.clone()},a.live.zones,job.input.config)
+    if !d.permitted {return d.reason.clone()}
+    let locked=claimed(a.ids)
+    let r=a.ids.live[j]
+    if r.confirmed {
+        let old=r.team.clone()
+        let current=r.votes.get(old ?? "") ?? 0.0
+        let votes=(r.votes.get(team) ?? 0.0)+weight
+        a.ids.live[j].votes.insert(team.clone(),votes)
+        if unlock_contradiction(mut a.ids.live[j],g,team) {
+            let retry=a.live.attempts.remove(req.identity_id) ?? Attempt{}
+            for_reread(mut retry,a.live.last,p,"contradiction")
+            a.live.attempts.insert(req.identity_id,move retry)
+            let _=a.live.crops.remove(req.identity_id)
+            let row=Map.new<str,std.json.Value>()
+            cp_field(mut row,"type","overturn")
+            cp_field(mut row,"frame",req.n)
+            cp_field(mut row,"robot_id",req.identity_id)
+            cp_field(mut row,"old_team",old)
+            cp_field(mut row,"challenger_team",team)
+            cp_field(mut row,"current_votes",current)
+            cp_field(mut row,"challenger_votes",votes)
+            diagnostic_line(job,move row)
+            return "contradiction"
+        }
+    } else {
+        vote_for(mut a.ids.live[j],team,weight,strong,"ocr",locked)
+    }
+    if g.tentative {"tentative"}else{"applied"}
+}
+
+priv fn count_read(mut state:ReaderState,req:ReadRequest,g:identity.LiveGuess,weight:f64,evicted:bool) {
+    if evicted {live_count(mut state,"reads.kept_evicted");return}
+    live_count(mut state,"reads.trigger.${req.trigger}")
+    live_count(mut state,"reads.total")
+    if state.start<0.0 {state.start=req.time}
+    if !state.policy.census {return}
+    let team=g.team_number ?? return
+    let tallies=state.votes.remove(req.slot) ?? Map.new<str,f64>()
+    tallies.insert(team.clone(),(tallies.get(team) ?? 0.0)+weight)
+    state.votes.insert(req.slot,move tallies)
+}
+
+priv fn apply_wave(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Analysis,wave:ReadWave)
+    needs {std.sys.Fs,std.sys.Clock,vision.Media} {
+    a.live.usage=wave.stats.clone()
+    if !wave.warning.is_empty() {
+        a.live.warning=.Some(wave.warning.clone())
+        a.live.status.last_error=.Some(wave.warning.clone())
+    }
+    let provider=a.live.policy.provider.clone()
+    let won=winning_claims(wave)
+    let results:Vec<Map<str,std.json.Value>>=[]
+    let crops:Vec<Map<str,std.json.Value>>=[]
+    for i in 0..wave.requests.len() {
+        let req=wave.requests[i]
+        let g=if i<wave.guesses.len() {wave.guesses[i].clone()}else{identity.LiveGuess{error:.Some("Missing read result")}}
+        if g.error.is_some() && a.live.status.last_error.is_none() {a.live.status.last_error=g.error.clone()}
+        let j=for k in 0..a.ids.live.len() {if a.ids.live[k].id==req.identity_id {break k}}else{a.ids.live.len()}
+        let evicted=j>=a.ids.live.len() || a.ids.live[j].slot!=.Some(req.slot)
+        if req.item.classify {
+            if !evicted {observe_verdict(mut a.live,job,req,g)}
+            continue
+        }
+        if evicted {
+            live_count(mut a.live,"reads.dropped_evicted")
+            if !a.live.policy.keep_evicted {continue}
+        }
+        let out=Vec.filled<f64>(2,0.0)
+        let _=scorer.vote([g.confidence,reader_float(g.tentative),0.49,0.85,0.85],mut out)
+        let damp=inference.vote_decision(inference.VoteInput{probability:req.prob},[],job.input.config)
+        let weight=out[0]*req.weight*damp.multiplier
+        let item=read_diag(job,req,g,provider,weight,evicted)
+        count_read(mut a.live,req,g,weight,evicted)
+        if g.team_number is .Some(team) {
+            if g.confidence>=inference.number(job.input.config,"clef_min_evidence_conf",0.0) {
+                a.evidence.reads.push(SlotRead{n:req.n,slot:req.slot,team:team.clone(),weight:weight})
+            }
+        }
+        let verdict=if evicted {"evicted"}else{live_vote(mut a,job,j,req,g,weight,out[1]>0.0,won[i]>0.0)}
+        let info=Map.new<str,std.json.Value>()
+        cp_field(mut info,"source",req.cam)
+        cp_field(mut info,"slot",hud.slot_label(req.slot.to_i64()))
+        cp_field(mut info,"raw_read",g.raw_read)
+        cp_field(mut info,"team_number",g.team_number)
+        cp_field(mut info,"confidence",g.confidence)
+        cp_field(mut info,"error",g.error)
+        cp_field(mut info,"surface",g.surface)
+        if !evicted {results.push(info.clone());crops.push(move item)}
+        cp_field(mut info,"camera",req.cam)
+        cp_field(mut info,"crop_frame",req.n)
+        cp_field(mut info,"reason",verdict)
+        cp_field(mut info,"weight",weight)
+        trace_event(mut a.decisions,"vlm.result",.Some(req.slot),.Some(req.identity_id),.None,info)
+    }
+    if !results.is_empty() {
+        a.live.latest=cj(results)
+        a.live.status.last_results=move results
+        a.live.payload=cj(crops)
+    }
+    if provider=="jev" {
+        let amount=(wave.stats.get("cost_usd") ?? .Null).as_f64() ?? 0.0
+        queue.with_mutex {mut jobs=>for item in mut jobs.items {if item.id==job.id {item.cost=amount}}}
+    }
+}
+
+priv fn read_metrics(mut a:Analysis) {
+    let p=a.live.policy.provider
+    for key in a.live.counts.keys_view() {
+        a.times.insert(key.clone(),(a.live.counts.get(key) ?? 0).to_f64())
+    }
+    let n=a.live.counts.get("reads.trigger.census") ?? 0
+    if n>0 && a.live.start>=0.0 && a.live.last>a.live.start {
+        a.times.insert("reads.census_per_s",n.to_f64()/(a.live.last-a.live.start))
+    }
+    if p!="jev" && p!="clef" {return}
+    for key in ["requests","input_tokens","output_tokens","errors","quota_errors","latency_p50_s","mf_reads","mf_images","inconsistent","cost_usd"] {
+        let value=(a.live.usage.get(key) ?? .Null).as_f64() ?? continue
+        if key=="cost_usd" {a.times.insert("$p.cost_cents",value*100.0)}
+        else {a.times.insert("$p.$key",value)}
+    }
+}

@@ -11,6 +11,7 @@ priv fn print_help() needs {std.sys.Stdio} {
     emit("  desktop | web [--port PORT]  Open the launcher window or serve it on localhost")
     emit("  install-desktop              Create a shortcut for this checkout")
     emit("  profiles                     List hardware profiles")
+    emit("  settings                     Print the scorer settings registry as JSON")
     emit("  config | setup               Inspect or save the launch plan")
     emit("  install [--dry-run|--repair] Install missing dependencies and model files")
     emit("  update [--install]           Check or install a stable release")
@@ -106,6 +107,8 @@ priv fn cli(args:Vec<str>) -> u8
     let action=args[0]
     if action=="vllm" {return vllm_cli(args)?}
     if action=="benchmarks" {return bench.tables(args)}
+    if action=="evaluate" {return bench.tools(args)}
+    if action=="settings" {return catalog_cli(args)?}
     if action=="--version" {emit(version());return 0}
     if action=="web" || action=="desktop" {return ui_serve(action=="desktop",ui_port(args)?)}
     if action=="install-desktop" {emit(ui_shortcut()?);return 0}

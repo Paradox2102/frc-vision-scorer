@@ -1,6 +1,13 @@
 namespace inference
 
+@derive(std.Json)
+pub struct DetectionRow {view:str, local_idx:u64, source_frame:u64, dets:Vec<ArchivedDetection>=[]}
+
+@derive(std.Json)
+pub struct ArchivedDetection {box:Vec<f64>,color:str,corrob_only:bool}
+
 pub struct CapturePlan {
+    archive:Vec<DetectionRow>=[]
     rejected:Vec<RejectedDetection>=[]
     detections:Map<str,Map<u64,Vec<Box>>>=Map.new()
     samples:Map<u64,Vec<Observation>>=Map.new()
@@ -180,7 +187,16 @@ pub fn CapturePlan.record(mut plan:CapturePlan,inputs:TrackingInputs,output:Trac
     for i in 0..std.num.min(inputs.frames.len(),inputs.seeds.len()) {
         if !inputs.sampled.contains(i) && inputs.seeds[i].is_empty() {continue}
         let boxes:Vec<Box>=[]
-        for d in inputs.seeds[i] {boxes.push(d.box.source(inputs.scale,inputs.top))}
+        let save=enabled(s,"detection_archive",true)
+        let row=DetectionRow{view:name.clone(),local_idx:i,source_frame:inputs.frames[i]}
+        for d in inputs.seeds[i] {
+            let b=d.box.source(inputs.scale,inputs.top)
+            if save {
+                row.dets.push(ArchivedDetection{box:[b.x1,b.y1,b.x2,b.y2],color:d.color.clone(),corrob_only:d.corrob_only})
+            }
+            boxes.push(b)
+        }
+        if save {plan.archive.push(move row)}
         archive.insert(inputs.frames[i],move boxes)
     }
     plan.detections.insert(name.clone(),move archive)

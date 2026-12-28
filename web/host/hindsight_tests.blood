@@ -1,0 +1,55 @@
+namespace host
+
+test "hindsight excludes credentials and arbitrary input strings from the manifest" {
+    let config=Map.new<str,std.json.Value>()
+    cp_field(mut config,"some_url",12u64)
+    cp_field(mut config,"API_TOKEN",true)
+    cp_field(mut config,"key",false)
+    cp_field(mut config,"reader", "my local path")
+    cp_field(mut config,"window_labels_reader","Name/Auth")
+    cp_field(mut config,"tracking_backend","sam3")
+    cp_field(mut config,"camera_segments",true)
+    cp_field(mut config,"sam3_track_fps",5.0f64)
+    let small=h_settings(config)
+    assert small.len()==3 && small.contains("tracking_backend") && small.contains("camera_segments")
+    assert h_safe("Job-123_test",true) && !h_safe("../state",true)
+    assert !h_safe("Bad",false) && h_safe("student_only",false)
+}
+
+test "private archives stay immutable on retry, reject repeated frames and omit their manifest on interruption" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir=tmp.join("root")?
+        let job=Job{id:"manual",started_at:0.0,event:Session{data:Map.new()},roster:Roster{},
+            input:Submission{video:"fixture",key:"",config:Map.new()}}
+        let tr=inference.tracker(16.5,Map.new())
+        assert !h_start(dir,job,30.0,6,tr,[]).active && !exists(dir)
+        cp_field(mut job.input.config,"hindsight_capture",true)
+        let first=h_start(dir,job,30.0,6,tr,[])
+        assert first.active
+        first.budget=1
+        h_append(mut first,"proof",.Bool(false))
+        h_flush(mut first)
+        assert !first.active && !exists("${first.dir}/manifest.json")
+        let again=h_start(dir,job,30.0,6,tr,[])
+        assert again.active && again.dir!=first.dir
+        h_update(mut again,1,0.2,[],[],[],tr,Map.new(),Map.new(),[])
+        assert again.active && again.rows==1
+        h_update(mut again,1,0.2,[],[],[],tr,Map.new(),Map.new(),[])
+        assert !again.active && !exists("${again.dir}/manifest.json")
+    }
+}
+
+test "captured appearance references name the little endian float32 bytes, with deduplicated assets" {
+    provide {std.sys.Host} {
+        let log=Hindsight{active:true,assets:8}
+        let row=Map.new<str,std.json.Value>()
+        h_vector(mut log,mut row,[1.0,0.0])
+        h_vector(mut log,mut row,[1.0,0.0])
+        assert log.vectors.len()==1 && log.rows==1 && log.assets==0
+        assert text_field(row,"embedding")==h_sha([0,0,128,63,0,0,0,0])
+        h_vector(mut log,mut row,[0.0,1.0])
+        assert log.omitted==1 && log.vectors.len()==1
+    }
+}

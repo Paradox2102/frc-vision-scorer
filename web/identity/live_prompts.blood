@@ -1,0 +1,189 @@
+namespace identity
+
+pub struct LiveItem {
+    images:Vec<vision.Frame>, expected:str="unknown", classify:bool=false, span:f64=0.0
+}
+
+priv struct LiveImage {bytes:Vec<u8>,width:u32,height:u32}
+
+priv fn make_image(frame:vision.Frame,clef:bool) -> LiveImage needs {vision.Media} fails {vision.Error} {
+    let w=frame.width.to_f64()
+    let h=frame.height.to_f64()
+    let min_side=if clef {256.0}else{280.0}
+    let scale=std.num.max(1.0,min_side/std.num.min(w,h))
+    if !clef {scale=std.num.min(scale,1568.0/std.num.max(w,h))}
+    let x=std.num.max(1.0,(w*scale).round_ties_even())
+    let y=std.num.max(1.0,(h*scale).round_ties_even())
+    if clef && ((x/32.0).round_ties_even()*(y/32.0).round_ties_even()+3.0>1024.0 || x*y>16000000.0) {
+        let factor=(1021.0*32.0*32.0/(x*y)).sqrt()*0.98
+        x=std.num.max(32.0,(x*factor).floor())
+        y=std.num.max(32.0,(y*factor).floor())
+    }
+    let img=frame.clone()
+    let quality=90u8
+    if x!=w || y!=h {
+        img=frame.resize_cubic(x.to_u32(),y.to_u32())?
+        quality=92
+    }
+    if !clef && (x<280.0 || y<280.0) {
+        let pad=vision.Frame.black(std.num.max(280u32,img.width),std.num.max(280u32,img.height))?
+        for i in 0..pad.bgr.len() {pad.bgr[i]=128}
+        pad.paste(img,(pad.width-img.width)/2,(pad.height-img.height)/2)?
+        img=move pad
+        quality=92
+    }
+    LiveImage{bytes:img.jpeg(quality)?,width:img.width,height:img.height}
+}
+
+// The original reader shuffles the options with Random seeded by the first
+// 64 bits of the hash of the newest base64 JPEG. Two MT seed words are used.
+priv fn option_order(options:Vec<str>,seed:str) -> Vec<str> {
+    let digest=std.crypto.sha1(seed)
+    let upper:u32=0
+    let lower:u32=0
+    for i in 0..4 {
+        upper=(upper<<8)|digest[i].to_u32()
+        lower=(lower<<8)|digest[i+4].to_u32()
+    }
+    shuffle_words(twister(lower,upper),options)
+}
+
+priv fn offered(r:Roster) -> Vec<str> {
+    let teams:Vec<str>=[]
+    for key in r.teams() {if !key.is_empty() && !teams.contains(key) {teams.push(key.clone())}}
+    teams
+}
+
+priv fn options(roster:Roster,clef:bool,seed:str) -> std.json.Value {
+    let labels=std.json.object()
+    let keys=offered(roster)
+    if clef {keys.append_cloned(["none","other"])}
+    else {keys.append_cloned(["not_robot","unreadable","printed","other"])}
+    for key in option_order(keys,seed) {
+        let text=match key {
+            "none" => LIVE_CLEF_NONE,
+            "not_robot" => "No robot bumper in the image: balls, field structures, signs, people or empty floor",
+            "unreadable" => UNREADABLE_TEXT,
+            "printed" => PRINTED_TEXT,
+            "other" => if clef {LIVE_CLEF_OTHER}else{OTHER_TEXT},
+            _ => "Team $key (${roster.side(key)} alliance)"
+        }
+        labels.push(key,.Str(move text))
+    }
+    std.json.ObjectBuilder.finish(move labels)
+}
+
+priv fn roster_hint(roster:Roster,expected:str,restrict:bool) -> str {
+    let keys=offered(roster)
+    let known=expected=="blue" || expected=="red"
+    let names=if expected=="blue" {roster.blue.clone()}else{roster.red.clone()}
+    if known && (restrict || (!keys.is_empty() && names.len()==keys.len())) {
+        let all=std.text.join(names,", ")
+        return "Teams on the $expected alliance in this match: $all."
+    }
+    let all=std.text.join(keys,", ")
+    "Teams in this match: $all."
+}
+
+priv fn model_json(raw:str) -> std.json.Value {std.json.Value.parse(raw) ?? .Null}
+
+priv fn live_jev(model:str,item:LiveItem,roster:Roster,picture:LiveImage,seed:str) -> str {
+    let state=std.json.object()
+    state.push("crop",.Str("crop_image"))
+    let description=if item.classify {LIVE_JEV_CLASS}
+        else{LIVE_JEV_CONTEXT.replace("%%HINT%%",roster_hint(roster,item.expected,false))}
+    state.push("context",.Str(move description))
+    let assets=std.json.object()
+    assets.push("crop_image",asset(picture.bytes))
+    payload(model,std.json.ObjectBuilder.finish(move state),std.json.ObjectBuilder.finish(move assets),
+        if item.classify {"object"}else{"team"},
+        if item.classify {"What is the object in `crop`?"}else{LIVE_JEV_REQUEST},
+        if item.classify {model_json(LIVE_OBJECT_CRITERIA)}else{options(roster,false,seed)})
+}
+
+priv fn clef_text(item:LiveItem,roster:Roster,count:u64) -> str {
+    if item.classify {return LIVE_CLEF_CLASS}
+    let text=if count>1 {LIVE_CLEF_MULTI.replace("%%IMAGES%%","$count").replace("%%SPAN%%",std.text.fmt_f64_fixed_ties_even(item.span,1))}
+        else{LIVE_CLEF_CONTEXT}
+    text=text.replace("%%RED%%",std.text.join(roster.red,", ")).replace("%%BLUE%%",std.text.join(roster.blue,", "))
+    if item.expected=="blue" || item.expected=="red" {
+        text.push(" Computer vision sees ${std.text.upper(item.expected)} bumper pixels.")
+    }
+    text
+}
+
+priv fn live_clef(model:str,item:LiveItem,roster:Roster,images:[LiveImage],seed:str) -> str {
+    let questions=std.json.object()
+    let choice=std.json.object()
+    choice.push("type",.Str("choice"))
+    if item.classify {
+        choice.push("instructions",.Str("What is this object?"))
+        choice.push("criteria",model_json(LIVE_OBJECT_CRITERIA))
+        questions.push("object",std.json.ObjectBuilder.finish(move choice))
+    } else {
+        questions.push("legible",model_json(LIVE_LEGIBLE))
+        questions.push("surface",model_json(LIVE_SURFACE))
+        choice.push("instructions",.Str(LIVE_CLEF_REQUEST))
+        choice.push("criteria",options(roster,true,seed))
+        questions.push("team",std.json.ObjectBuilder.finish(move choice))
+        if images.len()>1 {questions.push("same_robot",model_json(LIVE_SAME))}
+    }
+    let data=std.buf.new<std.json.Value>()
+    for img in images {
+        let jpeg=std.enc.base64_str(img.bytes,.Standard)
+        data.push(.Str("data:image/jpeg;base64,$jpeg"))
+    }
+    let request=std.json.object()
+    request.push("model",.Str(model.clone()))
+    request.push("state",.Str(clef_text(item,roster,images.len())))
+    request.push("questions",std.json.ObjectBuilder.finish(move questions))
+    request.push("images",.List(move data))
+    std.json.ObjectBuilder.finish(move request).encode()
+}
+
+// Mirror the provider's fallback estimate only when its response omits usage.
+// Count the spaces the original serializer adds after commas and colons.
+priv fn json_chars(value:std.json.Value) -> u64 {
+    let encoded=value.encode()
+    let size=encoded.len()
+    let quoted=false
+    let escape=false
+    for i in 0..encoded.len() {
+        let c=encoded.byte(i)
+        if escape {escape=false;continue}
+        if c==92 {escape=true;continue}
+        if c==34 {quoted=!quoted}
+        if !quoted && (c==44 || c==58) {size+=1}
+    }
+    size
+}
+
+priv fn estimate_live(payload:str,images:[LiveImage],clef:bool) -> u64 {
+    let data=model_json(payload)
+    let text=json_chars(field(data,"state"))+json_chars(field(data,"questions"))
+    let units:f64=0.0
+    for img in images {
+        let w=img.width.to_f64()
+        let h=img.height.to_f64()
+        if clef {
+            units+=std.num.min(1024.0,std.num.max(1.0,(w/32.0).round_ties_even())*
+                std.num.max(1.0,(h/32.0).round_ties_even())+3.0)
+        }else{units+=w*h/415.0}
+    }
+    if clef {units.to_u64()+text/4}else{(units+text.to_f64()/1.9).to_u64()}
+}
+
+priv fn live_payload(model:str,clef:bool,item:LiveItem,roster:Roster,mut estimate:u64) -> str needs {vision.Media} {
+    if item.images.is_empty() {return ""}
+    let images:Vec<LiveImage>=[]
+    for frame in item.images {
+        if !frame.valid() {return ""}
+        images.push(make_image(frame,clef) ?? return "")
+        if !clef || item.classify || images.len()==4 {break}
+    }
+    let encoded=item.images[0].jpeg(90) ?? return ""
+    let seed=std.enc.base64_str(encoded,.Standard)
+    let body=if clef {live_clef(model,item,roster,images,seed)}else{live_jev(model,item,roster,images[0],seed)}
+    estimate=estimate_live(body,images,clef)
+    body
+}

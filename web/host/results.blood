@@ -99,6 +99,16 @@ priv fn save_results(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut rep
         issue.insert("message",msg.clone())
         warnings.push(move issue)
     }
+    if a.live.warning is .Some(message) {
+        let issue=Map.new<str,str>()
+        issue.insert("stage","team_reader")
+        issue.insert("message",message.clone())
+        warnings.push(move issue)
+    }
+    if !a.live.usage.is_null() {
+        summary.insert("reader_usage",a.live.usage.clone())
+        summary.insert("reader_results",a.live.latest.clone())
+    }
     if a.announcer_warning is .Some(message) {
         let issue=Map.new<str,str>()
         issue.insert("stage","announcer")

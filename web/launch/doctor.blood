@@ -3,8 +3,9 @@ namespace launch
 // Isolate accelerator libraries and model faults from the running launcher.
 // Only these fixed modes are accepted. No credentials occur in the command.
 pub fn diagnostic_cli() -> Option<u8>
-        needs {std.sys.Stdio,std.sys.Env,std.sys.Fs,std.sys.Process,vision.Media} {
+        needs {std.sys.Stdio,std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Random,std.tasks.Tasks,vision.Media,hud.Draw} {
     let op = std.sys.Env.arg(0) ?? return .None
+    if op == "__benchmark" {return .Some(benchmark_probe())}
     if op == "__judge" {
         let ok = judge.probe_local()
         std.sys.Stdio.write_out(if ok {"Local Gemma FRC Judge passed.\n"} else {"Local Gemma check failed.\n"}) ?? ()
@@ -41,12 +42,21 @@ pub fn diagnostic_cli() -> Option<u8>
 
 priv fn doctor_command(plan:Plan,inputs:Map<str,str>,models:bool)
         -> std.sys.Command needs {std.sys.Env,std.sys.Fs,std.sys.Process} fails {Error} {
+    let flags:Vec<str> = ["__doctor",plan.backend.clone(),plan.hardware.arch.clone(),plan.runtime.clone(),
+                      if models {"models"} else {"imports"},if setup_local(plan) {"local"} else {"hosted"}]
+    probe_command(plan,inputs,flags)?
+}
+
+priv fn probe_command(plan:Plan,inputs:Map<str,str>,flags:Vec<str>)
+        -> std.sys.Command needs {std.sys.Env,std.sys.Fs,std.sys.Process} fails {Error} {
     let args:Vec<str> = []
+    let benchmark = flags[0] == "__benchmark"
     if plan.runtime == "docker" {
         let (pid,seed) = std.sys.Fs.temp_seed("diagnostics")
         args = ["docker","compose","-f","compose.yaml","run","--rm","-T","--name","parallax-check-$pid-$seed"]
         let additions = overrides(plan,inputs)
         for key in additions.keys_view() {
+            if benchmark && (key == "JEV_TYPESAFE_API_TOKEN" || key == "TBA_API_KEY") {continue}
             if key != "PARALLAX_UID" && key != "PARALLAX_GID" {
                 args.push("-e")
                 args.push(key.clone())
@@ -57,12 +67,14 @@ priv fn doctor_command(plan:Plan,inputs:Map<str,str>,models:bool)
     } else {
         args.push(std.sys.Process.self_path() ?? fail setup_error("Cannot find the native launcher."))
     }
-    for item in ["__doctor",plan.backend.clone(),plan.hardware.arch.clone(),plan.runtime.clone(),
-                 if models {"models"} else {"imports"},if setup_local(plan) {"local"} else {"hosted"}] {
-        args.push(item.clone())
-    }
+    for item in flags {args.push(item.clone())}
     let cmd = std.sys.argv_command(args)
-    cmd.env = .Some(child_env(plan,inputs))
+    let env:Vec<str> = []
+    for item in child_env(plan,inputs) {
+        if benchmark && (item.starts_with("JEV_TYPESAFE_API_TOKEN=") || item.starts_with("TBA_API_KEY=")) {continue}
+        env.push(item.clone())
+    }
+    cmd.env = .Some(move env)
     cmd.stdout = .Capture
     cmd.stderr = .File {path:setup_log()?,append:true}
     cmd

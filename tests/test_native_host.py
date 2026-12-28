@@ -1,5 +1,7 @@
 """Black-box checks of the standalone Blood server in a disposable working directory."""
 
+import gzip
+import hashlib
 import json
 import os
 import socket
@@ -86,24 +88,18 @@ def test_serve_native_assets(native_server):
         assert client.get(url).status_code in (400, 404)
 
 
-def test_settings_native_http(native_server, monkeypatch):
-    from web import job_config
-
+def test_settings_native_http(native_server):
     client, _ = native_server
-    monkeypatch.setattr(job_config, "_runtime_overrides", {})
-    for knob in job_config.KNOBS:
-        for key in [knob.env, *knob.env_aliases]:
-            monkeypatch.delenv(key, raising=False)
-    monkeypatch.setenv("SAM3_TRACK_FPS", "6")
     before = client.get("/api/settings").json()
-    assert before == {"knobs": job_config.describe_knobs()}
+    entries = {k["name"]: k for k in before["knobs"]}
+    assert len(entries) >= 213
+    assert entries["sam3_track_fps"]["effective"] == 6
     for name, val in [("sam2_track_fps", 12), ("team_reader", "jev")]:
         changed = client.post("/api/settings", json={"name": name, "value": val})
         assert changed.status_code == 200
-        job_config.set_runtime_override(name, val)
-        expected = job_config.describe_knobs()
-        assert changed.json()["knob"] in expected
-        assert client.get("/api/settings").json() == {"knobs": expected}
+        row = changed.json()["knob"]
+        assert row["effective"] == val and row["source"] == "runtime"
+        assert row in client.get("/api/settings").json()["knobs"]
     for data in ({}, {"name": "unknown"}, {"name": "sam3_track_fps", "value": -1}):
         assert client.post("/api/settings", json=data).status_code == 400
     assert client.post("/api/settings/reset").json() == {"ok": True}
@@ -696,6 +692,11 @@ while line:=source.readline():
         print(json.dumps({'names':{'0':'robot','1':'blue_bumper','2':'red_bumper'},
                           'boxes':[[80*s,80*s,160*s,160*s,.94,0],
                                    [80*s,130*s,160*s,160*s,.95,1]]}),flush=True)
+    elif q['op']=='vlm':
+        assert len(q['options']['prompts'])==len(q['options']['shapes'])
+        generation={'text':json.dumps({'team':'3128','color':'blue','surface':'bumper'}),
+                    'tokens':['3128'],'probs':[0.96]}
+        print(json.dumps({'generations':[generation for _ in q['options']['prompts']]}),flush=True)
     elif q['op']=='read':
         print(json.dumps({'readings':[{'text':'3128','confidence':.96,'points':[]}]}),flush=True)
     else:
@@ -724,6 +725,7 @@ while line:=source.readline():
         "robot_orientation": False,
         "floor_fuel_track": False,
         "hud_post_render": True,
+        "hindsight_capture": True,
         "team_reader": "local",
     }
     result = client.post(
@@ -754,6 +756,36 @@ while line:=source.readline():
     assert meta["frames"][0]["robots"][0]["field_pos"] == pytest.approx([3.0, 4.0])
     assert {row["robots"][0]["identity_id"] for row in meta["frames"]} == {0}
     assert meta["summary"]["identity_churn"]["births"] == 1
+    assert meta["summary"]["reader_usage"]["requests"] >= 1
+    assert meta["summary"]["reader_results"][0]["team_number"] == "3128"
+    archive = folder / f"detections_{key}.jsonl"
+    samples = [json.loads(line) for line in archive.read_text().splitlines()]
+    assert samples[0]["view"] == "main"
+    assert samples[0]["source_frame"] == 0 and samples[0]["dets"]
+    # The diagnostic archive is private and commits only after every chunk.
+    capture = tmp_path / ".parallax-dev/hindsight/captures" / key
+    assert capture.stat().st_mode & 0o077 == 0
+    manifest = json.loads((capture / "manifest.json").read_bytes())
+    assert manifest["schema"] == "hindsight.capture.1"
+    assert manifest["complete"] and manifest["id"] == key
+    assert manifest["video_sha256"] == hashlib.sha256(clip.read_bytes()).hexdigest()
+    records = []
+    for n, entry in enumerate(manifest["chunks"]):
+        assert entry["name"] == f"{n:05d}.jsonl.gz"
+        blob = (capture / entry["name"]).read_bytes()
+        assert entry["size"] == len(blob)
+        assert entry["sha256"] == hashlib.sha256(blob).hexdigest()
+        records.extend(json.loads(line) for line in gzip.decompress(blob).splitlines())
+    updates = [r["data"] for r in records if r["kind"] == "update"]
+    assert [r["frame"] for r in updates] == list(range(6))
+    for i, row in enumerate(updates):
+        assert row["fusion"][0]["parents"] == [f"{key}/{i}/main/0"]
+        assert row["dets"][0]["parents"] == [f"{key}/{i}/fusion/0"]
+        assert row["assigned"] == {"0": 0} and row["tracks"][0]["slot"] == 0
+    assert records[-2]["kind"] == "boundaries"
+    assert records[-1]["kind"] == "delivered"
+    assert [r["frame_num"] for r in records[-1]["data"]] == list(range(6))
+    assert not (capture / "manifest.tmp").exists()
     identities = client.get(f"/api/replays/{key}/identities").json()["robots"]
     assert [r["identity_id"] for r in identities] == [0]
     assert identities[0]["slot_label"] == "B1"

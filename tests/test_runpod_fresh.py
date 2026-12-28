@@ -48,6 +48,11 @@ def test_serve_exports_loopback_by_default(tmp_path, host, expected):
     env = {"PATH": os.environ["PATH"], "FRC_WS": str(tmp_path), "FRC_APP": str(tmp_path)}
     if host:
         env["FRC_HOST"] = host
+    # Exercise checkout ownership and the pod launcher with an already built
+    # fixture. No network request, compiler, or scorer process runs here.
+    (tmp_path / "web/host").mkdir(parents=True)
+    (tmp_path / "web/scorer_process.sh").symlink_to(RUNPOD.parents[1] / "web/scorer_process.sh")
+    (tmp_path / "web/host/build.sh").write_text("exit 0\n")
     # Capture the server environment without starting a process on the real port.
     script = """
         setsid() { printenv FRC_HOST > "$FRC_APP/host"; }

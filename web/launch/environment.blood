@@ -80,7 +80,10 @@ pub fn overrides(plan:Plan,inputs:Map<str,str>) -> Map<str,str> needs {std.sys.E
             env.insert("FRC_JUDGE_ADAPTER",adapter.clone())
         }
         let lib="$root/.venv/lib/python3.12/site-packages/pupil_apriltags/lib64"
-        if std.sys.Fs.exists("$lib/libapriltag.so.3") ?? false {
+        if plan.hardware.system=="Darwin" {
+            let python=env.get("PARALLAX_MODEL_PYTHON") ?? ""
+            if apple_tag_library(python) is .Some(file) {env.insert("PARALLAX_APRILTAG_LIBRARY",file.clone())}
+        } else if std.sys.Fs.exists("$lib/libapriltag.so.3") ?? false {
             let old=std.sys.Env.var("LD_LIBRARY_PATH") ?? ""
             env.insert("LD_LIBRARY_PATH",if old.is_empty(){lib.clone()}else{"$lib:$old"})
         }
@@ -99,4 +102,39 @@ pub fn child_env(plan:Plan,inputs:Map<str,str>) -> Vec<str> needs {std.sys.Env,s
         env.push("$key=$value")
     }
     env
+}
+
+priv fn apple_tag_library(python:str) -> Option<str> needs {std.sys.Fs} {
+    let bin=std.path.parent(python) ?? return .None
+    let root=std.path.parent(bin) ?? return .None
+    let lib=std.path.join(root,"lib")
+    for item in std.sys.Fs.list(lib) ?? return .None {
+        if !item.name.starts_with("python3.") {continue}
+        let base="$lib/${item.name}/site-packages/pupil_apriltags"
+        for sub in ["lib64","lib"] {
+            let folder=std.path.join(base,sub)
+            for file in std.sys.Fs.list(folder) ?? continue {
+                if file.name.starts_with("libapriltag") && file.name.ends_with(".dylib") {
+                    return .Some(std.sys.Fs.resolve(std.path.join(folder,file.name)) ?? continue)
+                }
+            }
+        }
+    }
+    .None
+}
+
+test "the Apple desktop launcher finds the bundled AprilTag library without running Python" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let python=tmp.join("env/bin/python")?
+        assert apple_tag_library(python).is_none()
+        let folder=tmp.join("env/lib/python3.12/site-packages/pupil_apriltags/lib")?
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write("$folder/libapriltag.so.3",[])?
+        assert apple_tag_library(python).is_none()
+        let file="$folder/libapriltag.3.dylib"
+        std.sys.Fs.write(file,[])?
+        assert apple_tag_library(python)==.Some(std.sys.Fs.resolve(file)?)
+    }
 }

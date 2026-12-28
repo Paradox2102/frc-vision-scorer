@@ -51,6 +51,10 @@ def _packed(ids, masks, probs, frame):
 class MaskModel:
     def __init__(self, path, options):
         self.device = best_device()
+        if torch.version.hip:
+            from web.rocm_attention import install
+
+            install()
         self.cuda_stream = None
         self.session = None
         self.iterator = None

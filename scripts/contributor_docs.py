@@ -1,26 +1,35 @@
 """Generate the registry reference and synchronized, portable Claude skill files."""
 
 import argparse
+import json
+import subprocess
 from pathlib import Path
 
-from web.job_config import KNOBS
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ("setup", "run", "benchmark", "evaluate", "debug", "experiment")
 
 
 def settings():
+    # One native source of truth. Reading the catalog does not load .env,
+    # inspect hardware, start the server or require any Python ML package.
+    cmd = ROOT / ".parallax-dev/blood/launcher"
+    if not cmd.exists():
+        subprocess.run(["bash", "web/host/build.sh"], cwd=ROOT, check=True)
+    catalog = json.loads(subprocess.check_output([cmd, "settings"], cwd=ROOT))
+    knobs = [SimpleNamespace(**row) for row in catalog]
     lines = [
         "# Job settings",
         "",
-        "Generated from [the Blood registry](../web/domain/settings.blood) through [the Python adapter](../web/job_config.py) by `python -m scripts.contributor_docs`. Search for the JSON key or environment variable.",
+        "Generated from [the Blood registry](../web/domain/settings.blood) via `./parallax settings` by `python -m scripts.contributor_docs`. Search for the JSON key or environment variable.",
         "",
         "A job takes its settings from per-job JSON, runtime settings, the environment and finally the code defaults below, in that order. The launcher sets environment values. Inspect `GET /api/settings` for the next job's effective values and sources.",
         "",
         "Status describes the control, independent of whether it starts enabled. Supported covers normal use. Experimental needs validation for your workload. Legacy serves older backends. Deprecated preserves past experiments with poor results. See [the evidence](experiments.md). Older aliases remain accepted. The canonical name wins.",
         "",
     ]
-    for section in dict.fromkeys(k.section for k in KNOBS):
+    for section in dict.fromkeys(k.section for k in knobs):
         lines.extend(
             [
                 f"## {section}",
@@ -29,20 +38,18 @@ def settings():
                 "|---|---|---|---|---|---|---|",
             ]
         )
-        for k in KNOBS:
+        for k in knobs:
             if k.section != section:
                 continue
             bounds = ", ".join(str(v) for v in k.choices or ())
-            if k.min is not None or k.max is not None:
+            if k.lower or k.upper:
                 bounds = ", ".join(
-                    f"{sign} {v}"
-                    for sign, v in (("≥", k.min), ("≤", k.max))
-                    if v is not None
+                    f"{sign} {v}" for sign, v in (("≥", k.lower), ("≤", k.upper)) if v
                 )
             aliases = ", ".join(f"`{a}`" for a in (*k.aliases, *k.env_aliases))
-            default = str(k.default).lower() if k.type is bool else str(k.default)
+            default = k.initial.lower() if k.kind == "bool" else k.initial
             lines.append(
-                f"| `{k.name}` | `{k.env}` | {k.type.__name__} | `{default}` | {bounds or '—'} | {k.status} | {aliases or '—'} |"
+                f"| `{k.name}` | `{k.env}` | {k.kind} | `{default}` | {bounds or '—'} | {k.status} | {aliases or '—'} |"
             )
         lines.append("")
     return "\n".join(lines)

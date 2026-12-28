@@ -51,7 +51,7 @@ priv fn ui_updates(q:std.sync.Shared<std.sync.Mutex<UiState>>,job:UiCommand) -> 
 
 priv fn ui_operation(q:std.sync.Shared<std.sync.Mutex<UiState>>,job:UiCommand) -> str
         needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Net,std.sys.Random,std.sys.Clock,
-            std.sys.Stdio,std.tasks.Tasks,vision.Media,hud.Draw,storage.SQLite} fails {Error} {
+            std.tasks.Tasks,vision.Media,hud.Draw,storage.SQLite} fails {Error} {
     if job.action=="updates" || job.action=="update" {return ui_updates(q,job)?}
     if job.action=="stop" {return ""}
     if job.action=="rescan" {
@@ -65,7 +65,7 @@ priv fn ui_operation(q:std.sync.Shared<std.sync.Mutex<UiState>>,job:UiCommand) -
     if job.action=="install" || job.action=="repair" {return install(plan,secrets,job.action=="repair")?}
     if job.action=="benchmark" {
         if !plan.benchmark_issue.is_empty() {fail problem(plan.benchmark_issue)}
-        let raw=bench.measure(json(plan),overrides(plan,secrets),false) catch {bench.Error{message,..}=>fail problem(message)}
+        let raw=measurement(["benchmark"],plan,secrets)?
         let checks=raw.get("checks") ?? .Null
         let rows=std.json.decode<Vec<Check>>(checks.encode()) ?? []
         q.with_mutex {mut s => s.status.report=rows.clone()}
@@ -85,7 +85,7 @@ priv fn ui_operation(q:std.sync.Shared<std.sync.Mutex<UiState>>,job:UiCommand) -
 
 priv fn ui_worker(q:std.sync.Shared<std.sync.Mutex<UiState>>)
         needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Net,std.sys.Random,std.sys.Clock,
-            std.sys.Stdio,std.tasks.Tasks,vision.Media,hud.Draw,storage.SQLite} {
+            std.tasks.Tasks,vision.Media,hud.Draw,storage.SQLite} {
     loop {
         let (closing,job)=q.with_mutex {mut s =>
             let cmd=s.pending.clone()

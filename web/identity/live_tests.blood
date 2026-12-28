@@ -1,0 +1,81 @@
+namespace identity
+
+test "live option shuffle matches the original 64 bit Random seed" {
+    let ordered=option_order(["166","254","1114","1678","118","973","unreadable","other"],"fake-base64")
+    assert ordered==["other","254","118","1114","1678","unreadable","973","166"]
+}
+
+test "Jev tentative decisions retain runner up, require unreadable, and respect the disable threshold" {
+    let roster=Roster{blue:["166","254"],red:["1114"]}
+    let data=model_json(r#"{"team":{"probabilities":{"166":0.18,"254":0.21,"unreadable":0.61}}}"#)
+    let g=cloud_guess(data,roster,"red","team",false,0.5,0.17,0.5,false)
+    assert g.team_number==.Some("254") && g.tentative && g.alliance=="blue"
+    assert g.runner_up==.Some("166") && g.runner_up_p==.Some(0.18)
+    assert g.surface=="bumper" && g.raw_read==.Some("unreadable")
+    let disabled=cloud_guess(data,roster,"red","team",false,0.5,0.0,0.5,false)
+    assert !disabled.tentative && disabled.team_number.is_none()
+    let printed=model_json(r#"{"team":{"probabilities":{"166":0.21,"printed":0.79}}}"#)
+    let surface=cloud_guess(printed,roster,"unknown","team",false,0.5,0.17,0.5,false)
+    assert surface.surface=="printed" && surface.team_number.is_none()
+}
+
+test "Clef scores one multiframe request and suppresses a conflicting tracklet" {
+    let roster=Roster{blue:["166","254"],red:["1114"]}
+    let input=model_json(r#"{"team":{"probabilities":{"166":0.9,"none":0.1}},"same_robot":{"noul":0.31},"surface":{"choice":"bumper","confidence":0.97}}"#)
+    let verdict=cloud_guess(input,roster,"blue","team",true,0.5,0.17,0.5,true)
+    assert verdict.team_number.is_none() && verdict.error==.Some("tracklet_inconsistent")
+    assert verdict.clef_same_robot==.Some(0.31) && verdict.surface=="bumper"
+    let single=cloud_guess(input,roster,"blue","team",true,0.5,0.17,0.5,false)
+    assert single.team_number==.Some("166") && single.confidence==0.9
+}
+
+test "text and image model decisions require roster support and suppress digits on non-bumpers" {
+    let roster=Roster{red:["1678","254"],blue:["166","1114"]}
+    let item=LiveItem{images:[],expected:"red"}
+    let g=deepseek_guess(r#"{"team":"1678","confidence":0.93}"#,"678",item,roster)
+    assert g.team_number==.Some("1678") && g.raw_read==.Some("678")
+    let invalid=generated_guess(inference.Generation{text:r#"{"subject":"printed","team":"254"}"#},roster,item,true)
+    assert invalid.team_number.is_none() && invalid.subject==.Some("printed")
+    let output=inference.Generation{text:r#"{"team":"166","color":"red","surface":"bumper"}"#,
+                                    probs:[0.1,0.81,0.95],tokens:["{","16","6"]}
+    let exact=generated_guess(output,roster,item,false)
+    assert exact.team_number==.Some("166") && exact.alliance=="blue"
+    assert exact.confidence==0.855 && exact.digit_prob==.Some(0.81)
+}
+
+test "quota and authorization latch locally and suppress credential and payload details" {
+    provide {std.sys.Env.Test,std.sys.MemFs} {
+        let settings=Map.new<str,std.json.Value>()
+        let session=reader_session()
+        let cfg=live_reader(settings,session)
+        cfg.disabled=""
+        cfg.endpoint.token="private-test-token"
+        let item=LiveItem{images:[]}
+        let reply=Reply{status:402,quota:true,data:.Str("private-test-token")}
+        let g=read_reply(mut cfg,reply,item,Roster{},"")
+        assert g.error.is_some() && cfg.disabled=="quota"
+        assert !cfg.message.contains("private-test-token")
+        assert !cfg.stats().encode().contains("private-test-token")
+        assert field(cfg.stats(),"quota_errors").as_u64()==.Some(1)
+        cfg.disabled=""
+        let _=read_reply(mut cfg,Reply{status:401},item,Roster{},"")
+        assert cfg.disabled=="auth" && field(cfg.stats(),"auth_errors").as_u64()==.Some(1)
+    }
+}
+
+test "cloud prompts preserve roster, newest first image limits and fallback token estimates" {
+    provide {vision.Media} {
+        let frame=vision.Frame.black(512,384)?
+        let roster=Roster{red:["254"],blue:["166"]}
+        let item=LiveItem{images:[frame.clone(),frame.clone()],expected:"blue",span:1.5}
+        let estimate:u64=0
+        let jev=model_json(live_payload("jev-1.14.0",false,item,roster,mut estimate))
+        assert estimate>470 && (field(field(jev,"state"),"context").as_str() ?? "").contains("254, 166")
+        let choice=field(field(field(jev,"questions"),"team"),"criteria")
+        assert choice.get("254")?.as_str().is_some() && choice.get("unreadable")?.as_str().is_some()
+        let clef=model_json(live_payload("clef-flash",true,item,roster,mut estimate))
+        assert estimate>390 && field(clef,"images").len()==2
+        assert (field(clef,"state").as_str() ?? "").contains("over ~1.5 s, newest first")
+        assert field(clef,"questions").get("same_robot")?.is_object()
+    }
+}

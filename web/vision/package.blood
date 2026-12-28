@@ -3,6 +3,12 @@ Package {
     deps: [Dep { name: "domain", allow_ffi: true }]
     ffi: Ffi {
         symbols: ["pxcv_*"]
+        macos: Link {
+            c_sources: ["media.cpp","solve.cpp","features.cpp", "apriltag.cpp","decode.cpp","deinterlace.cpp"]
+            c_flags: ["-std=c++17", "-I/opt/homebrew/include/opencv4", "-I/opt/homebrew/include"]
+            libs: ["opencv_core", "opencv_imgproc", "opencv_imgcodecs", "opencv_videoio","opencv_video", "opencv_calib3d","opencv_features2d", "c++", "z","avformat","avcodec","avutil","swscale"]
+            ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
+        }
         linux: Link {
             c_sources: ["media.cpp","solve.cpp","features.cpp", "apriltag.cpp","decode.cpp","deinterlace.cpp"]
             c_flags: ["-I/usr/include/opencv4"]

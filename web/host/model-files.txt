@@ -1,6 +1,7 @@
 web/model_worker.py
 web/model_bench.py
 web/mask_model.py
+web/rocm_attention.py
 web/student_models.py
 web/device.py
 web/students/parseq.py

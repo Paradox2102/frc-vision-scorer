@@ -40,7 +40,7 @@ def test_vllm_ctl_remote_parses_last_json_line(monkeypatch):
     out = cli.vllm_ctl_remote({}, "start qwen3.5-4b")
     assert out == {"ok": True, "seconds": 98.2, "model": "Qwen/Qwen3.5-4B"}
     assert "pod_env.sh" in seen["remote"] and "profile.env" in seen["remote"]
-    assert seen["remote"].endswith("vllm_ctl.py start qwen3.5-4b")
+    assert seen["remote"].endswith("parallax vllm start qwen3.5-4b")
 
 
 def test_vllm_ctl_remote_timeout_and_garbage(monkeypatch):

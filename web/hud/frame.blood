@@ -192,3 +192,16 @@ pub fn draw_frame_parallel(mut ctx:Context,frame:vision.Frame,record:std.json.Va
         return finish_frame(mut ctx,images,radar)?
     }
 }
+
+test "concurrent dashboard and camera overlays preserve pixels and counts" {
+    provide {Draw,vision.Media,std.sys.MemFs,std.tasks.PoolTasks} {
+        let info=std.json.Value.parse(r#"{"overhead_height":240,"main_crop":[3,0,300,240],"views":[{"name":"side","crop":[0,240,320,120]}]}"#)?
+        let serial=new_context(demo_field(),info,360) ?? fail std.NotFound{}
+        let concurrent=serial.clone()
+        let frame=vision.Frame.black(640,360) ?? fail std.NotFound{}
+        let record=std.json.Value.parse(r#"{"main":[{"slot":"B1","box":[10,32,150,158]}],"corners":{"side":[{"slot":"R1","box":[1,30,80,100]}]},"radar":[{"slot":"B1","pos":[2,4]}]}"#)?
+        let a=draw_frame(mut serial,frame,record,Map.new(),2) ?? fail std.NotFound{}
+        let b=draw_frame_parallel(mut concurrent,frame,record,Map.new(),2) ?? fail std.NotFound{}
+        assert a.bgr==b.bgr && serial.phantoms==concurrent.phantoms && serial.phantoms==2
+    }
+}

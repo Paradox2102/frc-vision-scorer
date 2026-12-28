@@ -15,7 +15,7 @@
 #      needs it; --no-vllm skips)
 #   4c. Gemma 4 E4B FRC Judge venv + ungated base weights + v3 LoRA adapter
 #      (setup_gemma_judge.sh; --no-judge skips and falls back to cloud Jev)
-#   5. import smoke test (CUDA usable on this GPU arch, `import web.app`)
+#   5. import smoke test (CUDA usable on this GPU arch, native launcher)
 #   6. profile.env from the GPU's VRAM tier (kept if it already exists)
 #   7. (re)start the server and wait for HTTP 200 on localhost:8004
 set -euo pipefail
@@ -49,19 +49,29 @@ step() { echo; echo "=== [bootstrap] $* ($(date +%H:%M:%S))"; }
 # ---------------------------------------------------------------- 1. apt
 step "system packages"
 need_apt=0
-for bin in ffmpeg tesseract unzip curl git; do
+for bin in ffmpeg tesseract unzip curl git pkg-config clang clang++ flock; do
   command -v "$bin" >/dev/null 2>&1 || need_apt=1
 done
 if [ ! -e /usr/lib/x86_64-linux-gnu/libGL.so.1 ]; then need_apt=1; fi
+if ! pkg-config --exists opencv4 libavformat libavcodec libavutil libswscale sqlite3 zlib; then need_apt=1; fi
 if [ "$need_apt" = 1 ]; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
   apt-get install -y -qq --no-install-recommends \
     ffmpeg tesseract-ocr tesseract-ocr-eng libgl1 libglib2.0-0 unzip curl git ca-certificates \
+    build-essential util-linux pkg-config clang libopencv-dev libsqlite3-dev zlib1g-dev \
+    libavformat-dev libavcodec-dev libavutil-dev libswscale-dev \
     >/dev/null
 fi
 echo "ffmpeg: $(ffmpeg -version 2>/dev/null | head -1 | cut -c1-40)"
 echo "tesseract: $(tesseract --version 2>&1 | head -1)"
+
+step "Blood toolchain and native scorer"
+if ! blood --version 2>/dev/null | grep -q '^blood 0[.]0[.]25 '; then
+  BLOOD_INSTALL_DIR="$FRC_TOOLS/blood" sh deploy/docker/install-blood.sh
+fi
+export BLOOD_CC="${BLOOD_CC:-clang}"
+bash web/host/build.sh --if-needed
 
 # ---------------------------------------------------------------- 2. uv + deno
 step "uv $UV_VERSION + deno $DENO_VERSION"
@@ -82,7 +92,7 @@ if ! "$FRC_TOOLS/deno/bin/deno" --version 2>/dev/null | grep -q "deno $DENO_VERS
   chmod +x "$FRC_TOOLS/deno/bin/deno"
   rm -rf "$tmp"
 fi
-# web/app.py also prepends ~/.deno/bin when it exists; keep that path valid too.
+# Keep the standard Deno path available to interactive shells too.
 mkdir -p "$HOME/.deno"
 ln -sfn "$FRC_TOOLS/deno/bin" "$HOME/.deno/bin"
 deno --version | head -1
@@ -220,10 +230,10 @@ if not ok:
 x = torch.randn(512, 512, device="cuda")
 assert torch.isfinite((x @ x).sum()).item()
 import sam3, sam2, ultralytics, timm, transformers, easyocr, pupil_apriltags, yt_dlp  # noqa: F401
-import web.app  # noqa: F401  (full server import: every module + weight path constants)
-print(f"import web.app OK in {time.time() - t0:.1f}s; MODEL_PATH={web.app.MODEL_PATH} "
-      f"exists={web.app.MODEL_PATH.exists()} BUMPER_MODEL_PATH exists={web.app.BUMPER_MODEL_PATH.exists()}")
+import web.model_worker
+print(f"Model imports OK in {time.time() - t0:.1f}s")
 PYEOF
+./parallax --version
 
 # ---------------------------------------------------------------- 6. profile
 step "knob profile"

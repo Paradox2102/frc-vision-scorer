@@ -1,0 +1,151 @@
+namespace host
+
+// Hindsight is an opt-in, write-only diagnostic sink. The manifest is the
+// commit marker. Neither partial output nor a recorder error changes a job.
+priv struct Hindsight {
+    id:str="",dir:str="",active:bool=false,started:u64=0
+    budget:u64=268435456,assets:u64=16777216,omitted:u64=0
+    rows:u64=0,buffer:str="",chunks:Vec<HindsightChunk>=[]
+    meta:Map<str,std.json.Value>=Map.new(),epochs:Map<str,str>=Map.new()
+    seen:Set<i64>=Set.new(),vectors:Set<str>=Set.new()
+    boundaries:Vec<Map<str,std.json.Value>>=[]
+    links:Map<str,str>=Map.new()
+}
+
+@derive(std.Json)
+priv struct HindsightChunk {name:str,size:u64,sha256:str}
+
+@derive(std.Json)
+priv struct HindsightLine {kind:str,data:std.json.Value}
+
+priv fn h_hex(data:[u8]) -> str {
+    let value=""
+    std.enc.push_hex(mut value,data,data.len())
+    value
+}
+
+priv fn h_sha(data:[u8]) -> str {h_hex(std.crypto.sha256(data))}
+
+priv fn h_safe(value:str,job:bool) -> bool {
+    if value.is_empty() || (job && value.len()>100) {return false}
+    for b in std.bytes.of_str(value) {
+        if std.text.is_ascii_digit(b) || std.text.is_ascii_lower(b) || b==95 {continue}
+        if !job || (!std.text.is_ascii_upper(b) && b!=45) {return false}
+    }
+    true
+}
+
+priv fn h_settings(settings:Map<str,std.json.Value>) -> Map<str,std.json.Value> {
+    let result=Map.new<str,std.json.Value>()
+    for key in settings.keys_view() {
+        let lower=std.text.ascii_lower_str(key)
+        let secret=for s in ["token","pass","secret","auth","url","key","header"] {
+            if lower.contains(s) {break true}
+        }else{false}
+        if secret {continue}
+        let v=c_item(settings,key)
+        if !v.as_f64().is_some() && v.as_bool().is_none() {
+            if key!="tracking_backend" && key!="window_labels_reader" && key!="team_reader" {continue}
+            if !h_safe(v.as_str() ?? "",false) {continue}
+        }
+        result.insert(key.clone(),move v)
+    }
+    result
+}
+
+priv fn h_tracker(tr:inference.Tracker) -> Map<str,std.json.Value> {
+    let out=Map.new<str,std.json.Value>()
+    cp_field(mut out,"field_length",tr.length)
+    let zones:Vec<Vec<f64>>=[]
+    for z in tr.zones {zones.push(z.as_vec())}
+    cp_field(mut out,"zones",zones)
+    zones.clear()
+    for z in tr.suspect {zones.push(z.as_vec())}
+    cp_field(mut out,"suspect_zones",zones)
+    for key in ["gate_m","max_coast_open","max_coast_occluded","color_penalty","corner_only_r_scale",
+            "coast_vel_decay","max_speed_m_s","sticky_max_dist_m","occlusion_rebind_guard","guard_motion_m",
+            "guard_motion_window","kin_max_speed_mps","coast_gate_phys","reseed_identity","corner_dup_suppress",
+            "phys_reach_mps","phys_excess_weight","phys_reach_slack_m","phys_corner_slack_m","reseed_hold_s",
+            "reseed_fresh_cost_m","corner_dup_radius_m","assign_partial_fix","alliance_by_territory",
+            "dup_seed_guard_m","dup_reap_m","dup_reap_updates","colourless_stationary_gate",
+            "colourless_stationary_s","colourless_stationary_span_m","gate_widen_per_miss","kf_q",
+            "colorless_pigeonhole_seed"] {
+        let v=tr.settings.get(key) ?? continue
+        if v.as_bool().is_some() || v.as_f64().is_some() {out.insert(key.clone(),move v)}
+    }
+    cp_field(mut out,"kin_gate_enabled",inference.enabled(tr.settings,"kin_gate",false))
+    if inference.enabled(tr.settings,"blind_zone_coast",true) && tr.blind.is_some() {
+        cp_field(mut out,"blind_zone_hold",true)
+        cp_field(mut out,"blind_zone_max_coast",inference.number(tr.settings,"blind_zone_max_coast",0.0))
+    }
+    out
+}
+
+priv fn h_start(home:str,job:Job,fps:f64,stride:u64,tr:inference.Tracker,views:[inference.View])
+        -> Hindsight needs {std.sys.Fs,std.sys.Clock} {
+    let log=Hindsight{}
+    if !inference.enabled(job.input.config,"hindsight_capture",false) || !h_safe(job.id,true) {return log}
+    log.started=std.sys.Clock.now()
+    std.sys.Fs.make_dir_all(home) ?? return log
+    log.id=job.id.clone()
+    let folder=std.path.join(home,job.id)
+    log.dir=folder.clone()
+    // Native retries keep the job ID. Never overwrite a prior attempt.
+    for n in 2..101u64 {
+        if !(std.sys.Fs.exists(log.dir) ?? return log) {break}
+        log.dir="$folder-attempt-$n"
+    }
+    std.sys.Fs.create_dir_mode(log.dir,448) ?? return log
+    let roster=Map.new<str,str>()
+    for t in job.roster.red {roster.insert(t.clone(),"red")}
+    for t in job.roster.blue {roster.insert(t.clone(),"blue")}
+    for v in views {
+        if v.view.calibration is .Some(cal) {
+            log.epochs.insert(v.view.name.clone(),h_sha(std.bytes.of_str(std.json.encode(cal))))
+        }
+    }
+    cp_field(mut log.meta,"schema","hindsight.capture.1")
+    cp_field(mut log.meta,"id",job.id)
+    cp_field(mut log.meta,"match",job.input.key)
+    cp_field(mut log.meta,"config",h_settings(job.input.config))
+    cp_field(mut log.meta,"fps",fps)
+    cp_field(mut log.meta,"skip",stride)
+    cp_field(mut log.meta,"tracker",h_tracker(tr))
+    cp_field(mut log.meta,"roster",roster)
+    log.active=true
+    log
+}
+
+priv fn h_write(path:str,data:[u8]) -> bool needs {std.sys.Fs} {
+    let fd=std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,384) ?? return false
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,data) ?? return false
+    true
+}
+
+priv fn h_flush(mut log:Hindsight) needs {std.sys.Fs} {
+    if !log.active || log.rows==0 {return}
+    let blob=std.compress.gzip.compress(std.bytes.of_str(log.buffer))
+    let name="${log.chunks.len()}.jsonl.gz"
+    while name.len()<14 {name="0$name"}
+    if blob.len()>log.budget || !h_write(std.path.join(log.dir,name),blob) {
+        log.active=false
+        return
+    }
+    log.budget-=blob.len()
+    log.chunks.push(HindsightChunk{name:move name,size:blob.len(),sha256:h_sha(blob)})
+    log.rows=0
+    log.buffer=""
+}
+
+priv fn h_append(mut log:Hindsight,kind:str,data:std.json.Value) needs {std.sys.Fs} {
+    if !log.active {return}
+    let line=std.json.encode(HindsightLine{kind:kind.clone(),data:data.clone()})
+    if line.len()>67108864 {log.active=false;return}
+    if log.buffer.len()+line.len()>4194304 {h_flush(mut log)}
+    if !log.active {return}
+    log.buffer.push(line)
+    log.buffer.push("\n")
+    log.rows+=1
+    if log.rows>=64 {h_flush(mut log)}
+}

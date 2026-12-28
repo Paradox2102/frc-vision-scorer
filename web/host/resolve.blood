@@ -20,7 +20,7 @@ priv fn record_evidence(mut a:Analysis,index:i64,scene:inference.Scene,fused:Vec
         let r=a.ids.live[j]
         if r.slot!=.Some(t.id) {continue}
         let samples=a.evidence.tracks.remove(t.id) ?? Vec.new<inference.TrackPoint>()
-        let boundary=t.hits==1
+        let boundary=a.decisions.cuts.contains(t.id)
         if r.born==index && !samples.is_empty() {
             let prev=samples[samples.len()-1]
             if prev.p.distance(r.pos)>2.0 {boundary=true}

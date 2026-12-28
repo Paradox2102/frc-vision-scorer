@@ -152,3 +152,35 @@ test "stream analysis restricts extra models while preserving OCR cadence" {
     assert !should_read_score(5) && !should_read_score(9)
     assert should_read_score(10) && !should_read_score(13) && should_read_score(15)
 }
+
+test "prefetch keeps blank OCR results distinct from misses and honours cancellation" {
+    provide {std.sys.Host,vision.Media,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=tmp.join("fixture.mp4")?
+        let frame=vision.Frame.black(96,64) ?? fail std.NotFound{}
+        let writer=vision.Writer.open(path,96,64,10.0) ?? fail std.NotFound{}
+        let frames:Vec<f64>=[]
+        for i in 0..16u64 {
+            frames.push(i.to_f64())
+            writer.write(frame) ?? {vision.Writer.abort(move writer); fail std.NotFound{}}
+        }
+        vision.Writer.close(move writer) ?? fail std.NotFound{}
+        let job=Job{id:"stream",started_at:0.0,event:Session{data:Map.new()},roster:Roster{},
+            input:Submission{video:path.clone(),key:"",config:Map.new()}}
+        let q=std.sync.Shared.new_mutex<Jobs>(Jobs{items:[job.clone()]})
+        defer q.release_mutex()
+        let stop=std.tasks.CancelSource.new()
+        defer stop.close()
+        let p=PrefetchPlan{stream:true,detectors:false,background:false,views:[],mirrors:[],periods:inference.Windows{},
+            frames:move frames,roi:inference.regions(.None),length:16.5,width:8.0}
+        let cache=prefetch(stop,q,job,p)
+        assert cache.scores.len()==2 && cache.frames==2
+        let score=prefetched_score(mut cache,frame,p.roi,10)
+        assert score.blue.is_none() && score.red.is_none() && cache.ocr_hits==2
+        let _=prefetched_score(mut cache,frame,p.roi,10)
+        assert cache.ocr_miss==2
+        stop.cancel()
+        assert prefetch(stop,q,job,p).scores.is_empty()
+    }
+}

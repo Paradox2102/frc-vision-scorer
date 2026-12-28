@@ -1,0 +1,24 @@
+namespace domain
+
+// Read assignments as data. Never execute the contents of a project .env file.
+pub fn env_file() -> Map<str,str> needs {std.sys.Fs} {
+    let entries:Map<str,str>=Map.new()
+    let data=std.sys.Fs.read_text(".env") ?? return entries
+    for raw in data.lines() {
+        let row=raw.trim()
+        if row.starts_with("export ") {row=row[7..row.len()].trim()}
+        if row.starts_with("#") {continue}
+        let eq=row.find("=") ?? continue
+        let name=row[0..eq].trim()
+        let value=row[eq+1..row.len()].trim()
+        if value.starts_with("'") || value.starts_with("\"") {
+            let stop=value.find_from(value[0..1],1) ?? continue
+            value=value[1..stop].clone()
+        } else {
+            let stop=value.find(" #") ?? value.len()
+            value=value[0..stop].trim()
+        }
+        entries.insert(move name,move value)
+    }
+    entries
+}

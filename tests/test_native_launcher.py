@@ -224,3 +224,57 @@ def test_benchmark_clear_and_private_export(tmp_path, machine):
 def test_reference_listing_needs_no_model_environment(tmp_path, machine):
     result = run(tmp_path, machine, "dev", "list")
     assert "2026cur_qm8" in result and "2025hop_qm2" in result
+
+
+def test_native_reader_process_ownership(tmp_path, machine):
+    import shutil
+    import sys
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = str(sock.getsockname()[1])
+    machine["VLM_SERVER_PORT"] = port
+    web = tmp_path / "web"
+    web.mkdir()
+    for name in ("start_vllm.sh", "stop_vllm.sh", "vllm_process.sh"):
+        shutil.copy(ROOT / "web" / name, web / name)
+    venv = tmp_path / ".venv-vllm/bin"
+    venv.mkdir(parents=True)
+    (venv / "python").symlink_to(sys.executable)
+    (venv / "vllm").write_text(
+        """import http.server, json, os, sys
+model = sys.argv[2]
+assert '--host' in sys.argv and sys.argv[sys.argv.index('--host')+1]=='127.0.0.1'
+assert 'JEV_TYPESAFE_API_TOKEN' not in os.environ
+class Reply(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps(dict(is_sleeping=False, data=[dict(id=model)])).encode())
+http.server.HTTPServer(('127.0.0.1',int(os.environ['VLM_SERVER_PORT'])),Reply).serve_forever()
+"""
+    )
+    models = json.loads(run(tmp_path, machine, "vllm", "list"))
+    key = models[0]["key"]
+    assert not json.loads(run(tmp_path, machine, "vllm", "start", "none", code=1))["ok"]
+    pid = tmp_path / f".parallax-dev/blood/run/vllm-{port}.pid"
+    try:
+        result = json.loads(
+            run(tmp_path, machine, "vllm", "start", key, "--timeout", "6")
+        )
+        assert result["ok"] and result["model"] == models[0]["hf_repo"]
+        owned = pid.read_text()
+        assert json.loads(run(tmp_path, machine, "vllm", "start", key))["ok"]
+        assert owned == pid.read_text()
+        other = tmp_path / "other"
+        other.mkdir()
+        shutil.copytree(web, other / "web")
+        run(other, machine, "vllm", "stop")
+        assert pid.read_text() == owned
+        assert json.loads(run(other, machine, "vllm", "start", key))["ok"]
+        assert not json.loads(
+            run(other, machine, "vllm", "start", models[1]["key"], code=1)
+        )["ok"]
+    finally:
+        run(tmp_path, machine, "vllm", "stop")
+    assert not pid.exists()

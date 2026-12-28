@@ -1,0 +1,165 @@
+namespace host
+
+priv fn h_compact(frames:[Map<str,std.json.Value>]) -> std.json.Value {
+    let out:Vec<Map<str,std.json.Value>>=[]
+    for row in frames {
+        let robots:Vec<Map<str,std.json.Value>>=[]
+        let all=c_item(row,"robots")
+        for i in 0..all.len() {
+            let item=all.at_view(i) ?? continue
+            let robot=Map.new<str,std.json.Value>()
+            for k in ["slot","team_number","field_pos","state"] {robot.insert(k.clone(),item.get(k) ?? .Null)}
+            robots.push(move robot)
+        }
+        let frame=Map.new<str,std.json.Value>()
+        frame.insert("frame_num",c_item(row,"frame_num"))
+        cp_field(mut frame,"robots",robots)
+        out.push(move frame)
+    }
+    cj(out)
+}
+
+priv fn h_file(path:str) -> Option<(str,str)> needs {std.sys.Fs} {
+    let file=std.sys.Fs.open(path,.Read) ?? return .None
+    defer std.sys.Fs.close_quiet(move file)
+    let st=std.sys.Fs.stat_fd(file) ?? return .None
+    let hash=std.crypto.Sha256.new()
+    let head="${st.len}:"
+    let pos:u64=0
+    while pos<st.len {
+        let n=std.num.min(4194304u64,st.len-pos)
+        let data=std.sys.Fs.read_exact_at(file,pos,n) ?? return .None
+        if pos==0 {std.enc.push_hex(mut head,std.crypto.sha1(data),8)}
+        hash.update(data)
+        pos+=n
+    }
+    if st.len==0 {std.enc.push_hex(mut head,std.crypto.sha1([]),8)}
+    .Some((h_hex(hash.finish()),move head))
+}
+
+priv fn h_revision() -> Map<str,std.json.Value> needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+    let out=Map.new<str,std.json.Value>()
+    let cmd=std.sys.Command{program:"git",args:["rev-parse","HEAD"],cwd:".",stdout:.Capture,stderr:.Null,timeout_ns:2000000000}
+    let commit=std.sys.Env.var("PARALLAX_REVISION") ?? ""
+    let output:Option<std.sys.Output>=try std.sys.Process.run(cmd)
+    if output is .Some(r) {
+        if !r.timed_out && r.status==.Code(0) {commit=r.stdout.trim().clone()}
+    }
+    let valid=commit.len()==40
+    for b in std.bytes.of_str(commit) {
+        if !std.text.is_ascii_hexdigit(b) || std.text.is_ascii_upper(b) {valid=false;break}
+    }
+    out.insert("commit",if valid {.Str(move commit)}else{.Null})
+    let files:Vec<str>=[]
+    for folder in ["host","domain","blood","vision","inference","identity","scoring","storage","hud","events","insights"] {
+        for file in std.sys.Fs.list("web/$folder") ?? continue {
+            let name=file.name
+            if name.ends_with(".blood") || name.ends_with(".cpp") || name.ends_with(".c") || name.ends_with(".h") {
+                files.push("web/$folder/$name")
+            }
+        }
+    }
+    files.sort()
+    let hash=std.crypto.Sha256.new()
+    let any=false
+    for path in files {
+        let bytes=std.sys.Fs.read(path) ?? continue
+        hash.update(bytes)
+        any=true
+    }
+    out.insert("source_sha256",if any {.Str(h_hex(hash.finish()))}else{.Null})
+    out
+}
+
+priv fn h_packages() -> Map<str,str> needs {std.sys.Env,std.sys.Fs} {
+    let versions=Map.new<str,str>()
+    let python=std.sys.Env.var("PARALLAX_MODEL_PYTHON") ?? ".venv/bin/python"
+    let env=std.path.parent(std.path.parent(python) ?? return versions) ?? return versions
+    let lib=std.path.join(env,"lib")
+    // Read installed package metadata without importing any Python modules.
+    for dir in std.sys.Fs.list(lib) ?? return versions {
+        if !dir.name.starts_with("python3") {continue}
+        for info in std.sys.Fs.list("$lib/${dir.name}/site-packages") ?? continue {
+            let name=info.name
+            if !name.ends_with(".dist-info") {continue}
+            for package in ["torch","sam3","ultralytics","transformers"] {
+                if !name.starts_with("$package-") || name.len()<=package.len()+11 {continue}
+                versions.insert(package.clone(),name[package.len()+1..name.len()-10].clone())
+            }
+        }
+    }
+    versions
+}
+
+priv fn h_models(views:[inference.View]) -> Map<str,str> needs {std.sys.Fs} {
+    let hashes=Map.new<str,str>()
+    let seen=Map.new<str,str>()
+    let paths=Map.new<str,str>()
+    for v in views {
+        paths.insert(if vision.is_main_camera(v.view.name) {"model"}else{"corner_model"},v.weights.clone())
+        if v.separate is .Some(path) {paths.insert("bumper_model",path.clone())}
+    }
+    for key in paths.keys_view() {
+        let path=paths.get(key) ?? continue
+        if !seen.contains(path) {
+            let (digest,_)=h_file(path) ?? continue
+            seen.insert(path.clone(),move digest)
+        }
+        hashes.insert(key.clone(),seen.get(path) ?? continue)
+    }
+    hashes
+}
+
+priv fn h_summary(summary:Map<str,std.json.Value>,count:u64) -> Map<str,std.json.Value> {
+    let out=Map.new<str,std.json.Value>()
+    for key in ["processing_ranges","periods","fps","calibration_version","camera_orientation","tracking_backend_used",
+                "output_center_push","timer_gate_fallback","timings"] {
+        out.insert(key.clone(),summary.get(key) ?? continue)
+    }
+    cp_field(mut out,"frame_count",count)
+    let labels=c_map(c_item(summary,"window_labels"))
+    let stats=Map.new<str,std.json.Value>()
+    for key in labels.keys_view() {
+        let item=c_item(labels,key)
+        if item.as_bool().is_some() || item.as_f64().is_some() {stats.insert(key.clone(),move item)}
+    }
+    cp_field(mut out,"window_labels",stats)
+    let failed=!c_item(labels,"lineup_failed").is_null() || !c_item(labels,"deadline_partial").is_null() ||
+                !(c_item(labels,"student").get("fallback") ?? .Null).is_null()
+    cp_field(mut out,"reader_failed",failed)
+    cp_field(mut out,"warnings",c_item(summary,"degradation_warnings").len())
+    let corners=c_map(c_item(summary,"corner_calibration"))
+    let ids=Map.new<str,std.json.Value>()
+    for k in corners.keys_view() {ids.insert(k.clone(),c_item(corners,k).get("version_id") ?? .Null)}
+    cp_field(mut out,"corners",ids)
+    out
+}
+
+priv fn h_finish(mut log:Hindsight,job:Job,frames:[Map<str,std.json.Value>],summary:Map<str,std.json.Value>,
+                 status:str,views:[inference.View]) needs {std.sys.Clock,std.sys.Fs,std.sys.Env,std.sys.Process} {
+    if !log.active || status!="complete" || inference.enabled(summary,"stopped",false) ||
+            log.seen.is_empty() || log.seen.len()!=frames.len() {return}
+    if inference.enabled(job.input.config,"window_labels",true) &&
+       (!log.meta.contains("reader") || !(c_item(summary,"window_labels").get("aborted") ?? .Null).is_null()) {return}
+    let boundaries=cj(log.boundaries)
+    h_append(mut log,"boundaries",boundaries)
+    h_append(mut log,"delivered",h_compact(frames))
+    h_flush(mut log)
+    if !log.active {return}
+    log.active=false
+    let (hash,key)=h_file(job.input.video) ?? return
+    cp_field(mut log.meta,"video_sha256",hash)
+    cp_field(mut log.meta,"fingerprint",key)
+    cp_field(mut log.meta,"summary",h_summary(summary,frames.len()))
+    cp_field(mut log.meta,"models",h_models(views))
+    cp_field(mut log.meta,"packages",h_packages())
+    cp_field(mut log.meta,"code",h_revision())
+    cp_field(mut log.meta,"chunks",log.chunks)
+    cp_field(mut log.meta,"assets_omitted",log.omitted)
+    cp_field(mut log.meta,"elapsed",elapsed_s(log.started))
+    cp_field(mut log.meta,"complete",true)
+    let data=std.bytes.of_str(std.json.encode(log.meta))
+    let temp=std.path.join(log.dir,"manifest.tmp")
+    if data.len()>log.budget || !h_write(temp,data) {return}
+    std.sys.Fs.rename(temp,std.path.join(log.dir,"manifest.json")) ?? ()
+}

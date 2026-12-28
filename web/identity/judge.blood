@@ -195,7 +195,7 @@ pub fn tag_judge(body:str) -> Option<Map<str,f64>> needs {std.sys.Env,std.sys.Fs
 
 // A scorer job keeps a single judge across visual reading and speech. Keep
 // credentials and the launch token private to the identity package.
-pub struct ReaderSession {priv judge:Judge}
+pub struct ReaderSession {priv judge:Judge,capture:ReaderCapture=ReaderCapture{}}
 
 pub fn reader_session() -> ReaderSession needs {std.sys.Env,std.sys.Fs} {
     ReaderSession {judge:open_judge()}

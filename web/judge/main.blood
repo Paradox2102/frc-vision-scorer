@@ -43,6 +43,13 @@ priv layer Server(move initial:Config,move handle:std.sync.Shared<std.sync.Mutex
 
 pub fn main() -> u8 fails {std.sys.IoError,http.RouteConflict} {
     provide {std.sys.Host,vision.Media} {
+        if std.sys.Env.arg(0)==.Some("--prepare-adapter") {
+            let cfg=config(false) catch {
+                Error {message,..} => {std.sys.Stdio.write_err_bytes("Judge adapter: $message\n")?; return 2}
+            }
+            std.sys.Stdio.write_out("Judge adapter ready at ${cfg.model.adapter}\n")?
+            return 0
+        }
         let signals = std.sys.Signals.open([.Int,.Term])?
         defer signals.close() ?? ()
         let cfg = config(true) catch {

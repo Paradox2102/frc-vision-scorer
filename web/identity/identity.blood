@@ -66,6 +66,7 @@ priv fn run_windows(mut worker:inference.Worker,mut judge:Judge,mut st:Stage,mut
     collect(mut worker,mut st,p,video,frames,views,mirrors)?
     let cache = summary.get("window_labels_digit_calls") ?? .Null
     digits(mut st,mut judge,p,frames,cache)?
+    capture_digits(mut st,p,views,frames)
     lineup(mut st,mut judge,p,frames)?
     if p.event_lineup {elimination_anchors(mut st,p,frames)?}
     decisions(mut st,p,frames)
@@ -124,7 +125,9 @@ pub fn run_with_session(mut session:ReaderSession,mut worker:inference.Worker,mu
     if enabled {
         let p = parameters(settings,summary,roster,fps,db_path,id)
         let st = stage(p)
+        st.capture.enabled=session.capture.enabled
         let status = try run_windows(mut worker,mut session.judge,mut st,mut p,video_path,views,frames,summary)
+        if st.capture.enabled {session.capture=st.capture.clone()}
         match move status {
             .Ok(lab) => {
                 apply_labels(mut frames,lab,p.roster)

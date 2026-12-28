@@ -1,0 +1,163 @@
+namespace bench
+
+priv fn file_info(path:str) -> Option<std.sys.Stat> needs {std.sys.Fs} {
+    let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return .None
+    if s.kind == .File {.Some(s)} else {.None}
+}
+
+priv fn relocated(path:str) -> Option<str> needs {std.sys.Fs} {
+    if path.is_empty() {return .None}
+    if file_info(path) is .Some(_) {return .Some(path.clone())}
+    for marker in ["/web/uploads/","/web/replays/","/data/"] {
+        let idx = path.find(marker) ?? continue
+        let local = path[(idx+1)..path.len()]
+        if file_info(local) is .Some(_) {return .Some(local.clone())}
+    }
+    .None
+}
+
+pub fn fingerprint(path:str) -> str needs {std.sys.Fs} fails {Error} {
+    let info = file_info(path) ?? fail err("No video at $path.")
+    let fd = std.sys.Fs.open(path,.Read) ?? fail err("Could not open video at $path.")
+    defer {std.sys.Fs.close_quiet(move fd)}
+    let data = std.sys.Fs.read_exact_at(fd,0,std.num.min(info.len,4194304u64)) ?? fail err("Could not read video at $path.")
+    let digest = std.crypto.sha1(data)
+    let result = "${info.len}:"
+    std.enc.push_hex(mut result,digest,8)
+    result
+}
+
+priv fn db_path() -> str needs {std.sys.Env} {std.sys.Env.var("PARALLAX_DB_PATH") ?? "frc_scorer.db"}
+
+priv fn replay_id(v:str) -> bool {!v.is_empty() && allowed(v,"-",v.len())}
+
+priv fn lookup(prefix:str) -> Map<str,std.json.Value> needs {std.sys.Env,storage.SQLite} fails {Error} {
+    if !replay_id(prefix) {fail err("Use a replay ID or unique prefix.")}
+    let db = storage.open_readonly(db_path()) ?? fail err("Scorer database not found.")
+    defer {storage.close(move db)}
+    let rows = storage.list_replays(db) ?? fail err("Could not list scorer replays.")
+    let result:Map<str,std.json.Value> = Map.new()
+    let n:u64 = 0
+    for row in rows {
+        let id = text(row.get("id") ?? .Null)
+        if !std.text.ascii_lower_str(id).starts_with(std.text.ascii_lower_str(prefix)) || !replay_id(id) {continue}
+        if n == 0 {result = row.clone()}
+        n += 1
+    }
+    if n == 0 {fail err("no replay '$prefix'")}
+    if n > 1 && text(result.get("id") ?? .Null) != prefix {fail err("replay prefix '$prefix' is ambiguous ($n rows)")}
+    result
+}
+
+priv fn labels(key:str,dir:str) -> Vec<std.json.Value> needs {std.sys.Fs} {
+    let path = std.path.join(dir,key)
+    let files = std.sys.Fs.list(path) ?? return []
+    let names:Vec<str> = []
+    for file in files {if file.name.ends_with(".json") {names.push(file.name.clone())}}
+    names.sort()
+    let out:Vec<std.json.Value> = []
+    for name in names {
+        let doc = read_json(std.path.join(path,name))
+        if !child(doc,"team").is_null() && child(doc,"keyframes").is_array() {out.push(doc)}
+    }
+    out
+}
+
+priv fn map_of(v:std.json.Value) -> Map<str,std.json.Value> {
+    let out:Map<str,std.json.Value> = Map.new()
+    if v is .Object {keys,values} {for i in 0..keys.len() {out.insert(keys.get(i).clone(),values.get(i).clone())}}
+    out
+}
+
+priv fn replay_issues(summary:std.json.Value) -> Vec<str> {
+    let out:Vec<str> = []
+    if jbool(summary,"stopped") {out.push("Replay stopped early.")}
+    if jstr(summary,"tracking_backend_used") == "kalman" {out.push("Tracker fell back to Kalman.")}
+    let warnings = child(summary,"degradation_warnings")
+    for i in 0..warnings.len() {
+        let component = jstr(warnings.at(i) ?? continue,"component")
+        if component == "sam2" || component == "sam3" || component == "window_labels" {
+            out.push("Degraded $component. Check the replay summary.")
+        }
+    }
+    let labels = child(summary,"window_labels")
+    if jbool(labels,"aborted") || jbool(labels,"request_errors") || jbool(labels,"lineup_failed") {
+        out.push("Degraded final labels. Check reader access and the replay summary.")
+    }
+    out
+}
+
+priv fn shift_frames(meta:std.json.Value,key:str,offset:f64) -> std.json.Value needs {std.sys.Fs} {
+    let event = key.split("_")
+    let versions = vision.load_versions("web/uploads",event[0],"main",false) ?? return meta.clone()
+    let selected = vision.select_epoch(versions,key,false) ?? return meta.clone()
+    let cam = selected.calibration.prepare() ?? return meta.clone()
+    let frames = meta.get_view("frames") ?? return meta.clone()
+    let output:Vec<Map<str,std.json.Value>> = []
+    for i in 0..frames.len() {
+        let frame = frames.at_view(i) ?? continue
+        let robots = child(frame,"robots")
+        let rows:Vec<Map<str,std.json.Value>> = []
+        for j in 0..robots.len() {
+            let robot = robots.at(j) ?? continue
+            let row = map_of(robot)
+            if position(child(robot,"field_pos")) is .Some(p) {
+                let moved = cam.push_from_camera(p,offset)
+                let xy:Vec<f64> = [moved.x,moved.y]
+                put(mut row,"field_pos",xy)
+            }
+            rows.push(row)
+        }
+        let item:Map<str,std.json.Value> = Map.new()
+        item.insert("frame_num",child(frame,"frame_num"))
+        put(mut item,"robots",rows)
+        output.push(item)
+    }
+    let result:Map<str,std.json.Value> = Map.new()
+    result.insert("summary",child(meta,"summary"))
+    put(mut result,"frames",output)
+    json(result)
+}
+
+pub fn score_replay(prefix:str,options:Evaluation = Evaluation {},gt_dir:str = "data/eval/ground_truth",
+                    score_shift_m:f64 = 0.0,meta_path:Option<str> = .None,issues:bool = false) -> std.json.Value
+    needs {std.sys.Fs,std.sys.Env,storage.SQLite,vision.Media} fails {Error} {
+    let row = lookup(prefix)?
+    let id = text(row.get("id") ?? .Null)
+    let key = text(row.get("match_key") ?? .Null)
+    if !events.valid_match_key(key) {fail err("Malformed match key in replay $id.")}
+    let docs = labels(key,gt_dir)
+    if docs.is_empty() {fail err("no ground truth for $key in $gt_dir")}
+    let path = meta_path.clone() ?? relocated("web/replays/$id/meta.json") ??
+               relocated(text(row.get("meta_path") ?? .Null)) ?? fail err("meta.json missing for replay $id")
+    let meta = read_json(path)
+    if !meta.is_object() {fail err("meta.json missing for replay $id")}
+    let config = options.clone()
+    config.match_key = key.clone()
+    if relocated(text(row.get("source_video_path") ?? .Null)) is .Some(source) {
+        config.fingerprint = fingerprint(source)?
+        if (try vision.probe(source)) is .Ok(info) && info.fps > 1.0 {config.source_fps = info.fps}
+    }
+    for side in ["red","blue"] {
+        let roster = row.get("tba_${side}_teams") ?? continue
+        for i in 0..roster.len() {
+            let token = team(roster.at(i) ?? continue)
+            if !token.is_empty() {config.roster.insert(token,side.clone())}
+        }
+    }
+    if score_shift_m != 0.0 {meta = shift_frames(meta,key,score_shift_m)}
+    let result = score_match(meta,docs,config)?
+    let output = map_of(result)
+    for field in ["id","match_key","created_at"] {
+        output.insert(if field == "id" {"replay_id"} else {field.clone()},row.get(field) ?? .Null)
+    }
+    let params = map_of(child(result,"params"))
+    put(mut params,"score_shift_m",score_shift_m)
+    put(mut params,"meta",meta_path)
+    put(mut output,"params",params)
+    let warnings = std.json.decode<Vec<str>>(child(result,"warnings").encode()) ?? []
+    if config.fingerprint.is_empty() {warnings.push("replay source video not found; no fingerprint check")}
+    if issues {for issue in replay_issues(child(meta,"summary")) {warnings.push(issue.clone())}}
+    put(mut output,"warnings",warnings)
+    json(output)
+}

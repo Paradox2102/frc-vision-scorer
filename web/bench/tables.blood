@@ -1,0 +1,108 @@
+namespace bench
+
+priv const HARDWARE_LINES:str = "# Hardware results\n\nEach time is the median of three warm runs tracking three moving targets in a 20-second synthetic clip on one camera. Lower is faster. These measurements exclude the reader, detection, video decoding and match analysis.\n\nPeak MiB is the largest PyTorch allocation across the nine runs. The Apple Silicon benchmark uses Metal and does not collect this reading. A dash (—) means the measurement is unavailable.\n\nSee the [protocol and contribution guide](README.md). Click a GPU for its raw measurements and driver details.\n\n| GPU | Provider | Profile | Runtime | CPUs | Speed (5 fps) | Balanced (10 fps) | Detail (15 fps) | Peak MiB | Version |\n|---|---|---|---|---:|---:|---:|---:|---:|---|\n"
+
+priv const HARDWARE_MICRO:str = "\n## Component tests\n\nDetector time is per frame. Loading covers 16 JPEGs at the suggested worker count. HUD times cover 12 frames. All values are in milliseconds.\n\n| GPU | Runtime | Cameras / jobs | Detector | Loaders | Load | HUD serial | HUD parallel |\n|---|---|---:|---:|---:|---:|---:|---:|\n"
+
+priv const FOOTAGE_LINES:str = "\n## Real footage\n\nTimes in seconds. See the [trial design, limits and recommendations](CONCURRENCY.md) and [per-job data](concurrency.csv).\n\nAnalysis sums the median loop time for each of two clips with one camera worker and one job. Tracking uses clip A with parallel analysis and the indicated number of actual camera workers. A reduced worker count never counts as a result for the requested setting.\n\n| GPU | CPUs | Analysis off | Analysis on | Tracking 1 | Tracking 2 | Tracking 3 |\n|---|---:|---:|---:|---:|---:|---:|\n"
+
+priv const FOOTAGE_BATCHES:str = "\nThe next table compares the same two clips submitted in the same order, with parallel analysis and the same camera limit. The camera columns give the actual worker counts on B and A. Peak memory is sampled across the whole GPU during the two-job batch.\n\n| GPU | CPUs | Limit | Cameras, serial | Cameras, overlap | One job | Two jobs | Time saved | Peak GiB |\n|---|---:|---:|---|---|---:|---:|---:|---:|\n"
+
+priv const FOOTAGE_LONGER:str = "\n### One-minute camera test\n\nCurie C with one job, parallel analysis and 570 samples. The table lists actual camera workers. Time to labels includes all stages of the job.\n\n| GPU | CPUs | Workers | Tracking | Time to labels | Peak GiB | Named observations |\n|---|---:|---:|---:|---:|---:|---:|\n"
+
+priv fn table_row(mut section:str,values:Vec<str>) {
+    section.push("| ")
+    section.push(std.text.join(values," | "))
+    section.push(" |\n")
+}
+
+priv fn hardware_table(rows:Vec<Report>) -> str {
+    let results = HARDWARE_LINES
+    let micro = HARDWARE_MICRO
+    for record in rows {
+        let row = record.data
+        let hw = child(row,"hardware")
+        let gpu = "[${jstr(hw,"gpu")}](results/${record.name})"
+        if !child(row,"tracking").is_null() {
+            let item = summary(row)
+            let times = child(item,"seconds")
+            let cells:Vec<str> = [gpu.clone(),jstr(row,"provider"),jstr(row,"profile"),jstr(row,"runtime"),"${jint(hw,"cpus")}"]
+            for k in ["speed","balanced","detail"] {cells.push("${fixed(jnum(times,k),2)} s")}
+            cells.push(if child(item,"peak_mib").is_null() {"—"} else {text(child(item,"peak_mib"))})
+            cells.push(jstr(row,"version"))
+            table_row(mut results,cells)
+        }
+        let component = child(row,"micro")
+        let n = "${jint(component,"frame_workers")}"
+        let hud = child(component,"hud_ms")
+        let parallel = if child(hud,"parallel").is_null() {"—"} else {child(hud,"parallel").encode()}
+        let cols:Vec<str> = [gpu.clone(),jstr(row,"runtime"),"${jint(row,"cameras")} / ${jint(row,"jobs")}",
+            child(component,"detector_ms").encode(),n.clone(),child(child(component,"load_ms"),n).encode(),
+            child(hud,"serial").encode(),parallel]
+        table_row(mut micro,cols)
+    }
+    results.push(micro)
+    results
+}
+
+priv fn footage_table(rows:Vec<std.json.Value>) -> str {
+    let results = FOOTAGE_LINES
+    let batches = FOOTAGE_BATCHES
+    let longer = FOOTAGE_LONGER
+    for row in rows {
+        let device = jstr(row,"gpu")
+        let cpus = text(child(row,"cpus"))
+        let cells:Vec<str> = [device.clone(),cpus.clone()]
+        for k in ["analysis","tracking"] {
+            let list = child(row,k)
+            for i in 0..list.len() {
+                let x = index_number(list,i)
+                cells.push(if x.is_finite() {fixed(x,1)} else {"—"})
+            }
+        }
+        table_row(mut results,cells)
+        let queue = child(row,"queue")
+        if queue.is_object() {
+            let v:Vec<str> = [device.clone(),cpus.clone(),text(child(queue,"limit"))]
+            let cameras = child(queue,"cameras")
+            for i in 0..cameras.len() {v.push(text(cameras.at(i) ?? .Null))}
+            v.push(value(queue,"one",1))
+            v.push(value(queue,"two",1))
+            v.push("${fixed(jnum(queue,"saved")*100.0,1)}%")
+            v.push(value(queue,"peak",1))
+            table_row(mut batches,v)
+        }
+        let minute = child(row,"minute")
+        for i in 0..minute.len() {
+            let r = minute.at(i) ?? continue
+            let v:Vec<str> = [device.clone(),cpus.clone(),text(child(r,"workers")),"${jnum(r,"tracking")} s",
+                "${jnum(r,"labels")} s",value(r,"peak",1),jstr(r,"named")]
+            table_row(mut longer,v)
+        }
+    }
+    results.push(batches)
+    results.push(longer)
+    results
+}
+
+pub fn hardware_results(root:str) -> str needs {std.sys.Fs} fails {Error} {
+    let hardware = hardware_table(records(root)?)
+    let csv = std.sys.Fs.read_text(std.path.join(root,"benchmarks/concurrency.csv")) ?? fail err("Cannot read benchmarks/concurrency.csv.")
+    let replay = replay_trials(csv) ?? fail err("Invalid or incomplete concurrency trials in benchmarks/concurrency.csv.")
+    hardware.push(footage_table(replay))
+    hardware
+}
+
+pub fn tables(args:Vec<str>) -> u8 needs {std.sys.Fs,std.sys.Stdio} {
+    if args.contains("--help") || args.contains("-h") {emit("Usage: parallax benchmarks [--check]");return 0}
+    if args.len() > 2 || (args.len() == 2 && args[1] != "--check") {error_line("Usage: parallax benchmarks [--check]");return 2}
+    let target = "benchmarks/RESULTS.md"
+    let table = hardware_results(".") catch {Error {message} => {error_line(message);return 1}}
+    if args.contains("--check") {
+        let previous = std.sys.Fs.read_text(target) ?? ""
+        if previous != table {error_line("Benchmark table is stale. Run ./parallax benchmarks");return 1}
+    } else {
+        std.sys.Fs.write_atomic(target,table) ?? {error_line("Unable to write $target");return 1}
+    }
+    0
+}

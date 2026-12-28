@@ -1,0 +1,232 @@
+namespace bench
+
+priv fn request(port:u16,route:str,post:Option<std.json.Value>) -> std.json.Value needs {std.sys.Process} fails {Error} {
+    let url = "http://127.0.0.1:$port$route"
+    let args:Vec<str> = ["curl","--disable","--silent","--fail","--globoff","--noproxy","*","--proto","=http",
+                         "--max-time",if post.is_some() {"300"} else {"10"},"--header","Content-Type: application/json"]
+    if post.is_some() {args.push("--data-binary");args.push("@-")}
+    args.push("--url");args.push(url)
+    let out = events.pipe_input(std.sys.argv_command(args),if post is .Some(body) {body.encode()} else {""}) ??
+              fail err("Cannot contact the local scorer. Check --port.")
+    if out.status != .Code(0) {fail err("$route failed. Start ./parallax start in this checkout or check --port.")}
+    std.json.Value.parse(out.stdout) ?? fail err("Invalid reply from $route.")
+}
+
+priv fn ready(port:u16,key:str) -> Map<str,std.json.Value> needs {std.sys.Process} fails {Error} {
+    let event = key.split("_")[0]
+    if jbool(request(port,"/api/job/active",.None)?,"job_id") {fail err("Scorer busy. Wait for the current match to finish.")}
+    let data = if jstr(request(port,"/api/status",.None)?,"event_key") == event {
+        request(port,"/api/event/current",.None)?
+    } else {
+        let body:Map<str,std.json.Value> = Map.new()
+        put(mut body,"event_key",event)
+        request(port,"/api/event/load",.Some(json(body)))?
+    }
+    let matches = child(data,"matches")
+    let ok = for i in 0..matches.len() {
+        let m = matches.at(i) ?? continue
+        if jstr(m,"key") == key {break child(m,"red_teams").len() == 3 && child(m,"blue_teams").len() == 3}
+    } else {false}
+    if !ok {fail err("Missing match or roster for $key. Check the event in the scorer.")}
+    let status = request(port,"/api/calibration/auto/status?event=$event",.None)?
+    let versions = child(request(port,"/api/calibration/versions?event=$event",.None)?,"versions")
+    let blocked = jbool(status,"running") || versions.len() == 0
+    let cameras = child(status,"cameras")
+    if cameras is .Object {keys,values} {for i in 0..keys.len() {
+        let state = jstr(values.get(i),"status")
+        if state == "running" || state == "ready" || state == "failed" {blocked = true}
+    }}
+    if blocked {fail err("Finish calibration for $event at http://127.0.0.1:$port/calibrate, check all views and retry.")}
+    let settings = child(request(port,"/api/settings",.None)?,"knobs")
+    let base:Map<str,std.json.Value> = Map.new()
+    for i in 0..settings.len() {
+        let item = settings.at(i) ?? continue
+        base.insert(jstr(item,"name"),child(item,"effective"))
+    }
+    if base.is_empty() {fail err("Cannot read scorer settings.")}
+    base
+}
+
+priv fn upload(port:u16,key:str,video:str,settings:Map<str,std.json.Value>) -> str needs {std.sys.Process} fails {Error} {
+    let url = "http://127.0.0.1:$port/api/infer"
+    let escaped = std.text.replace(std.text.replace(video,"\\","\\\\"),"\"","\\\"")
+    let args:Vec<str> = ["curl","--disable","--silent","--fail","--globoff","--noproxy","*","--proto","=http","--max-time","600",
+        "--form","video_file=@\"$escaped\"","--form-string","match_key=$key","--form-string","config_json=${std.json.encode(settings)}","--url",url]
+    let command = std.sys.argv_command(args)
+    command.stdout = .Capture
+    command.stderr = .Capture
+    let response = std.sys.Process.run(command) ?? fail err("Video submission failed. Check the scorer log.")
+    let row = std.json.Value.parse(response.stdout) ?? fail err("Invalid submission response.")
+    let id = jstr(row,"job_id")
+    if !replay_id(id) {fail err("Scorer did not issue a job ID.")}
+    id
+}
+
+priv struct Socket {
+    pending:std.bytes.Bytes = std.bytes.Bytes.new(),data:std.bytes.Bytes = std.bytes.Bytes.new(),fragment:bool = false
+}
+priv struct Packet {opcode:u8,payload:Vec<u8>}
+
+priv fn accept(mut socket:Socket,key:str) -> bool fails {Error} {
+    let b = socket.pending
+    for i in 3..b.len() {
+        if b.byte(i-3) != 13 || b.byte(i-2) != 10 || b.byte(i-1) != 13 || b.byte(i) != 10 {continue}
+        let header = std.text.from_utf8_slice(b.view_range(0,i+1)) ?? fail err("Bad WebSocket handshake.")
+        if !header.starts_with("HTTP/1.1 101 ") {fail err("Scorer refused progress connection.")}
+        let data = std.bytes.of_str("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+        let expected = std.enc.base64_str(std.crypto.sha1(data),.Standard)
+        let valid = false
+        for source in header.lines() {
+            let line = source.clone()
+            let pos = line.find(":") ?? continue
+            if std.text.ascii_lower_str(line[0..pos].clone()) == "sec-websocket-accept" && line[(pos+1)..line.len()].clone().trim() == expected {valid = true}
+        }
+        if !valid {fail err("Scorer WebSocket response did not match the requested session.")}
+        socket.pending.consume(i+1)
+        return true
+    }
+    if b.len() > 16384 {fail err("Oversized handshake.")}
+    false
+}
+
+priv fn packet(mut s:Socket) -> Option<Packet> fails {Error} {
+    while s.pending.len() >= 2 {
+        let a = s.pending.byte(0)
+        let b = s.pending.byte(1)
+        let code = a & 15
+        let fin = (a & 128) != 0
+        if a & 112 != 0 || b & 128 != 0 || (code >= 8 && (!fin || b > 125)) {fail err("Invalid WebSocket frame.")}
+        let at:u64 = 2
+        let n = b.to_u64()
+        if b >= 126 {
+            let width:u64 = if b == 126 {2} else {8}
+            if s.pending.len() < at+width {return .None}
+            n = 0
+            for i in 0..width {n = (n << 8) | s.pending.byte(at+i).to_u64()}
+            at += width
+        }
+        if n > 33554432 || n+s.data.len() > 33554432 {fail err("Oversized WebSocket message.")}
+        if s.pending.len() < at+n {return .None}
+        if code == 8 || code == 9 || code == 10 {
+            let control:Vec<u8> = []
+            for i in 0..n {control.push(s.pending.byte(at+i))}
+            s.pending.consume(at+n)
+            return .Some(Packet {opcode:code,payload:control})
+        }
+        if (code != 1 || s.fragment) && (code != 0 || !s.fragment) {fail err("Unexpected WebSocket message type.")}
+        s.data.push_bytes(s.pending.view_range(at,at+n))
+        s.pending.consume(at+n)
+        s.fragment = !fin
+        if fin {
+            let result = s.data.view_of().to_vec()
+            s.data.clear()
+            return .Some(Packet {opcode:1,payload:result})
+        }
+    }
+    .None
+}
+
+priv fn control(fd:std.os.Fd,op:u8,payload:[u8]) needs {std.sys.Net,std.sys.Random} fails {Error} {
+    if payload.len() > 125 {fail err("Control message is too large.")}
+    let mask = std.sys.Random.bytes(4) ?? fail err("Unable to mask the connection.")
+    let bytes:Vec<u8> = [128 | op,128 | payload.len().to_u8()]
+    for b in mask {bytes.push(b)}
+    for i in 0..payload.len() {bytes.push(payload[i] ^ mask[i%4])}
+    std.sys.Net.send(fd,bytes) ?? fail err("Scorer connection closed.")
+}
+
+priv fn record(path:str,job:Map<str,std.json.Value>) needs {std.sys.Fs} fails {Error} {
+    let raw = events.pretty(json(job))
+    std.sys.Fs.write_atomic(path,raw) ?? fail err("Cannot save $path.")
+}
+
+priv fn elapsed(start:u64) -> f64 needs {std.sys.Clock} {(std.sys.Clock.now()-start).to_f64()*1e-9}
+
+priv fn memory(mut job:Map<str,std.json.Value>) needs {std.sys.Process} {
+    let cmd = std.sys.argv_command(["nvidia-smi","--query-gpu=memory.used","--format=csv,noheader,nounits"])
+    cmd.stdout = .Capture;cmd.stderr = .Capture
+    std.sys.timeout(mut cmd,2000000000)
+    let v = std.sys.Process.run(cmd) ?? return
+    let peak = (job.get("peak_vram_mib") ?? .Null).as_i64() ?? 0
+    let seen = false
+    for line in v.stdout.lines() {
+        let current = std.num.parse_i64(line.trim()) ?? continue
+        peak = std.num.max(peak,current);seen = true
+    }
+    if seen {
+        let count = (job.get("vram_samples") ?? .Null).as_i64() ?? 0
+        put(mut job,"peak_vram_mib",peak)
+        put(mut job,"vram_samples",count+1)
+    }
+}
+
+priv fn drive(port:u16,id:str,path:str,mut job:Map<str,std.json.Value>) -> str
+    needs {std.sys.Fs,std.sys.Net,std.sys.Clock,std.sys.Random,std.sys.Process} fails {Error} {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port),.Some(std.os.Timespec {sec:10,nsec:0})) ??
+             fail err("Cannot connect to scorer progress stream.")
+    defer {std.sys.Net.close_quiet(move fd)}
+    let key = std.enc.base64_str(std.sys.Random.bytes(16) ?? fail err("Could not create WebSocket key."),.Standard)
+    let head = "GET /ws/infer/$id HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    head.push("Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $key\r\n\r\n")
+    std.sys.Net.send(fd,head) ?? fail err("Could not request progress stream.")
+    std.sys.Net.set_nonblocking(fd,true) ?? fail err("Could not configure progress stream.")
+    let s = Socket {}
+    let ready = false
+    let completed = false
+    let last = std.sys.Clock.now()
+    let ping = last
+    let sample:u64 = 0
+    let log:u64 = 0
+    while true {
+        let count = std.sys.Net.recv_upto(fd,mut s.pending,65536) catch {
+            std.sys.IoError {kind,..} => if kind == .WouldBlock {65537u64} else {0u64}
+        }
+        if count == 0 {return if completed {"completed"} else {"closed"}}
+        let now = std.sys.Clock.now()
+        if now >= sample {memory(mut job);sample = now+2000000000}
+        if count == 65537 {
+            if elapsed(last) > 1200.0 {return "closed"}
+            if ready && elapsed(ping) >= 20.0 {control(fd,9,[])?;ping = now}
+            std.sys.Clock.sleep(std.time.millis(50))
+            continue
+        }
+        last = now
+        if !ready {ready = accept(mut s,key)?;if !ready {continue}}
+        while true {
+            let msg = packet(mut s)? ?? break
+            if msg.opcode == 8 {return if completed {"completed"} else {"closed"}}
+            if msg.opcode == 9 {control(fd,10,msg.payload)?;continue}
+            if msg.opcode != 1 {continue}
+            let v = std.json.Value.parse_bytes(msg.payload) ?? continue
+            let kind = jstr(v,"type")
+            if kind == "complete" {completed = true;continue}
+            if kind == "error" || (kind == "status" && jstr(v,"status") == "error") {
+                let line = jstr(v,"error")
+                put(mut job,"error",if line.is_empty() {jstr(v,"message")} else {line})
+                return "error"
+            }
+            if kind != "status" {continue}
+            if now >= log {
+                job.insert("progress",child(v,"progress"))
+                job.insert("message",child(v,"message"))
+                record(path,job)?
+                log = now+5000000000
+            }
+            if jstr(v,"status") == "completed" {return "completed"}
+        }
+    }
+    "closed"
+}
+
+test "fragmented status stream tolerates ping and incomplete headers" {
+    let s = Socket {}
+    s.pending.push_byte(1)
+    assert packet(mut s)?.is_none()
+    s.pending.push_byte(3);s.pending.push_str("abc")
+    s.pending.push_byte(137);s.pending.push_byte(0)
+    s.pending.push_byte(128);s.pending.push_byte(2);s.pending.push_str("de")
+    let .Some(a) = packet(mut s)? else {assert false;return}
+    assert a.opcode == 9
+    let .Some(b) = packet(mut s)? else {assert false;return}
+    assert b.opcode == 1 && std.text.from_utf8_slice(b.payload)? == "abcde"
+}

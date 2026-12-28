@@ -1,0 +1,99 @@
+namespace bench
+
+priv fn completed(id:str,labels:bool,mut job:Map<str,std.json.Value>) -> bool needs {std.sys.Env,std.sys.Fs,storage.SQLite} {
+    let db = storage.open_readonly(db_path()) ?? return false
+    defer {storage.close(move db)}
+    let replay = storage.get_replay(db,id) ?? return false
+    let row = replay ?? return false
+    if text(row.get("status") ?? .Null) != "complete" {return false}
+    let summary = child(read_json("web/replays/$id/meta.json"),"summary")
+    if !summary.is_object() || (labels && summary.get_view("window_labels").is_none()) {return false}
+    let selected:Map<str,std.json.Value> = Map.new()
+    for k in ["id","match_key","event_key","created_at","blue_teams","red_teams","status"] {
+        selected.insert(k.clone(),row.get(k) ?? .Null)
+    }
+    put(mut job,"replay",selected)
+    let timings = row.get("timings") ?? .Null
+    if timings.as_str() is .Some(raw) {timings = std.json.Value.parse(raw) ?? .Null}
+    if !timings.is_object() {timings = child(summary,"timings")}
+    job.insert("timings",timings)
+    job.insert("window_labels_aborted",child(child(summary,"window_labels"),"aborted"))
+    true
+}
+
+priv struct Submission {key:str,video:str,name:str,dir:str,port:u16,options:Map<str,std.json.Value>}
+
+priv fn submit(s:Submission) -> std.json.Value
+    needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio,std.sys.Net,std.sys.Clock,std.sys.Random,storage.SQLite} fails {Error} {
+    let key = s.key;let video = s.video;let name = s.name;let dir = s.dir;let port = s.port;let options = s.options
+    let base = ready(port,key)?
+    for k in options.keys_view() {base.insert(k.clone(),options.get(k) ?? .Null)}
+    let settings = overrides(std.json.encode(base))?
+    let cmd = std.sys.argv_command(["git","rev-parse","HEAD"])
+    cmd.stdout = .Capture;cmd.stderr = .Capture
+    let revision = std.sys.Process.run(cmd) ?? fail err("Cannot identify current revision.")
+    let input:Map<str,std.json.Value> = Map.new()
+    put(mut input,"match",key)
+    put(mut input,"fingerprint",fingerprint(video)?)
+    put(mut input,"revision",revision.stdout.trim())
+    put(mut input,"settings",settings)
+    std.sys.Fs.make_dir_all(RUNS) ?? fail err("Cannot create $RUNS.")
+    std.sys.Fs.create_dir_mode(dir,448) ?? fail err("Run $name already exists. Choose a different --name.")
+    exclusive("$dir/input.json",json(input))?
+    let path = "$dir/job.json"
+    emit("Run $name · progress in $path")
+    let job:Map<str,std.json.Value> = Map.new()
+    put(mut job,"label",name)
+    put(mut job,"config",settings)
+    put(mut job,"match_key",key)
+    put(mut job,"pid",std.sys.Process.pid())
+    put(mut job,"status","starting")
+    put(mut job,"started_at",std.sys.Clock.wall().ns.to_f64()*1e-9)
+    job.insert("peak_vram_mib",.Null)
+    put(mut job,"vram_samples",0u64)
+    record(path,job)?
+    let start = std.sys.Clock.now()
+    put(mut job,"t_submit",std.sys.Clock.wall().ns.to_f64()*1e-9)
+    let id = upload(port,key,video,settings) catch {
+        Error {message} => {
+            put(mut job,"status","error")
+            put(mut job,"error",message)
+            record(path,job)?
+            fail err(message)
+        }
+    }
+    put(mut job,"job_id",id)
+    put(mut job,"status","running")
+    record(path,job)?
+    let ws = drive(port,id,path,mut job) catch {
+        Error {message} => {put(mut job,"error",message);"error"}
+    }
+    put(mut job,"ws_status",ws)
+    if ws == "completed" {num(mut job,"wall_job_s",elapsed(start),1)} else {job.insert("wall_job_s",.Null)}
+    if ws == "error" {
+        put(mut job,"status","error")
+        record(path,job)?
+        fail err("Run $name failed. Check $path and the scorer log.")
+    }
+    put(mut job,"status","finalizing")
+    record(path,job)?
+    let wait = std.sys.Clock.now()
+    let labels = (settings.get("window_labels") ?? .Null).as_bool() ?? true
+    while !completed(id,labels,mut job) {
+        if elapsed(wait) > 900.0 {
+            put(mut job,"status","error")
+            put(mut job,"error","Replay did not reach its final state within 900 seconds.")
+            record(path,job)?
+            fail err("Run $name failed. Check $path and the scorer log.")
+        }
+        std.sys.Clock.sleep(std.time.millis(2000))
+        memory(mut job)
+    }
+    put(mut job,"status","done")
+    job.insert("error",.Null)
+    num(mut job,"wall_final_s",elapsed(start),1)
+    record(path,job)?
+    let result = json(job)
+    let _ = verify(result,json(input))?
+    result
+}

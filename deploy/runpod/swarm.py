@@ -1233,7 +1233,7 @@ class PodMember:
             return
         txt = remote(m, f"cd {cli.POD_APP} && source deploy/runpod/pod_env.sh && set -a && "
                         f"{{ [ -f profile.env ] && . ./profile.env || true; }} && set +a && "
-                        f".venv/bin/python deploy/runpod/vllm_ctl.py start {shlex.quote(model)}", timeout=1500)
+                        f"./parallax vllm start {shlex.quote(model)}", timeout=1500)
         res = None
         for line in reversed(txt.strip().splitlines()):
             try:

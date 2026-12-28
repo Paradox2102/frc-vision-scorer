@@ -1,0 +1,152 @@
+namespace host
+
+// Diagnostic consumers read one merged discontinuity per slot and frame.
+// The identity segmentation pass consumes cuts even without a log file.
+priv fn slot_transition(mut log:DecisionLog,t:inference.Track,tr:inference.Tracker,
+                         rejection:Option<inference.Rejection>,dt:f64) -> Map<str,std.json.Value> {
+    let row=Map.new<str,std.json.Value>()
+    let kinds:Vec<str>=[]
+    let prev=if t.id<log.previous.len() {log.previous[t.id].clone()}else{inference.Track{id:t.id,alliance:t.alliance.clone(),last:vision.xy(0.0,0.0)}}
+    let cut=false
+    if t.vector.is_empty() {
+        if !prev.vector.is_empty() {
+            kinds.push("expire")
+            cp_field(mut row,"missed",t.missed)
+            row.insert("pos",.Null)
+        }
+    }else{
+        if t.detection.is_some() && (prev.vector.is_empty() || t.generation!=prev.generation || t.hits==1) {
+            kinds.push("seed")
+            cut=true
+            if prev.generation>0 {cp_field(mut row,"seed_dist_m",precision(prev.last.distance(t.last)))}
+            else {row.insert("seed_dist_m",.Null)}
+        }else if t.detection.is_some() && prev.missed>0 && !prev.vector.is_empty() {
+            kinds.push("reacquire")
+            let jump=prev.last.distance(t.last)
+            let predicted=vision.xy(prev.vector[0]+dt*prev.vector[2],prev.vector[1]+dt*prev.vector[3])
+            let step=predicted.distance(t.last)
+            cut=step>2.5
+            let gate=inference.number(tr.settings,"gate_m",2.5)*std.num.min(4.0,
+                1.0+inference.number(tr.settings,"gate_widen_per_miss",0.5)*prev.missed.to_f64())
+            cp_field(mut row,"jump_m",precision(jump))
+            cp_field(mut row,"pred_jump_m",precision(step))
+            cp_field(mut row,"gate_m",precision(gate))
+            cp_field(mut row,"missed",prev.missed)
+            cp_field(mut row,"speed_mps",precision(jump/std.num.max(1e-9,prev.elapsed+dt)))
+            cp_field(mut row,"via",t.via)
+        }
+        if prev.binding.is_some() && t.binding.is_some() && prev.binding!=t.binding {
+            kinds.push("feed_change")
+            cp_field(mut row,"prev_track_id",prev.binding)
+        }
+        if rejection is .Some(b) {
+            kinds.push("birth")
+            cp_field(mut row,"birth_outcome",b.outcome)
+            cp_field(mut row,"birth_distance_m",b.distance_m)
+            cp_field(mut row,"birth_reason",b.reason)
+            cp_field(mut row,"birth_disrupted",b.slot_disrupted)
+            if b.slot_disrupted || (b.distance_m ?? 0.0)>2.0 {cut=true}
+        }
+        if !prev.vector.is_empty() && prev.corner!=t.corner {kinds.push(if t.corner {"corner_only_on"}else{"corner_only_off"})}
+        if !kinds.is_empty() {
+            cp_field(mut row,"track_id",t.binding)
+            let pos:Vec<f64>=[precision(t.vector[0]),precision(t.vector[1])]
+            cp_field(mut row,"pos",pos)
+        }
+    }
+    if cut {let _=log.cuts.insert(t.id)}
+    if !kinds.is_empty() {
+        cp_field(mut row,"kinds",kinds)
+        cp_field(mut row,"slot_id",t.id)
+        cp_field(mut row,"frame",log.frame)
+        cp_field(mut row,"type","slot_boundary")
+    }
+    row
+}
+
+priv fn trace_slots(mut log:DecisionLog,tr:inference.Tracker,ids:inference.Registry,fused:Vec<inference.Fused>,
+                    job:Job,n:i64,tick:u64,fps:f64,stride:u64) needs {std.sys.Fs,std.sys.Clock} {
+    log.job=job.id.clone()
+    log.frame=n
+    log.tick=tick
+    log.seconds=precision(n.to_f64()/fps)
+    log.cuts=Set.new()
+    log.boundaries=[]
+    let boundaries=inference.enabled(tr.settings,"slot_boundary_log",false) || inference.enabled(tr.settings,"identity_segment_resolve",true)
+    let ms=(std.sys.Clock.wall().ns.to_f64()/1e6-job.started_at*1000.0).to_i64()
+    let lines=""
+    for d in fused {
+        let info=Map.new<str,std.json.Value>()
+        cp_field(mut info,"margin",d.margin)
+        cp_field(mut info,"link",d.link)
+        cp_field(mut info,"sources",d.members.len())
+        trace_event(mut log,if d.link=="relinked" {"fusion.relink"}else{"fusion.assignment"},.None,.None,d.track_id,info)
+    }
+    for t in tr.slots {
+        let slot:Option<u64>=.Some(t.id)
+        let rejected:Option<inference.Rejection>=.None
+        if ids.rejections.get_view(t.id) is .Some(v) {rejected=.Some(v.to_owned())}
+        if rejected is .Some(r) {
+            let reject=c_map(cj(r))
+            cp_field(mut reject,"type","identity_reject")
+            cp_field(mut reject,"t_ms",ms)
+            cp_field(mut reject,"frame",n)
+            lines.push(std.json.encode(reject))
+            lines.push("\n")
+        }
+        let changes=slot_transition(mut log,t,tr,rejected,stride.to_f64()/fps)
+        if !changes.is_empty() {
+            if boundaries {
+                cp_field(mut changes,"t_ms",ms)
+                log.boundaries.push(changes.clone())
+                lines.push(std.json.encode(changes))
+                lines.push("\n")
+            }
+            if t.vector.is_empty() {trace_event(mut log,"tracker.slot_expired",slot,.None,.None,changes)}
+        }
+        let holder:Option<u64>=.None
+        let born=false
+        if ids.canonical.get_view(t.id) is .Some(i) {
+            let r=ids.live[i]
+            if r.slot==slot {holder=.Some(r.id);born=r.born==n}
+        }
+        let previous_id:Option<u64>=.None
+        if log.holders.get_view(t.id) is .Some(v) {previous_id=.Some(v.to_owned())}
+        if previous_id!=holder {
+            if previous_id is .Some(old) {trace_event(mut log,"identity.detached",slot,.Some(old),t.binding,Map.new())}
+            log.holders.remove(t.id)
+            if holder is .Some(id) {
+                trace_event(mut log,if born {"identity.created"}else{"identity.reattached"},slot,holder,t.binding,Map.new())
+                trace_event(mut log,"identity.binding_committed",slot,holder,t.binding,Map.new())
+                log.holders.insert(t.id,id)
+            }
+        }
+        if t.detection.is_some() {
+            let info=Map.new<str,std.json.Value>()
+            cp_field(mut info,"via",t.via)
+            cp_field(mut info,"corner_only",t.corner)
+            trace_event(mut log,"tracker.assignment",slot,holder,t.binding,info)
+        }
+    }
+    log.previous=tr.slots.clone()
+    if lines.is_empty() {return}
+    let fd=std.sys.Fs.open("web/uploads/diagnostic_${job.id}.jsonl",.Append) ?? return
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,std.bytes.of_str(lines)) ?? ()
+}
+
+test "slot boundaries retain both the prediction error and a changed field track" {
+    let log=DecisionLog{frame:30}
+    let tr=inference.tracker(16.0,Map.new())
+    let before=inference.Track{id:0,alliance:"blue",vector:[1.0,0.0,1.0,0.0],last:vision.xy(1.0,0.0),
+        missed:2,hits:4,elapsed:0.4,binding:.Some(1),generation:1}
+    log.previous.push(before.clone())
+    let after=before.clone()
+    after.binding=.Some(2)
+    after.last=vision.xy(4.0,0.0)
+    after.detection=.Some(0)
+    let r=slot_transition(mut log,after,tr,.None,0.2)
+    assert c_item(r,"kinds").len()==2
+    assert c_item(r,"pred_jump_m").as_f64()==.Some(2.8)
+    assert log.cuts.contains(0)
+}

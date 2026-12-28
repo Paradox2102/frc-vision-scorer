@@ -177,25 +177,33 @@ priv fn summary(row:std.json.Value) -> std.json.Value {
     json(out)
 }
 
-pub fn references(root:str) -> std.json.Value needs {std.sys.Fs} {
-    let empty:Vec<std.json.Value> = []
+priv struct Report {name:str,data:std.json.Value}
+
+priv fn records(root:str) -> Vec<Report> needs {std.sys.Fs} fails {Error} {
     let dir = std.path.join(root,"benchmarks/results")
-    let files = std.sys.Fs.list(dir) ?? return json(empty)
+    let files = std.sys.Fs.list(dir) ?? []
     let names:Vec<str> = []
     for item in files {if item.name.ends_with(".json") {names.push(item.name.clone())}}
     names.sort()
-    let out:Vec<std.json.Value> = []
-    let seen:Vec<std.json.Value> = []
+    let records:Vec<Report> = []
     for name in names {
         let path = std.path.join(dir,name)
-        let info = std.sys.Fs.stat(path) ?? return json(empty)
+        let info = std.sys.Fs.stat(path) ?? fail err("Cannot inspect $name.")
         if name.len() < 6 || !allowed(name[0..(name.len()-5)],"-",name.len()) || std.text.ascii_lower_str(name) != name
-            || info.len > 16384 || info.kind != .File {return json(empty)}
-        let row = read_json(path)
-        if !validate(row) {return json(empty)}
-        for previous in seen {if previous == row {return json(empty)}}
-        if !child(row,"tracking").is_null() {out.push(summary(row))}
-        seen.push(row)
+            || info.len > 16384 || info.kind != .File {fail err("Invalid benchmark file $name.")}
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(path,16384) ?? fail err("Invalid benchmark file $name.")
+        let row = std.json.Value.parse_bytes(raw.view_of()) ?? fail err("Malformed JSON in benchmark file $name.")
+        if !validate(row) {fail err("Invalid benchmark fields in $name.")}
+        for previous in records {if previous.data == row {fail err("Duplicate benchmark record in $name.")}}
+        records.push(Report {name:name.clone(),data:row})
+    }
+    records
+}
+
+pub fn references(root:str) -> std.json.Value needs {std.sys.Fs} {
+    let out:Vec<std.json.Value> = []
+    for entry in (records(root) ?? return json(out)) {
+        if !child(entry.data,"tracking").is_null() {out.push(summary(entry.data))}
     }
     json(out)
 }

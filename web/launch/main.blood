@@ -16,6 +16,8 @@ priv fn print_help() needs {std.sys.Stdio} {
     emit("  update [--install]           Check or install a stable release")
     emit("  doctor [--json] [--models]   Check GPU, dependencies and optionally model inference")
     emit("  dev                         List, prepare, run and evaluate reference matches")
+    emit("  vllm list | start KEY | stop  Inspect or manage the local reader")
+    emit("  benchmarks [--check]        Rebuild or verify the hardware comparison table")
     emit("  benchmark [--apply|--presets|--clear] [--export FILE] [--provider NAME] [--json]")
     emit("  start                        Run the scorer in the foreground")
     emit("  --profile auto|NAME --runtime native|docker --mode speed|balanced|detail")
@@ -102,6 +104,8 @@ priv fn cli(args:Vec<str>) -> u8
     if args.is_empty() {return ui_serve(default_action()=="desktop",.None)}
     if args.contains("--help") || args.contains("-h") {print_help();return 0}
     let action=args[0]
+    if action=="vllm" {return vllm_cli(args)?}
+    if action=="benchmarks" {return bench.tables(args)}
     if action=="--version" {emit(version());return 0}
     if action=="web" || action=="desktop" {return ui_serve(action=="desktop",ui_port(args)?)}
     if action=="install-desktop" {emit(ui_shortcut()?);return 0}

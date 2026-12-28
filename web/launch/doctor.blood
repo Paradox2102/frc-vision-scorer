@@ -11,7 +11,7 @@ pub fn diagnostic_cli() -> Option<u8>
         return .Some(if ok {0u8} else {1u8})
     }
     if op == "__rocm_gate" {
-        let url = (std.sys.Env.var("JEV_URL") ?? "http://127.0.0.1:8105/v1/systemone").trim()
+        let url = (std.sys.Env.var("JEV_URL") ?? domain.env_file().get("JEV_URL") ?? "http://127.0.0.1:8105/v1/systemone").trim()
         let env = inputs() ?? return .Some(2)
         if (!url.is_empty() && !url.starts_with("https://")) || !valid_key(env.get("JEV_TYPESAFE_API_TOKEN") ?? "") {
             std.sys.Stdio.eprintln("ROCm needs an explicitly configured hosted reader and token. Hosted reads may incur charges.")

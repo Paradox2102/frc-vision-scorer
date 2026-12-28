@@ -6,6 +6,7 @@ pub struct Track {
     id:u64, alliance:str, vector:Vec<f64> = [], missed:u64 = 0, hits:u64 = 0
     last:vision.XY, corner:bool = false, detection:Option<u64> = .None
     box:Option<Box> = .None, confidence:f64 = 0.0, probability:Option<f64> = .None
+    via:str=""
     noise_scale:f64=1.0,cause:Option<str>=.None
     generation:u64 = 0, elapsed:f64 = 0.0, since_expiry:f64=0.0
     blind:bool=false,occluded:bool=false,binding:Option<u64>=.None,portal:Option<vision.XY>=.None,radius:f64=0.0
@@ -16,6 +17,7 @@ pub struct Occlusion {
     portal:Option<vision.XY> = .None, radius:f64 = 0.0
 }
 pub struct Tracker { slots:Vec<Track>, settings:Map<str,std.json.Value>, length:f64,
+    gated:Vec<u64>=[]
     time:f64=0.0,history:Map<u64,Vec<PastPosition>>=Map.new(),close:Vec<u64>=Vec.filled<u64>(36,0),
     zones:Vec<vision.RectZone>=[],suspect:Vec<vision.RectZone>=[],prisms:Vec<vision.Prism>=[],blind:Option<vision.BlindZone>=.None
 }
@@ -108,6 +110,7 @@ priv fn assign_track(mut tr:Tracker,slot:u64,d:Fused,k:u64,dt:f64,ambiguous:Set<
             }
         }
     }
+    tr.slots[slot].via=if tr.slots[slot].vector.is_empty() {"seed"}else if tr.slots[slot].portal.is_some() {"portal"}else{"distance"}
     measure(mut tr.slots[slot],d,k,dt,cfg)
     tr.slots[slot].binding=id
     tr.slots[slot].occluded=false
@@ -142,7 +145,10 @@ priv fn assign_pool(mut tr:Tracker,obs:Vec<Fused>,hidden:Map<u64,Occlusion>,dt:f
                 for slot in open {
                     let t=tr.slots[slot]
                     if t.detection.is_some() || t.binding!=d.track_id || !sticky(tr,t,d,dt) {continue}
-                    if !held(tr,t,d,dt) {assign_track(mut tr,slot,d,i,dt,ambiguous)}
+                    if !held(tr,t,d,dt) {
+                        assign_track(mut tr,slot,d,i,dt,ambiguous)
+                        tr.slots[slot].via="sticky"
+                    }
                     claimed=true
                     break
                 }
@@ -214,6 +220,8 @@ pub fn Tracker.advance(mut tr:Tracker,obs:Vec<Fused>,dt:f64,hidden:Map<u64,Occlu
     }
     let by_territory=enabled(tr.settings,"alliance_by_territory",false)
     let omit=gated(mut tr,obs,dt)
+    tr.gated.clear()
+    for i in 0..obs.len() {if omit.contains(i) {tr.gated.push(i)}}
     let seen=Set.new<u64>()
     let ambiguous=Set.new<u64>()
     for i in 0..obs.len() {

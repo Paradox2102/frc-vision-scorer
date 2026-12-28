@@ -21,6 +21,7 @@ priv fn identify_rows(mut st:Stage,mut judge:Judge,p:Params,letters:Map<str,str>
         let answers = ask(mut judge,mut st.stats,bodies,"who",p.start)?
         if answers.len() != bodies.len() {fail abort("reader returned invalid lineup count")}
         for j in 0..answers.len() {
+            if st.capture.enabled {st.shots[todo[first+j]].answer=snapshot(answers[j])}
             let .Some(probs) = answers[j] else {continue}
             let decision = lineup_decision(probs,letters,p.min_p) ?? continue
             named.insert(todo[first+j],move decision)
@@ -64,8 +65,9 @@ priv fn row_card(mut st:Stage,mut judge:Judge,p:Params,rows:Map<str,Row>,name:st
     if todo.is_empty() {return}
     // A failed lineup does not undo successful digit decisions.
     let accepted = identify_rows(mut st,mut judge,p,letters,asset(jpeg),todo) catch {
-        Abort {why} => { st.stats.insert("lineup_failed",.Str(why.clone())); return }
+        Abort {why} => { capture_lineup(mut st,rows,name,letters,jpeg,todo,true); st.stats.insert("lineup_failed",.Str(why.clone())); return }
     }
+    capture_lineup(mut st,rows,name,letters,jpeg,todo,false)
     for wid in accepted.keys_view() {
         if accepted.lookup(wid) is .Some(d) {st.lineup.insert(wid,d.clone())}
     }

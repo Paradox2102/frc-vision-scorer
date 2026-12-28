@@ -164,7 +164,10 @@ priv fn read_and_announce(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mu
     defer identity.ReaderSession.close(move session)
     let reader=inference.Worker.open()?
     let roster=identity.Roster{red:job.roster.red.clone(),blue:job.roster.blue.clone()}
+    session.capture.enabled=a.hindsight.active
+    let provisional=if a.hindsight.active {h_compact(replay.metadata.frames)}else{std.json.Value.Null}
     let labels=try identity.run_with_session(mut session,mut reader,mut replay,job.input.video,a.views,roster,job.input.config,fps,db_path,job.id)
+    hindsight_reads(mut a.hindsight,session.capture,provisional)
     inference.Worker.close(move reader)
     match move labels {
         .Ok(data) => {a.labels=move data}

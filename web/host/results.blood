@@ -141,9 +141,10 @@ priv fn save_results(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut rep
         }
         cp_field(mut summary,"hud_static",layout)
     }
-    let files=replay.finalize(status,move summary,.None) ?? fail inference.Error{message:"Failed to write replay metadata"}
+    let files=replay.finalize(status,move summary,.Some(trace_result(a))) ?? fail inference.Error{message:"Failed to write replay metadata"}
     scoring.write_sidecars(a.game,replay.dir)
     save_row(job,a,files,db_path)?
+    h_finish(mut a.hindsight,job,replay.metadata.frames,replay.metadata.summary,status,a.views)
     queue.with_mutex {mut jobs =>
         queue_exports(mut jobs,job.id,a.event,job.input.key,status,job.input.config,a.post,files.video_path)
     }

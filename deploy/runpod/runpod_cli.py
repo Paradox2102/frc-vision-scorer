@@ -239,7 +239,9 @@ def git(*args, repo: Path = REPO, binary: bool = False):
 # Bundle
 # --------------------------------------------------------------------------
 # Tracked paths shipped from `git archive <ref>`.
-CODE_PATHS = ("web", "data/field", "pyproject.toml", "deploy/runpod")
+CODE_PATHS = ("web", "data/field", "pyproject.toml", "deploy/runpod", "parallax",
+              "deploy/docker/install-blood.sh", "launcher/index.html", "launcher/launcher.css",
+              "launcher/launcher.js", "benchmarks/results", "benchmarks/concurrency.csv")
 # ...minus these (prefix match on the archive path).
 CODE_EXCLUDE_PREFIXES = (
     "web/uploads/", "web/replays/", "web/logs/",
@@ -354,7 +356,18 @@ def filtered_code_tar(ref: str, repo: Path = REPO) -> tuple[bytes, list]:
     buf = io.BytesIO()
     dst = tarfile.open(fileobj=buf, mode="w:", format=tarfile.PAX_FORMAT)
     names = []
+    # Native revisions compile for the pod's OpenCV/FFmpeg ABI. Only the
+    # model worker modules enter web/. Historical revisions still need their
+    # Python app and the three shared libraries built from that revision.
+    manifest = "web/host/model-files.txt"
+    workers = None
+    if manifest in src.getnames() and "web/scorer_process.sh" in src.getnames():
+        workers = set(src.extractfile(manifest).read().decode().splitlines())
+        if not workers or workers.difference(src.getnames()):
+            raise ValueError("Incomplete model worker manifest")
     for m in src.getmembers():
+        if workers is not None and m.name.startswith("web/") and m.name.endswith(".py") and m.name not in workers:
+            continue
         if m.name == "pax_global_header" or not code_member_ok(m.name):
             continue
         if m.isfile():
@@ -362,9 +375,10 @@ def filtered_code_tar(ref: str, repo: Path = REPO) -> tuple[bytes, list]:
             names.append(m.name)
         elif m.isdir() or m.issym():
             dst.addfile(m)
-    _bundle_native(src, dst, names, "web/blood", "scorer")
-    _bundle_native(src, dst, names, "web/domain", "domain")
-    _bundle_native(src, dst, names, "web/scouting/blood", "scouting")
+    if workers is None:
+        _bundle_native(src, dst, names, "web/blood", "scorer")
+        _bundle_native(src, dst, names, "web/domain", "domain")
+        _bundle_native(src, dst, names, "web/scouting/blood", "scouting")
     dst.close()
     return buf.getvalue(), names
 
@@ -762,7 +776,9 @@ def push_tar(st: dict, tar_path: Path, *, replace_code: bool, out=None) -> None:
         # remove tracked-code dirs first so files deleted upstream don't linger;
         # never touches .venv, .env, profile.env, frc_scorer.db, web/uploads,
         # web/replays, web/logs or weights.
-        clear = (f"cd {POD_APP} && rm -rf src web/field web/scouting web/static web/students data/field && "
+        clear = (f"cd {POD_APP} && rm -rf src web/field web/scouting web/static web/students data/field "
+                 "web/host web/bench web/inference web/judge web/launch web/domain web/vision "
+                 "web/storage web/scoring web/hud web/events web/blood web/identity web/insights web/frc_judge && "
                  "{ [ ! -d web ] || find web -maxdepth 1 -type f "
                  "\\( -name '*.py' -o -name '*.sh' -o -name '*.md' \\) -delete; } && ")
     t0 = time.time()
@@ -1607,11 +1623,11 @@ def arm_vllm_model(rung: "profiles.Rung") -> str | None:
 
 
 def vllm_ctl_remote(st: dict, cmd: str, timeout: float = 1500) -> dict:
-    """Run deploy/runpod/vllm_ctl.py on the pod with the server's environment
+    """Run the native reader controller on the pod with the server's environment
     (pod_env.sh + profile.env, as serve.sh exports them); returns its JSON."""
     remote = (f"cd {POD_APP} && source deploy/runpod/pod_env.sh && set -a && "
               f"{{ [ -f profile.env ] && . ./profile.env || true; }} && set +a && "
-              f".venv/bin/python deploy/runpod/vllm_ctl.py {cmd}")
+              f"./parallax vllm {cmd}")
     try:
         out = ssh_out(st, remote, timeout=timeout, check=False)
     except subprocess.TimeoutExpired:

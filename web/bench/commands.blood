@@ -81,8 +81,13 @@ pub fn benchmark(args:Vec<str>,plan:std.json.Value,inputs:Map<str,str>) -> std.j
 }
 
 pub fn run(args:Vec<str>,plan:std.json.Value,inputs:Map<str,str>) -> u8
-    needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,vision.Media,hud.Draw,storage.SQLite,std.sys.Random,std.tasks.Tasks,std.sys.Stdio} {
-    if args.len() >= 2 && args[0] == "dev" && args[1] == "list" {listed();return 0}
+    needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,vision.Media,hud.Draw,storage.SQLite,std.sys.Net,std.sys.Random,std.tasks.Tasks,std.sys.Stdio} {
+    if !args.is_empty() && args[0] == "dev" {
+        match try developer(args,plan,inputs) {
+            .Ok(_)=>return 0
+            .Err(e)=>{error_line(e.message);return 1}
+        }
+    }
     if !args.is_empty() && args[0] == "benchmark" {
         let result = try benchmark(args,plan,inputs)
         match move result {

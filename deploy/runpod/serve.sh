@@ -8,42 +8,30 @@
 # start_all.sh), log + pid on the volume, detached with setsid so it outlives
 # the ssh session. The scorer has no login. Bind to loopback by default,
 # including on standalone GPU hosts, and forward port 8004 over SSH.
-set -uo pipefail
+set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=pod_env.sh
 source "$HERE/pod_env.sh"
-LOG="$FRC_LOGS/server.log"
-PIDF="$FRC_LOGS/server.pid"
-PORT=8004
-mkdir -p "$FRC_LOGS"
-
-is_running() {
-  [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null
-}
+cd "$FRC_APP"
+export FRC_SCORER_LOG="$FRC_LOGS/server.log" FRC_SCORER_PID="$FRC_LOGS/server.pid"
+source web/scorer_process.sh
+PORT="${FRC_PORT:-8004}"
 
 do_stop() {
-  if is_running; then
-    pid="$(cat "$PIDF")"
-    echo "stopping server pid $pid"
-    kill "$pid" 2>/dev/null || true
-    for _ in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
-    kill -9 "$pid" 2>/dev/null || true
-  fi
-  # strays (e.g. started by hand)
-  pkill -f "$FRC_APP/.venv/bin/python web/app.py" 2>/dev/null || true
-  rm -f "$PIDF"
+  stop_scorer
   # Also stop any resident local Gemma 4 FRC Judge.
   [ -x "$FRC_APP/web/stop_judge.sh" ] && bash "$FRC_APP/web/stop_judge.sh" || true
 }
 
 do_start() {
-  if is_running; then echo "already running (pid $(cat "$PIDF"))"; return 0; fi
+  if scorer_running; then echo "already running (pid $(cat "$PIDF"))"; return 0; fi
   cd "$FRC_APP" || exit 1
   set -a
   # shellcheck disable=SC1091
   [ -f "$FRC_APP/profile.env" ] && . "$FRC_APP/profile.env"
   set +a
   export FRC_HOST="${FRC_HOST:-127.0.0.1}"
+  bash web/host/build.sh --if-needed
   # On >=40 GB swarm GPUs (JUDGE_PHASE_EXCLUSIVE=0), pre-start the resident
   # bf16 Gemma 4 FRC Judge now so the first match pays zero cold-start latency.
   if [ "${JUDGE_PHASE_EXCLUSIVE:-1}" = "0" ] \
@@ -60,15 +48,12 @@ do_start() {
       sleep 1
     done
   fi
-  # Secrets are NOT exported here: web/app.py load_dotenv()s $FRC_APP/.env.
   echo "=== start $(date -Is) rung=${FRC_PROFILE_RUNG:-?} tier=${FRC_GPU_TIER:-?}" >> "$LOG"
-  setsid nohup "$FRC_APP/.venv/bin/python" web/app.py >> "$LOG" 2>&1 < /dev/null &
-  echo $! > "$PIDF"
-  echo "started pid $(cat "$PIDF"); log $LOG"
+  start_scorer
   for i in $(seq 1 240); do
     code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/" || true)"
     if [ "$code" = 200 ]; then echo "server up on :$PORT after ${i}s"; return 0; fi
-    if ! is_running; then echo "server exited during startup; last log lines:"; tail -n 40 "$LOG"; return 1; fi
+    if ! scorer_running; then echo "server exited during startup; last log lines:"; tail -n 40 "$LOG"; return 1; fi
     sleep 1
   done
   echo "server not answering on :$PORT after 240s; last log lines:"; tail -n 40 "$LOG"; return 1
@@ -79,7 +64,7 @@ case "${1:-status}" in
   stop) do_stop ;;
   restart) do_stop; do_start ;;
   status)
-    if is_running; then
+    if scorer_running; then
       echo "running pid $(cat "$PIDF")"
       curl -s "http://127.0.0.1:$PORT/api/job/active"; echo
     else

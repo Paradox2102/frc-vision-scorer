@@ -24,7 +24,7 @@ copy_file() {
     cp "$1" "$out/$1"
 }
 for f in parallax pyproject.toml launcher/{index.html,launcher.css,launcher.js} \
-         web/{start_judge,stop_judge,judge_process}.sh; do
+         web/{start,stop,scorer_process,start_vllm,stop_vllm,vllm_process,start_judge,stop_judge,judge_process}.sh; do
     copy_file "$f"
 done
 while IFS= read -r f; do
@@ -33,7 +33,7 @@ while IFS= read -r f; do
 done <web/host/model-files.txt
 # Only tracked public assets may enter the bundle. Never traverse uploads,
 # caches, job logs, local events, model repositories or the user's .env.
-git ls-files -z -- web/static data/field 'benchmarks/results/*.json' benchmarks/concurrency.csv \
+git ls-files -z -- web/static 'web/scouting/*.json' data/field 'benchmarks/results/*.json' benchmarks/concurrency.csv \
     'deploy/runpod/requirements-*.txt' 'deploy/mac/requirements-*.txt' |
 while IFS= read -r -d '' f; do
     copy_file "$f"

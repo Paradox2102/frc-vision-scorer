@@ -25,4 +25,5 @@ while [[ $# -gt 0 ]]; do
 done
 
 cd "$REPO"
-exec "$REPO/.venv-gemma4/bin/python" -m web.frc_judge.server --port "$PORT" "${EXTRA[@]}"
+bash web/host/build.sh --if-needed
+exec "$REPO/.parallax-dev/blood/judge" --port "$PORT" "${EXTRA[@]}"

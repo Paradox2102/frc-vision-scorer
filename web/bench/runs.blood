@@ -1,0 +1,136 @@
+namespace bench
+
+priv const RUNS:str = ".parallax-dev/runs"
+priv const LABELS:str = "data/eval/ground_truth"
+
+priv fn run_dir(name:str) -> str fails {Error} {
+    if name.is_empty() || !allowed(name,"_.-",96) || !allowed(name[0..1],"",1) {
+        fail err("Use a short run name beginning with a letter or number, without slashes.")
+    }
+    "$RUNS/$name"
+}
+
+priv fn verify(job:std.json.Value,record:std.json.Value) -> std.json.Value needs {std.sys.Fs} fails {Error} {
+    let key = jstr(record,"match")
+    let id = jstr(job,"job_id")
+    if jstr(job,"status") != "done" || jstr(job,"match_key") != key || !replay_id(id) {
+        fail err("No completed job for this match.")
+    }
+    let replay = child(job,"replay")
+    if jstr(replay,"status") != "complete" || jstr(replay,"match_key") != key {fail err("Replay incomplete. Check the job log.")}
+    let summary = child(read_json("web/replays/$id/meta.json"),"summary")
+    if !summary.is_object() {fail err("Missing replay summary for $id.")}
+    let issues = replay_issues(summary)
+    if !issues.is_empty() {fail err(std.text.join(issues," "))}
+    let settings = child(record,"settings")
+    if jbool(settings,"window_labels") && !jbool(summary,"window_labels") {
+        fail err("Missing final labels. Check reader access and the replay summary.")
+    }
+    let timing = if jbool(summary,"timings") {child(summary,"timings")} else {child(job,"timings")}
+    let expected = jstr(settings,"tracking_backend")
+    let actual = jstr(summary,"tracking_backend_used")
+    if !actual.is_empty() && actual != expected {fail err("Expected $expected, got $actual. Check the job log for tracker fallback.")}
+    if expected == "sam3" && !jbool(timing,"sam3_tracking") && !jbool(timing,"sam_views_wall") {
+        fail err("Missing SAM 3 timing. Check for Kalman fallback in the job log.")
+    }
+    summary
+}
+
+priv fn latest() -> str needs {std.sys.Fs} fails {Error} {
+    let files = std.sys.Fs.list(RUNS) ?? []
+    let name = ""
+    let time:i64 = 0
+    for row in files {
+        if row.kind != .Dir {continue}
+        let path = "$RUNS/${row.name}/job.json"
+        let info = file_info(path) ?? continue
+        if info.modified.ns <= time || jstr(read_json(path),"status") != "done" {continue}
+        name = row.name.clone();time = info.modified.ns
+    }
+    if name.is_empty() {fail err("No completed dev run. Use --replay ID for an existing scorer replay.")}
+    name
+}
+
+priv fn saved(name:str) -> std.json.Value needs {std.sys.Fs} fails {Error} {
+    let dir = run_dir(name)?
+    let job = read_json("$dir/job.json")
+    let record = read_json("$dir/input.json")
+    let summary = verify(job,record)?
+    let result = map_of(record)
+    put(mut result,"name",name)
+    for k in ["job_id","wall_final_s"] {result.insert(k.clone(),child(job,k))}
+    result.insert("calibration",child(summary,"calibration_version"))
+    let replay = child(job,"replay")
+    let roster:Vec<std.json.Value> = [child(replay,"red_teams"),child(replay,"blue_teams")]
+    put(mut result,"roster",roster)
+    json(result)
+}
+
+priv fn evaluate(id:str,issues:bool) -> std.json.Value needs {std.sys.Fs,std.sys.Env,storage.SQLite,vision.Media} fails {Error} {
+    let result = score_replay(id,Evaluation {},LABELS,0.0,.None,issues)?
+    if jint(child(result,"headline"),"n_processed") == 0 {fail err("No processed hand-labelled samples to score.")}
+    result
+}
+
+priv fn comparable(a:std.json.Value,b:std.json.Value) -> Map<str,std.json.Value> fails {Error} {
+    if jstr(a,"job_id") == jstr(b,"job_id") {fail err("Choose two different runs.")}
+    for key in ["match","fingerprint","roster","calibration"] {
+        if child(a,key) != child(b,key) {fail err("Cannot compare runs with different $key.")}
+    }
+    let left = child(a,"settings")
+    let right = child(b,"settings")
+    if child(left,"auto_period_only") != child(right,"auto_period_only") {fail err("Cannot mix auto-only and full-match runs.")}
+    let names = map_of(left)
+    for k in map_of(right).keys() {names.insert(k.clone(),.Null)}
+    let ordered = names.keys()
+    ordered.sort()
+    let out:Map<str,std.json.Value> = Map.new()
+    for k in ordered {
+        let x = child(left,k)
+        let y = child(right,k)
+        if x != y {
+            let pair:Vec<std.json.Value> = [x,y]
+            put(mut out,k,pair)
+        }
+    }
+    out
+}
+
+priv fn measures(row:std.json.Value) -> std.json.Value needs {std.sys.Fs,std.sys.Env,storage.SQLite,vision.Media} fails {Error} {
+    let result = evaluate(jstr(row,"job_id"),false)?
+    let h = child(result,"headline")
+    let out:Map<str,std.json.Value> = Map.new()
+    out.insert("time_s",child(row,"wall_final_s"))
+    out.insert("visible_samples",child(h,"n_processed"))
+    for k in ["coverage","label_correct","label_wrong"] {out.insert(k.clone(),child(h,k))}
+    out.insert("error_m",child(child(h,"err"),"mean"))
+    out.insert("misid_s",child(child(result,"identity"),"misid_s"))
+    json(out)
+}
+
+priv fn comparison(a:std.json.Value,b:std.json.Value) -> std.json.Value needs {std.sys.Fs,std.sys.Env,storage.SQLite,vision.Media} fails {Error} {
+    let changed = comparable(a,b)?
+    let x = measures(a)?
+    let y = measures(b)?
+    let delta:Map<str,std.json.Value> = Map.new()
+    for k in map_of(x).keys() {
+        if child(x,k).is_null() || child(y,k).is_null() {delta.insert(k.clone(),.Null)}
+        else if k == "visible_samples" {put(mut delta,k,jint(y,k)-jint(x,k))}
+        else {put(mut delta,k,jnum(y,k)-jnum(x,k))}
+    }
+    let result:Map<str,std.json.Value> = Map.new()
+    result.insert("baseline",x)
+    result.insert("candidate",y)
+    put(mut result,"delta",delta)
+    put(mut result,"changed",changed)
+    json(result)
+}
+
+test "comparison rejects changed inputs but records settings differences" {
+    let a = std.json.Value.parse(r#"{"job_id":"a","fingerprint":"abc","settings":{"fps":10}}"#)?
+    let b = std.json.Value.parse(r#"{"job_id":"b","fingerprint":"abc","settings":{"fps":5}}"#)?
+    let c = std.json.Value.parse(r#"{"job_id":"c","fingerprint":"xyz","settings":{"fps":10}}"#)?
+    assert (try comparable(a,c)).is_err() && (try comparable(a,a)).is_err()
+    let changes = comparable(a,b)?
+    assert index_number(changes.get("fps")?,1) == 5.0
+}

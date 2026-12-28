@@ -14,3 +14,28 @@ priv fn export_group(mut items:Vec<ExportImage>) needs {vision.Media,std.sys.Fs,
         if result is .Err(err) {fail inference.Error{message:err.message.clone()}}
     }
 }
+
+test "bounded JPEG batches match serial camera exports and propagate write errors" {
+    provide {std.sys.Host,vision.Media,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let items:Vec<ExportImage>=[]
+        for i in 0..4u64 {
+            let image=vision.Frame.black(128,96) ?? fail std.NotFound{}
+            std.slice.fill(mut image.bgr,(i*50).to_u8())
+            let path=tmp.join("serial-$i.jpg")?
+            inference.export_image(image,0.5,path) ?? fail std.NotFound{}
+            items.push(ExportImage{path:tmp.join("parallel-$i.jpg")?,frame:move image,scale:0.5})
+        }
+        export_group(mut items) ?? fail std.NotFound{}
+        assert items.is_empty()
+        for i in 0..4u64 {
+            let a=std.sys.Fs.read(tmp.join("serial-$i.jpg")?)?
+            let b=std.sys.Fs.read(tmp.join("parallel-$i.jpg")?)?
+            assert a==b
+        }
+        let frame=vision.Frame.black(40,20) ?? fail std.NotFound{}
+        items.push(ExportImage{path:tmp.path(),frame:move frame,scale:1.0})
+        assert (try export_group(mut items)).is_err()
+    }
+}

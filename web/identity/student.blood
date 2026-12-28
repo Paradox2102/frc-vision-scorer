@@ -59,7 +59,7 @@ priv fn sample_call(reads:[inference.Read],teams:[str],mut stats:Map<str,std.jso
 
 @derive(Copy)
 priv struct Request {wid:u64,k:u64,target:Target,crop:vision.Rect}
-priv struct Batch {crops:Vec<vision.Frame> = [],colours:Vec<Option<str>> = []}
+priv struct Batch {boxes:Vec<vision.Rect>=[],crops:Vec<vision.Frame> = [],colours:Vec<Option<str>> = []}
 
 priv fn requests(windows:[Window],frames:[Frame],views:[inference.View],offset:f64) -> Map<u64,Vec<Request>> {
     let out = Map.new<u64,Vec<Request>>()
@@ -122,6 +122,7 @@ priv fn harvest(mut st:Stage,mut batch:Batch,img:vision.Frame,request:Request,bo
         let rect = padded(boxes[i].box,img.width,img.height) ?? continue
         let crop = img.crop(rect) ?? fail abort("bumper crop failed")
         if deinterlace { crop = vision.deinterlace_crop(crop) }
+        if st.capture.enabled {batch.boxes.push(rect)}
         batch.crops.push(move crop)
         batch.colours.push(boxes[i].colour.clone())
     }
@@ -135,6 +136,7 @@ priv fn read_student(mut worker:inference.Worker,mut st:Stage,batch:Batch,roster
         inference.Error {message} => fail abort(message)
     }
     if reads.len() != batch.crops.len() { fail abort("S1 returned invalid crop count") }
+    capture_student(mut st,batch,reads)
     st.student.insert("crops",num(reads.len()))
     st.student.insert("read_s",timed(start))
     let teams = roster.teams()
@@ -175,6 +177,7 @@ priv fn collect(mut worker:inference.Worker,mut st:Stage,p:Params,video:str,fram
         for r in items {
             let (tile,fired) = wide_tile(img,r.target,p.deinterlace) ?? fail abort("window tile failed")
             st.shots[r.wid].ks.push(r.k)
+            if st.capture.enabled {st.shots[r.wid].targets.push(r.target)}
             st.shots[r.wid].images.push(move tile)
             add(mut st.stats,"tiles",1)
             if fired { add(mut st.stats,"tiles_deinterlaced",1) }

@@ -267,7 +267,7 @@ class Pod:
             if "serve.sh restart" in cmd:
                 self.log.append(("restart",))
                 return "server up"
-            if "vllm_ctl.py start" in cmd:
+            if "parallax vllm start" in cmd:
                 self.log.append(("vllm", cmd.rsplit(" ", 1)[-1]))
                 return 'loading...\n{"ok": true}'
             raise AssertionError(cmd)

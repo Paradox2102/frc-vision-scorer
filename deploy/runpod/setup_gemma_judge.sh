@@ -34,7 +34,6 @@ import os, sys
 sys.path.insert(0, os.environ["FRC_APP"])
 import torch, transformers, peft
 from huggingface_hub import snapshot_download
-from web.frc_judge.server import resolve_adapter_dir
 
 print(f"gemma4 runtime: torch {torch.__version__} transformers {transformers.__version__} peft {peft.__version__}")
 repo = ${MODEL@Q}
@@ -43,6 +42,6 @@ print(f"  ok   base model {repo} -> {path}")
 asr = ${ASR_MODEL@Q}
 asr_path = snapshot_download(asr)
 print(f"  ok   ASR model {asr} -> {asr_path}")
-ad = resolve_adapter_dir(os.environ.get("FRC_JUDGE_ADAPTER") or None)
-print(f"  ok   LoRA adapter -> {ad}")
 PYEOF
+cd "$FRC_APP"
+.parallax-dev/blood/judge --prepare-adapter

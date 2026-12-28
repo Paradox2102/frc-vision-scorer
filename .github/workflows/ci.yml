@@ -53,7 +53,6 @@ jobs:
           (cd web && blood pkg fetch && blood check && blood test && blood lint)
           bash web/blood/build.sh
           bash web/host/build.sh
-          python -m pytest -q tests/test_native_host.py tests/test_native_calibration.py
       - name: Install headless Chromium for launcher tests
         run: python -m playwright install --only-shell chromium
       - name: Check launcher and deployment files
@@ -71,4 +70,4 @@ jobs:
       - name: Test tracking, identity, scoring and launcher contracts
         run: bash tests/cpu.sh
       - name: Validate hardware reports and comparison table
-        run: python -S -m benchmarks --check
+        run: ./parallax benchmarks --check

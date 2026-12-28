@@ -1,0 +1,186 @@
+namespace bench
+
+priv fn match_key(s:str) -> bool {
+    if !events.valid_match_key(s) || s.len() < 8 || !digits(s[0..4]) {return false}
+    let values = s.split("_")
+    let code = values[1]
+    if values[0].len() < 5 {return false}
+    if code.starts_with("qm") {return digits(code[2..code.len()])}
+    code.contains("m")
+}
+
+priv fn describe(path:str) -> str needs {vision.Media} fails {Error} {
+    let bad = "Cannot decode $path. Supply an H.264 MP4 with --video."
+    let info = vision.probe(path) ?? fail err(bad)
+    if info.fps <= 0.0 || !info.fps.is_finite() || (try vision.read_frame(path,0)).is_err() {fail err(bad)}
+    "${info.width}x${info.height} at ${decimal(info.fps)} fps"
+}
+
+priv fn download(key:str,path:str,inputs:Map<str,str>) needs {std.sys.Fs,std.sys.Process,std.sys.Env} fails {Error} {
+    let env = std.sys.Env.snapshot()
+    if inputs.get_view("TBA_API_KEY") is .Some(token) && !token.is_empty() {
+        env = std.sys.EnvMap.set(move env,"TBA_API_KEY",token) ?? fail err("Invalid TBA key.")
+    }
+    let message = "No usable download for $key. Check TBA access, Deno and FFmpeg, or supply --video /path/to/match.mp4."
+    let row = provide {std.sys.Env.Fixed(move env)} {
+        if events.get_api_key().is_empty() {fail err("Add a TBA key with ./parallax setup --keys or supply --video.")}
+        events.get_match(key) ?? fail err(message)
+    }
+    let videos = child(row,"videos")
+    for i in 0..videos.len() {
+        let v = videos.at(i) ?? continue
+        let id = jstr(v,"key")
+        if jstr(v,"type") != "youtube" || id.is_empty() || !allowed(id,"_-",128) {continue}
+        events.download_video("https://www.youtube.com/watch?v=$id",path) ?? fail err(message)
+        return
+    }
+    fail err(message)
+}
+
+priv fn same_video(a:str,b:str) -> bool needs {std.sys.Fs} {
+    let left = file_info(a) ?? return false
+    let right = file_info(b) ?? return false
+    left.dev == right.dev && left.inode == right.inode && left.inode_hi == right.inode_hi
+}
+
+priv fn prepare(key:str,video:Option<str>,inputs:Map<str,str>)
+        needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Process,std.sys.Random,vision.Media} fails {Error} {
+    let path = events.local_video_for(key)
+    let info = ""
+    if path is .Some(found) {
+        if video is .Some(source) && !same_video(found,source) {fail err("Existing recording at $found. Move it aside before importing another.")}
+        info = describe(found)?
+    } else {
+        let target = "data/videos/$key.mp4"
+        let id = std.Uuid.v4() ?? fail err("Cannot create a unique staging directory.")
+        let dir = "data/videos/.import-${id.text()}"
+        std.sys.Fs.make_dir_all("data/videos") ?? fail err("Cannot create data/videos.")
+        std.sys.Fs.create_dir_mode(dir,448) ?? fail err("Cannot create staging directory.")
+        defer {std.sys.Fs.remove_tree(dir) ?? ()}
+        let dest = "$dir/$key.mp4"
+        if video is .Some(source) {let _ = std.sys.Fs.copy_file(source,dest) ?? fail err("Cannot copy $source.")}
+        else {download(key,dest,inputs)?}
+        info = describe(dest)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(dest),std.path.OsPath.from_str(target)) ?? fail err("Cannot import to $target without overwriting a recording.")
+        path = .Some(target)
+    }
+    let local = path ?? fail err("No video available.")
+    emit("$local · $info · ${labels(key,LABELS).len()} hand-labelled robots")
+    emit("Start ./parallax start, then ./parallax dev run $key")
+}
+
+priv fn overrides(raw:str) -> Map<str,std.json.Value> fails {Error} {
+    let input = std.json.decode<Map<str,std.json.Value>>(raw) ?? fail err("--config-json must be a JSON object")
+    let settings = domain.registry(domain.model_defaults())
+    let out:Map<str,std.json.Value> = Map.new()
+    for key in input.keys_view() {
+        let knob = for entry in settings {
+            if entry.name == key || entry.aliases.contains(key) {break entry.clone()}
+        } else {fail err("unknown config knob: $key")}
+        if key != knob.name && input.contains(knob.name) {continue}
+        let v = domain.coerce_setting(knob.kind,input.get(key) ?? .Null) ?? fail err("$key: expected ${knob.kind}")
+        let issue = domain.validation_error(knob,v)
+        if !issue.is_empty() {fail err(issue)}
+        out.insert(knob.name.clone(),v)
+    }
+    if !out.contains("auto_period_only") {put(mut out,"auto_period_only",false)}
+    put(mut out,"gdrive_upload",false)
+    put(mut out,"gdrive_upload_video",false)
+    out
+}
+
+priv fn run_name(key:str) -> str needs {std.sys.Clock} {
+    let utc = std.time.format_rfc3339(std.sys.Clock.wall())
+    "$key-${utc[0..4]}${utc[5..7]}${utc[8..13]}${utc[14..16]}${utc[17..19]}Z"
+}
+
+priv fn run_job(args:Vec<str>,key:str,plan:std.json.Value)
+    needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Net,std.sys.Random,storage.SQLite,vision.Media} fails {Error} {
+    let name = arg(args,"--name") ?? run_name(key)
+    let dir = run_dir(name)?
+    if std.sys.Fs.exists(dir) ?? true {fail err("Run $name already exists. Choose a different --name.")}
+    let video = events.local_video_for(key) ?? fail err("Missing footage. Run ./parallax dev prepare $key first.")
+    let count = labels(key,LABELS).len()
+    emit("$key · ${describe(video)?} · $count hand-labelled robots")
+    let options = overrides(arg(args,"--config-json") ?? "{}")?
+    let raw = arg(args,"--port") ?? text(child(child(plan,"settings"),"port"))
+    let number = if raw == "" {8004u64} else {std.num.parse_u64(raw) ?? 0}
+    if number < 1 || number > 65535 {fail err("Invalid scorer port")}
+    if args.contains("--dry-run") {
+        emit("Would run $name on 127.0.0.1:$number with ${std.json.encode(options)}")
+        return
+    }
+    let job = submit(Submission {key:key.clone(),video:video,name:name.clone(),dir:dir,port:number.to_u16(),options:options})?
+    emit("$name · replay ${jstr(job,"job_id")} · ${jnum(job,"wall_final_s")} s to final result")
+    if count > 0 {emit("./parallax dev evaluate --name $name")}
+    else {emit("No hand labels. Inspect this replay in the scorer.")}
+}
+
+priv fn usage() needs {std.sys.Stdio} {
+    emit("Usage: parallax dev list")
+    emit("       parallax dev prepare MATCH [--video PATH]")
+    emit("       parallax dev run MATCH [--name NAME] [--config-json JSON] [--port PORT] [--dry-run]")
+    emit("       parallax dev evaluate (--latest | --name NAME | --replay ID) [--json]")
+    emit("       parallax dev compare BASELINE CANDIDATE [--json]")
+}
+
+priv fn developer(args:Vec<str>,plan:std.json.Value,inputs:Map<str,str>)
+    needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Net,std.sys.Random,storage.SQLite,vision.Media} fails {Error} {
+    if args.len() < 2 || args.contains("--help") || args.contains("-h") {usage();return}
+    let task = args[1]
+    let positional:Vec<str> = []
+    let i:u64 = 2
+    while i < args.len() {
+        let token = args[i]
+        if !token.starts_with("-") {positional.push(token.clone());i += 1;continue}
+        let option = token.split("=")
+        let key = option[0]
+        let flag = ((task == "evaluate" || task == "compare") && key == "--json") || (task == "evaluate" && key == "--latest") ||
+                   (task == "run" && key == "--dry-run")
+        if flag && key == token {i += 1;continue}
+        let valid = (task == "prepare" && key == "--video") ||
+                    (task == "run" && (key == "--name" || key == "--port" || key == "--config-json")) ||
+                    (task == "evaluate" && (key == "--name" || key == "--replay"))
+        if !valid {fail err("Unknown option $key.")}
+        if key == token {
+            if i+1 >= args.len() || args[i+1].starts_with("--") {fail err("Missing value for $key.")}
+            i += 1
+        }
+        i += 1
+    }
+    if task == "list" && positional.is_empty() {listed();return}
+    if task == "prepare" || task == "run" {
+        if positional.len() != 1 || !match_key(positional[0]) {fail err("Expected a TBA match key such as 2026cur_qm8.")}
+        if task == "prepare" {prepare(positional[0],arg(args,"--video"),inputs)?}
+        else {run_job(args,positional[0],plan)?}
+        return
+    }
+    if task == "compare" && positional.len() == 2 {
+        let result = comparison(saved(positional[0])?,saved(positional[1])?)?
+        if args.contains("--json") {emit(events.pretty(result))} else {print_comparison(result)}
+        return
+    }
+    if task == "evaluate" && positional.is_empty() {
+        let replay = arg(args,"--replay")
+        let named = arg(args,"--name")
+        let recent = args.contains("--latest")
+        if flag(recent)+flag(replay.is_some())+flag(named.is_some()) != 1.0 {fail err("Choose --latest, --name or --replay.")}
+        let id = if replay is .Some(prefix) {prefix.clone()} else {jstr(saved(named ?? latest()?)?,"job_id")}
+        let result = evaluate(id,replay.is_some())?
+        if args.contains("--json") {emit(events.pretty(result))} else {print_robots(result)}
+        return
+    }
+    usage()
+    fail err("Invalid dev command or arguments.")
+}
+
+test "dev jobs reject unknown inputs and disable automatic uploads" {
+    let opts = overrides(r#"{"sam2_track_fps":7,"gdrive_upload":true}"#)?
+    assert opts.get("sam3_track_fps")?.as_f64() == .Some(7.0)
+    assert opts.get("gdrive_upload")?.as_bool() == .Some(false)
+    assert opts.get("auto_period_only")?.as_bool() == .Some(false)
+    assert (try overrides(r#"{"secret":true}"#)).is_err()
+    assert match_key("2026cur_qm8") && match_key("2025abc_sf1m1")
+    assert !match_key("2026cur_qm8m2") && !match_key("../../bad")
+    assert (try run_dir("../unsafe")).is_err()
+}

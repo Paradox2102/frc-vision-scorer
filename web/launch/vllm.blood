@@ -1,0 +1,27 @@
+namespace launch
+
+priv fn vllm_cli(args:Vec<str>) -> u8
+        needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Stdio} fails {Error} {
+    if args.len()==2 && args[1]=="list" {emit(std.json.encode(domain.readers()));return 0}
+    let out=Map.new<str,std.json.Value>()
+    let started=std.sys.Clock.now()
+    if args.len()==2 && args[1]=="stop" {
+        inference.vllm_release(true)
+        out.insert("model",.Null)
+    }else if (args.len()==3 || (args.len()==5 && args[3]=="--timeout")) && args[1]=="start" {
+        let timeout=if args.len()==5 {std.num.parse_f64(args[4]) ?? 0.0}else{1200.0}
+        if !timeout.is_finite() || timeout<=0.0 {fail problem("Expected a positive timeout.")}
+        let model=inference.vllm_ready(args[2],timeout) catch {inference.Error{message,..}=>{
+            out.insert("ok",.Bool(false))
+            out.insert("error",.Str(message.clone()))
+            emit(std.json.encode(out))
+            return 1
+        }}
+        out.insert("model",.Str(move model))
+        for r in domain.readers() {if r.key==args[2] {out.insert("requested",.Str(r.hf_repo.clone()))}}
+    }else{fail problem("Use vllm list, start KEY [--timeout SECONDS], or stop.")}
+    out.insert("seconds",.from_f64((std.sys.Clock.now()-started).to_f64()/1e9))
+    out.insert("ok",.Bool(true))
+    emit(std.json.encode(out))
+    0
+}

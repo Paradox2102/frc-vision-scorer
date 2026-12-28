@@ -762,7 +762,20 @@ while line:=source.readline():
     assert meta["summary"]["selective_stats"]["main"]["sam_frames"] == 0
     assert meta["summary"]["timer_gate_fallback"]
     assert not list(folder.glob("tracking-*"))
-    assert client.get("/api/diagnostic/" + key).json()["type"] == "snapshot"
+    stream = client.get("/api/diagnostic/" + key)
+    assert stream.status_code == 200
+    rows = [json.loads(line) for line in stream.text.splitlines()]
+    assert any(row["type"] == "snapshot" for row in rows)
+    edges = [row for row in rows if row["type"] == "slot_boundary"]
+    assert edges and edges[0]["frame"] == 0 and "seed" in edges[0]["kinds"]
+    stats = meta["summary"]["diagnostics_summary"]
+    assert stats["gauges"]["frames"] == 6
+    assert stats["counters"]["tracker.assignment"] == 6
+    assert stats["timings"]["tracking"]["count"] == 6
+    trace = tmp_path / "web/replays" / key / "diagnostics.jsonl"
+    decisions = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert {row["job_id"] for row in decisions} == {key}
+    assert sum(row["event"] == "identity.created" for row in decisions) == 1
     assert (
         client.get(f"/api/replays/{key}/video", headers={"Range": "bytes=4-7"}).content
         == b"ftyp"

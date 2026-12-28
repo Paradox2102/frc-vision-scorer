@@ -3,6 +3,7 @@
 # and credentials enter only through the checkout bind mount at run time.
 set -eu
 version=0.0.25
+prefix="${BLOOD_INSTALL_DIR:-/opt/blood}"
 case "$(uname -m)" in
     x86_64) arch=x86_64 ;;
     arm64|aarch64) arch=arm64 ;;
@@ -22,7 +23,7 @@ else
     awk -v f="$file" '$2==f {print $1"  "f}' manifest >checksum
 fi
 sha256sum -c checksum
-mkdir -p /opt/blood
-tar -xzf "$file" -C /opt/blood
-test -s /opt/blood/std-store/sysroot.k2
-/opt/blood/blood --version
+mkdir -p "$prefix"
+tar -xzf "$file" -C "$prefix"
+test -s "$prefix/std-store/sysroot.k2"
+"$prefix/blood" --version

@@ -1,0 +1,87 @@
+namespace host
+
+// The replay trace is bounded. Counts continue after the JSONL budget is
+// exhausted so an operator can still see whether the issue persisted.
+priv struct DecisionLog {
+    boundaries:Vec<Map<str,std.json.Value>>=[]
+    job:str="",frame:i64=0,tick:u64=0,seconds:f64=0.0
+    events:u64=0,dropped:u64=0,lines:str=""
+    counters:Map<str,u64>=Map.new(),timings:Map<str,Vec<f64>>=Map.new()
+    previous:Vec<inference.Track>=[],holders:Map<u64,u64>=Map.new(),cuts:Set<u64>=Set.new()
+}
+@derive(std.Json)
+priv struct Decision {
+    schema_version:u64=1,event:str,job_id:str,source_frame:i64,processed_frame:u64,match_sec:f64
+    slot_id:Option<u64>,identity_id:Option<u64>,fused_track_id:Option<u64>
+    camera:Option<str>=.None,reason:Option<str>=.None,details:Map<str,std.json.Value>
+}
+
+priv fn trace_event(mut log:DecisionLog,name:str,slot:Option<u64>,id:Option<u64>,fused:Option<u64>,details:Map<str,std.json.Value>) {
+    log.counters.insert(name.clone(),(log.counters.get(name) ?? 0)+1)
+    if log.events>=100000 {log.dropped+=1;return}
+    let fields=details.clone()
+    let camera=(fields.remove("camera") ?? .Null).as_str()
+    let reason=(fields.remove("reason") ?? .Null).as_str()
+    let row=Decision{event:name.clone(),job_id:log.job.clone(),source_frame:log.frame,processed_frame:log.tick,
+        match_sec:log.seconds,slot_id:slot,identity_id:id,fused_track_id:fused,details:move fields,camera:move camera,reason:move reason}
+    log.lines.push(std.json.encode(row))
+    log.lines.push("\n")
+    log.events+=1
+}
+
+priv fn trace_timing(mut log:DecisionLog,name:str,seconds:f64) {
+    let samples=log.timings.remove(name) ?? Vec.new<f64>()
+    samples.push(seconds)
+    log.timings.insert(name.clone(),move samples)
+}
+
+@derive(std.Json)
+priv struct Distribution {count:u64,total:f64,mean:f64,max:f64,p50:f64,p90:f64,p95:f64,p99:f64}
+
+priv fn trace_percentile(values:Vec<f64>,p:f64) -> f64 {
+    let index=(values.len()-1).to_f64()*p
+    let lo=index.to_u64()
+    let hi=std.num.min(lo+1,values.len()-1)
+    values[lo]+(values[hi]-values[lo])*(index-lo.to_f64())
+}
+
+priv fn trace_distribution(values:Vec<f64>) -> Distribution {
+    let sorted=values.clone()
+    sorted.sort_by(|a,b| if a<b {.Less}else if a>b {.Greater}else{.Equal})
+    let sum=0.0
+    for x in sorted {sum+=x}
+    Distribution{count:values.len(),total:sum,mean:sum/values.len().to_f64(),max:sorted[sorted.len()-1],
+        p50:trace_percentile(sorted,0.50),p90:trace_percentile(sorted,0.90),
+        p95:trace_percentile(sorted,0.95),p99:trace_percentile(sorted,0.99)}
+}
+
+priv fn trace_result(a:Analysis) -> vision.Diagnostics {
+    let counts=a.decisions.counters.clone()
+    for key in a.ids.stats.keys_view() {counts.insert("identity.$key",a.ids.stats.get(key) ?? continue)}
+    for key in a.field_ids.stats.keys_view() {counts.insert("fusion.$key",a.field_ids.stats.get(key) ?? continue)}
+    let timings=Map.new<str,Distribution>()
+    for k in a.decisions.timings.keys_view() {
+        let values=a.decisions.timings.get_view(k) ?? continue
+        if !values.is_empty() {timings.insert(k.clone(),trace_distribution(values))}
+    }
+    let gauges=Map.new<str,u64>()
+    gauges.insert("frames",a.done)
+    gauges.insert("identity.live",a.ids.live.len())
+    gauges.insert("identity.bindings",a.ids.history.len())
+    let summary=Map.new<str,std.json.Value>()
+    cp_field(mut summary,"gauges",gauges)
+    cp_field(mut summary,"timings",timings)
+    cp_field(mut summary,"counters",counts)
+    cp_field(mut summary,"dropped_logs",a.decisions.dropped)
+    vision.Diagnostics{jsonl:std.bytes.of_str(a.decisions.lines),summary:cj(summary)}
+}
+
+test "trace counters outlive the bounded replay events and timing interpolation is linear" {
+    let log=DecisionLog{events:99999}
+    for _ in 0..3u64 {trace_event(mut log,"tracker.assignment",.Some(0),.None,.None,Map.new())}
+    assert log.dropped==2 && (log.counters.get("tracker.assignment") ?? 0)==3
+    let event=std.json.Value.parse(log.lines)?
+    assert (event.get("slot_id") ?? .Null).as_i64()==.Some(0)
+    let timing=trace_distribution([4.0,1.0,3.0,2.0])
+    assert timing.p50==2.5 && timing.mean==2.5 && (timing.p90-3.7).abs()<1e-8
+}

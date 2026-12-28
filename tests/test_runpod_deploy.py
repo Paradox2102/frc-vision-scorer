@@ -298,17 +298,19 @@ def test_event_state_filter():
 
 def test_filtered_code_tar_from_head():
     data, names = cli.filtered_code_tar("HEAD")
-    assert "web/app.py" in names and "web/field/season.py" in names
+    assert "web/app.py" not in names and "web/field/season.py" not in names
+    assert {"parallax", "web/host/build.sh", "web/scorer_process.sh", "web/package.lock",
+            "deploy/docker/install-blood.sh", "web/workspace.blood"} <= set(names)
     assert "data/field/2026-rebuilt-welded.json" in names
     assert not any(n.startswith(("web/uploads/", "web/replays/")) or n.endswith(".step") for n in names)
     assert len(data) < 20_000_000
     tf = tarfile.open(fileobj=io.BytesIO(data))
     assert set(tf.getnames()) >= set(names)
-    for folder, target in (("web/blood", "scorer"), ("web/domain", "domain"), ("web/scouting/blood", "scouting")):
+    workers = set(tf.extractfile("web/host/model-files.txt").read().decode().splitlines())
+    assert workers == {n for n in names if n.startswith("web/") and n.endswith(".py")}
+    assert not any(n.endswith(".so") for n in names)
+    for folder in ("web/host", "web/launch", "web/judge", "web/blood", "web/domain", "web/scouting/blood"):
         assert f"{folder}/package.blood" in names
-        library = f".parallax-dev/blood/{target}.so"
-        assert library in names
-        assert tf.extractfile(library).read(4) == b"\x7fELF"
 
 
 def test_shell_scripts_parse():

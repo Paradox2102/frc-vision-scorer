@@ -105,44 +105,52 @@ priv fn missing() -> http.Response { http.Response.status_json(404) }
 pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
     provide { std.sys.Host, storage.SQLite, vision.Media, hud.Draw, scoring.ImageOps, LocalTagJudge,ModelKeypoints } {
         if std.sys.Env.var("PARALLAX_CALIBRATION_JOB") is .Some(file) { return calibration_worker(file) }
-        let initial = read_settings()
-        let addr = std.sys.Env.var("FRC_HOST") ?? "0.0.0.0"
-        let port_str = std.sys.Env.var("FRC_PORT") ?? "8004"
-        let ip = std.sys.Ipv4Addr.parse(addr) ?? return 2
-        let port = std.num.parse_u64(port_str) ?? return 2
-        if port == 0 || port > 65535 { return 2 }
-        let signals = std.sys.Signals.open([.Int, .Term])?
-        defer signals.close() ?? ()
-        let db_path = std.sys.Env.var("PARALLAX_DB_PATH") ?? "frc_scorer.db"
-        initialize(db_path) catch { storage.Error { stage,code } => {
-            std.sys.Stdio.write_err_bytes("Database initialization failed at $stage ($code)\n")?
-            return 1
-        } }
-        let data = db_path.clone()
-        let jobs = std.sync.Shared.new_mutex<Jobs>(Jobs {renders:pending_renders(db_path) ?? []})
-        defer jobs.release_mutex()
-        let worker_db = db_path.clone()
-        let api = jobs.share()
-        let stream = jobs.share()
-        let ticks = jobs.share()
-        provide { Server(move initial,move db_path,move api), Streaming(move data,move stream), SocketPoll(move ticks),
-                  http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
-            let (server,handle) = http.BoundServer.bind(http.ServerConfig {addr:ip.bits(), port:port.to_u16(),tick_ms:.Some(20)})?
-            defer handle.release()
-            std.sys.Stdio.write_out("Parallax listening on $addr:$port\n") ?? ()
-            provide { std.tasks.PoolTasks } {
-                scope {
-                    let env = std.sys.Env.snapshot()
-                    let worker = fork {
-                        let local = env.clone()
-                        provide { std.sys.Env.Fixed(move local) } { dispatch_slots(jobs,worker_db,job_limit()) }
+        let extra=domain.env_file()
+        let env=std.sys.Env.snapshot()
+        for name in extra.keys_view() {
+            if std.sys.Env.var(name).is_some() || name=="PARALLAX_CALIBRATION_JOB" {continue}
+            env=std.sys.EnvMap.set(move env,name,extra.get(name) ?? "") ?? return 2
+        }
+        provide {std.sys.Env.Fixed(move env)} {
+            let initial = read_settings()
+            let addr = std.sys.Env.var("FRC_HOST") ?? "0.0.0.0"
+            let port_str = std.sys.Env.var("FRC_PORT") ?? "8004"
+            let ip = std.sys.Ipv4Addr.parse(addr) ?? return 2
+            let port = std.num.parse_u64(port_str) ?? return 2
+            if port == 0 || port > 65535 { return 2 }
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer signals.close() ?? ()
+            let db_path = std.sys.Env.var("PARALLAX_DB_PATH") ?? "frc_scorer.db"
+            initialize(db_path) catch { storage.Error { stage,code } => {
+                std.sys.Stdio.write_err_bytes("Database initialization failed at $stage ($code)\n")?
+                return 1
+            } }
+            let data = db_path.clone()
+            let jobs = std.sync.Shared.new_mutex<Jobs>(Jobs {renders:pending_renders(db_path) ?? []})
+            defer jobs.release_mutex()
+            let worker_db = db_path.clone()
+            let api = jobs.share()
+            let stream = jobs.share()
+            let ticks = jobs.share()
+            provide { Server(move initial,move db_path,move api), Streaming(move data,move stream), SocketPoll(move ticks),
+                      http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                let (server,handle) = http.BoundServer.bind(http.ServerConfig {addr:ip.bits(), port:port.to_u16(),tick_ms:.Some(20)})?
+                defer handle.release()
+                std.sys.Stdio.write_out("Parallax listening on $addr:$port\n") ?? ()
+                provide { std.tasks.PoolTasks } {
+                    scope {
+                        let env = std.sys.Env.snapshot()
+                        let worker = fork {
+                            let local = env.clone()
+                            provide { std.sys.Env.Fixed(move local) } { dispatch_slots(jobs,worker_db,job_limit()) }
+                        }
+                        defer { let _ = std.tasks.Task.join<(),std.tasks.NoError>(move worker) }
+                        defer close_sockets(jobs)
+                        server.run_on_signals(signals)?
                     }
-                    defer { let _ = std.tasks.Task.join<(),std.tasks.NoError>(move worker) }
-                    defer close_sockets(jobs)
-                    server.run_on_signals(signals)?
                 }
             }
+            0
         }
-        0
     }
 }

@@ -21,6 +21,6 @@ export UV_LINK_MODE=copy
 export YOLO_OFFLINE=1
 
 # uv + deno (yt-dlp's JS runtime for 720p/1080p YouTube formats) live on the
-# volume; web/app.py also looks in ~/.deno/bin, but PATH works everywhere.
-export PATH="$FRC_TOOLS/bin:$FRC_TOOLS/deno/bin:$PATH"
+# volume. Keep the native toolchain on the same persistent disk.
+export PATH="$FRC_TOOLS/blood/bin:$FRC_TOOLS/blood:$FRC_TOOLS/bin:$FRC_TOOLS/deno/bin:$PATH"
 export PYTHONUNBUFFERED=1

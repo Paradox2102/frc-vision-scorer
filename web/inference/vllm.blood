@@ -1,0 +1,143 @@
+namespace inference
+
+// An external endpoint can answer inference requests. Only a process launched
+// by this checkout may be replaced, put to sleep, woken or stopped.
+pub fn reader_model(key:str) -> domain.ReaderModel fails {Error} {
+    for row in domain.readers() {if row.key==key {return row.clone()}}
+    fail problem("Unknown VLM model: $key")
+}
+
+priv fn vllm_util(model:domain.ReaderModel,card:f64,override:str) -> f64 {
+    if !card.is_finite() || card<=0.0 {return model.gpu_util}
+    let wanted=std.num.parse_f64(override.trim()) ?? std.f64.NAN
+    if !wanted.is_finite() {
+        if card<30.0 {return model.gpu_util}
+        wanted=model.vram_gb ?? model.gpu_util*24.0
+    }
+    (std.num.clamp(wanted/card,0.05,0.92)*1000.0).round_ties_even()/1000.0
+}
+
+priv fn vllm_port() -> str needs {std.sys.Env} {std.sys.Env.var_non_empty("VLM_SERVER_PORT") ?? "8006"}
+priv fn vllm_url() -> str needs {std.sys.Env} {
+    let port=vllm_port()
+    let url=(std.sys.Env.var_non_empty("VLM_SERVER_URL") ?? "http://127.0.0.1:$port/v1").trim()
+    while url.ends_with("/") {url=url[0..url.len()-1].clone()}
+    url
+}
+
+priv fn managed_reader(url:str) -> bool needs {std.sys.Env} {
+    let port=vllm_port()
+    url=="http://127.0.0.1:$port/v1" || url=="http://localhost:$port/v1"
+}
+
+priv fn vlm_request(url:str,method:str,path:str) -> Option<str> needs {std.sys.Process} {
+    let base=if path=="/models" {url.clone()}else{url[0..url.len()-3].clone()}
+    let cmd=std.sys.argv_command(["curl","--disable","--silent","--fail","--noproxy","*","--max-time","5",
+        "--proto","=http,https","--request",method.clone(),"--","$base$path"])
+    cmd.stdout=.Capture
+    cmd.stderr=.Null
+    cmd.timeout_ns=6000000000
+    let reply=std.sys.Process.run(cmd) ?? return .None
+    if reply.timed_out {return .None}
+    .Some(reply.stdout.trim())
+}
+
+priv fn vlm_active(url:str) -> Option<str> needs {std.sys.Process} {
+    let doc=std.json.Value.parse(vlm_request(url,"GET","/models") ?? return .None) ?? return .None
+    let rows=doc.get("data") ?? return .None
+    let item=rows.at(0) ?? return .None
+    (item.get("id") ?? .Null).as_str()
+}
+
+priv fn vlm_sleeping(url:str) -> Option<bool> needs {std.sys.Process} {
+    let reply=vlm_request(url,"GET","/is_sleeping") ?? return .None
+    let row=std.json.Value.parse(reply) ?? return .None
+    (row.get("is_sleeping") ?? .Null).as_bool()
+}
+
+priv fn vlm_card() -> f64 needs {std.sys.Process} {
+    let probe=std.sys.argv_command(["nvidia-smi","--query-gpu=memory.total","--format=csv,noheader,nounits"])
+    probe.stdout=.Capture
+    probe.stderr=.Null
+    probe.timeout_ns=3000000000
+    let res=std.sys.Process.run(probe) ?? return 0.0
+    for line in res.stdout.lines() {return (std.num.parse_f64(line.trim()) ?? 0.0)/1024.0}
+    0.0
+}
+
+priv fn vlm_script(action:str,model:Option<domain.ReaderModel>) -> bool needs {std.sys.Process,std.sys.Env} {
+    let args:Vec<str>=["bash","web/stop_vllm.sh"]
+    let vars:Vec<str>=[]
+    for (key,value) in std.sys.Env.vars() {
+        if key=="VLM_MODEL_NAME" || key=="VLM_SERVER_GPU_UTIL" || key=="JEV_TYPESAFE_API_TOKEN" || key=="TBA_API_KEY" {continue}
+        vars.push("$key=$value")
+    }
+    if model is .Some(m) {
+        let card=vlm_card()
+        let ratio=vllm_util(m,card,std.sys.Env.var("VLM_SERVER_GPU_GB") ?? "")
+        vars.push("VLM_MODEL_NAME=${m.hf_repo}")
+        vars.push("VLM_SERVER_GPU_UTIL=$ratio")
+        args=["bash","web/start_vllm.sh"]
+        args.append_cloned(m.extra_serve_args)
+    }else if action=="status" {args.push("--status")}
+    let cmd=std.sys.argv_command(args)
+    cmd.stdout=.Null
+    cmd.stderr=.Null
+    cmd.timeout_ns=35000000000
+    cmd.env=.Some(move vars)
+    let result=std.sys.Process.run(cmd) ?? return false
+    !result.timed_out
+}
+
+priv fn vlm_transition(url:str,sleeping:bool) -> bool needs {std.sys.Process,std.sys.Clock} {
+    if vlm_sleeping(url)==.Some(sleeping) {return true}
+    if vlm_request(url,"POST",if sleeping {"/sleep?level=1"}else{"/wake_up"}).is_none() {return false}
+    let until=std.sys.Clock.now()+30000000000
+    while std.sys.Clock.now()<until {
+        if vlm_sleeping(url)==.Some(sleeping) {return true}
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+    false
+}
+
+pub fn vllm_release(stop:bool) needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    let url=vllm_url()
+    if !managed_reader(url) || !vlm_script("status",.None) {return}
+    if !stop && vlm_transition(url,true) {return}
+    let _=vlm_script("stop",.None)
+}
+
+pub fn vllm_ready(key:str,timeout:f64) -> str needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock} fails {Error} {
+    let model=reader_model(key)?
+    let url=vllm_url()
+    let own=managed_reader(url) && vlm_script("status",.None)
+    if vlm_active(url) is .Some(served) {
+        if served.contains(model.hf_repo) {
+            if !own || vlm_sleeping(url)!=.Some(true) || vlm_transition(url,false) {return served.clone()}
+        }
+        if !own {fail problem("Another vLLM server is using the selected endpoint. Check the served model.")}
+        vllm_release(true)
+    }
+    if !managed_reader(url) {fail problem("Cannot reach the configured vLLM endpoint.")}
+    if !vlm_script("start",.Some(move model)) {fail problem("Could not launch vLLM. Check the dedicated model environment.")}
+    let expected=reader_model(key)?.hf_repo
+    let end=std.sys.Clock.now()+(std.num.clamp(timeout,1.0,7200.0)*1e9).to_u64()
+    while std.sys.Clock.now()<end {
+        if vlm_active(url) is .Some(name) {
+            if name.contains(expected) {return name.clone()}
+            fail problem("The running reader serves a different model.")
+        }
+        if !vlm_script("status",.None) {fail problem("vLLM exited during initialization. Check its log.")}
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+    vllm_release(true)
+    fail problem("Timed out waiting for vLLM.")
+}
+
+test "large cards allocate the absolute reader budget and retain 24 GiB defaults" {
+    let model=reader_model("qwen3-vl-4b")?
+    assert vllm_util(model,24.0,"")==model.gpu_util
+    assert vllm_util(model,96.0,"18")==0.188
+    assert vllm_util(model,48.0,"invalid")==0.225
+    assert vllm_util(model,12.0,"24")==0.92
+}

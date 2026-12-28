@@ -18,7 +18,13 @@ pub struct RobotIdentity {
 pub struct Binding {
     identity_id:u64,slot:u64,start_frame:i64,end_frame:Option<i64>=.None
 }
+@derive(std.Json)
+pub struct Rejection {
+    slot_id:u64,candidate_id:Option<u64>=.None,max_sim:Option<f64>=.None,distance_m:Option<f64>=.None
+    cost:f64=999.0,reason:str="no_candidate",continuity_eligible:bool=false,slot_disrupted:bool,outcome:str="born"
+}
 pub struct Registry {
+    rejections:Map<u64,Rejection>=Map.new()
     live:Vec<RobotIdentity>=[], history:Vec<Binding>=[], active:Map<u64,u64>=Map.new()
     next:u64=0, stats:Map<str,u64>=Map.new(), feeds:Map<u64,Map<str,i64>>=Map.new()
     canonical:Map<u64,u64>=Map.new()
@@ -214,11 +220,22 @@ pub fn Registry.assign(mut reg:Registry,obs:Vec<Sighting>,settings:Map<str,std.j
     }
     let assigned:Map<u64,u64>=Map.new()
     let protected=Set.new<u64>()
-    let rejected:Map<u64,str>=Map.new()
+    reg.rejections=Map.new()
     let pairs=selective_assignment(costs,obs.len(),reg.live.len())?
     for (row,col) in pairs {
         let key=row*reg.live.len()+col
-        if costs[key]>=0.75 {rejected.insert(row,reasons[key].clone());continue}
+        if costs[key]>=0.75 {
+            let s=obs[row]
+            let r=reg.live[col]
+            if s.alliance==r.alliance {
+                let d=r.pos.distance(s.point)
+                reg.rejections.insert(s.slot,Rejection{slot_id:s.slot,candidate_id:.Some(r.id),
+                    max_sim:closest(r,s,config.per_camera),distance_m:.Some(d),cost:costs[key],
+                    reason:reasons[key].clone(),slot_disrupted:s.disrupted,
+                    continuity_eligible:!s.disrupted && r.slot==.Some(s.slot) && d<config.limit})
+            }
+            continue
+        }
         let id=reg.live[col].id
         assigned.insert(row,id)
         let _=protected.insert(id)
@@ -234,13 +251,20 @@ pub fn Registry.assign(mut reg:Registry,obs:Vec<Sighting>,settings:Map<str,std.j
             reg.count("matches")
             continue
         }
-        if !reg.space(s.alliance,protected) {reg.count("cap_rejected");continue}
+        let rejection=reg.rejections.remove(s.slot) ?? Rejection{slot_id:s.slot,slot_disrupted:s.disrupted}
+        if !reg.space(s.alliance,protected) {
+            rejection.outcome="cap_rejected"
+            reg.rejections.insert(s.slot,move rejection)
+            reg.count("cap_rejected")
+            continue
+        }
+        let why=rejection.reason.clone()
+        reg.rejections.insert(s.slot,move rejection)
         let r=RobotIdentity{id:reg.next,alliance:s.alliance.clone(),pos:s.point,last:n,born:n}
         update_robot(mut r,s,config,n)
         reg.live.push(move r)
         reg.next+=1
         reg.count("births")
-        let why=rejected.get(k) ?? "no_candidate"
         reg.count("births_$why")
     }
     reg.rebind(n)

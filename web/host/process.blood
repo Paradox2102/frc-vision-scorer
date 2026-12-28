@@ -1,6 +1,8 @@
 namespace host
 
 priv struct Analysis {
+    hindsight:Hindsight=Hindsight{}
+    decisions:DecisionLog=DecisionLog{}
     stream:Prefetched=Prefetched{}
     motion:Motion=Motion{}
     field_ids:inference.FieldIds=inference.FieldIds{}
@@ -95,9 +97,11 @@ priv fn analyze(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Analys
             let names=cj(scene.names)
             queue.with_mutex {mut jobs => jobs.classes=names.clone()}
         }
+        let association=std.sys.Clock.now()
         a.capture.apply(n,mut scene)
         let hidden=a.capture.occlusion(a.views,a.tr,n,scene)
         let fused=inference.fuse(scene.observations,job.input.config)
+        let originals:Vec<inference.Fused>=if a.hindsight.active {fused.clone()}else{[]}
         a.field_ids.assign(mut fused,job.input.config)
         read_bands(mut bands,mut fused,frame,a.views,n)
         let delta=if a.done==0 {a.stride}else{n-previous}
@@ -107,12 +111,18 @@ priv fn analyze(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Analys
             a.tr=move clean
             a.trails=Map.new()
         }
+        let portals:Map<str,Vec<f64>>=if a.hindsight.active {h_portals(a.tr)}else{Map.new()}
         a.tr.advance(fused,a.stride.to_f64()/info.fps,hidden)
         if inference.enabled(job.input.config,"rts_smooth",false) {
             record_motion(mut a.motion,a.tr,index,a.stride.to_f64()/info.fps,delta>2*a.stride)
         }
         previous=n
         a.ids.advance(a.tr,fused,info.fps/a.stride.to_f64(),index)?
+        trace_timing(mut a.decisions,"tracking",elapsed_s(association))
+        trace_slots(mut a.decisions,a.tr,a.ids,fused,job,index,a.done,info.fps,a.stride)
+        if a.hindsight.active {
+            h_update(mut a.hindsight,index,a.stride.to_f64()/info.fps,scene.observations,originals,fused,a.tr,hidden,portals,a.decisions.boundaries)
+        }
         let crops:Map<str,vision.Frame>=Map.new()
         for v in a.views {
             if v.calibration.is_some() && v.view.active_at(n) {
@@ -130,7 +140,9 @@ priv fn analyze(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Analys
             let inputs=scoring.launch_inputs(mut a.game,frame,input,crops)
             input.launch_net=.Some(launch_model(mut worker,launch,inputs)?)
         }
+        let score_start=std.sys.Clock.now()
         let update=scoring.step_views(mut a.game,frame,input,crops)
+        trace_timing(mut a.decisions,"scoring",elapsed_s(score_start))
         a.scores=ScorePair{blue:update.blue_score,red:update.red_score}
         a.points=update.robot_scores.clone()
         for event in update.events {rec.add_event(c_map(event))}
@@ -147,6 +159,7 @@ priv fn analyze(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Analys
         }else{hud.draw_frame(mut a.ctx,frame,record,labels,index) ?? fail inference.Error{message:"HUD failed at frame $index"}}
         let log:Option<Map<str,std.json.Value>>=if a.post {.Some(c_map(record))}else{.None}
         rec.add_frame(preview,move row,move log) ?? fail inference.Error{message:"Could not record frame $index"}
+        trace_timing(mut a.decisions,"hud",elapsed_s(draw_start))
         draw_time+=elapsed_s(draw_start)
         let progress=60.0+38.0*(a.done+1).to_f64()/frames.len().to_f64()
         let listening=queue.with_mutex {mut jobs =>
@@ -236,6 +249,7 @@ priv fn run_video(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,db_path:st
     let example=hud.draw_frame(mut a.ctx,frame,.Null,Map.new(),0) ?? fail inference.Error{message:"Cannot compose HUD"}
     let rec=vision.Recorder.open(dir,"hud.mp4",example,info.fps/a.stride.to_f64(),!a.post) ??
         fail inference.Error{message:"Cannot open replay recorder"}
+    a.hindsight=h_start(".parallax-dev/hindsight/captures",job,info.fps,a.stride,a.tr,a.views)
     let result=try frame_pass(queue,job,mut a,mut source,mut rec,field)
     if result is .Err(err) {vision.Recorder.abort(move rec);fail err}
     let replay=vision.Recorder.close_video(move rec) ?? fail inference.Error{message:"Cannot close replay encoder"}

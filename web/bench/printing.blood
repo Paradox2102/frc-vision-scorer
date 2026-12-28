@@ -1,0 +1,74 @@
+namespace bench
+
+priv fn pad(s:str,n:u64) -> str {
+    let out = ""
+    std.text.push_pad_start(mut out,s,n,std.text.Char(' '))
+    out
+}
+priv fn value(v:std.json.Value,k:str,d:u64) -> str {if jnum(v,k).is_finite() {fixed(jnum(v,k),d)} else {"-"}}
+priv fn pct(v:std.json.Value,k:str) -> str {if jnum(v,k).is_finite() {"${fixed(jnum(v,k)*100.0,0)}%"} else {"-"}}
+
+priv fn print_identity(v:std.json.Value,leader:str) needs {std.sys.Stdio} {
+    let line = "$leader  lost ${value(v,"lost_s",1)}s in ${jint(v,"lost_episodes")} eps (max ${value(v,"longest_lost_s",1)}s)"
+    line.push("  misID ${value(v,"misid_s",1)}s (cross ${value(v,"misid_cross_s",1)} / same ${value(v,"misid_same_s",1)})")
+    line.push("  wrong-colour slot ${pct(v,"wrong_colour_rate")} (own ${pct(v,"wrong_colour_own_half")} / opp ${pct(v,"wrong_colour_opp_half")})")
+    emit(line)
+}
+
+priv fn print_robots(v:std.json.Value) needs {std.sys.Stdio} {
+    let id = jstr(v,"replay_id")
+    let p = child(v,"params")
+    let intro = "replay ${id[0..std.num.min(id.len(),8u64)]}  ${jstr(v,"match_key")}  ${jstr(v,"created_at")}"
+    intro.push("  period=${jstr(p,"period")} window=${child(v,"window").encode()}")
+    intro.push("  radius=${jnum(p,"match_radius_m")} step=${jnum(p,"eval_step_s")}s lag=${jnum(p,"lag_ms")}ms")
+    emit(intro)
+    let warnings = child(v,"warnings")
+    for i in 0..warnings.len() {emit("  WARNING  ${text(warnings.at(i) ?? .Null)}")}
+    emit("  team  pos       align     n  proc   cov  errM errP90  lblOK  wrong  unlbl lblPres lblFar  sw     slot  est(n/cov/err)  unk")
+    let robots = child(v,"robots")
+    for i in 0..robots.len() {
+        let row = robots.at(i) ?? continue
+        let a = child(row,"visible")
+        let e = child(row,"estimated")
+        let pos = if jstr(row,"alliance") == "red" {"R"} else if jstr(row,"alliance") == "blue" {"B"} else {"?"}
+        pos.push(if child(row,"station").is_null() {"?"} else {text(child(row,"station"))})
+        let slot = if child(a,"main_slot").is_null() {"-"} else {"${jstr(a,"main_slot")}:${pct(a,"main_slot_share")}"}
+        let estimated = if jint(e,"n") == 0 {"-"} else {"${jint(e,"n")}/${pct(e,"coverage")}/${value(child(e,"err"),"mean",2)}"}
+        let line = "${pad(jstr(row,"team"),6)} ${pad(pos,4)} ${pad(jstr(row,"alignment"),11)}"
+        for k in ["n","n_processed"] {line.push(" ${pad(text(child(a,k)),5)}")}
+        line.push(" ${pad(pct(a,"coverage"),5)} ${pad(value(child(a,"err"),"mean",2),5)} ${pad(value(child(a,"err"),"p90",2),6)}")
+        for k in ["label_correct","label_wrong","unlabeled","label_present","label_on_wrong_robot"] {
+            line.push(" ${pad(pct(a,k),if k == "label_present" {7} else {6})}")
+        }
+        line.push(" ${pad(text(child(a,"slot_switches")),3)} ${pad(slot,8)}  ${pad(estimated,14)} ${jint(row,"n_unknown")}")
+        emit(line)
+    }
+    let h = child(v,"headline")
+    let errors = child(h,"err")
+    let summary = "  AGG visible  robots=${jint(h,"n_robots")} n=${jint(h,"n_processed")} cov=${pct(h,"coverage")}"
+    summary.push(" err mean/med/p90=${value(errors,"mean",2)}/${value(errors,"median",2)}/${value(errors,"p90",2)}")
+    summary.push(" lblOK=${pct(h,"label_correct")} wrong=${pct(h,"label_wrong")} unlbl=${pct(h,"unlabeled")}")
+    summary.push(" lblFar=${pct(h,"label_on_wrong_robot")} switches=${jint(h,"slot_switches")}")
+    emit(summary)
+    print_identity(child(v,"identity"),"  IDENTITY")
+    for i in 0..robots.len() {
+        let row = robots.at(i) ?? continue
+        print_identity(child(row,"identity"),"    ${pad(jstr(row,"team"),6)}")
+    }
+}
+
+priv fn print_comparison(v:std.json.Value) needs {std.sys.Stdio} {
+    let changed = child(v,"changed")
+    if changed.len() > 0 {emit("Changed settings  ${changed.encode()}")} else {emit("Changed settings  none (repeat or code change)")}
+    emit("Metric                 Baseline    Candidate        Delta")
+    for key in ["time_s","visible_samples","coverage","label_correct","label_wrong","error_m","misid_s"] {
+        let line = key.clone()
+        line.push(std.text.repeat(" ",18-key.len()))
+        for side in ["baseline","candidate","delta"] {
+            let result = child(v,side)
+            if child(result,key).is_null() {line.push("            —")}
+            else {line.push(pad(fixed(jnum(result,key),4),13))}
+        }
+        emit(line)
+    }
+}

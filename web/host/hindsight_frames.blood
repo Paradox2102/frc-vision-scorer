@@ -1,0 +1,227 @@
+namespace host
+
+priv fn h_vector(mut log:Hindsight,mut row:Map<str,std.json.Value>,embedding:[f64]) needs {std.sys.Fs} {
+    if embedding.is_empty() {return}
+    let data:Vec<u8>=[]
+    let values:Vec<f32>=[]
+    for x in embedding {
+        let v=x.to_f32()
+        if !v.is_finite() {log.omitted+=1;return}
+        data.push_u32_le(v.to_bits())
+        values.push(v)
+    }
+    let id=h_sha(data)
+    if !log.vectors.contains(id) {
+        if data.len()>log.assets {log.omitted+=1;return}
+        let out=Map.new<str,std.json.Value>()
+        cp_field(mut out,"id",id)
+        cp_field(mut out,"values",values)
+        h_append(mut log,"vector",cj(out))
+        log.assets-=data.len()
+        let _=log.vectors.insert(id.clone())
+    }
+    row.insert("embedding",.Str(move id))
+}
+
+priv fn h_detection(id:str,p:vision.XY,box:Option<inference.Box>,colour:str,score:f64,prob:Option<f64>,
+                    track:Option<i64>,cams:[str]) -> Map<str,std.json.Value> {
+    let row=Map.new<str,std.json.Value>()
+    cp_field(mut row,"id",id)
+    cp_field(mut row,"pos",[p.x,p.y].to_vec())
+    row.insert("box",if box is .Some(b) {cj(b.coords())}else{.Null})
+    cp_field(mut row,"color",colour)
+    cp_field(mut row,"score",score)
+    cp_field(mut row,"tracker_prob",prob)
+    cp_field(mut row,"det_conf",score)
+    cp_field(mut row,"track_id",track)
+    cp_field(mut row,"cams",cams.to_vec())
+    row
+}
+
+priv fn h_fused(mut log:Hindsight,id:str,d:inference.Fused,parents:Vec<str>)
+        -> Map<str,std.json.Value> needs {std.sys.Fs} {
+    let cameras:Vec<str>=[]
+    let embedding:Vec<f64>=[]
+    for m in d.members {
+        if !cameras.contains(m.camera) {cameras.push(m.camera.clone())}
+        if m.appearance.is_empty() {continue}
+        if embedding.is_empty() {embedding=Vec.filled<f64>(m.appearance.len(),0.0)}
+        if embedding.len()==m.appearance.len() {
+            for j in 0..embedding.len() {embedding[j]+=m.appearance[j]}
+        }
+    }
+    let norm=0.0
+    for v in embedding {norm+=v*v}
+    norm=norm.sqrt()
+    if norm>0.0 {for j in 0..embedding.len() {embedding[j]/=norm}}
+    let track:Option<i64>=if d.track_id is .Some(i) {.Some(i.to_i64())}else{.None}
+    let row=h_detection(id,d.point,d.box,d.color,d.confidence,d.tracking,track,cameras)
+    cp_field(mut row,"parents",parents)
+    h_vector(mut log,mut row,embedding)
+    row
+}
+
+// An observation ID remains unique when two masks land on the same field
+// point. Consume equal observations in input order for each transformation.
+priv fn h_index(d:inference.Observation,raw:[inference.Observation],mut used:Vec<bool>) -> Option<u64> {
+    for i in 0..raw.len() {
+        if !used[i] && d.camera==raw[i].camera && d.object==raw[i].object &&
+                d.point.x==raw[i].point.x && d.point.y==raw[i].point.y {
+            used[i]=true
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn h_parents(mut log:Hindsight,mut row:Map<str,std.json.Value>,prefix:str,
+                  raw:[inference.Observation],fusion:[inference.Fused],merged:[inference.Fused])
+        needs {std.sys.Fs} {
+    let raw_ids:Vec<str>=[]
+    let rows:Vec<Map<str,std.json.Value>>=[]
+    let counts=Map.new<str,u64>()
+    for m in raw {
+        let camera=m.camera
+        let n=counts.get(camera) ?? 0
+        counts.insert(camera.clone(),n+1)
+        let id="$prefix/$camera/$n"
+        let det=h_detection(id,m.point,m.box,m.color,m.confidence,m.tracking,m.object,[])
+        raw_ids.push(move id)
+        h_vector(mut log,mut det,m.appearance)
+        cp_field(mut det,"view",camera)
+        if m.center is .Some(c) {
+            cp_field(mut det,"center",[c.x,c.y].to_vec())
+            cp_field(mut det,"bearing",(m.point.y-c.y).atan2(m.point.x-c.x))
+        }
+        rows.push(move det)
+    }
+    cp_field(mut row,"raw",rows)
+    rows.clear()
+    let used=Vec.filled<bool>(raw.len(),false)
+    let origin=Vec.filled<u64>(raw.len(),0)
+    for i in 0..fusion.len() {
+        let parents:Vec<str>=[]
+        for m in fusion[i].members {
+            let j=h_index(m,raw,mut used) ?? {log.active=false;return}
+            parents.push(raw_ids[j].clone())
+            origin[j]=i
+        }
+        rows.push(h_fused(mut log,"$prefix/fusion/$i",fusion[i],parents))
+    }
+    cp_field(mut row,"fusion",rows)
+    rows.clear()
+    let ids=Vec.filled<Option<u64>>(fusion.len(),.None)
+    std.slice.fill(mut used,false)
+    for i in 0..merged.len() {
+        let parents:Vec<str>=[]
+        for m in merged[i].members {
+            let j=h_index(m,raw,mut used) ?? {log.active=false;return}
+            let k=origin[j]
+            if k>=ids.len() {log.active=false;return}
+            let id="$prefix/fusion/$k"
+            if !parents.contains(id) {parents.push(move id)}
+            ids[k]=merged[i].track_id
+        }
+        rows.push(h_fused(mut log,"$prefix/merged/$i",merged[i],parents))
+    }
+    cp_field(mut row,"dets",rows)
+    rows.clear()
+    for i in 0..ids.len() {
+        let id=Map.new<str,std.json.Value>()
+        cp_field(mut id,"parent","$prefix/fusion/$i")
+        cp_field(mut id,"track_id",ids[i])
+        rows.push(move id)
+    }
+    cp_field(mut row,"registry",rows)
+}
+
+@derive(std.Json)
+priv struct HindsightTrack {slot:u64,state:str,prediction:Vec<f64>,corner_only:bool}
+
+@derive(std.Json)
+priv struct HindsightFlag {view_occluded:bool,blind:bool}
+
+priv fn h_portals(tr:inference.Tracker) -> Map<str,Vec<f64>> {
+    let portals=Map.new<str,Vec<f64>>()
+    for t in tr.slots {
+        if t.portal is .Some(p) {portals.insert("${t.id}",[p.x,p.y,t.radius])}
+    }
+    portals
+}
+
+priv fn h_update(mut log:Hindsight,n:i64,dt:f64,raw:[inference.Observation],fusion:[inference.Fused],
+                  merged:[inference.Fused],tr:inference.Tracker,hidden:Map<u64,inference.Occlusion>,
+                  portals:Map<str,Vec<f64>>,boundaries:[Map<str,std.json.Value>]) needs {std.sys.Fs} {
+    if !log.active {return}
+    if log.seen.contains(n) {log.active=false;return}
+    let _=log.seen.insert(n)
+    let row=Map.new<str,std.json.Value>()
+    cp_field(mut row,"frame",n)
+    cp_field(mut row,"dt",dt)
+    cp_field(mut row,"early",false)
+    cp_field(mut row,"epochs",log.epochs)
+    let prefix="${log.id}/$n"
+    h_parents(mut log,mut row,prefix,raw,fusion,merged)
+    if !log.active {return}
+    let flags=Map.new<str,HindsightFlag>()
+    let assigned=Map.new<str,u64>()
+    let tracks:Vec<HindsightTrack>=[]
+    let unassigned:Vec<str>=[]
+    for t in tr.slots {
+        if hidden.get_view(t.id) is .Some(h) {
+            flags.insert("${t.id}",HindsightFlag{view_occluded:h.blocked,blind:h.blind})
+        }
+        if t.vector.len()<2 {continue}
+        if t.detection is .Some(i) {
+            let key="$n/${hud.slot_label(t.id.to_i64())}"
+            assigned.insert("$i",t.id)
+            log.links.insert(key.clone(),if log.links.contains(key) {""}else{"$prefix/merged/$i"})
+        }
+        tracks.push(HindsightTrack{slot:t.id,state:if t.missed>0 {"coasting"}else{"visible"},
+            prediction:[t.vector[0],t.vector[1]],corner_only:t.corner})
+    }
+    for i in 0..merged.len() {
+        if !assigned.contains("$i") {unassigned.push("$prefix/merged/$i")}
+    }
+    let events:Vec<Map<str,std.json.Value>>=[]
+    let bindings:Vec<Map<str,std.json.Value>>=[]
+    for item in boundaries {
+        let kinds=c_item(item,"kinds")
+        for i in 0..kinds.len() {
+            let kind=(kinds.at(i) ?? .Null).as_str() ?? continue
+            let change=item.clone()
+            cp_field(mut change,"event",kind)
+            if kind=="feed_change" {bindings.push(move change)}else{events.push(move change)}
+        }
+        log.boundaries.push(item.clone())
+    }
+    cp_field(mut row,"events",events)
+    cp_field(mut row,"bindings",bindings)
+    cp_field(mut row,"unassigned",unassigned)
+    cp_field(mut row,"tracks",tracks)
+    cp_field(mut row,"assigned",assigned)
+    cp_field(mut row,"flags",flags)
+    cp_field(mut row,"gated",tr.gated)
+    row.insert("zone",if tr.blind is .Some(z) {cj(z.summary())}else{.Null})
+    row.insert("portals",if portals.is_empty() {.Null}else{cj(portals)})
+    h_append(mut log,"update",cj(row))
+}
+
+priv fn hindsight_reads(mut log:Hindsight,capture:identity.ReaderCapture,provisional:std.json.Value) needs {std.sys.Fs} {
+    if !log.active || !capture.enabled || capture.reader.is_null() {return}
+    log.meta.insert("reader",capture.reader.clone())
+    for row in capture.students {h_append(mut log,"student",row)}
+    h_append(mut log,"provisional",provisional)
+    for digit in capture.digits {
+        let data=digit.details.clone()
+        let samples=digit.samples.clone()
+        for i in 0..samples.len() {
+            let key="${samples[i].frame}/${digit.slot}"
+            let id=log.links.get(key) ?? continue
+            if !id.is_empty() {samples[i].obs=.Some(move id)}
+        }
+        cp_field(mut data,"samples",samples)
+        h_append(mut log,"digits",cj(data))
+    }
+    for row in capture.lineups {h_append(mut log,"lineup",row)}
+}

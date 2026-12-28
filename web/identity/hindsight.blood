@@ -1,0 +1,139 @@
+namespace identity
+
+// Optional evidence for the private diagnostic writer. Keep raw images, model
+// credentials and private paths out of this type and out of replay metadata.
+pub struct ReaderCapture {
+    enabled:bool=false,reader:std.json.Value=.Null
+    students:Vec<std.json.Value>=[],digits:Vec<DigitCapture>=[],lineups:Vec<std.json.Value>=[]
+}
+
+pub struct DigitCapture {
+    slot:str,details:Map<str,std.json.Value>,samples:Vec<SampleCapture>=[],grid:str=""
+}
+
+@derive(std.Json)
+pub struct SampleCapture {
+    k:u64,frame:i64,target:Vec<f64>,tile:str,obs:Option<str>=.None
+}
+
+priv fn digest_sha256(bytes:[u8]) -> str {
+    let result=""
+    std.enc.push_hex(mut result,std.crypto.sha256(bytes),32)
+    result
+}
+
+priv fn snapshot<T:std.Json>(value:T) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(value)) ?? .Null
+}
+
+priv fn capture_student(mut st:Stage,batch:Batch,reads:[inference.Read]) {
+    if !st.capture.enabled || reads.len()!=batch.boxes.len() {return}
+    for wid in 0..st.shots.len() {
+        let shot=st.shots[wid]
+        for j in 0..std.num.min(shot.ks.len(),shot.ranges.len()) {
+            let (a,b)=shot.ranges[j]
+            if a>=b || b>reads.len() {continue}
+            let alternatives:Vec<std.json.Value>=[]
+            for i in a..b {
+                let rect=batch.boxes[i]
+                let box:Vec<u32>=[rect.x,rect.y,rect.x+rect.width,rect.y+rect.height]
+                let alt=std.json.object()
+                alt.push("box",snapshot(box))
+                alt.push("fingerprint",.Str(digest_sha256(batch.crops[i].bgr)))
+                alt.push("response",snapshot(reads[i]))
+                alternatives.push(std.json.ObjectBuilder.finish(move alt))
+            }
+            let item=std.json.object()
+            item.push("wid",num(wid))
+            item.push("k",num(shot.ks[j]))
+            item.push("alternatives",snapshot(alternatives))
+            st.capture.students.push(std.json.ObjectBuilder.finish(move item))
+        }
+    }
+}
+
+priv fn capture_digits(mut st:Stage,p:Params,views:[inference.View],frames:[Frame]) {
+    if !st.capture.enabled {return}
+    let info=std.json.object()
+    info.push("seed",num(std.hash.crc32(p.id).to_u64()))
+    info.push("model",opt(p.model))
+    info.push("s1",st.student.get("model") ?? .Null)
+    info.push("event_lineup",.Bool(p.event_lineup))
+    info.push("deinterlace",.Bool(p.deinterlace))
+    for v in views {
+        if vision.is_main_camera(v.view.name) {info.push("view",snapshot(v.view.crop.as_vec()));break}
+    }
+    st.capture.reader=std.json.ObjectBuilder.finish(move info)
+    for w in st.windows {
+        let shot=st.shots[w.wid]
+        let item=DigitCapture{slot:w.slot.clone(),details:Map.new()}
+        let tiles:Vec<str>=[]
+        let count=std.num.min(shot.targets.len(),std.num.min(shot.ks.len(),shot.images.len()))
+        for i in 0..count {
+            let k=shot.ks[i]
+            if k==0 || k>w.samples.len() || w.samples[k-1]>=frames.len() {continue}
+            let n=frames[w.samples[k-1]].number ?? continue
+            let t=shot.targets[i]
+            let hash=digest_sha256(shot.images[i].bgr)
+            tiles.push(hash.clone())
+            item.samples.push(SampleCapture{k:k,frame:n,target:[t.u,t.v,t.side.to_f64()],tile:move hash})
+        }
+        item.grid=digest_sha256(std.bytes.of_str(std.json.encode(tiles)))
+        item.details.insert("wid",num(w.wid))
+        item.details.insert("slot",opt(w.slot))
+        item.details.insert("fingerprint",shot.fingerprint.clone())
+        item.details.insert("grid",opt(item.grid))
+        item.details.insert("source",if shot.source.is_empty() {.Str("jev")}else{opt(shot.source)})
+        item.details.insert("calls",snapshot(shot.calls))
+        item.details.insert("s1",snapshot(shot.student))
+        item.details.insert("colors",snapshot(shot.colours))
+        st.capture.digits.push(move item)
+    }
+}
+
+priv fn capture_lineup(mut st:Stage,rows:Map<str,Row>,name:str,letters:Map<str,str>,jpeg:[u8],todo:[u64],failed:bool) {
+    if !st.capture.enabled {return}
+    let card=digest_sha256(jpeg)
+    let refs=Map.new<str,Vec<str>>()
+    let sources=Map.new<str,std.json.Value>()
+    let answers:Vec<std.json.Value>=[]
+    for team in rows.keys_view() {
+        let row=rows.get_view(team) ?? continue
+        let detail=std.json.object()
+        detail.push("own",num(row.own))
+        detail.push("borrowed",num(row.borrowed))
+        detail.push("elim",num(row.elim))
+        let origin=row.keys.clone()
+        origin.sort()
+        detail.push("from",snapshot(origin))
+        sources.insert(team.clone(),std.json.ObjectBuilder.finish(move detail))
+    }
+    let labels=std.json.object()
+    for label in ["A","B","C","D","E","F"] {
+        let team=letters.get(label) ?? continue
+        let row=rows.get_view(team) ?? continue
+        let hashes:Vec<str>=[]
+        for frame in row.images {hashes.push(digest_sha256(frame.bgr))}
+        refs.insert(team.clone(),move hashes)
+        labels.push(label.clone(),opt(team))
+    }
+    let keys=std.json.ObjectBuilder.finish(move labels)
+    for wid in todo {
+        if wid>=st.capture.digits.len() {continue}
+        let answer=std.json.object()
+        let parts:Vec<std.json.Value>=[opt(card),opt(st.capture.digits[wid].grid),keys.clone()]
+        answer.push("wid",num(wid))
+        answer.push("fingerprint",.Str(digest_sha256(std.bytes.of_str(std.json.encode(parts)))))
+        answer.push("scores",if failed {.Null}else{st.shots[wid].answer.clone()})
+        answers.push(std.json.ObjectBuilder.finish(move answer))
+    }
+    let row=std.json.object()
+    row.push("name",opt(name))
+    row.push("card",opt(card))
+    row.push("letters",keys)
+    row.push("references",snapshot(refs))
+    row.push("sources",snapshot(sources))
+    row.push("failed",.Bool(failed))
+    row.push("answers",snapshot(answers))
+    st.capture.lineups.push(std.json.ObjectBuilder.finish(move row))
+}

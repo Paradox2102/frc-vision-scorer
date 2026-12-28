@@ -35,10 +35,11 @@ import sys
 sys.path[:0] = [".", "deploy/runpod"]
 from huggingface_hub import snapshot_download
 import profiles
-from web import vlm_models
+import json, subprocess
+models = {row["key"]: row["hf_repo"] for row in json.loads(subprocess.check_output(["./parallax", "vllm", "list"]))}
 
 keys = sorted({a.knobs["vlm_model"] for a in profiles.ARMS if "vlm_model" in a.knobs})
 for k in keys:
-    repo = vlm_models.get(k).hf_repo
+    repo = models[k]
     print(f"  prefetch {k}: {repo} -> {snapshot_download(repo)}")
 PYEOF

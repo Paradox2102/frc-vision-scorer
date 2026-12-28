@@ -31,22 +31,39 @@ to 48 GB as a planning assumption. Set `--min-vram` to the model and batch
 requirement (at least 24 GB). Scoring an existing replay with
 `./parallax dev evaluate` needs no rental.
 
-By default the planner minimizes estimated compute cost when every eligible
-device has a timing. Otherwise it compares hourly rates and flags missing data.
-`--goal speed` compares measured devices only. With no eligible recommendation
-the command exits 1. `--match` uses median rental seconds for completed standard
-full runs of that match with default options. Check for software or input
-changes before relying on old samples. Timings pool regions and spot modes
-within a provider, GPU or SKU and memory size. For training or other workloads
-supply comparable measured seconds per device using the printed identifier,
-for example `--seconds jarvis/L4/24=1800` (illustrative only). Repeat for each
-device. These measurements override local history for this invocation.
-Include setup and transfers. Estimates exclude storage and interruption costs.
+### How the planner estimates cost
 
-Use the recommended provider, GPU and region when arranging compute. Training uses your own training command on the selected
-hardware. The planner does not provision training machines or change queued
-jobs. If a worktree lacks credentials, run in the configured checkout to
-reuse its private environment and local history.
+The default ranking uses the current hourly rate times median rental seconds
+divided by 3600. This includes setup and transfers between rental start and
+release. It excludes storage, billing increments and interruption costs.
+Measured offers come first. Unmeasured GPUs remain visible with no estimate.
+If no eligible device has a timing, the default falls back to hourly rates.
+`--goal speed` ranks measured devices by time and never falls back to price.
+The command exits 1 when it cannot recommend a device.
+
+The planner reads completed `.parallax-dev/cloud/*/job.json` records from
+the current checkout and other worktrees registered with the same local Git
+repository. It deduplicates job IDs and reports the sample count in
+`history_samples`. History stays local. Removing a worktree removes its
+samples from consideration. A separate clone has its own history.
+
+- Inference and evaluation use standard, single-match rentals with default
+  options. Use `--match KEY` to restrict estimates to one recording. The
+  default pools matches, so check the sample count and consider differences
+  in duration, settings and software. Batch and parallel runs are excluded.
+- Training requires completed rental records explicitly marked
+  `"workload": "training"`. Use `--training-profile NAME` to match a
+  `training_profile` for the same model, batch and training schedule.
+  Without a profile only unprofiled training records qualify. External
+  training commands do not automatically create these records.
+- Estimates group regions and spot modes by provider, GPU or SKU and VRAM.
+  To override an estimate for this invocation, supply measured seconds
+  using the printed identifier, for example `--seconds jarvis/L4/24=1800`
+  (illustrative only). Repeat for each device. Include setup and transfers.
+
+The planner never provisions machines or changes queued jobs. On macOS,
+fresh worktrees can reuse the Jarvis CLI login and Lambda Keychain entry
+described in [AGENTS.md](../../AGENTS.md#gpu-selection).
 
 # One reference match on Jarvis Labs
 

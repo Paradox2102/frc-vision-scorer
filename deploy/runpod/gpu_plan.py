@@ -2,9 +2,11 @@
 
 import json
 import math
+import os
 import statistics
 import subprocess
 from collections import defaultdict
+from pathlib import Path
 
 from . import lambda_cloud
 from .cloud_provider import PROVIDERS
@@ -19,25 +21,103 @@ def device(offer):
     return f"{offer['provider'].split()[0].lower()}/{sku}/{offer['vram']}"
 
 
-def timings(args):
-    samples = defaultdict(list)
-    if args.match:
-        if args.workload == "training":
-            raise ValueError(
-                "Use training measurements with --seconds instead of --match."
-            )
-        for path in (ROOT / ".parallax-dev/cloud").glob("*/job.json"):
-            job = json.loads(path.read_text())
-            if (
-                job["stage"] == "Complete"
-                and job["match"] == args.match
-                and job.get("analysis_mode", "standard") == "standard"
-                and not any(job["config"].values())
+def worktrees():
+    """Only consult registered local checkouts of this repository."""
+    yield ROOT
+    try:
+        listing = subprocess.check_output(
+            ["git", "-C", str(ROOT), "worktree", "list", "--porcelain", "-z"],
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return
+    for record in listing.split(b"\0\0"):
+        name, *fields = record.split(b"\0")
+        if (
+            not name.startswith(b"worktree ")
+            or b"bare" in fields
+            or any(field.startswith(b"prunable") for field in fields)
+        ):
+            continue
+        root = Path(os.fsdecode(name.removeprefix(b"worktree ")))
+        if root != ROOT and root.is_absolute():
+            yield root
+
+
+def history():
+    """Read individual snapshots without following links or copying private data."""
+    seen = set()
+    for root in worktrees():
+        folder = root / ".parallax-dev/cloud"
+        if folder.parent.is_symlink() or folder.is_symlink():
+            continue
+        for path in folder.glob("*/job.json"):
+            try:
+                if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+                    continue
+                job = json.loads(path.read_bytes())
+                if (
+                    not isinstance(job, dict)
+                    or job.get("stage") != "Complete"
+                    or job.get("tasks")
+                ):
+                    continue
+                identity = job.get("id") or path.parent.name
+                if not isinstance(identity, str) or identity in seen:
+                    continue
+                start, end = job["rental_start"], job["released"]
+                if not all(
+                    type(t) in (float, int) and math.isfinite(t) for t in (start, end)
+                ):
+                    continue
+                if not 0 <= start < end:
+                    continue
+                key = device(job["offer"])
+            except (
+                OSError,
+                ValueError,
+                TypeError,
+                KeyError,
+                IndexError,
+                AttributeError,
+                OverflowError,
             ):
-                seconds = job["released"] - job["rental_start"]
-                if 0 < seconds < math.inf:
-                    samples[device(job["offer"])].append(seconds)
-    result = {key: statistics.median(values) for key, values in samples.items()}
+                continue
+            seen.add(identity)
+            yield job, key, end - start
+
+
+def timings(args):
+    training = args.workload == "training"
+    if training and args.match:
+        raise ValueError("Use training measurements instead of --match.")
+    if args.training_profile and not training:
+        raise ValueError("--training-profile requires training.")
+    samples = defaultdict(list)
+    for job, key, seconds in history():
+        if training:
+            if (
+                job.get("workload") != "training"
+                or job.get("training_profile") != args.training_profile
+            ):
+                continue
+        else:
+            config = job.get("config")
+            if (
+                job.get("workload", "inference") not in ("inference", "evaluation")
+                or not isinstance(job.get("match"), str)
+                or not job["match"]
+                or (args.match and job["match"] != args.match)
+                or job.get("analysis_mode", "standard") != "standard"
+                or not isinstance(config, dict)
+                or any(config.values())
+            ):
+                continue
+        samples[key].append(seconds)
+    result = {
+        key: (statistics.median(values), len(values)) for key, values in samples.items()
+    }
     for measurement in args.seconds:
         try:
             key, value = measurement.rsplit("=", 1)
@@ -46,7 +126,7 @@ def timings(args):
                 raise ValueError
         except ValueError:
             raise ValueError("Expected --seconds DEVICE=positive_seconds") from None
-        result[key] = seconds
+        result[key] = (seconds, 0)
     return result
 
 
@@ -94,14 +174,18 @@ def plan(args):
         status[provider] = f"{len(eligible)} eligible of {len(offers)} available offers"
         for offer in eligible:
             key = device(offer)
-            seconds = times.get(key)
+            seconds, count = times.get(key, (None, 0))
             cost = offer["rate"] * seconds / 3600 if seconds else None
-            rows.append(dict(offer, device=key, seconds=seconds, usd=cost))
+            rows.append(
+                dict(
+                    offer, device=key, seconds=seconds, usd=cost, history_samples=count
+                )
+            )
 
     # Missing measurements must never look like zero runtime or free compute.
     if args.goal == "speed":
         basis = "seconds"
-    elif rows and all(row["seconds"] for row in rows):
+    elif any(row["seconds"] for row in rows):
         basis = "usd"
     else:
         basis = "rate"
@@ -134,8 +218,8 @@ def display(args):
             print(name, message)
         label = {
             "seconds": "fastest measured time",
-            "usd": "estimated workload cost",
-            "rate": "hourly rate (incomplete timing coverage)",
+            "usd": "estimated workload cost (measured devices first)",
+            "rate": "hourly rate (no eligible timings)",
         }[result["basis"]]
         print(f"{args.workload}, ≥{result['min_vram']} GB, ranked by {label}")
         for row in result["offers"]:
@@ -146,6 +230,10 @@ def display(args):
                 if row["seconds"]
                 else "  unmeasured"
             )
+            if row["history_samples"]:
+                estimate += f"  (history n={row['history_samples']})"
+            elif row["seconds"]:
+                estimate += "  (manual)"
             print(
                 f"{mark} {row['device']} {row['region']} {kind} "
                 f"${row['rate']:.2f}/h{estimate}"

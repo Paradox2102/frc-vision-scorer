@@ -41,7 +41,12 @@ def add_commands(parser):
     plan.add_argument(
         "--allow-spot", action="store_true", help="Include interruptible GPUs"
     )
-    plan.add_argument("--match", help="Use standard full-match history for this match")
+    plan.add_argument(
+        "--match", help="Restrict standard full-match history to this match"
+    )
+    plan.add_argument(
+        "--training-profile", help="Use a named model and batch profile for training"
+    )
     plan.add_argument(
         "--seconds",
         action="append",

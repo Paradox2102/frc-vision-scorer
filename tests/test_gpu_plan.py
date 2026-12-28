@@ -17,7 +17,9 @@ def plan(*args):
 
 
 @pytest.fixture(autouse=True)
-def inventory(monkeypatch):
+def inventory(monkeypatch, tmp_path):
+    monkeypatch.setattr(gpu, "ROOT", tmp_path)
+
     def offer(provider, name, memory, rate, **extra):
         return {
             "provider": gpu.NAMES[provider],
@@ -69,7 +71,7 @@ def test_override_and_failure_isolation(monkeypatch):
 
 def test_comparable_cost_and_speed():
     measured = ["--seconds", "lambda/gpu_1x_a6000/48=600"]
-    assert plan("evaluation", *measured)["basis"] == "rate"
+    assert plan("evaluation", *measured)["basis"] == "usd"
     assert (
         plan("evaluation", *measured, "--goal", "speed")["recommendation"]["gpu"]
         == "A6000"
@@ -109,3 +111,94 @@ def test_match_history(monkeypatch, inventory, tmp_path):
     assert result["recommendation"]["seconds"] == 150
     with pytest.raises(ValueError):
         plan("training", "--match", job["match"])
+
+
+def save_job(root, name, offer, seconds, **changes):
+    path = root / ".parallax-dev/cloud" / name / "job.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        json.dumps(
+            {
+                "stage": "Complete",
+                "match": "2026cur_qm8",
+                "config": {},
+                "offer": offer,
+                "rental_start": 100,
+                "released": 100 + seconds,
+                **changes,
+            }
+        )
+    )
+
+
+def test_linked_checkouts_share_cost_history(inventory, tmp_path, monkeypatch):
+    first, fresh = tmp_path / "initial repo", tmp_path / "fresh checkout"
+    subprocess.run(["git", "init", "-q", first], check=True)
+
+    def git(*args):
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                first,
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "-c",
+                "commit.gpgSign=false",
+                *args,
+            ],
+            check=True,
+        )
+
+    git("commit", "--allow-empty", "-qm", "initial")
+    git("worktree", "add", "--detach", "-q", fresh)
+    monkeypatch.setattr(gpu, "ROOT", fresh)
+    jarvis, cloud = inventory
+    save_job(first, "slow", jarvis[0], 3600)
+    save_job(first, "fast", cloud[0], 600, id="unique")
+    save_job(fresh, "copy", cloud[0], 600, id="unique")
+    save_job(first, "second", cloud[0], 1200)
+    save_job(first, "shared", jarvis[0], 1, tasks=[{}, {}])
+    save_job(first, "invalid", jarvis[0], -1)
+    save_job(first, "bad", jarvis[0], float("nan"))
+    save_job(first, "broken", jarvis[0], 100)
+    (first / ".parallax-dev/cloud/broken/job.json").write_text("{")
+    for workload in ("inference", "evaluation"):
+        result = plan(workload, "--allow-spot")
+        assert result["basis"] == "usd"
+        best = result["recommendation"]
+        assert best["gpu"] == "A6000" and best["history_samples"] == 2
+        assert best["seconds"] == 900 and best["usd"] == pytest.approx(1.09 / 4)
+        assert result["offers"][1]["history_samples"] == 1
+        assert result["offers"][-1]["usd"] is None
+    assert plan("inference", "--match", "2026cur_qm9")["basis"] == "rate"
+    assert plan("training")["basis"] == "rate"
+    override = plan("inference", "--seconds", "jarvis/L4/24=100")["recommendation"]
+    assert override["gpu"] == "L4" and override["history_samples"] == 0
+    assert not (fresh / ".parallax-dev/cloud/slow").exists()
+
+
+def test_training_and_missing_git(inventory, tmp_path, monkeypatch):
+    def unavailable(*args, **kwargs):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(gpu.subprocess, "check_output", unavailable)
+    save_job(tmp_path, "train", inventory[1][0], 500, workload="training")
+    save_job(
+        tmp_path,
+        "model",
+        inventory[1][0],
+        950,
+        workload="training",
+        training_profile="model-b",
+    )
+    assert plan("training")["recommendation"]["seconds"] == 500
+    assert (
+        plan("training", "--training-profile", "model-b")["recommendation"]["seconds"]
+        == 950
+    )
+    assert plan("inference")["basis"] == "rate"
+    with pytest.raises(ValueError):
+        plan("inference", "--training-profile", "model-b")

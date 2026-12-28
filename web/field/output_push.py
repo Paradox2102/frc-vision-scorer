@@ -24,8 +24,9 @@ range), so offline readers can:
 """
 from __future__ import annotations
 
+from web import native
+
 import copy
-import math
 from typing import Any, Callable, Iterable, Mapping, MutableMapping, Optional
 
 SUMMARY_KEY = "output_center_push"
@@ -34,23 +35,13 @@ SUMMARY_KEY = "output_center_push"
 def push_xy(xy, cam_xy, s: float):
     """``xy`` moved ``s`` m further from ``cam_xy`` along the ground ray
     (calibration.push_from_camera geometry)."""
-    dx, dy = float(xy[0]) - cam_xy[0], float(xy[1]) - cam_xy[1]
-    d = math.hypot(dx, dy)
-    if d < 1e-6 or s <= 0:
-        return [float(xy[0]), float(xy[1])]
-    k = s / d
-    return [float(xy[0]) + k * dx, float(xy[1]) + k * dy]
+    return native.call("project", [float(xy[0]), float(xy[1]), *cam_xy[:2], s, 0], 2)
 
 
 def unpush_xy(xy, cam_xy, s: float):
     """Exact inverse of :func:`push_xy` (the ray direction is unchanged and
     the pushed distance is >= s)."""
-    dx, dy = float(xy[0]) - cam_xy[0], float(xy[1]) - cam_xy[1]
-    d = math.hypot(dx, dy)
-    if d < 1e-6 or s <= 0:
-        return [float(xy[0]), float(xy[1])]
-    k = max(0.0, d - s) / d
-    return [cam_xy[0] + k * dx, cam_xy[1] + k * dy]
+    return native.call("project", [float(xy[0]), float(xy[1]), *cam_xy[:2], s, 1], 2)
 
 
 def _segments(frame_nums: Iterable[int],

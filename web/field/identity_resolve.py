@@ -17,8 +17,7 @@ most one slot) is tiny: for roster size r <= 3,
     sum_{k=0..min(3,r)} C(3, k) * P(r, k)
 
 which is exactly 34 when r == 3 (1 + 9 + 18 + 6). That is cheap enough to
-enumerate exhaustively via ``itertools.combinations`` (which 3 slots get a
-team) x ``itertools.permutations`` (which teams, in which slot order) and
+enumerate the subsets of slots and permutations of teams in Blood and
 take the true maximum, rather than reach for a general-purpose optimizer for
 a search space this size. The two alliances are independent (no roster
 overlap, no cross-alliance interactions in the objective), so the max total
@@ -46,7 +45,6 @@ their own reads and stitches the rest along feasible links instead.
 from __future__ import annotations
 
 from web import native
-import itertools
 import json
 from dataclasses import dataclass, field
 
@@ -170,42 +168,10 @@ def _best_alliance_assignment(
     tied at 3.5 but R1 can only take 6800) is not a tie of the joint
     optimum, so it is resolved, not contested.
     """
-    if native.enabled:
-        values = [min_score, SCORE_EPS, *(slot_scores[s][t] for s in slots for t in roster)]
-        indices = native.call("alliance", values, 3)
-        return ({s: roster[int(t) - 1] for s, t in zip(slots, indices) if t > 0},
-                {s for s, t in zip(slots, indices) if t < 0})
-    max_k = min(len(slots), len(roster))
-    best_total: float | None = None
-    best_count = -1
-    optima: list[dict[int, str]] = []
-
-    for k in range(0, max_k + 1):
-        for slot_subset in itertools.combinations(slots, k):
-            for team_perm in itertools.permutations(roster, k):
-                candidate = dict(zip(slot_subset, team_perm))
-                pair_scores = [slot_scores[slot_id][team]
-                               for slot_id, team in candidate.items()]
-                if any(score < min_score - SCORE_EPS for score in pair_scores):
-                    continue  # a sub-threshold pair may not be assigned
-                total_score = sum(pair_scores)
-                assigned_count = len(candidate)
-                if (best_total is None
-                        or total_score > best_total + SCORE_EPS
-                        or (abs(total_score - best_total) <= SCORE_EPS
-                            and assigned_count > best_count)):
-                    best_total, best_count = total_score, assigned_count
-                    optima = [candidate]
-                elif (abs(total_score - best_total) <= SCORE_EPS
-                        and assigned_count == best_count):
-                    optima.append(candidate)
-
-    if not optima:
-        return {}, set()
-    agreed = {slot_id: team for slot_id, team in optima[0].items()
-              if all(o.get(slot_id) == team for o in optima[1:])}
-    touched = {slot_id for o in optima for slot_id in o}
-    return agreed, touched - set(agreed)
+    values = [min_score, SCORE_EPS, *(slot_scores[s][t] for s in slots for t in roster)]
+    indices = native.call("alliance", values, 3)
+    return ({s: roster[int(t) - 1] for s, t in zip(slots, indices) if t > 0},
+            {s for s, t in zip(slots, indices) if t < 0})
 
 
 def assign_teams_global(

@@ -170,9 +170,6 @@ def pair_open_masks(grid: list[int], slots: tuple[int, ...], positions: dict,
 # --------------------------------------------------------------------------- #
 # Viterbi over slot->team permutations
 # --------------------------------------------------------------------------- #
-def _better(sc: float, sw: int, best_sc: float, best_sw: int) -> bool:
-    """Lexicographic (score, fewer swaps) with float tolerance."""
-    return sc > best_sc + SCORE_EPS or (abs(sc - best_sc) <= SCORE_EPS and sw < best_sw)
 
 
 def _viterbi(n: int, states: list[tuple], emis: list[list[float]],
@@ -188,37 +185,11 @@ def _viterbi(n: int, states: list[tuple], emis: list[list[float]],
             sw[i], sw[j] = sw[j], sw[i]
             row.append((index[tuple(sw)], (i, j)))
         neigh.append(row)
-    if native.enabled:
-        values = [len(states), len(masks_by_pos), lam, SCORE_EPS]
-        values.extend(s for row in neigh for s, _ in row)
-        values.extend(mask[k] for k in range(n) for mask in masks_by_pos.values())
-        values.extend(v for row in emis for v in row)
-        return list(map(int, native.call("viterbi", values, n)))
-    best = [(emis[0][s], 0) for s in range(len(states))]
-    back: list[list[int]] = []
-    for k in range(1, n):
-        cur, bk = [], []
-        for s in range(len(states)):
-            c_sc, c_sw, c_prev = best[s][0], best[s][1], s      # stay first: ties keep
-            for t, pair in neigh[s]:
-                if not masks_by_pos[pair][k]:
-                    continue
-                sc, sw = best[t][0] - lam, best[t][1] + 1
-                if _better(sc, sw, c_sc, c_sw):
-                    c_sc, c_sw, c_prev = sc, sw, t
-            cur.append((c_sc + emis[k][s], c_sw))
-            bk.append(c_prev)
-        best = cur
-        back.append(bk)
-    last = 0
-    for s in range(1, len(states)):
-        if _better(best[s][0], best[s][1], best[last][0], best[last][1]):
-            last = s
-    path = [last]
-    for k in range(n - 1, 0, -1):
-        path.append(back[k - 1][path[-1]])
-    path.reverse()
-    return path
+    values = [len(states), len(masks_by_pos), lam, SCORE_EPS]
+    values.extend(s for row in neigh for s, _ in row)
+    values.extend(mask[k] for k in range(n) for mask in masks_by_pos.values())
+    values.extend(v for row in emis for v in row)
+    return list(map(int, native.call("viterbi", values, n)))
 
 
 def _transposition(a: tuple, b: tuple) -> tuple[int, int]:

@@ -66,25 +66,29 @@ pub fn finalize(p: [f64], mut out: [f64]) -> u32 {
     1
 }
 
-// actions: 2 high-rate only, 3 analyze, 4 analyze after gap.
+// Rows contain action, raw-frame retention, OCR, identity audit, auto-path
+// recording. Actions 2/3/4 mean high-rate only, analyze, analyze after a gap.
+// The phase of each rate uses the processed index, even across camera cuts.
 @export("px_frames")
 pub fn frames(p: [f64], mut out: [f64]) -> u32 {
-    if p.len() < 3 || out.len() % 3 != 0 { return 0 }
-    let count = out.len()/3
+    if p.len() < 6 || out.len()%5 != 0 || p[2] < 1.0 || p[3] < 1.0 { return 0 }
+    let count = out.len()/5
     let prev = p[0]
     for j in 0..count {
-        out[j*3] = 2.0
-        out[j*3+1] = 0.0
-        out[j*3+2] = 0.0
+        out[j*5] = 2.0
+        for k in 1..5u64 { out[j*5+k] = 0.0 }
     }
-    for i in 3..p.len() {
-        if p[i] < p[0] || p[i] - p[0] >= count.to_f64() { return 0 }
-        let j = (p[i] - p[0]).to_u64()
-        out[j*3] = if i > 3 && p[i] - prev > p[1]*2.0 { 4.0 } else { 3.0 }
+    for i in 6..p.len() {
+        if p[i] < p[0] || p[i]-p[0] >= count.to_f64() { return 0 }
+        let j = (p[i]-p[0]).to_u64()
+        let index = i-6
+        out[j*5] = if index > 0 && p[i]-prev > p[1]*2.0 { 4.0 } else { 3.0 }
         for d in 1..=2u64 {
-            if j >= d { out[(j-d)*3+1] = 1.0 }
+            if j >= d { out[(j-d)*5+1] = 1.0 }
         }
-        if i >= 13 && p[2] >= 1.0 && (i-3) % p[2].to_u64() == 0 { out[j*3+2] = 1.0 }
+        if index >= 10 && index%p[2].to_u64() == 0 { out[j*5+2] = 1.0 }
+        if index%p[3].to_u64() == 0 { out[j*5+3] = 1.0 }
+        if p[i] >= p[4] && p[i] <= p[5] { out[j*5+4] = 1.0 }
         prev = p[i]
     }
     1

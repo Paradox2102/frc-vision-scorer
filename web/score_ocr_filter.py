@@ -80,37 +80,18 @@ class ScoreOcrFilter:
         if value is None:
             return None
         ref = 0 if self.last is None else self.last
-        if native.enabled:
-            dt = -1 if t is None or self.last_t is None else max(0.0, t - self.last_t)
-            action = native.call("score", [value, ref, self.max_jump, dt, self.burst_rate,
-                self.burst_s, self.sustained_rate, self._pending[-1] if self._pending else 0,
-                len(self._pending), self.run_max_step, self.confirm_reads])[0]
-            if action in (1, 4):
-                self._adopt(value, t)
-                self.resyncs += int(action == 4)
-                return value
-            if action == 3:
-                self._pending.clear()
-            if action in (2, 3):
-                self._pending.append(value)
-            self.rejected += 1
-            return None
-        if abs(value - ref) <= self.max_jump:
+        dt = -1 if t is None or self.last_t is None else max(0.0, t - self.last_t)
+        action = native.call("score", [value, ref, self.max_jump, dt, self.burst_rate,
+            self.burst_s, self.sustained_rate, self._pending[-1] if self._pending else 0,
+            len(self._pending), self.run_max_step, self.confirm_reads])[0]
+        if action in (1, 4):
             self._adopt(value, t)
+            self.resyncs += int(action == 4)
             return value
-        if value < ref or not self._reachable(value, ref, t):
-            # Far below the current score, or higher than the alliance could
-            # have scored since: never a re-sync candidate. Leave any upward
-            # run that is building intact.
-            self.rejected += 1
-            return None
-        if self._pending and not (0 <= value - self._pending[-1] <= self.run_max_step):
+        if action == 3:
             self._pending.clear()
-        self._pending.append(value)
-        if len(self._pending) >= self.confirm_reads:
-            self._adopt(value, t)
-            self.resyncs += 1
-            return value
+        if action in (2, 3):
+            self._pending.append(value)
         self.rejected += 1
         return None
 
@@ -119,11 +100,3 @@ class ScoreOcrFilter:
         if t is not None:
             self.last_t = t
         self._pending.clear()
-
-    def _reachable(self, value: int, ref: int, t: Optional[float]) -> bool:
-        if t is None or self.last_t is None:
-            return True
-        dt = max(0.0, t - self.last_t)
-        reach = (self.max_jump + self.burst_rate * min(dt, self.burst_s)
-                 + self.sustained_rate * max(0.0, dt - self.burst_s))
-        return value - ref <= reach

@@ -69,43 +69,13 @@ def build_view_frame_plan(
         raise ValueError(
             f"prompt_local_idx {prompt_local_idx} outside kept-frame list "
             f"of length {len(all_frames)}")
-    if native.enabled:
-        count, prompt, *values = native.call("view", [
-            prompt_local_idx, stride, dense_frames, start_frame is not None, start_frame or 0,
-            end_frame is not None, end_frame or 0, *all_frames], len(all_frames) + 2)
-        if count == 0:
-            raise ValueError(f"view window [{start_frame}, {end_frame}) keeps no frame")
-        source = list(map(int, values[:int(count)]))
-        return ViewFramePlan(source, {sf: i for i, sf in enumerate(source)}, int(prompt))
-    phase = prompt_local_idx % stride
-    if start_frame is None:
-        # Historical rule (byte-identical): the prompt survives an end_frame.
-        kept = [i for i in range(len(all_frames))
-                if (i < dense_frames or i % stride == phase)
-                and (end_frame is None or all_frames[i] < end_frame
-                     or i == prompt_local_idx)]
-        prompt_idx = kept.index(prompt_local_idx)
-    else:
-        def inside(i):
-            return (all_frames[i] >= start_frame
-                    and (end_frame is None or all_frames[i] < end_frame))
-        kept = [i for i in range(len(all_frames))
-                if (i < dense_frames or i % stride == phase) and inside(i)]
-        if not kept:
-            raise ValueError(
-                f"view window [{start_frame}, {end_frame}) keeps no frame")
-        if prompt_local_idx in kept:
-            prompt_idx = kept.index(prompt_local_idx)
-        else:
-            prompt_idx = min(range(len(kept)),
-                             key=lambda k: abs(kept[k] - prompt_local_idx))
-    source_frames = [all_frames[i] for i in kept]
-    source_to_local = {sf: vi for vi, sf in enumerate(source_frames)}
-    return ViewFramePlan(
-        source_frames=source_frames,
-        source_to_local=source_to_local,
-        prompt_idx=prompt_idx,
-    )
+    count, prompt, *values = native.call("view", [
+        prompt_local_idx, stride, dense_frames, start_frame is not None, start_frame or 0,
+        end_frame is not None, end_frame or 0, *all_frames], len(all_frames) + 2)
+    if count == 0:
+        raise ValueError(f"view window [{start_frame}, {end_frame}) keeps no frame")
+    source = list(map(int, values[:int(count)]))
+    return ViewFramePlan(source, {sf: i for i, sf in enumerate(source)}, int(prompt))
 
 
 def scale_frame_knob(frames: int, stride: float) -> int:

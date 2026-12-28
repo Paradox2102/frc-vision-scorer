@@ -99,59 +99,21 @@ def _summarize_ball_window(
     t1: float,
     alliance: str,
 ) -> dict:
-    if native.enabled:
-        robots = {}
-        values = [t0, t1, len(events)]
-        for ev in events:
-            robot = ev["robot"]
-            rid = robots.setdefault(str(robot), len(robots)) if robot is not None else -1
-            values.extend([ev["t_launch"], ev["hub_bound"] and ev["alliance"] == alliance,
-                           rid, ev["ambiguous"], ev["mult"]])
-        for ts, samples in air_samples or ():
-            values.extend([ts, int(samples.get(alliance, 0))])
-        total, unattr, frac, mean, peak, *counts = native.call("counts", values, 5 + len(robots)*2)
-        return {
-            "clean_by_r": {r: counts[i*2+1] for r, i in robots.items() if counts[i*2+1]},
-            "all_by_r": {r: counts[i*2] for r, i in robots.items() if counts[i*2]},
-            "total_hub_balls": total, "unattr_hub_balls": unattr, "ambiguity_frac": frac,
-            "mean_balls_in_air": mean, "peak_balls_in_air": int(peak),
-        }
-    clean_by_r: dict[str, float] = defaultdict(float)
-    all_by_r: dict[str, float] = defaultdict(float)
-    ambig = 0.0
-    unattr = 0.0
-    total = 0.0
+    robots = {}
+    values = [t0, t1, len(events)]
     for ev in events:
-        if not ev["hub_bound"] or ev["alliance"] != alliance:
-            continue
-        tl = ev["t_launch"]
-        if tl < t0 or tl > t1:
-            continue
-        m = ev["mult"]
-        total += m
-        rb = ev["robot"]
-        if rb is not None:
-            all_by_r[str(rb)] += m
-            if ev["ambiguous"]:
-                ambig += m
-            else:
-                clean_by_r[str(rb)] += m
-        else:
-            unattr += m
-    air_vals = [
-        int(cnts.get(alliance, 0))
-        for ts, cnts in (air_samples or ())
-        if t0 <= ts <= t1
-    ]
-    ambig_frac = (ambig + unattr) / total if total > 0.0 else 1.0
+        robot = ev["robot"]
+        rid = robots.setdefault(str(robot), len(robots)) if robot is not None else -1
+        values.extend([ev["t_launch"], ev["hub_bound"] and ev["alliance"] == alliance,
+                       rid, ev["ambiguous"], ev["mult"]])
+    for ts, samples in air_samples or ():
+        values.extend([ts, int(samples.get(alliance, 0))])
+    total, unattr, frac, mean, peak, *counts = native.call("counts", values, 5 + len(robots)*2)
     return {
-        "clean_by_r": dict(clean_by_r),
-        "all_by_r": dict(all_by_r),
-        "total_hub_balls": total,
-        "unattr_hub_balls": unattr,
-        "ambiguity_frac": ambig_frac,
-        "mean_balls_in_air": float(np.mean(air_vals)) if air_vals else 0.0,
-        "peak_balls_in_air": max(air_vals) if air_vals else 0,
+        "clean_by_r": {r: counts[i*2+1] for r, i in robots.items() if counts[i*2+1]},
+        "all_by_r": {r: counts[i*2] for r, i in robots.items() if counts[i*2]},
+        "total_hub_balls": total, "unattr_hub_balls": unattr, "ambiguity_frac": frac,
+        "mean_balls_in_air": mean, "peak_balls_in_air": int(peak),
     }
 
 
@@ -225,94 +187,16 @@ def _choose_multi_robot_weights(
     cfg: AttributionConfig,
 ) -> tuple[dict[str, float], str]:
     """Compute normalized attribution weights across 2+ simultaneous shooters."""
-    if native.enabled:
-        xp, available = match13.xp_ratios(active_robots, match13_xp,
-            period="auto" if period == "auto" else "teleop", min_xp=cfg.match13_min_xp)
-        values = [cfg.min_direct_balls, win_balls["ambiguity_frac"], cfg.max_ambiguity_frac,
-                  period == "auto", available]
-        for r in active_robots:
-            values.extend([win_balls["clean_by_r"].get(r, 0), active_s.get(r, 0.1),
-                           solo_rates.get(r, -1), xp.get(r, 0)])
-        tier, *weights = native.call("credit", values, len(active_robots) + 1)
-        names = ("fire_rate_direct", "fire_rate_solo_cal", "match13_xp", "duration_fallback")
-        return dict(zip(active_robots, weights)), names[int(tier)]
-    clean_by_r = win_balls["clean_by_r"]
-    total_clean = sum(float(clean_by_r.get(r, 0.0)) for r in active_robots)
-    ambig_frac = float(win_balls["ambiguity_frac"])
-
-    # Tier 2A: Direct high-Hz visual fire-rate / ball-count separation
-    # Require >=2 active shooters with clean visual counts (if only 1 of 2+ active shooters
-    # has clean balls, the other(s) are likely occluded/merged — fall through to solo_cal / M13).
-    n_with_clean = sum(1 for r in active_robots if float(clean_by_r.get(r, 0.0)) > 0.0)
-    max_ambig = min(cfg.max_ambiguity_frac, 0.38) if period == "auto" else cfg.max_ambiguity_frac
-
-    # Dense rapid-fire streams (>=8.5 b/s, e.g. dual-barrel/high-rate shooters) visibly merge
-    # in flight and under-count discrete 60Hz blobs relative to slower teammates; when all
-    # active shooters have calibrated solo rates and visual counts are severely under-counted,
-    # prefer empirical solo_cal over merged-stream blob counts.
-    all_have_solo = all(r in solo_rates for r in active_robots)
-    any_ultra_rapid = any(solo_rates.get(r, 0.0) >= 8.5 for r in active_robots)
-    exp_total_solo = (
-        sum(solo_rates[r] * max(float(active_s.get(r, 0.2)), 0.2) for r in active_robots)
-        if all_have_solo else 0.0
-    )
-    merged_rapid_stream = bool(
-        all_have_solo and any_ultra_rapid and exp_total_solo > 0.0
-        and total_clean < 0.45 * exp_total_solo
-    )
-
-    if (
-        not merged_rapid_stream
-        and total_clean >= cfg.min_direct_balls
-        and ambig_frac <= max_ambig
-        and n_with_clean >= 2
-    ):
-        raw_w = {}
-        for r in active_robots:
-            cb = float(clean_by_r.get(r, 0.0))
-            if r in solo_rates:
-                # Rescue dense rapid-fire streams where visual blob counting under-counts
-                # a robot's already-calibrated solo fire rate.
-                exp_b = solo_rates[r] * max(float(active_s.get(r, 0.2)), 0.2)
-                floor_frac = 0.65 if solo_rates[r] >= 8.5 else 0.35
-                raw_w[r] = max(cb, floor_frac * exp_b) if cb > 0.0 else (floor_frac * exp_b)
-            elif cb > 0.0:
-                raw_w[r] = cb
-            else:
-                raw_w[r] = 0.35
-        tot = sum(raw_w.values())
-        if tot > 0.0:
-            return {r: raw_w[r] / tot for r in active_robots}, "fire_rate_direct"
-
-    # Tier 2B: Solo-calibrated empirical fire rate from isolated volleys in this match
-    if all(r in solo_rates for r in active_robots):
-        raw_w = {
-            r: solo_rates[r] * max(float(active_s.get(r, 0.2)), 0.2)
-            for r in active_robots
-        }
-        tot = sum(raw_w.values())
-        if tot > 0.0:
-            return {r: raw_w[r] / tot for r in active_robots}, "fire_rate_solo_cal"
-
-    # Tier 3: Total balls in air + Match13 teleop (or auto) xP ratios
-    xp_w, used_m13 = match13.xp_ratios(
-        active_robots, match13_xp,
-        period=("auto" if period == "auto" else "teleop"),
-        min_xp=cfg.match13_min_xp,
-    )
-    if used_m13:
-        raw_w = {
-            r: xp_w[r] * max(float(active_s.get(r, 0.2)), 0.2)
-            for r in active_robots
-        }
-        tot = sum(raw_w.values())
-        if tot > 0.0:
-            return {r: raw_w[r] / tot for r in active_robots}, "match13_xp"
-
-    # Last resort when neither fire rates nor Match13 xP are available: active duration ratio
-    raw_w = {r: max(float(active_s.get(r, 0.1)), 0.1) for r in active_robots}
-    tot = sum(raw_w.values())
-    return {r: raw_w[r] / tot for r in active_robots}, "duration_fallback"
+    xp, available = match13.xp_ratios(active_robots, match13_xp,
+        period="auto" if period == "auto" else "teleop", min_xp=cfg.match13_min_xp)
+    values = [cfg.min_direct_balls, win_balls["ambiguity_frac"], cfg.max_ambiguity_frac,
+              period == "auto", available]
+    for r in active_robots:
+        values.extend([win_balls["clean_by_r"].get(r, 0), active_s.get(r, 0.1),
+                       solo_rates.get(r, -1), xp.get(r, 0)])
+    tier, *weights = native.call("credit", values, len(active_robots) + 1)
+    names = ("fire_rate_direct", "fire_rate_solo_cal", "match13_xp", "duration_fallback")
+    return dict(zip(active_robots, weights)), names[int(tier)]
 
 
 def attribute_match_points(

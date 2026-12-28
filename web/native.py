@@ -1,17 +1,17 @@
-"""Blood scorer ABI. The process selects an engine once, before accepting jobs."""
+"""Blood scorer ABI. This branch requires the native scorer. Use the original branch for Python."""
 
 import ctypes as c
 import os
+import hashlib
 from collections import Counter
 from contextvars import ContextVar
 from functools import cache
 from pathlib import Path
 
 LIBRARY = Path(__file__).resolve().parents[1] / ".parallax-dev/blood/scorer.so"
-ENGINE = os.getenv("PARALLAX_ENGINE", "blood" if LIBRARY.exists() else "python")
-if ENGINE not in ("python", "blood"):
-    raise ValueError("PARALLAX_ENGINE must be python or blood")
-enabled = ENGINE == "blood"
+ENGINE = "blood"
+if os.getenv("PARALLAX_ENGINE", ENGINE) != ENGINE:
+    raise ValueError("The Blood branch requires PARALLAX_ENGINE=blood")
 _calls = ContextVar("blood_calls", default=None)
 
 
@@ -20,7 +20,7 @@ def begin():
 
 
 def report():
-    return {"name": ENGINE, "calls": dict(_calls.get() or {})}
+    return {"name": ENGINE, "sha256": _digest, "calls": dict(_calls.get() or {})}
 
 
 def _record(name, ok):
@@ -74,19 +74,21 @@ class Decision(c.Structure):
     ]
 
 
-if enabled:
-    if not LIBRARY.is_file():
-        raise RuntimeError(
-            "Run bash web/blood/build.sh before starting with PARALLAX_ENGINE=blood"
-        )
-    _lib = c.CDLL(str(LIBRARY))
-    _lib.blood_last_trap_code.argtypes = []
-    _lib.blood_last_trap_code.restype = c.c_int32
-    _lib.read_decision.argtypes = [c.POINTER(Query)]
-    _lib.read_decision.restype = Decision
-    _slice = [c.c_void_p, c.c_size_t]
-    _lib.best_paths.argtypes = _slice * 3 + [c.c_double] + _slice * 2
-    _lib.best_paths.restype = c.c_uint32
+if not LIBRARY.is_file():
+    raise RuntimeError(
+        "Run bash web/blood/build.sh before starting with PARALLAX_ENGINE=blood"
+    )
+_digest = hashlib.sha256(LIBRARY.read_bytes()).hexdigest()
+_lib = c.CDLL(str(LIBRARY))
+_lib.blood_last_trap_code.argtypes = []
+_lib.blood_last_trap_code.restype = c.c_int32
+_lib.read_decision.argtypes = [c.POINTER(Query)]
+_lib.read_decision.restype = Decision
+_slice = [c.c_void_p, c.c_size_t]
+_lib.px_solve.argtypes = (
+    _slice * 3 + [c.c_double, c.c_uint64, c.c_uint32, c.c_double] + _slice * 2
+)
+_lib.px_solve.restype = c.c_uint32
 
 
 @cache
@@ -141,15 +143,19 @@ def read(
     return bool(result.due), REASONS[result.reason], result.priority, bool(result.audit)
 
 
-def paths(links, scores, restart):
+def paths(links, scores, restart, *, resolve=False):
     import numpy as np
 
+    if not links:
+        if len(scores):
+            raise ValueError("Missing observation windows")
+        return np.zeros(scores.shape, bool), np.zeros(scores.shape, float)
     windows = np.array([(lo, b) for lo, a, b, cost in links], dtype=np.uint64)
     costs = np.concatenate([cost.ravel() for lo, a, b, cost in links], dtype=np.float64)
     scores = np.require(scores, dtype=np.float64, requirements=["C", "A"])
     chosen = np.zeros(scores.shape, np.uint8)
     total = np.zeros(scores.shape, np.float64)
-    ok = _lib.best_paths(
+    ok = _lib.px_solve(
         windows.ctypes.data,
         windows.size,
         costs.ctypes.data,
@@ -157,18 +163,21 @@ def paths(links, scores, restart):
         scores.ctypes.data,
         scores.size,
         restart,
+        scores.shape[1],
+        resolve,
+        -np.inf,
         chosen.ctypes.data,
         chosen.size,
         total.ctypes.data,
         total.size,
     )
-    _record("best_paths", ok)
+    _record("optimize" if resolve else "best_paths", ok)
     return chosen.view(np.bool_), total
 
 
 def schedule(ranges, stride):
-    if not enabled or not ranges:
-        return [f for lo, hi in ranges for f in range(lo, hi + 1, stride)]
+    if not ranges:
+        return []
     n = sum(len(range(lo, hi + 1, stride)) for lo, hi in ranges)
     return list(
         map(int, call("schedule", [stride, *(x for pair in ranges for x in pair)], n))
@@ -176,8 +185,6 @@ def schedule(ranges, stride):
 
 
 def finalization(confirm, trace):
-    if not enabled:
-        return [1 if confirm else 0, 2, 3, 4, 5 if trace else 0, 6, 7]
     return list(map(int, call("finalize", [bool(confirm), bool(trace)], 7)))
 
 
@@ -186,22 +193,9 @@ def job_action(job, command=0, *, acquired=True, connected=True):
     terminal = job.status in ("completed", "error")
     stopped = bool(getattr(job, "_stopped", False))
     paused = bool(getattr(job, "_paused", False))
-    if enabled:
-        action, stopped, paused = call(
-            "job", [command, terminal, stopped, paused, acquired, connected], 3
-        )
-    else:
-        if terminal:
-            return 5
-        if command:
-            stopped = stopped or command == 3
-            paused = command == 1
-        if stopped:
-            action = 2
-        elif not acquired:
-            action = 3 if connected else 4
-        else:
-            action = int(paused)
+    action, stopped, paused = call(
+        "job", [command, terminal, stopped, paused, acquired, connected], 3
+    )
     if command and action != 5:
         job._stopped, job._paused = bool(stopped), bool(paused)
     return int(action)

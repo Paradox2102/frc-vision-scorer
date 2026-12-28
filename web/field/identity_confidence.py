@@ -84,62 +84,20 @@ def calculate_confidence_update(
     if config is None:
         config = ConfidenceConfig()
         
-    if native.enabled:
-        value, *flags = native.call("confidence", [
-            state.confidence, signals.is_confirmed, signals.is_observed, signals.relink_margin,
-            signals.has_vlm_read, signals.vlm_agrees, signals.vlm_contradicts, signals.roster_uniqueness_ok,
-            config.confirmed_floor, config.confident_margin, config.observation_rise, config.low_margin_drop,
-            config.decay_rate, config.vlm_reinforce, config.vlm_contradict, config.roster_conflict_drop,
-        ], 8)
-        names = ("confirmed_status_floor", "confident_observation", "low_margin_drop",
-                 "occlusion_decay", "vlm_agreement", "vlm_contradiction", "roster_conflict")
-        return ConfidenceUpdate(value, [reason for reason, flag in zip(names, flags) if flag])
-    conf = state.confidence
-    reasons = []
-    
-    if signals.is_confirmed:
-        conf = max(conf, config.confirmed_floor)
-        reasons.append("confirmed_status_floor")
-        
-    if signals.is_observed:
-        if signals.relink_margin >= config.confident_margin:
-            conf += config.observation_rise
-            reasons.append("confident_observation")
-        else:
-            conf -= config.low_margin_drop
-            reasons.append("low_margin_drop")
-    else:
-        conf -= config.decay_rate
-        reasons.append("occlusion_decay")
-        
-    if signals.has_vlm_read:
-        if signals.vlm_agrees:
-            conf += config.vlm_reinforce
-            reasons.append("vlm_agreement")
-        elif signals.vlm_contradicts:
-            conf -= config.vlm_contradict
-            reasons.append("vlm_contradiction")
-            
-    if not signals.roster_uniqueness_ok:
-        conf -= config.roster_conflict_drop
-        reasons.append("roster_conflict")
-        
-    # Clamp confidence
-    conf = max(0.0, min(1.0, conf))
-    
-    # If confirmed, maintain confirmed floor unless heavily contradicted
-    if signals.is_confirmed and not signals.vlm_contradicts:
-        conf = max(conf, config.confirmed_floor)
-        
-    return ConfidenceUpdate(new_confidence=float(conf), reasons=reasons)
+    value, *flags = native.call("confidence", [
+        state.confidence, signals.is_confirmed, signals.is_observed, signals.relink_margin,
+        signals.has_vlm_read, signals.vlm_agrees, signals.vlm_contradicts, signals.roster_uniqueness_ok,
+        config.confirmed_floor, config.confident_margin, config.observation_rise, config.low_margin_drop,
+        config.decay_rate, config.vlm_reinforce, config.vlm_contradict, config.roster_conflict_drop,
+    ], 8)
+    names = ("confirmed_status_floor", "confident_observation", "low_margin_drop",
+             "occlusion_decay", "vlm_agreement", "vlm_contradiction", "roster_conflict")
+    return ConfidenceUpdate(value, [reason for reason, flag in zip(names, flags) if flag])
 
 def read_backoff_sec(config: "ConfidenceConfig", fail_count: int, capped: bool = True) -> float:
     """Retry delay after `fail_count` consecutive failed reads: base * 1.5^n,
     clamped to config.backoff_max_sec when `capped` (the read clock fix)."""
-    if native.enabled:
-        return native.call("read_time", [1, capped, config.backoff_base_sec, fail_count, config.backoff_max_sec])[0]
-    delay = config.backoff_base_sec * (1.5 ** fail_count)
-    return min(delay, config.backoff_max_sec) if capped else delay
+    return native.call("read_time", [1, capped, config.backoff_base_sec, fail_count, config.backoff_max_sec])[0]
 
 
 def read_clock_sec(source_frame, processed_frame_num, fps, fixed: bool = True) -> float:
@@ -156,9 +114,7 @@ def read_clock_sec(source_frame, processed_frame_num, fps, fixed: bool = True) -
     stamps, retries and audits never came due. Kept only for A/B
     (VLM_READ_CLOCK_FIX=0).
     """
-    if native.enabled:
-        return native.call("read_time", [0, fixed, source_frame, processed_frame_num, fps or 10])[0]
-    return (source_frame if fixed else processed_frame_num) / (fps or 10.0)
+    return native.call("read_time", [0, fixed, source_frame, processed_frame_num, fps or 10])[0]
 
 
 def decide_vlm_read(
@@ -177,51 +133,9 @@ def decide_vlm_read(
     if config is None:
         config = ConfidenceConfig()
 
-    if native.enabled:
-        return ReadDecision(*native.read(current_match_time, last_vlm_time, last_success_time,
-            backoff_until, confidence, config, is_confirmed, needs_immediate_read,
-            last_read_failed, moved_since_read, unconfirmed_count))
-    if needs_immediate_read:
-        return ReadDecision(due=True, reason="immediate_read_requested", priority=10.0, is_audit=False)
-
-    if current_match_time < backoff_until:
-        return ReadDecision(due=False, reason="backed_off", priority=0.0, is_audit=is_confirmed)
-
-    # Novelty gate (unconfirmed retries only — audits and immediate reads are
-    # exempt): a failed read of an unmoved robot will fail again; wait for a
-    # new view or the periodic escape.
-    if (config.novelty_gate_enabled
-            and not is_confirmed
-            and last_read_failed
-            and not moved_since_read
-            and (current_match_time - last_vlm_time) < config.novelty_skip_max_sec):
-        return ReadDecision(due=False, reason="no_new_view", priority=0.0, is_audit=False)
-
-    if is_confirmed:
-        elapsed = current_match_time - last_success_time
-        if elapsed >= config.audit_floor_seconds:
-            priority = 1.0 + (elapsed - config.audit_floor_seconds) * 0.01
-            return ReadDecision(due=True, reason="audit_due", priority=priority, is_audit=True)
-        else:
-            return ReadDecision(due=False, reason="audit_not_due", priority=0.0, is_audit=True)
-    else:
-        elapsed = current_match_time - last_vlm_time
-        # Choose interval based on confidence level or unconfirmed count
-        if unconfirmed_count >= 4 or confidence < 0.4:
-            interval = config.unconfirmed_fast_interval_sec
-            base_priority = 5.0
-        elif unconfirmed_count >= 2 or confidence < 0.7:
-            interval = config.unconfirmed_med_interval_sec
-            base_priority = 4.0
-        else:
-            interval = config.unconfirmed_slow_interval_sec
-            base_priority = 3.0
-
-        if elapsed >= interval:
-            priority = base_priority + (elapsed - interval) * 0.1
-            return ReadDecision(due=True, reason="unconfirmed_retry", priority=priority, is_audit=False)
-        else:
-            return ReadDecision(due=False, reason="unconfirmed_not_due", priority=0.0, is_audit=False)
+    return ReadDecision(*native.read(current_match_time, last_vlm_time, last_success_time,
+        backoff_until, confidence, config, is_confirmed, needs_immediate_read,
+        last_read_failed, moved_since_read, unconfirmed_count))
 
 
 # ---- read-trigger telemetry -------------------------------------------------
@@ -309,20 +223,10 @@ def census_read_decision(
     Priority: CENSUS_BASE_PRIORITY + CENSUS_STARVE_SPAN / (1 + margin) + a
     capped overdue term — the weakest-evidence slot reads first whenever the
     pass budget (VLM_TOP_K, single-flight) is contested; always < 10."""
-    if native.enabled:
-        priority = native.call("census", [current_match_time, last_attempt_time, backoff_until,
-                               interval_sec, evidence_margin or 0, honor_backoff])[0]
-        reason = TRIGGER_CENSUS if priority > 0 else ("backed_off" if priority < 0 else "census_not_due")
-        return ReadDecision(priority > 0, reason, max(priority, 0.0), False)
-    if honor_backoff and current_match_time < backoff_until:
-        return ReadDecision(due=False, reason="backed_off", priority=0.0, is_audit=False)
-    elapsed = current_match_time - last_attempt_time
-    if elapsed < interval_sec:
-        return ReadDecision(due=False, reason="census_not_due", priority=0.0, is_audit=False)
-    margin = max(0.0, float(evidence_margin or 0.0))
-    overdue = min(CENSUS_OVERDUE_MAX, (elapsed - interval_sec) * CENSUS_OVERDUE_RATE)
-    priority = CENSUS_BASE_PRIORITY + CENSUS_STARVE_SPAN / (1.0 + margin) + overdue
-    return ReadDecision(due=True, reason=TRIGGER_CENSUS, priority=priority, is_audit=False)
+    priority = native.call("census", [current_match_time, last_attempt_time, backoff_until,
+                           interval_sec, evidence_margin or 0, honor_backoff])[0]
+    reason = TRIGGER_CENSUS if priority > 0 else ("backed_off" if priority < 0 else "census_not_due")
+    return ReadDecision(priority > 0, reason, max(priority, 0.0), False)
 
 
 def should_queue_immediate_read(
@@ -339,11 +243,8 @@ def should_queue_immediate_read(
     from another escalation. Sentinel -999 times fail open so a fresh
     identity's first re-attachment still reads immediately.
     """
-    if (current_match_time - last_vlm_time) < cooldown_sec:
-        return False
-    if (current_match_time - last_immediate_queue_time) < cooldown_sec:
-        return False
-    return True
+    return bool(native.call("immediate", [current_match_time, last_vlm_time,
+                                          last_immediate_queue_time, cooldown_sec])[0])
 
 
 def occlusion_blocks_read(occ_entry) -> bool:
@@ -383,8 +284,7 @@ def blend_read_confidence(base_conf: float, digit_prob) -> float:
     """
     if digit_prob is None:
         return base_conf
-    return round(base_conf * (max(0.0, min(1.0, float(digit_prob))) ** 0.5), 3)
-
+    return round(native.call("damp", [base_conf, float(digit_prob), 0])[0], 3)
 
 
 def dedupe_batch_team_reads(reads):
@@ -398,23 +298,13 @@ def dedupe_batch_team_reads(reads):
     "2992?" label. The strongest read (conf x weight, first on ties) keeps
     the vote; ``None`` teams are never blocked (they cast no vote anyway).
     """
-    if native.enabled:
-        teams, values = {}, []
-        for team, conf, weight in reads:
-            if team is None:
-                values.extend([-1, 0, 0])
-            else:
-                values.extend([teams.setdefault(team, len(teams)), float(conf), float(weight)])
-        return list(map(bool, native.call("claims", values, len(reads))))
-    best_idx = {}
-    for i, (team, conf, weight) in enumerate(reads):
+    teams, values = {}, []
+    for team, conf, weight in reads:
         if team is None:
-            continue
-        score = float(conf) * float(weight)
-        if team not in best_idx or score > best_idx[team][1]:
-            best_idx[team] = (i, score)
-    winners = {i for i, _s in best_idx.values()}
-    return [team is None or i in winners for i, (team, _c, _w) in enumerate(reads)]
+            values.extend([-1, 0, 0])
+        else:
+            values.extend([teams.setdefault(team, len(teams)), float(conf), float(weight)])
+    return list(map(bool, native.call("claims", values, len(reads))))
 
 
 def tentative_claim_winners(vote_maps):
@@ -427,18 +317,10 @@ def tentative_claim_winners(vote_maps):
     slots both showed "2992?"); the HUD consults this map so only the
     strongest claimant renders the label.
     """
-    if native.enabled:
-        claims = [(rid, team, total) for rid in sorted(vote_maps)
-                  for team, total in (vote_maps[rid] or {}).items()]
-        keep = dedupe_batch_team_reads([(team, total, 1) for rid, team, total in claims])
-        return {team: rid for (rid, team, total), ok in zip(claims, keep) if ok}
-    winners = {}
-    for rid in sorted(vote_maps):
-        for team, total in (vote_maps[rid] or {}).items():
-            cur = winners.get(team)
-            if cur is None or total > cur[1]:
-                winners[team] = (rid, total)
-    return {team: rid for team, (rid, _t) in winners.items()}
+    claims = [(rid, team, total) for rid in sorted(vote_maps)
+              for team, total in (vote_maps[rid] or {}).items()]
+    keep = dedupe_batch_team_reads([(team, total, 1) for rid, team, total in claims])
+    return {team: rid for (rid, team, total), ok in zip(claims, keep) if ok}
 
 
 def vote_ray_cross_m(cam_center_xy, cam_det_pos, fused_pos):
@@ -446,21 +328,12 @@ def vote_ray_cross_m(cam_center_xy, cam_det_pos, fused_pos):
     ground ray ``cam_center_xy`` -> ``cam_det_pos``.
 
     Bearing is the trustworthy component of every camera's projection (range
-    is not, especially for low corner cameras — see fusion._ray_gate_score).
+    is not, especially for low corner cameras — see scorer.ray in web/blood/tracking.blood).
     A bumper crop is misattributed when the slot position it votes into does
     not sit near the ray its own camera saw it on. Returns None when the
     camera and detection coincide (no defined ray)."""
-    if native.enabled:
-        d = native.call("cross", [*cam_center_xy[:2], *cam_det_pos[:2], *fused_pos[:2]])[0]
-        return d if d >= 0 else None
-    cx, cy = float(cam_center_xy[0]), float(cam_center_xy[1])
-    dx, dy = float(cam_det_pos[0]) - cx, float(cam_det_pos[1]) - cy
-    n = (dx * dx + dy * dy) ** 0.5
-    if n < 1e-6:
-        return None
-    ux, uy = dx / n, dy / n
-    rx, ry = float(fused_pos[0]) - cx, float(fused_pos[1]) - cy
-    return abs(rx * uy - ry * ux)
+    d = native.call("cross", [*cam_center_xy[:2], *cam_det_pos[:2], *fused_pos[:2]])[0]
+    return d if d >= 0 else None
 
 
 def best_owned_team(votes, robot_id, winners):
@@ -502,8 +375,7 @@ def prob_vote_multiplier(prob, enabled: bool) -> float:
     was coasting) and a disabled gate leave the vote unchanged."""
     if not enabled or prob is None:
         return 1.0
-    p = max(0.0, min(1.0, float(prob)))
-    return round(max(0.25, p ** 0.5), 3)
+    return round(native.call("damp", [1, float(prob), 0.25])[0], 3)
 
 
 # A read at or above this confidence gets the full vote tier and may drive
@@ -525,15 +397,16 @@ def read_vote_base(res) -> float:
     the tracker-prob multiplier: 1.0 at confidence >= 0.85, else 0.5 (the
     long-standing step rule); a tentative read votes its probability p
     (capped below 0.5), so it is strictly weaker than any normal read."""
-    conf = float((res or {}).get("confidence") or 0.0)
-    if is_tentative_read(res):
-        return max(0.0, min(conf, TENTATIVE_VOTE_CAP))
-    return 1.0 if conf >= FULL_VOTE_CONF else 0.5
+    return _vote(res, FULL_VOTE_CONF)[0]
 
 
 def read_can_lock(res, min_conf: float = FULL_VOTE_CONF) -> bool:
     """True when a read may drive a lock / confirm path gated on ``min_conf``.
     Tentative reads never can, whatever their confidence."""
-    if is_tentative_read(res):
-        return False
-    return float((res or {}).get("confidence") or 0.0) >= min_conf
+    return bool(_vote(res, min_conf)[1])
+
+
+def _vote(res, min_conf):
+    confidence = float((res or {}).get("confidence") or 0)
+    return native.call("vote", [confidence, is_tentative_read(res), TENTATIVE_VOTE_CAP,
+                                FULL_VOTE_CONF, min_conf], 2)

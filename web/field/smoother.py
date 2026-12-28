@@ -13,22 +13,9 @@ knob."""
 from __future__ import annotations
 
 from web import native
-import numpy as np
 
 Q_ACCEL = 2.0   # matches _KF q
 R_MEAS = 0.05   # matches _KF r
-_H = np.array([[1.0, 0.0, 0.0, 0.0],
-               [0.0, 1.0, 0.0, 0.0]])
-_I4 = np.eye(4)
-
-
-def _fq(dt: float, q: float):
-    dt = max(float(dt), 1e-3)
-    F = np.eye(4)
-    F[0, 2] = F[1, 3] = dt
-    G = np.array([[0.5 * dt * dt, 0.0], [0.0, 0.5 * dt * dt],
-                  [dt, 0.0], [0.0, dt]])
-    return F, G @ (q * np.eye(2)) @ G.T
 
 
 def rts_smooth_segment(records, q=Q_ACCEL, r=R_MEAS):
@@ -45,58 +32,20 @@ def rts_smooth_segment(records, q=Q_ACCEL, r=R_MEAS):
         # but an all-coast segment has nothing to smooth against.
         return []
     last = measured[-1]
-    if native.enabled:
-        values = [q, r]
-        for i, rec in enumerate(records[:last+1]):
-            scale = rec.get("r_scale")
-            z = rec["z"]
-            values.extend([rec["dt"] if i else 0, z is not None, *(z if z is not None else (0, 0)),
-                           1 if scale is None else scale])
-        result = native.call("smooth", values, 4 * (last + 1))
-        return [{
-            "frame_num": rec["frame_num"],
-            "pos": tuple(result[4*i:4*i+2]),
-            "vel": tuple(result[4*i+2:4*i+4]),
-            "measured": rec["z"] is not None,
-            "corner_only": bool(rec.get("corner_only", False)),
-        } for i, rec in enumerate(records[:last+1])]
-    z0 = records[0]["z"]
-    x = np.array([z0[0], z0[1], 0.0, 0.0], float)
-    P = np.diag([r, r, 4.0, 4.0])          # mirrors _KF.__init__
-    xs_f, Ps_f = [x], [P]
-    xs_p, Ps_p = [x.copy()], [P.copy()]    # k=0 prediction unused by backward pass
-    for rec in records[1:]:
-        F, Q = _fq(rec["dt"], q)
-        xp = F @ x
-        Pp = F @ P @ F.T + Q
-        if rec["z"] is not None:
-            r_scale = rec["r_scale"] if rec["r_scale"] is not None else 1.0
-            R = (r * float(r_scale)) * np.eye(2)
-            S = _H @ Pp @ _H.T + R
-            K = Pp @ _H.T @ np.linalg.inv(S)
-            x = xp + K @ (np.asarray(rec["z"], float) - _H @ xp)
-            P = (_I4 - K @ _H) @ Pp
-        else:
-            x, P = xp, Pp
-        xs_p.append(xp); Ps_p.append(Pp)
-        xs_f.append(x); Ps_f.append(P)
-
-    n = last + 1
-    xs_s = [None] * n
-    xs_s[-1] = xs_f[last]
-    for k in range(n - 2, -1, -1):
-        F, _ = _fq(records[k + 1]["dt"], q)
-        # C = P_f F^T inv(P_p);  solve for stability instead of inv()
-        C = np.linalg.solve(Ps_p[k + 1].T, (Ps_f[k] @ F.T).T).T
-        xs_s[k] = xs_f[k] + C @ (xs_s[k + 1] - xs_p[k + 1])
-
+    values = [q, r]
+    for i, rec in enumerate(records[:last+1]):
+        scale = rec.get("r_scale")
+        z = rec["z"]
+        values.extend([rec["dt"] if i else 0, z is not None, *(z if z is not None else (0, 0)),
+                       1 if scale is None else scale])
+    result = native.call("smooth", values, 4 * (last + 1))
     return [{
-        "frame_num": records[k]["frame_num"],
-        "pos": (float(xs_s[k][0]), float(xs_s[k][1])),
-        "vel": (float(xs_s[k][2]), float(xs_s[k][3])),
-        "measured": records[k]["z"] is not None,
-        "corner_only": bool(records[k].get("corner_only", False)),
-    } for k in range(n)]
+        "frame_num": rec["frame_num"],
+        "pos": tuple(result[4*i:4*i+2]),
+        "vel": tuple(result[4*i+2:4*i+4]),
+        "measured": rec["z"] is not None,
+        "corner_only": bool(rec.get("corner_only", False)),
+    } for i, rec in enumerate(records[:last+1])]
 
 
 def smooth_history(history, q=Q_ACCEL, r=R_MEAS):

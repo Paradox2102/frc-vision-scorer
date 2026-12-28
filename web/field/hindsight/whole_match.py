@@ -192,70 +192,14 @@ def graph(times, xy, offsets):
 
 
 def best_paths(links, scores):
-    """Exact per-team max-sum DP. A restart has a fixed cost and no motion edge."""
-    if native.enabled and links and scores.shape[1] == 6:
-        return native.paths(links, scores, RESTART)
-    total = np.empty_like(scores)
-    parent = np.empty(scores.shape, dtype=int)
-    best = np.zeros(scores.shape[1])
-    end = np.full(len(best), -1)
-    for lo, a, b, cost in links:
-        values = total[lo:a, None, :] - cost[:, :, None]
-        total[a:b] = best - RESTART
-        parent[a:b] = end
-        if a > lo:
-            local = values.max(axis=0)
-            better = local > total[a:b]
-            total[a:b][better] = local[better]
-            parent[a:b][better] = (values.argmax(axis=0) + lo)[better]
-        total[a:b] += scores[a:b]
-        local = total[a:b].max(axis=0)
-        better = local > best
-        end[better] = (a + total[a:b].argmax(axis=0))[better]
-        best[better] = local[better]
-    chosen = np.zeros(scores.shape, dtype=bool)
-    for k, i in enumerate(end):
-        while i >= 0:
-            chosen[i, k] = True
-            i = parent[i, k]
-    return chosen, total
+    """One forward pass over the motion graph with independent paths."""
+    return native.paths(links, scores, RESTART)
 
 
 def optimize(times, xy, offsets, scores):
-    """Resolve contested measurements by comparing whole-path alternatives."""
-    links = graph(times, xy, offsets)
-    allowed = scores.copy()
-    while True:
-        chosen, total = best_paths(links, allowed)
-        clashes = np.flatnonzero(chosen.sum(axis=1) > 1)
-        if not len(clashes):
-            return chosen
-        # Best suffix after each detection, excluding the detection itself.
-        suffix = np.zeros_like(total)
-        future = np.zeros(scores.shape[1])
-        for lo, a, b, cost in reversed(links):
-            suffix[a:b] = np.maximum(suffix[a:b], future - RESTART)
-            tail = suffix[a:b] + allowed[a:b]
-            future = np.maximum(future, tail.max(axis=0))
-            if a > lo:
-                suffix[lo:a] = np.maximum(
-                    suffix[lo:a], (tail[None, :, :] - cost[:, :, None]).max(axis=1)
-                )
-        # Compare the cost of yielding each contested node. Each suffix
-        # can follow a different observation or a restart. This is a local
-        # bound, not an exact joint solve across all six paths.
-        through = total + suffix
-        for i in clashes:
-            j = offsets.searchsorted(i, side="right") - 1
-            bidders = np.flatnonzero(chosen[i])
-            alt = through[offsets[j] : offsets[j + 1], bidders].copy()
-            alt[i - offsets[j]] = -np.inf
-            loss = np.minimum(
-                through[i, bidders] - alt.max(axis=0), allowed[i, bidders] + RESTART
-            )
-            winner = bidders[np.argmax(loss + allowed[i, bidders])]
-            allowed[i, :] = -np.inf
-            allowed[i, winner] = scores[i, winner]
+    """Resolve competing claims by comparing alternate paths in Blood."""
+    chosen, _ = native.paths(graph(times, xy, offsets), scores, RESTART, resolve=True)
+    return chosen
 
 
 def solve(meta, trace, roster, fps, packed=None, panels=None, *, gap=2):

@@ -39,7 +39,6 @@ from __future__ import annotations
 
 from web import native
 import bisect
-import math
 from collections import Counter, defaultdict
 from typing import Optional
 
@@ -69,8 +68,6 @@ def build_runs(frames: list) -> dict:
     each run's first row. ``frames``: replay frames ({t, robots: [{slot,
     field_pos, ...}]}) in order; a frame without ``t`` belongs to no run."""
     run_of: dict = {}
-    last: dict = {}                               # slot key -> (t, xy, run id)
-    n_runs = 0
     slots, values = {}, [GAP_S, TELEPORT_MIN_M, TELEPORT_M_S]
     for fi, f in enumerate(frames):
         if f.get("t") is None:
@@ -84,26 +81,10 @@ def build_runs(frames: list) -> dict:
             base = str(r.get("slot") or "?")
             seen[base] += 1
             key = base if seen[base] == 1 else f"{base}#{seen[base]}"
-            if native.enabled:
-                values.extend([slots.setdefault(key, len(slots)), t, *pos[:2]])
-                run_of[(fi, ri)] = None
-                continue
-            prev = last.get(key)
-            new = prev is None or t - prev[0] > GAP_S
-            if not new:
-                d = math.dist(pos[:2], prev[1])
-                new = d > TELEPORT_MIN_M and d / max(t - prev[0], 1e-6) > TELEPORT_M_S
-            if new:
-                rid = n_runs
-                n_runs += 1
-            else:
-                rid = prev[2]
-            run_of[(fi, ri)] = rid
-            last[key] = (t, tuple(pos[:2]), rid)
-    if native.enabled:
-        ids = native.call("runs", values, len(run_of))
-        return dict(zip(run_of, map(int, ids)))
-    return run_of
+            values.extend([slots.setdefault(key, len(slots)), t, *pos[:2]])
+            run_of[(fi, ri)] = None
+    ids = native.call("runs", values, len(run_of))
+    return dict(zip(run_of, map(int, ids)))
 
 
 def _fill(row: dict, team: str) -> None:
@@ -114,62 +95,24 @@ def _fill(row: dict, team: str) -> None:
 def fill_bracketed(frames: list, run_of: dict) -> tuple:
     """Bracketed mode, in place. Returns (fills, stats): fills are
     (frame index, robot index, team) in the order written."""
-    if native.enabled:
-        teams, keys, rows = {}, {}, []
-        for fi, frame in enumerate(frames):
-            for ri, robot in enumerate(frame.get("robots") or []):
-                team = team_or_none(robot.get("team_number"))
-                tid = teams.setdefault(team, len(teams) + 1) if team else 0
-                key = (fi, robot.get("alliance"))
-                rows.append((run_of.get((fi, ri), -1) + 1, fi, ri, keys.setdefault(key, len(keys)), tid))
-        rows.sort()
-        values = [v for run, fi, ri, key, tid in rows for v in (run, key, tid)]
-        result = native.call("bracket", values, len(rows) + 2)
-        names = list(teams)
-        fills = []
-        for (_, fi, ri, _, orig), tid in zip(rows, result):
-            if tid and not orig:
-                team = names[int(tid) - 1]
-                _fill(frames[fi]["robots"][ri], team)
-                fills.append((fi, ri, team))
-        return fills, {"stretches": int(result[-2]), "blocked_by_alliance": int(result[-1])}
-    seq: dict = defaultdict(list)                 # run id -> [(fi, ri)] in time order
-    for (fi, ri), rid in sorted(run_of.items()):
-        seq[rid].append((fi, ri))
-    shown: dict = defaultdict(set)                # (fi, alliance) -> teams on screen
-    for fi, f in enumerate(frames):
-        for r in f.get("robots") or []:
-            team = team_or_none(r.get("team_number"))
-            if team:
-                shown[(fi, r.get("alliance"))].add(team)
-    fills: list = []
-    stretches = blocked = 0
-    for rid in sorted(seq):                       # = order of each run's first row
-        pts = seq[rid]
-        labs = [team_or_none(frames[fi]["robots"][ri].get("team_number")) for fi, ri in pts]
-        i = 0
-        while i < len(pts):
-            if labs[i] is not None:
-                i += 1
-                continue
-            j = i
-            while j < len(pts) and labs[j] is None:
-                j += 1
-            before = labs[i - 1] if i > 0 else None
-            after = labs[j] if j < len(pts) else None
-            if before and before == after:
-                stretches += 1
-                for fi, ri in pts[i:j]:
-                    row = frames[fi]["robots"][ri]
-                    on_screen = shown[(fi, row.get("alliance"))]
-                    if before in on_screen:
-                        blocked += 1
-                        continue
-                    _fill(row, before)
-                    on_screen.add(before)
-                    fills.append((fi, ri, before))
-            i = j
-    return fills, {"stretches": stretches, "blocked_by_alliance": blocked}
+    teams, keys, rows = {}, {}, []
+    for fi, frame in enumerate(frames):
+        for ri, robot in enumerate(frame.get("robots") or []):
+            team = team_or_none(robot.get("team_number"))
+            tid = teams.setdefault(team, len(teams) + 1) if team else 0
+            key = (fi, robot.get("alliance"))
+            rows.append((run_of.get((fi, ri), -1) + 1, fi, ri, keys.setdefault(key, len(keys)), tid))
+    rows.sort()
+    values = [v for run, fi, ri, key, tid in rows for v in (run, key, tid)]
+    result = native.call("bracket", values, len(rows) + 2)
+    names = list(teams)
+    fills = []
+    for (_, fi, ri, _, orig), tid in zip(rows, result):
+        if tid and not orig:
+            team = names[int(tid) - 1]
+            _fill(frames[fi]["robots"][ri], team)
+            fills.append((fi, ri, team))
+    return fills, {"stretches": int(result[-2]), "blocked_by_alliance": int(result[-1])}
 
 
 def _persist_pass(frames: list, order, run_of: dict, top_share: float) -> list:

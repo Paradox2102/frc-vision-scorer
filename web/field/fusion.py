@@ -52,103 +52,6 @@ class FusedObservation:
     track_id: int | None = None               # stable fused id (assigned by FusedTrackRegistry)
 
 
-def _box_ios(box_a, box_b) -> float:
-    """Intersection over smaller box area, or zero for missing/empty boxes."""
-    if box_a is None or box_b is None:
-        return 0.0
-    ax1, ay1, ax2, ay2 = box_a
-    bx1, by1, bx2, by2 = box_b
-    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
-    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
-    smaller = min(area_a, area_b)
-    if smaller <= 0:
-        return 0.0
-    iw = max(0.0, min(ax2, bx2) - max(ax1, bx1))
-    ih = max(0.0, min(ay2, by2) - max(ay1, by1))
-    return (iw * ih) / smaller
-
-
-def _ray_gate_score(pos_ref, center_ref, pos_other, cross_m, along_frac,
-                    along_max_m, near_slack_m):
-    """Goodness (lower = better) of ``pos_other`` explaining the same robot as
-    ``pos_ref`` seen from the camera at ``center_ref``, or None if rejected.
-
-    Decomposes the residual into bearing (cross-ray) and range (along-ray)
-    components. Projection error only pushes ``pos_ref`` away from its camera,
-    so ``pos_other`` farther out than ``pos_ref`` (beyond ``near_slack_m``
-    noise) is rejected outright."""
-    c = np.array(center_ref, float)[:2]
-    p = np.array(pos_ref, float)
-    o = np.array(pos_other, float)
-    ray = p - c
-    rng = float(np.linalg.norm(ray))
-    if rng < 1e-6:
-        return None
-    u = ray / rng
-    rel = o - c
-    along_err = rng - float(rel @ u)          # > 0: other is nearer the camera
-    cross = abs(float(rel[0] * u[1] - rel[1] * u[0]))
-    along_tol = min(along_max_m, along_frac * rng)
-    if cross > cross_m or along_err > along_tol or along_err < -near_slack_m:
-        return None
-    return (cross / cross_m) ** 2 + (along_err / along_tol) ** 2
-
-
-def _ray_gate_merge_clusters(clusters, camera_centers, cross_m, along_frac,
-                             along_max_m, near_slack_m):
-    """Merge clusters whose members agree in bearing from either camera.
-
-    Greedy best-score-first with a hard invariant: merged clusters never share
-    a camera (one camera sees one robot once), which also guarantees two
-    main-camera robots can never collapse through a corner detection."""
-    cams = [set(m[0] for m in cl) for cl in clusters]
-    candidates = []
-    for i in range(len(clusters)):
-        for j in range(i + 1, len(clusters)):
-            if cams[i] & cams[j]:
-                continue
-            best = None
-            for cam_a, det_a, _ca, _wa in clusters[i]:
-                for cam_b, det_b, _cb, _wb in clusters[j]:
-                    # Color veto: the wide geometric slack must never marry
-                    # two robots the bumper evidence already distinguishes.
-                    col_a, col_b = det_a.color, det_b.color
-                    if (col_a and col_b and "unknown" not in (col_a, col_b)
-                            and col_a != col_b):
-                        continue
-                    for (ref_cam, ref_det, other_det) in (
-                            (cam_a, det_a, det_b), (cam_b, det_b, det_a)):
-                        center = camera_centers.get(ref_cam)
-                        if center is None:
-                            continue
-                        s = _ray_gate_score(
-                            ref_det.pos, center, other_det.pos,
-                            cross_m, along_frac, along_max_m, near_slack_m)
-                        if s is not None and (best is None or s < best):
-                            best = s
-            if best is not None:
-                candidates.append((best, i, j))
-    candidates.sort()
-    parent = list(range(len(clusters)))
-
-    def find(x):
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    for _score, i, j in candidates:
-        ri, rj = find(i), find(j)
-        if ri == rj or (cams[ri] & cams[rj]):
-            continue
-        parent[rj] = ri
-        cams[ri] = cams[ri] | cams[rj]
-    merged = {}
-    for idx, cl in enumerate(clusters):
-        merged.setdefault(find(idx), []).extend(cl)
-    return list(merged.values())
-
-
 def fuse_detections(
     per_camera: dict,
     weights: dict,
@@ -171,49 +74,22 @@ def fuse_detections(
         for (det, crop) in dets:
             items.append((cam, det, crop, w * float(det.score or 1.0)))
 
-    if native.enabled and items:
-        cams, colors = {}, {}
-        values = [radius_m, same_camera_ios, ray_cross_m, ray_along_frac, ray_along_max_m, ray_near_slack_m]
-        for cam, det, _, _ in items:
-            center = (camera_centers or {}).get(cam)
-            color = colors.setdefault(det.color, len(colors) + 1) if det.color and det.color != "unknown" else 0
-            values.extend([cams.setdefault(cam, len(cams)), *det.pos, color,
-                           *(det.box if det.box is not None else (0, 0, 0, 0)),
-                           *(center[:2] if center is not None else (0, 0)), center is not None])
-        n = len(items)
-        keys = [divmod(int(x), n) for x in native.call("cluster", values, n)]
-        grouped = {}
-        for j in sorted(range(n), key=lambda j: keys[j][1]):
-            grouped.setdefault(keys[j][0], []).append(items[j])
-        return [_merge(c, is_hub_occluded=is_hub_occluded) for c in grouped.values()]
-    used = [False] * len(items)
-    clusters = []
-    for i in range(len(items)):
-        if used[i]:
-            continue
-        cam_i, det_i, crop_i, w_i = items[i]
-        cluster = [(cam_i, det_i, crop_i, w_i)]
-        used[i] = True
-        pi = np.array(det_i.pos, float)
-        for j in range(i + 1, len(items)):
-            if used[j]:
-                continue
-            cam_j, det_j, crop_j, w_j = items[j]
-            close_in_field = (
-                np.linalg.norm(pi - np.array(det_j.pos, float)) <= radius_m
-            )
-            if not close_in_field:
-                continue
-            if cam_j == cam_i and _box_ios(det_i.box, det_j.box) < same_camera_ios:
-                continue
-            cluster.append((cam_j, det_j, crop_j, w_j))
-            used[j] = True
-        clusters.append(cluster)
-    if camera_centers:
-        clusters = _ray_gate_merge_clusters(
-            clusters, camera_centers, ray_cross_m, ray_along_frac,
-            ray_along_max_m, ray_near_slack_m)
-    return [_merge(c, is_hub_occluded=is_hub_occluded) for c in clusters]
+    if not items:
+        return []
+    cams, colors = {}, {}
+    values = [radius_m, same_camera_ios, ray_cross_m, ray_along_frac, ray_along_max_m, ray_near_slack_m]
+    for cam, det, _, _ in items:
+        center = (camera_centers or {}).get(cam)
+        color = colors.setdefault(det.color, len(colors) + 1) if det.color and det.color != "unknown" else 0
+        values.extend([cams.setdefault(cam, len(cams)), *det.pos, color,
+                       *(det.box if det.box is not None else (0, 0, 0, 0)),
+                       *(center[:2] if center is not None else (0, 0)), center is not None])
+    n = len(items)
+    keys = [divmod(int(x), n) for x in native.call("cluster", values, n)]
+    grouped = {}
+    for j in sorted(range(n), key=lambda j: keys[j][1]):
+        grouped.setdefault(keys[j][0], []).append(items[j])
+    return [_merge(c, is_hub_occluded=is_hub_occluded) for c in grouped.values()]
 
 
 def merge_same_id_observations(observations, evidence=None, main_guard=False,

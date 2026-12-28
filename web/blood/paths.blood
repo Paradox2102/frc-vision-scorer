@@ -8,7 +8,14 @@ pub fn best_paths(
     windows: [u64], costs: [f64], scores: [f64], restart: f64,
     mut chosen: [u8], mut total: [f64]
 ) -> u32 {
-    let teams: u64 = 6
+    select_paths(windows,costs,scores,restart,6,mut chosen,mut total)
+}
+
+priv fn select_paths(
+    windows: [u64], costs: [f64], scores: [f64], restart: f64, teams: u64,
+    mut chosen: [u8], mut total: [f64]
+) -> u32 {
+    if teams == 0 { return 0 }
     if scores.len() % teams != 0 || windows.len() % 2 != 0 ||
         chosen.len() != scores.len() || total.len() != scores.len() {
         return 0
@@ -67,4 +74,83 @@ pub fn best_paths(
         }
     }
     1
+}
+
+// A contested observation goes to the team that would lose most by
+// yielding it. Each pass removes at least one finite choice. This is the
+// original local conflict rule, not a globally optimal joint assignment.
+@export("px_solve")
+pub fn solve(
+    windows: [u64], costs: [f64], scores: [f64], restart: f64,
+    teams: u64, resolve: u32, unavailable: f64, mut chosen: [u8], mut total: [f64]
+) -> u32 {
+    if teams == 0 || teams > 1024 { return 0 }
+    if resolve == 0 { return select_paths(windows,costs,scores,restart,teams,mut chosen,mut total) }
+    let allowed = Vec.filled<f64>(scores.len(),0.0)
+    for i in 0..scores.len() { allowed[i] = scores[i] }
+    let frames = windows.len()/2
+    let suffix = Vec.filled<f64>(scores.len(),0.0)
+    let future = Vec.filled<f64>(teams,0.0)
+    for _ in 0..=scores.len() {
+        if select_paths(windows,costs,allowed,restart,teams,mut chosen,mut total) == 0 { return 0 }
+        let clashes: u64 = 0
+        for i in 0..(scores.len()/teams) {
+            let count: u64 = 0
+            for k in 0..teams { if chosen[i*teams+k] != 0 { count += 1 } }
+            if count > 1 { clashes += 1 }
+        }
+        if clashes == 0 { return 1 }
+        for k in 0..teams { future[k] = 0.0 }
+        for i in 0..scores.len() { suffix[i] = 0.0 }
+        let offset = costs.len()
+        for step in 0..frames {
+            let f = frames-1-step
+            let lo = windows[2*f]
+            let a: u64 = if f == 0 { 0 } else { windows[2*f-1] }
+            let b = windows[2*f+1]
+            offset -= (b-a)*(a-lo)
+            for k in 0..teams {
+                let next = future[k]
+                for j in a..b {
+                    let ix = j*teams+k
+                    suffix[ix] = std.num.max(suffix[ix],future[k]-restart)
+                    let tail = suffix[ix]+allowed[ix]
+                    next = std.num.max(next,tail)
+                    for i in lo..a {
+                        let edge = costs[offset+(i-lo)*(b-a)+(j-a)]
+                        suffix[i*teams+k] = std.num.max(suffix[i*teams+k],tail-edge)
+                    }
+                }
+                future[k] = next
+            }
+        }
+        let start: u64 = 0
+        for f in 0..frames {
+            let end = windows[2*f+1]
+            for i in start..end {
+                let winner = teams
+                let bid = unavailable
+                let count: u64 = 0
+                for k in 0..teams {
+                    let ix = i*teams+k
+                    if chosen[ix] == 0 { continue }
+                    count += 1
+                    let alt = unavailable
+                    for j in start..end {
+                        if j != i { alt = std.num.max(alt,total[j*teams+k]+suffix[j*teams+k]) }
+                    }
+                    let loss = std.num.min(total[ix]+suffix[ix]-alt, allowed[ix]+restart)
+                    let value = loss+allowed[ix]
+                    if value > bid || winner == teams { winner = k; bid = value }
+                }
+                if count > 1 {
+                    for k in 0..teams {
+                        if k != winner { allowed[i*teams+k] = unavailable }
+                    }
+                }
+            }
+            start = end
+        }
+    }
+    0
 }

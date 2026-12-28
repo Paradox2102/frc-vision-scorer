@@ -728,110 +728,18 @@ def _find_clock_period(
     the match fell back to full-video processing. With ``fps`` the walk also
     survives a RUN of bad samples spanning up to MATCH_CLOCK_BAD_GAP_SECONDS
     since the last good read. None = legacy behaviour (one bad sample)."""
-    if native.enabled:
-        values = [target_start, after_frame, fps or 0, MATCH_CLOCK_BAD_GAP_SECONDS]
-        for frame, value in samples:
-            values.extend([frame, value is not None, value or 0])
-        found, *bounds = native.call("clock", values, 6)
-        keys = ("start_frame", "end_frame", "start_seconds", "end_seconds", "clock_first_frame")
-        return dict(zip(keys, map(int, bounds))) if found else None
-    candidates = [
-        i for i, (frame, value) in enumerate(samples)
-        if frame > after_frame
-        and value is not None
-        and target_start - 10 <= value <= target_start + 5
-    ]
-    for start_idx in candidates:
-        start_frame, start_value = samples[start_idx]
-        # Walk back over readable samples (one unreadable sample tolerated,
-        # as in the countdown walk below) to where the clock appeared.
-        first_idx = start_idx
-        j = start_idx - 1
-        while j >= 0 and samples[j][0] > after_frame:
-            if samples[j][1] is not None:
-                first_idx = j
-            elif j - 1 < 0 or samples[j - 1][1] is None:
-                break
-            j -= 1
-        clock_first_frame = samples[first_idx][0]
-        last_value = start_value
-        previous_frame = start_frame
-        running_start_frame = start_frame
-        running_start_value = start_value
-        end_frame = start_frame
-        decreases = 0
-        bad_samples = 0
-        reached_near_zero = False
-
-        def result():
-            return {
-                "start_frame": running_start_frame,
-                "end_frame": end_frame,
-                "start_seconds": running_start_value,
-                "end_seconds": last_value,
-                # First sample of the contiguous READABLE clock run that
-                # leads into this period (any value: 2026 holds 0:20 before
-                # the start, 2025 shows 0:00): the earliest frame a lead may
-                # reach and still be on the live broadcast clock rather
-                # than pre-match footage without a clock.
-                "clock_first_frame": clock_first_frame,
-            }
-
-        for frame, value in samples[start_idx + 1:]:
-            if (
-                value is None
-                or value > last_value + 2
-                or (
-                    fps is not None and fps > 0
-                    and value < last_value - ((frame - previous_frame) / fps + 2)
-                )
-            ):
-                bad_samples += 1
-                # The gap budget only applies once the clock is ticking: in
-                # the pre-start hold two bad reads still split the run (it
-                # bounds clock_first_frame, the auto lead's floor).
-                give_up = bad_samples > 1 and (
-                    fps is None or fps <= 0 or decreases == 0
-                    or frame - previous_frame > MATCH_CLOCK_BAD_GAP_SECONDS * fps
-                )
-                if give_up:
-                    if reached_near_zero:
-                        return result()
-                    break
-                continue
-            bad_samples = 0
-            if value < last_value:
-                if decreases == 0:
-                    running_start_frame = previous_frame
-                    running_start_value = last_value
-                decreases += last_value - value
-            last_value = min(last_value, value)
-            end_frame = frame
-            previous_frame = frame
-            if value <= 2:
-                if decreases >= max(8, int(target_start * 0.6)):
-                    reached_near_zero = True
-                    if value == 0:
-                        return result()
-                else:
-                    break
-        if reached_near_zero:
-            return result()
-    return None
+    values = [target_start, after_frame, fps or 0, MATCH_CLOCK_BAD_GAP_SECONDS]
+    for frame, value in samples:
+        values.extend([frame, value is not None, value or 0])
+    found, *bounds = native.call("clock", values, 6)
+    keys = ("start_frame", "end_frame", "start_seconds", "end_seconds", "clock_first_frame")
+    return dict(zip(keys, map(int, bounds))) if found else None
 
 
 def _merge_frame_ranges(ranges: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
-    if native.enabled:
-        values = [v for pair in sorted(ranges) for v in pair]
-        size, *bounds = map(int, native.call("ranges", values, len(values) + 1))
-        return list(zip(bounds[:size:2], bounds[1:size:2]))
-    merged: List[List[int]] = []
-    for start, end in sorted(ranges):
-        if not merged or start > merged[-1][1] + 1:
-            merged.append([start, end])
-        else:
-            merged[-1][1] = max(merged[-1][1], end)
-    return [(start, end) for start, end in merged]
+    values = [v for pair in sorted(ranges) for v in pair]
+    size, *bounds = map(int, native.call("ranges", values, len(values) + 1))
+    return list(zip(bounds[:size:2], bounds[1:size:2]))
 
 
 def _pad_clock_period(
@@ -851,24 +759,10 @@ def _pad_clock_period(
     ``floor_frame`` the padded start never goes earlier than it.
     """
     item = dict(period, label=label)
-    if native.enabled:
-        bounds = native.call("period", [period["start_frame"], period["end_frame"],
-            period["end_seconds"], fps, total_frames, lead_frames, tail_frames, floor_frame or 0], 3)
-        item["end_frame"], item["processing_start_frame"], item["processing_end_frame"] = map(int, bounds)
-        item["end_seconds"] = min(0, period["end_seconds"])
-        return item
-    if item["end_seconds"] > 0:
-        item["end_frame"] = min(
-            total_frames - 1,
-            item["end_frame"] + int(round(item["end_seconds"] * fps)),
-        )
-        item["end_seconds"] = 0
-    item["processing_start_frame"] = max(0, period["start_frame"] - lead_frames)
-    if floor_frame is not None:
-        item["processing_start_frame"] = max(item["processing_start_frame"], floor_frame)
-    item["processing_end_frame"] = min(
-        total_frames - 1, item["end_frame"] + tail_frames
-    )
+    bounds = native.call("period", [period["start_frame"], period["end_frame"],
+        period["end_seconds"], fps, total_frames, lead_frames, tail_frames, floor_frame or 0], 3)
+    item["end_frame"], item["processing_start_frame"], item["processing_end_frame"] = map(int, bounds)
+    item["end_seconds"] = min(0, period["end_seconds"])
     return item
 
 
@@ -1071,23 +965,8 @@ def find_indicator_onset(
     entries where both are off: an indicator already lit at the window start
     gives no onset (the true start may lie before the window), so None.
     """
-    if native.enabled:
-        idx = int(native.call("indicator", [threshold, min_run, *(v for row in fractions for v in row)])[0])
-        return int(fractions[idx][0]) if idx >= 0 else None
-    def lit(entry):
-        return entry[1] >= threshold and entry[2] >= threshold
-
-    def dark(entry):
-        return entry[1] < threshold and entry[2] < threshold
-
-    if min_run < 1 or len(fractions) < 2 * min_run:
-        return None
-    if not all(dark(e) for e in fractions[:min_run]):
-        return None
-    for i in range(min_run, len(fractions) - min_run + 1):
-        if all(lit(e) for e in fractions[i:i + min_run]):
-            return int(fractions[i][0])
-    return None
+    idx = int(native.call("indicator", [threshold, min_run, *(v for row in fractions for v in row)])[0])
+    return int(fractions[idx][0]) if idx >= 0 else None
 
 
 def start_indicator_fractions(frame) -> Tuple[float, float]:
@@ -1669,17 +1548,11 @@ JOB_RETENTION = int(os.environ.get("JOB_RETENTION", "4") or "4")
 def _prune_finished_jobs() -> None:
     """Drop all but the newest JOB_RETENTION finished jobs (insertion order).
     Jobs that are still initializing/queued/processing are never pruned."""
-    if native.enabled:
-        finished = [job.status in ("completed", "error") for job in jobs.values()]
-        discard = native.call("retention", [JOB_RETENTION, *finished], len(jobs))
-        for job_id, prune in zip(list(jobs), discard):
-            if prune:
-                jobs.pop(job_id, None)
-        return
-    finished = [job_id for job_id, job in jobs.items()
-                if job.status in ("completed", "error")]
-    for job_id in finished[:max(0, len(finished) - JOB_RETENTION)]:
-        jobs.pop(job_id, None)
+    finished = [job.status in ("completed", "error") for job in jobs.values()]
+    discard = native.call("retention", [JOB_RETENTION, *finished], len(jobs))
+    for job_id, prune in zip(list(jobs), discard):
+        if prune:
+            jobs.pop(job_id, None)
 
 
 async def _run_job_serialized(job: "InferenceJob") -> None:
@@ -7549,7 +7422,7 @@ class InferenceJob:
                 hub.alliance = "blue"
             # Otherwise keep existing assignment
 
-    def _track_balls(self, detections, frame_num):
+    def update_ball_trajectories(self, detections: sv.Detections, frame_num: int) -> None:
         """Marshal detector and replay records. Blood owns track association and goal decisions."""
         boxes = detections.xyxy[detections.class_id == 0]
         centers = [(float((x1 + x2) / 2), float((y1 + y2) / 2)) for x1, y1, x2, y2 in boxes]
@@ -7607,195 +7480,6 @@ class InferenceJob:
         if len(tracks) > 200:
             self.ball_trajectories = [t for t in tracks if t.alive] + [t for t in tracks if not t.alive][-100:]
 
-    def update_ball_trajectories(self, detections: sv.Detections, frame_num: int) -> None:
-        """Track ball positions across frames using nearest-neighbor linking.
-        
-        Each detected ball is matched to the closest existing trajectory.
-        Unmatched detections start new trajectories.
-        Trajectories that haven't been seen for BALL_MAX_MISSING frames are marked dead.
-        """
-        # Fuel detections intentionally come from the existing 3-class model.
-        if native.enabled:
-            return self._track_balls(detections, frame_num)
-        ball_mask = detections.class_id == 0
-        if not np.any(ball_mask):
-            # No balls detected — increment missing counter on all active trajectories
-            for traj in self.ball_trajectories:
-                if traj.alive:
-                    traj.frames_missing += 1
-                    if traj.frames_missing > self.BALL_MAX_MISSING:
-                        traj.alive = False
-            return
-        
-        ball_boxes = detections.xyxy[ball_mask]
-        ball_centers = []
-        for box in ball_boxes:
-            cx = (box[0] + box[2]) / 2
-            cy = (box[1] + box[3]) / 2
-            ball_centers.append((float(cx), float(cy), box))
-        
-        # Match each detection to the closest active trajectory
-        matched_trajs = set()
-        matched_dets = set()
-        
-        # Build cost matrix: distance from each detection to each active trajectory's last position
-        active_trajs = [(i, t) for i, t in enumerate(self.ball_trajectories) if t.alive]
-        
-        if active_trajs:
-            for det_idx, (cx, cy, box) in enumerate(ball_centers):
-                best_dist = self.BALL_LINK_DISTANCE
-                best_traj_idx = -1
-                
-                for traj_list_idx, (global_idx, traj) in enumerate(active_trajs):
-                    if global_idx in matched_trajs:
-                        continue
-                    last_pos = traj.positions[-1]
-                    dist = np.sqrt((cx - last_pos[1])**2 + (cy - last_pos[2])**2)
-                    if dist < best_dist:
-                        best_dist = dist
-                        best_traj_idx = global_idx
-                
-                if best_traj_idx >= 0:
-                    # Extend existing trajectory
-                    self.ball_trajectories[best_traj_idx].positions.append((frame_num, cx, cy))
-                    self.ball_trajectories[best_traj_idx].frames_missing = 0
-                    matched_trajs.add(best_traj_idx)
-                    matched_dets.add(det_idx)
-        
-        # Unmatched detections → new trajectories
-        for det_idx, (cx, cy, box) in enumerate(ball_centers):
-            if det_idx not in matched_dets:
-                new_traj = BallTrajectory(
-                    ball_id=self.next_ball_id,
-                    positions=[(frame_num, cx, cy)]
-                )
-                self.ball_trajectories.append(new_traj)
-                self.next_ball_id += 1
-        
-        # Mark dead trajectories — but only those that existed before this frame
-        # (don't penalize freshly created trajectories)
-        matched_ball_ids = {self.ball_trajectories[i].ball_id for i in matched_trajs} if matched_trajs else set()
-        for traj in self.ball_trajectories:
-            if traj.alive and len(traj.positions) > 1 and traj.ball_id not in matched_ball_ids:
-                # Only increment missing if this trajectory existed before this frame
-                # (trajectories with exactly 1 position were just created)
-                traj.frames_missing += 1
-                if traj.frames_missing > self.BALL_MAX_MISSING:
-                    traj.alive = False
-        
-        # Check if any trajectories entered a hub
-        # Requirements to score:
-        #   1. At least 2 positions (must be tracked across frames, not a single detection)
-        #   2. Must have moved at least MIN_SCORING_DISPLACEMENT px from first to last position
-        #      (eliminates stationary ground balls near hubs)
-        #   3. Must have minimum trajectory speed and move toward the center from alliance side
-        #   3. Per-hub cooldown: no two scores at nearly the same location within SCORE_LOCATION_COOLDOWN frames
-        MIN_SCORING_DISPLACEMENT = 8.0  # px — stationary balls move < 3-4px from jitter
-        MIN_SPEED = 3.0  # px/frame — slow drifts are not shots
-        SCORE_LOCATION_COOLDOWN = 10  # frames before same spot can score again
-        SCORE_LOCATION_RADIUS = 25.0  # px — how close is "same location"
-        MAX_SCORES_PER_FRAME_PER_ALLIANCE = 2  # cap runaway scoring
-        
-        # Track scores this frame to enforce per-frame cap
-        scores_this_frame = {"blue": 0, "red": 0}
-        
-        # Initialize spatial cooldown tracking if not present
-        if not hasattr(self, '_score_location_cooldown'):
-            self._score_location_cooldown = []  # list of (frame, x, y, alliance)
-        
-        # Determine field midpoint from detected hubs when available.
-        if len(self.hubs) >= 2:
-            field_midpoint_x = (min(h.x for h in self.hubs) + max(h.x for h in self.hubs)) / 2.0
-        else:
-            field_midpoint_x = self.video_width / 2.0
-        
-        for traj in self.ball_trajectories:
-            if traj.scored or len(traj.positions) < 2:
-                continue
-            
-            # Check displacement: ball must have actually moved
-            first_frame, first_x, first_y = traj.positions[0]
-            last_frame, last_x, last_y = traj.positions[-1]
-            frame_span = max(1, last_frame - first_frame)
-            dx = last_x - first_x
-            dy = last_y - first_y
-            speed = np.sqrt(dx**2 + dy**2) / frame_span
-            displacement = np.sqrt((last_x - first_x)**2 + (last_y - first_y)**2)
-            if displacement < MIN_SCORING_DISPLACEMENT:
-                continue
-            if speed < MIN_SPEED:
-                continue
-            
-            for hub in self.hubs:
-                if hub.x2 == 0:
-                    continue
-                
-                # Directional gate: shot must come from alliance side toward center hub opening.
-                # Left-side hub expects +dx (left -> right), right-side hub expects -dx.
-                if hub.x < field_midpoint_x:
-                    if dx <= 0:
-                        continue
-                else:
-                    if dx >= 0:
-                        continue
-                    
-                # Per-frame cap
-                if scores_this_frame.get(hub.alliance, 0) >= MAX_SCORES_PER_FRAME_PER_ALLIANCE:
-                    continue
-                
-                # Check if ball center is within hub bbox (with margin)
-                margin = 15.0
-                if (last_x > hub.x1 - margin and last_x < hub.x2 + margin and
-                    last_y > hub.y1 - margin and last_y < hub.y2 + margin):
-                    
-                    # Spatial cooldown: skip if a recent score happened at nearly the same spot
-                    too_close = False
-                    for (sc_frame, sc_x, sc_y, sc_alliance) in self._score_location_cooldown:
-                        if sc_alliance == hub.alliance and (last_frame - sc_frame) < SCORE_LOCATION_COOLDOWN:
-                            loc_dist = np.sqrt((last_x - sc_x)**2 + (last_y - sc_y)**2)
-                            if loc_dist < SCORE_LOCATION_RADIUS:
-                                too_close = True
-                                break
-                    if too_close:
-                        traj.scored = True  # Mark scored to prevent re-checking
-                        traj.alive = False
-                        break
-                    # Ball entered hub — trace trajectory back to find shooter
-                    traj.scored = True
-                    traj.scored_alliance = hub.alliance
-                    traj.alive = False
-                    
-                    # Find the robot closest to the ball's ORIGIN (earliest position)
-                    shooter = self._find_shooter_from_trajectory(traj, hub.alliance)
-                    traj.shooter_robot_id = shooter
-                    
-                    self._ball_score_cooldown[hub.alliance] = last_frame
-                    
-                    # Record spatial cooldown for this scoring location
-                    self._score_location_cooldown.append((last_frame, last_x, last_y, hub.alliance))
-                    # Prune old entries
-                    self._score_location_cooldown = [
-                        e for e in self._score_location_cooldown 
-                        if (last_frame - e[0]) < SCORE_LOCATION_COOLDOWN * 2
-                    ]
-                    scores_this_frame[hub.alliance] = scores_this_frame.get(hub.alliance, 0) + 1
-                    shooter_name = None
-                    if shooter is not None and shooter in self.robot_tracks:
-                        shooter_name = self.robot_tracks[shooter].team_number or shooter
-                    print(
-                        f"  TRAJECTORY SCORE CANDIDATE: Ball {traj.ball_id} -> {hub.alliance} "
-                        f"(shooter={shooter_name if shooter_name is not None else 'unknown'}, "
-                        f"traj={len(traj.positions)} frames, speed={speed:.2f}px/frame, dx={dx:.1f})"
-                    )
-                    
-                    self.scored_balls.append(traj)
-                    break
-        
-        # Cleanup: remove very old dead trajectories (keep last 100)
-        if len(self.ball_trajectories) > 200:
-            self.ball_trajectories = [t for t in self.ball_trajectories if t.alive] + \
-                                     [t for t in self.ball_trajectories if not t.alive][-100:]
-    
     def _find_shooter_from_trajectory(self, traj: BallTrajectory, hub_alliance: str) -> Optional[int]:
         """Trace a ball's trajectory backward to find which robot shot it.
         
@@ -7804,58 +7488,16 @@ class InferenceJob:
         2. Find the robot closest to that origin point AT THAT TIME
         3. Prefer robots of the same alliance as the hub
         """
-        if native.enabled:
-            if not traj.positions:
-                return None
-            robots = list(self.robot_tracks.values())
-            values = [*traj.positions[0], *traj.positions[min(1, len(traj.positions)-1)][1:]]
-            for robot in robots:
-                history = robot.positions_history or ()
-                values.extend([robot.alliance == hub_alliance, *robot.last_position, len(history)])
-                values.extend(v for row in history for v in row)
-            idx = int(native.call("origin", values)[0])
-            return robots[idx].robot_id if idx >= 0 else None
-        if len(traj.positions) < 1:
+        if not traj.positions:
             return None
-        
-        # Use the earliest 1-2 positions as the "origin zone"
-        origin_positions = traj.positions[:min(2, len(traj.positions))]
-        origin_x = np.mean([p[1] for p in origin_positions])
-        origin_y = np.mean([p[2] for p in origin_positions])
-        origin_frame = origin_positions[0][0]
-        
-        # Find robots and their positions near the origin time
-        best_robot = None
-        best_dist = float('inf')
-        
-        for robot in self.robot_tracks.values():
-            # Find robot's position closest to the ball's origin frame
-            robot_pos = robot.last_position
-            
-            if robot.positions_history:
-                # positions_history stores (frame_num, x, y) — find closest frame
-                closest_pos = None
-                closest_frame_diff = float('inf')
-                for pos in robot.positions_history:
-                    frame_diff = abs(pos[0] - origin_frame)
-                    if frame_diff < closest_frame_diff:
-                        closest_frame_diff = frame_diff
-                        closest_pos = (pos[1], pos[2])
-                if closest_pos:
-                    robot_pos = closest_pos
-            
-            dist = np.sqrt((robot_pos[0] - origin_x)**2 + (robot_pos[1] - origin_y)**2)
-            
-            # Prefer same-alliance robots (give them a distance bonus)
-            effective_dist = dist
-            if robot.alliance == hub_alliance:
-                effective_dist *= 0.6  # Same alliance gets ~1.7x preference
-            
-            if effective_dist < best_dist:
-                best_dist = effective_dist
-                best_robot = robot.robot_id
-        
-        return best_robot
+        robots = list(self.robot_tracks.values())
+        values = [*traj.positions[0], *traj.positions[min(1, len(traj.positions)-1)][1:]]
+        for robot in robots:
+            history = robot.positions_history or ()
+            values.extend([robot.alliance == hub_alliance, *robot.last_position, len(history)])
+            values.extend(v for row in history for v in row)
+        idx = int(native.call("origin", values)[0])
+        return robots[idx].robot_id if idx >= 0 else None
 
     def ball_overlaps_hub(self, ball_box: np.ndarray, hub: DetectedHub, margin: float = 10.0) -> bool:
         """Check if a ball bounding box overlaps with a hub bounding box (with margin)."""
@@ -9071,27 +8713,13 @@ class InferenceJob:
             self._mirror_event_to_replay()
             return
         
-        if native.enabled:
-            candidates = []
-            for robot in all_robots:
-                x, y = robot.last_position
-                candidates.extend([robot.alliance == alliance, self._is_robot_on_alliance_side(x, alliance),
-                                   x - hub.x, y - hub.y])
-            index, dist_to_hub = native.call("shooter", candidates, 2)
-            best_robot = all_robots[int(index)]
-        else:
-            # Filter to robots on their alliance side
-            valid_robots = [r for r in alliance_robots
-                           if self._is_robot_on_alliance_side(r.last_position[0], alliance)]
-            if not valid_robots:
-                valid_robots = alliance_robots
-
-            # Pick closest to hub as fallback
-            best_robot = min(valid_robots,
-                            key=lambda r: np.sqrt((r.last_position[0] - hub.x)**2 +
-                                                 (r.last_position[1] - hub.y)**2))
-            dist_to_hub = np.sqrt((best_robot.last_position[0] - hub.x)**2 +
-                                  (best_robot.last_position[1] - hub.y)**2)
+        candidates = []
+        for robot in all_robots:
+            x, y = robot.last_position
+            candidates.extend([robot.alliance == alliance, self._is_robot_on_alliance_side(x, alliance),
+                               x - hub.x, y - hub.y])
+        index, dist_to_hub = native.call("shooter", candidates, 2)
+        best_robot = all_robots[int(index)]
 
         # Defer score attribution if identity is ambiguous
         ident = self.identity_registry.identities.get(best_robot.robot_id)
@@ -9125,28 +8753,9 @@ class InferenceJob:
         if not alliance_robots:
             return
         
-        if native.enabled:
-            scores = native.call("correct", [target_total, *(r.scores for r in alliance_robots)], len(alliance_robots))
-            for robot, points in zip(alliance_robots, scores):
-                robot.scores = int(points)
-            return
-        current_total = sum(r.scores for r in alliance_robots)
-        if current_total <= target_total:
-            return
-        
-        if current_total == 0:
-            return
-        
-        # Scale each robot's scores proportionally
-        for robot in alliance_robots:
-            robot.scores = max(0, round(robot.scores * target_total / current_total))
-        
-        # Fix rounding: adjust highest scorer to match exact total
-        new_total = sum(r.scores for r in alliance_robots)
-        diff = target_total - new_total
-        if diff != 0 and alliance_robots:
-            best = max(alliance_robots, key=lambda r: r.scores)
-            best.scores = max(0, best.scores + diff)
+        scores = native.call("correct", [target_total, *(r.scores for r in alliance_robots)], len(alliance_robots))
+        for robot, points in zip(alliance_robots, scores):
+            robot.scores = int(points)
 
     def _open_log_file(self) -> None:
         """Open a per-match log file and register it so module prints mirror into it."""
@@ -11518,24 +11127,14 @@ class InferenceJob:
             auto_period = next(
                 (p for p in self.match_periods if p["label"] == "auto"), None
             )
-            if native.enabled:
-                plan = native.call("prepare", [
-                    self.total_frames, auto_period is not None,
-                    auto_period["start_frame"] if auto_period else 0,
-                    self.timer_gate_fallback, EARLY_OCR_FRAME, self._needs_vllm_ready(),
-                    judge_lifecycle.is_local_jev_url(), self.team_reader == "jev",
-                    self.config.window_labels, *(v for pair in self.processing_ranges for v in pair)
-                ], 5)
-                active_frame_count, prompt_source_frame, track, start_vllm, start_judge = map(int, plan)
-            else:
-                active_frame_count = sum(end - start + 1 for start, end in self.processing_ranges)
-                prompt_source_frame = (auto_period["start_frame"]
-                                       if auto_period is not None and not self.timer_gate_fallback
-                                       else EARLY_OCR_FRAME)
-                track = active_frame_count > 1 and prompt_source_frame < self.total_frames
-                start_vllm = self._needs_vllm_ready()
-                start_judge = (judge_lifecycle.is_local_jev_url()
-                               and (self.team_reader == "jev" or self.config.window_labels))
+            plan = native.call("prepare", [
+                self.total_frames, auto_period is not None,
+                auto_period["start_frame"] if auto_period else 0,
+                self.timer_gate_fallback, EARLY_OCR_FRAME, self._needs_vllm_ready(),
+                judge_lifecycle.is_local_jev_url(), self.team_reader == "jev",
+                self.config.window_labels, *(v for pair in self.processing_ranges for v in pair)
+            ], 5)
+            active_frame_count, prompt_source_frame, track, start_vllm, start_judge = map(int, plan)
 
             if not track:
                 print(
@@ -13025,11 +12624,6 @@ class InferenceJob:
             # frames (3 s) at the 5 fps reference -> the tracking fps.
             _identity_interval = max(1, self._scale_frames(IDENTITY_INTERVAL))
             analysis_frame_set = set(native.schedule(self.processing_ranges, self.frame_skip))
-            frame_plan = None
-            if native.enabled:
-                frame_plan = native.call("frames", [
-                    first_processing_frame, self.frame_skip, OCR_FRAME_INTERVAL, *sorted(analysis_frame_set)
-                ], 3 * (last_processing_frame - first_processing_frame + 1))
             # Record auto paths from the true start (scoreboard indicator or
             # clock-lag estimate), not the late clock start_frame, so the
             # starting positions and first motion are kept.
@@ -13041,7 +12635,10 @@ class InferenceJob:
                 ),
                 None,
             )
-            previous_processed_source_frame = None
+            frame_plan = native.call("frames", [
+                first_processing_frame, self.frame_skip, OCR_FRAME_INTERVAL, _identity_interval,
+                *(auto_core or (0, -1)), *sorted(analysis_frame_set)
+            ], 5 * (last_processing_frame - first_processing_frame + 1))
             self._inference_start_time = time.time()
 
             _loop_t0 = time.perf_counter()
@@ -13062,16 +12659,8 @@ class InferenceJob:
                 if frame_num > last_processing_frame:
                     break
                 
-                if frame_plan is not None:
-                    offset = 3 * (frame_num - first_processing_frame)
-                    action, retain, run_ocr = frame_plan[offset:offset + 3]
-                else:
-                    action = 2 if frame_num not in analysis_frame_set else 3
-                    if (action == 3 and previous_processed_source_frame is not None
-                            and frame_num - previous_processed_source_frame > self.frame_skip * 2):
-                        action = 4
-                    retain = (frame_num + 1) in analysis_frame_set or (frame_num + 2) in analysis_frame_set
-                    run_ocr = processed_frame_num >= 10 and processed_frame_num % OCR_FRAME_INTERVAL == 0
+                offset = 5 * (frame_num - first_processing_frame)
+                action, retain, run_ocr, audit, record_auto = frame_plan[offset:offset + 5]
                 if action == 2:
                     if retain:
                         _prev2_raw_frame, _prev2_raw_fn = _prev_raw_frame, _prev_raw_fn
@@ -13582,7 +13171,7 @@ class InferenceJob:
                         robot.positions_history.append((processed_frame_num, float(cx), float(cy)))
                         robot.last_seen_frame = frame_num
                         tracked_robot_boxes.append((t.slot_id, t.box))
-                        if auto_core and auto_core[0] <= frame_num <= auto_core[1]:
+                        if record_auto:
                             # Per-sample quality signals (payload only). `_occ` is
                             # the merged occlusion dict keyed by slot_id; it may be
                             # one frame stale (background-task schedule) — an honest
@@ -13695,7 +13284,7 @@ class InferenceJob:
                                     f"t={current_match_time:.0f}s): positions after this point "
                                     "are suspect; recalibrate before the next match.")
 
-                if processed_frame_num % _identity_interval == 0:
+                if audit:
                     self.assign_teams_from_votes()
                     self.audit_overturn_confirmations()
                     # Cadence is by processed index, but the row is stamped with
@@ -13827,7 +13416,6 @@ class InferenceJob:
                         }))
 
                 self._current_frame = frame_num
-                previous_processed_source_frame = frame_num
 
                 action = native.job_action(self)
                 if action == 2:

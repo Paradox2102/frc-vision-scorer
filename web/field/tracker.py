@@ -8,7 +8,6 @@ from __future__ import annotations
 from web import native
 from collections import deque
 from dataclasses import dataclass
-from itertools import permutations
 from typing import Optional
 import numpy as np
 
@@ -97,25 +96,12 @@ class _KF:
         self.q, self.r = q, r
 
     def predict(self, dt):
-        if native.enabled:
-            state = np.array(native.call("kalman", [*self.x, *self.P.ravel(), 0, dt, 0, self.q], 20))
-            self.x, self.P = state[:4], state[4:].reshape(4, 4)
-            return
-        F = np.eye(4); F[0, 2] = dt; F[1, 3] = dt
-        self.x = F @ self.x
-        G = np.array([[0.5*dt*dt, 0], [0, 0.5*dt*dt], [dt, 0], [0, dt]])
-        self.P = F @ self.P @ F.T + G @ (self.q * np.eye(2)) @ G.T
+        state = np.array(native.call("kalman", [*self.x, *self.P.ravel(), 0, dt, 0, self.q], 20))
+        self.x, self.P = state[:4], state[4:].reshape(4, 4)
 
     def update(self, z, r_scale: float = 1.0):
-        if native.enabled:
-            state = np.array(native.call("kalman", [*self.x, *self.P.ravel(), 1, *z, self.r * r_scale], 20))
-            self.x, self.P = state[:4], state[4:].reshape(4, 4)
-            return
-        H = np.zeros((2, 4)); H[0, 0] = H[1, 1] = 1.0
-        S = H @ self.P @ H.T + (self.r * r_scale) * np.eye(2)
-        Kg = self.P @ H.T @ np.linalg.inv(S)
-        self.x = self.x + Kg @ (np.asarray(z, float) - H @ self.x)
-        self.P = (np.eye(4) - Kg @ H) @ self.P
+        state = np.array(native.call("kalman", [*self.x, *self.P.ravel(), 1, *z, self.r * r_scale], 20))
+        self.x, self.P = state[:4], state[4:].reshape(4, 4)
 
     def decay_velocity(self, factor: float):
         self.x[2:4] *= factor
@@ -925,84 +911,47 @@ class FieldTracker:
             n = len(active_slots)
             m = len(dets)
             cost = np.full((n, m), np.inf)
-            for i, t in enumerate(active_slots):
-                tp = np.array(t.kf.pos)
-                for j, d in enumerate(dets):
-                    dp = np.array(d.pos)
-                    dist = float(np.linalg.norm(tp - dp))
-                    # Widen the gate for coasting tracks (more missed frames →
-                    # wider gate), but cap the multiplier to prevent teleportation.
-                    effective_gate = self.gate * self._gate_mult(t.missed)
-                    in_gate = dist <= effective_gate
-                    # Portal second chance: an occlusion-coasting slot may
-                    # re-acquire a detection near its predicted hub-exit point
-                    # even beyond the plain distance gate.
-                    portal = self._portals.get(t.slot_id) if t.occ_coasting else None
-                    if not in_gate and portal is not None:
-                        px, py, pr = portal
-                        d_portal = float(np.hypot(d.pos[0] - px, d.pos[1] - py))
-                        if d_portal <= pr:
-                            in_gate = True
-                            dist = d_portal + 0.5   # small penalty vs direct matches
-                            portal_pairs.add((i, j))
-                    if (in_gate and t.blind_coasting and self.blind_zone is not None
-                            and self.blind_zone.distance_m(d.pos) > self.gate):
-                        # blind_zone_hold: a held slot's robot re-emerges from
-                        # the blind zone; a detection farther than gate_m from
-                        # the zone is a different robot.
-                        self.slot_events.append({
-                            "event": "blind_emerge_reject", "slot_id": t.slot_id,
-                            "missed": int(t.missed), "det_idx": int(idxs[j]),
-                            "zone_dist_m": round(self.blind_zone.distance_m(d.pos), 2)})
-                        continue
-                    if in_gate:
-                        if self._kin_violates(t, d, dt):
-                            # Implied speed exceeds the physical cap: leave
-                            # this pair at cost=inf so it can't win the
-                            # assignment (the detection may seed/claim
-                            # elsewhere — it might be a different robot).
-                            gap_s = dt * (t.missed + 1)
-                            self.binding_events.append({
-                                "event": "kinematic_reject",
-                                "slot_id": t.slot_id,
-                                "track_id": d.track_id,
-                                "alliance": t.alliance,
-                                "speed_mps": round(dist / gap_s, 1),
-                            })
-                            continue
-                        if self._guard_blocks(t, d):
-                            # In-gate suspect-zone detection vs an occlusion-
-                            # coasting slot: leave the pair unmatchable and bar
-                            # the det from seeding (a bump false positive must
-                            # not become a robot while the real one is hidden).
+            pairs = [self.gate, GATE_WIDEN_MAX_MULT, self.gate_widen_per_miss, dt or 0,
+                     self.kin_gate_enabled, self.kin_max_speed, self.coast_gate_phys,
+                     self.phys_reach_mps, self.phys_reach_slack_m, self.phys_corner_slack_m,
+                     self.phys_excess_weight, self.color_penalty]
+            for t in active_slots:
+                portal = self._portals.get(t.slot_id) if t.occ_coasting else None
+                known = (t.last_meas_pos is not None and t.last_meas_k is not None and (dt or 0) > 0)
+                age = (self._frame_idx - t.last_meas_k) * dt if known else 0.0
+                for d in dets:
+                    zone_dist = (self.blind_zone.distance_m(d.pos)
+                                 if t.blind_coasting and self.blind_zone is not None else -1)
+                    pairs.extend([*t.kf.pos, *d.pos, t.missed, portal is not None,
+                                  *(portal if portal is not None else (0, 0, 0)), zone_dist,
+                                  bool(self._guard_blocks(t, d)), known,
+                                  *(t.last_meas_pos if known else (0, 0)), age,
+                                  d.box is None or t.last_meas_corner, d.color == "unknown"])
+            metrics = native.call("associate", pairs, 3*n*m)
+            for k in range(n*m):
+                i, j = divmod(k, m)
+                code, value, via_portal = metrics[3*k:3*k+3]
+                if via_portal:
+                    portal_pairs.add((i, j))
+                if code == 1:
+                    cost[i, j] = value
+                elif code:
+                    t, d = active_slots[i], dets[j]
+                    if code in (2, 5):
+                        event, metric = (("blind_emerge_reject", "zone_dist_m") if code == 2
+                                         else ("coast_gate_reject", "excess_m"))
+                        self.slot_events.append({"event": event, "slot_id": t.slot_id,
+                                                 "missed": int(t.missed), "det_idx": int(idxs[j]),
+                                                 metric: round(value, 2)})
+                    else:
+                        held = code == 4
+                        if held:
                             guard_blocked.add(j)
-                            self.binding_events.append({
-                                "event": "occlusion_rebind_held",
-                                "slot_id": t.slot_id,
-                                "track_id": d.track_id,
-                                "alliance": t.alliance,
-                            })
-                            continue
-                        c = dist
-                        if (self.coast_gate_phys and t.missed > 0
-                                and (i, j) not in portal_pairs):
-                            # Soft physical gate: penalise the distance beyond
-                            # the robot's reach since its last measurement;
-                            # reject once the penalised cost leaves the
-                            # (widened) gate.
-                            excess = self._reach_excess(t, d.pos, d.box is None, dt)
-                            if excess > 0:
-                                c += self.phys_excess_weight * excess
-                                if c > effective_gate:
-                                    self.slot_events.append({
-                                        "event": "coast_gate_reject",
-                                        "slot_id": t.slot_id, "missed": int(t.missed),
-                                        "det_idx": int(idxs[j]),
-                                        "excess_m": round(excess, 2)})
-                                    continue
-                        if d.color == "unknown":
-                            c += self.color_penalty
-                        cost[i, j] = c
+                        self.binding_events.append({
+                            "event": "occlusion_rebind_held" if held else "kinematic_reject",
+                            "slot_id": t.slot_id, "track_id": d.track_id, "alliance": t.alliance,
+                            **({} if held else {"speed_mps": round(value, 1)}),
+                        })
 
             # Find best assignment (brute force over <=3! permutations;
             # the territory-free joint pass spans both alliances -> LSA).
@@ -1278,27 +1227,11 @@ class FieldTracker:
         For a 3×3 matrix this evaluates P(3,3)×P(3,3) = 36 candidate pairings.
         Returns (track_rows, det_cols) for the best finite-cost pairs found.
         """
-        if native.enabled:
-            n, m = cost.shape
-            k = min(n, m)
-            indices = list(map(int, native.call("assign",
-                [n, m, self.assign_partial_fix, _GATED_OUT_COST, *cost.ravel()], 2 * k)))
-            return indices[:k], indices[k:]
         n, m = cost.shape
-        if self.assign_partial_fix:
-            # Gated-out pairs (inf) become a large finite cost so partial
-            # matchings stay comparable; callers drop non-finite pairs.
-            cost = np.where(np.isfinite(cost), cost, _GATED_OUT_COST)
-        best, best_cost = None, None
-        for track_rows in permutations(range(n), min(n, m)):
-            for det_cols in permutations(range(m), min(n, m)):
-                rows = list(track_rows)
-                cols = list(det_cols)
-                c = sum(cost[rows[k], cols[k]] for k in range(len(rows)))
-                if best_cost is None or c < best_cost:
-                    best_cost = c
-                    best = (rows, cols)
-        return best if best else ([], [])
+        k = min(n, m)
+        indices = list(map(int, native.call("assign",
+            [n, m, self.assign_partial_fix, _GATED_OUT_COST, *cost.ravel()], 2 * k)))
+        return indices[:k], indices[k:]
 
     def _emit(self):
         # Only active (visible or coasting) tracks are emitted; empty slots are omitted.

@@ -2803,6 +2803,7 @@ class MaskFieldTracker:
         progress_cb=None,
         should_stop=None,
         embed_frame_fn=None,
+        prepare_frames=None,
     ) -> dict:
         """Per-frame tracking-by-detection everywhere, SAM only in ambiguity.
 
@@ -2820,6 +2821,8 @@ class MaskFieldTracker:
                 May also yield ``(box, color, None, det_conf)``: the 4th slot is
                 the detector box confidence, payload only (TBD evidence
                 ``det_conf``).
+            prepare_frames: Optional detector-only iterator factory. Prefetch
+                robot predictions, leaving motion, embedding and TBD in order.
             cfg: A :class:`~web.field.selective_prop.SelectiveConfig`.
             progress_cb: Optional ``fn(done, total)`` called once per enumerated
                 frame during the TBD phase (caller handles any throttling).
@@ -2870,9 +2873,19 @@ class MaskFieldTracker:
         tbd = TbdTracker(cfg)
         stopped = False
         app_frames = app_dets = 0
+        prepared = (prepare_frames(frame_paths, should_stop or (lambda: False))
+                    if detector_only and prepare_frames is not None else None)
         for i, path in enumerate(frame_paths):
+            args = ()
+            if prepared is not None:
+                args = next(prepared, None)
+                if args is None:
+                    if should_stop is not None and should_stop():
+                        stopped = True
+                        break
+                    raise RuntimeError("Detector ended before the last frame")
             try:
-                dets = detect_frame_fn(i, path) or []
+                dets = detect_frame_fn(i, path, *args) or []
             except Exception:
                 if detector_only:
                     raise

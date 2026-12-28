@@ -2,6 +2,12 @@
 
 New jobs use detector tracking and solve team paths after the last frame. Select a calibrated match with a six-team roster. The live preview is provisional. Once finalization completes, the replay, team scoring events, autonomous paths, fuel attribution and scouting exports all use the solved team paths. An existing replay keeps the result it recorded.
 
+## Choose a robot detector batch size
+
+For a single match, choose **Robot detector batch size** on the upload form. The server default is **1**. Sizes 1–8 are available for detector tracking. The form returns to the server setting after submission. For multiple matches, use **Debug → Settings → Tracking backend → detector_batch_size** until restart, or set `DETECTOR_BATCH_SIZE` at launch. A per-job override such as `{"detector_batch_size":8}` takes precedence.
+
+Larger batches use more GPU memory and can change team assignments. On the [four reference broadcasts](detector-batching-2026-12-28.md), eight images per call reduced tracking time by 10.2% and full match time by 1.3% overall. SAM and split detector models still process one image at a time.
+
 ## Render masks on demand
 
 Open **Replays**, select the match and press **Render SAM 3 overlay**. The renderer waits for the scorer GPU and prompts SAM 3 with each usable main-camera robot box. It skips ghosts and interpolated positions. It needs the original video and [SAM 3 weights](installation.md#choose-the-reader-and-set-the-keys). **Re-render standard video** restores the default video on a detector replay.

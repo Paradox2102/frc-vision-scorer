@@ -268,6 +268,11 @@ class VisionScorer {
         toggle.defaultChecked = !!enabled;
     }
 
+    syncDetectorBatchDefault(size) {
+        const select = document.getElementById('detectorBatchSize');
+        select.options[0].textContent = `Server default (${size})`;
+    }
+
     async loadSettings(resetJobDefaults = false) {
         const list = document.getElementById('settingsList');
         list.innerHTML = '<p class="empty-state">Loading…</p>';
@@ -275,6 +280,17 @@ class VisionScorer {
             const resp = await fetch('/api/settings');
             if (!resp.ok) { list.innerHTML = '<p class="empty-state">Failed to load settings</p>'; return; }
             const { knobs } = await resp.json();
+            const batch = knobs.find(k => k.name === 'detector_batch_size');
+            if (batch) this.syncDetectorBatchDefault(batch.effective);
+            if (resetJobDefaults) {
+                const backend = document.getElementById('trackingBackend');
+                const setting = knobs.find(k => k.name === 'tracking_backend');
+                if (setting) {
+                    backend.value = setting.effective;
+                    backend.dispatchEvent(new Event('change'));
+                }
+                document.getElementById('detectorBatchSize').value = '';
+            }
             for (const [name, id] of [['robot_orientation', 'robotOrientation'], ['whole_match', 'wholeMatch']]) {
                 const knob = knobs.find(k => k.name === name);
                 if (knob) this.syncJobToggle(id, knob.effective, resetJobDefaults);
@@ -425,6 +441,8 @@ class VisionScorer {
             }
             if (name === 'robot_orientation') {
                 this.syncJobToggle('robotOrientation', body.knob.effective, true);
+            } else if (name === 'detector_batch_size') {
+                this.syncDetectorBatchDefault(body.knob.effective);
             } else if (name === 'tracking_backend') {
                 const backend = document.getElementById('trackingBackend');
                 backend.value = body.knob.effective;
@@ -1197,6 +1215,7 @@ class VisionScorer {
             const data = await resp.json();
             this.syncJobToggle('robotOrientation', data.robot_orientation);
             this.syncJobToggle('wholeMatch', data.whole_match);
+            if (data.detector_batch_size != null) this.syncDetectorBatchDefault(data.detector_batch_size);
             backendSelect.replaceChildren();
             for (const backend of data.backends || []) {
                 const opt = document.createElement('option');
@@ -1229,6 +1248,7 @@ class VisionScorer {
             const syncModelControls = () => {
                 const isSam2 = backendSelect.value === 'sam2';
                 select.disabled = !isSam2;
+                document.getElementById('detectorBatchGroup').hidden = backendSelect.value !== 'detector';
                 if (sam3Group) sam3Group.style.display = backendSelect.value === 'sam3' ? '' : 'none';
                 for (const g of sam2Groups) {
                     if (g) g.style.display = isSam2 ? '' : 'none';
@@ -1352,6 +1372,10 @@ class VisionScorer {
         // Accumulate per-job knobs into one config_json object (validated
         // server-side against the JobConfig registry).
         const config = {};
+        const batch = document.getElementById('detectorBatchSize');
+        if (trackingBackend === 'detector' && batch.value) {
+            config.detector_batch_size = Number(batch.value);
+        }
         const chunkFrames = parseInt(document.getElementById('sam3ChunkFrames')?.value, 10);
         if (trackingBackend === 'sam3' && Number.isFinite(chunkFrames) && chunkFrames > 0) {
             config.sam3_chunk_frames = chunkFrames;
@@ -1407,6 +1431,7 @@ class VisionScorer {
             }
 
             this.jobId = data.job_id;
+            batch.value = '';
             orientation.checked = orientation.defaultChecked;
             whole.checked = whole.defaultChecked;
             this.refreshDiagnosticButtonVisibility();

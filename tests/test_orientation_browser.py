@@ -32,7 +32,7 @@ def test_orientation_is_per_job_and_per_replay():
             window.fetch = async (url, opts) => {
                 if (url === '/api/tracker_models') return {json: async () => ({
                     backends: [{id:'sam3'}, {id:'detector'}], models: [], robot_orientation: true,
-                    default_backend: 'detector', whole_match: true
+                    default_backend: 'detector', whole_match: true, detector_batch_size: 1
                 })};
                 submissions.push(JSON.parse(opts.body.get('config_json') || '{}'));
                 return {json: async () => ({job_id: 'r1'})};
@@ -57,6 +57,23 @@ def test_orientation_is_per_job_and_per_replay():
         page.evaluate("scorer.populateTrackerModels()")
         assert option.is_checked() and paths.is_checked()
         assert page.locator("#trackingBackend").input_value() == "detector"
+        batch = page.get_by_label("Robot detector batch size")
+        assert batch.is_visible()
+        assert batch.locator("option:checked").inner_text() == "Server default (1)"
+        assert "detector_batch_size" not in submit()
+        batch.select_option("8")
+        assert submit()["detector_batch_size"] == 8
+        assert batch.input_value() == ""
+        page.evaluate("scorer.syncDetectorBatchDefault(4)")
+        assert batch.locator("option:checked").inner_text() == "Server default (4)"
+        batch.select_option("1")
+        assert submit()["detector_batch_size"] == 1
+        batch.select_option("8")
+        page.locator("#trackingBackend").select_option("sam3", force=True)
+        assert batch.is_hidden()
+        assert "detector_batch_size" not in submit()
+        page.locator("#trackingBackend").select_option("detector", force=True)
+        assert batch.is_visible() and batch.input_value() == ""
         paths.evaluate("el => el.checked = false")
         assert submit()["whole_match"] is False
         assert paths.is_checked() and submit()["whole_match"] is True

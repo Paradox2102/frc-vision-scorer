@@ -63,7 +63,7 @@ class TestDescribeKnobs:
         desc = {d["name"]: d for d in job_config.describe_knobs()}
         assert set(desc) == {k.name for k in job_config.KNOBS}
         tb = desc["tracking_backend"]
-        assert tb["choices"] == ["sam2", "sam3"]
+        assert tb["choices"] == ["sam2", "sam3", "detector"]
         assert tb["type"] == "str"
 
     def test_source_tracks_resolution(self, monkeypatch):
@@ -82,6 +82,24 @@ class TestDescribeKnobs:
 
 
 class TestSettingsEndpoints:
+    def test_detector_batch_size_on_upload_and_in_settings(self, client, monkeypatch):
+        monkeypatch.delenv("DETECTOR_BATCH_SIZE", raising=False)
+        key = "detector_batch_size"
+
+        def set_size(value):
+            return client.post("/api/settings", json={"name": key, "value": value})
+
+        assert client.get("/api/tracker_models").json()[key] == 1
+        monkeypatch.setenv("DETECTOR_BATCH_SIZE", "4")
+        assert client.get("/api/tracker_models").json()[key] == 4
+        assert set_size("8").json()["knob"]["effective"] == 8
+        assert client.get("/api/tracker_models").json()[key] == 8
+        assert JobConfig({key: 1}).detector_batch_size == 1
+        for invalid in (0, 9):
+            assert set_size(invalid).status_code == 400
+        assert JobConfig().detector_batch_size == 8
+        assert set_size(None).json()["knob"]["effective"] == 4
+
     def test_get_lists_knobs(self, client):
         r = client.get("/api/settings")
         assert r.status_code == 200

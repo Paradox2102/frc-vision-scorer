@@ -126,6 +126,8 @@ KNOBS = [
     # --- tracking backend ---
     Knob("tracking_backend", "TRACKING_BACKEND", str, "detector",
          choices=("sam2", "sam3", "detector"), section="Tracking backend"),
+    Knob("detector_batch_size", "DETECTOR_BATCH_SIZE", int, 1, min=1, max=8,
+         status="Experimental", section="Tracking backend"),
     Knob("sam2_model_size", "SAM2_MODEL_SIZE", str, "small",
          choices=("tiny", "small", "base_plus", "large"), status="Legacy", section="Tracking backend"),
     # Nov 6 2026 interim live-event defaults ("B3"): sam3_track_fps 5,

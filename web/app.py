@@ -2706,12 +2706,38 @@ class InferenceJob:
                 ball_boxes.append(box)
         return (valid_boxes, ball_boxes) if with_balls else valid_boxes
 
+    def _unified_floors(self, gated, conf=0.4, corrob_floor=0.0):
+        # Include spanning bumpers down to 0.25 before coalescing split faces.
+        bumper = min(conf, self.config.det_conf_floor) if gated else conf
+        if corrob_floor > 0:
+            bumper = min(bumper, corrob_floor)
+        return bumper, min(bumper, 0.25, ROBOT_FILL_CONF if ROBOT_FILL_ENABLED else bumper)
+
+    def _prepare_robot_frames(self, view):
+        """Bind prediction to this camera slice. Other models stay scalar."""
+        if self.config.detector_batch_size == 1:
+            return None
+        model, _, imgsz = self._select_unified_detector(view.name)
+        if model is None:
+            return None
+        from web.field.detector_batch import predict_frames
+
+        def confidence(has_previous):
+            return self._unified_floors(has_previous and self.config.motion_gated_conf)[1]
+
+        def prepare(paths, should_stop):
+            return predict_frames(paths, model, imgsz, self.config.detector_batch_size,
+                                  confidence, should_stop)
+
+        return prepare
+
     def _robot_seed_candidates(self, frame: np.ndarray, conf: float = 0.4,
                                motion_grays=None, blobs_allowed: bool = False,
                                zone_probe=None, corrob_floor: float = 0.0,
                                with_corrob_band: bool = False,
                                conf_out: Optional[dict] = None,
-                               view_name: Optional[str] = None):
+                               view_name: Optional[str] = None,
+                               unified_result=None):
         """Shared SAM seeding/re-prompt detection cascade on a full-res view
         frame (already top-cropped): bumper detections — admitted by shape OR
         by whole-robot corroboration — expanded to robot boxes, merged with
@@ -2769,17 +2795,10 @@ class InferenceJob:
                 (motion_grays is not None and want_probe)
                 or zone_probe is not None
             )
-            u_bumper_floor = (
-                min(conf, self.config.det_conf_floor) if gated_hint else conf
-            )
-            if corrob_floor > 0:
-                u_bumper_floor = min(u_bumper_floor, corrob_floor)
-            u_min_conf = min(
-                u_bumper_floor,
-                0.25,
-                ROBOT_FILL_CONF if ROBOT_FILL_ENABLED else u_bumper_floor,
-            )
-            u_res = _predict_det(u_model, frame, conf=u_min_conf, imgsz=u_imgsz)
+            u_bumper_floor, u_min_conf = self._unified_floors(gated_hint, conf, corrob_floor)
+            u_res = unified_result
+            if u_res is None:
+                u_res = _predict_det(u_model, frame, conf=u_min_conf, imgsz=u_imgsz)
             u_dets = sv.Detections.from_ultralytics(u_res)
             u_bump_raw, u_whole_raw, ball_boxes, _u_hubs = u_schema.split_unified(u_dets)
             # Coalesce split L-shaped bumper faces covered by one spanning bumper
@@ -3050,24 +3069,23 @@ class InferenceJob:
         ``filter_field_robot_boxes`` and ``select_gap_fills``, which gate on
         full-res geometry/calibration; the ORIGINAL export boxes of the
         survivors are returned (index pairing preserved). The corroborate-only
-        tier is dropped — TBD wants firm boxes, not presence hints — and the
-        motion/zone subordinate tiers are off (the export JPEG carries no motion
-        pair, and those probes are full-res-calibrated), so ``select_gap_fills``
-        is structurally preserved but inert here.
+        tier is dropped. Motion uses consecutive same-shape JPEGs within this
+        view. Detector batches supply decoded images and raw predictions only,
+        so the motion pair and per-half cap are still evaluated in order.
 
-        ``track_selective``'s Phase A swallows per-call exceptions silently
-        (``dets = []``), so this closure carries its own first-error-only
-        warning for observability.
+        Detector-only errors propagate. Selective SAM treats a failed call
+        as an empty frame, so this closure warns on its first error.
         """
         err_state = {"warned": False}
         prev_state = {"idx": None, "gray": None}
 
-        def detect_frame_fn(local_idx, frame_path):
+        def detect_frame_fn(local_idx, frame_path, img=None, unified_result=None):
             try:
                 if local_idx is None or local_idx >= len(view_plan.source_frames):
                     return []
                 source_frame = view_plan.source_frames[local_idx]
-                img = cv2.imread(frame_path)
+                if img is None:
+                    img = cv2.imread(frame_path)
                 if img is None:
                     if getattr(self, "tracking_backend", None) == "detector":
                         raise ValueError(f"Missing detector frame {local_idx}")
@@ -3075,6 +3093,8 @@ class InferenceJob:
                 # Payload: per-box detector confidence (never read by TBD).
                 det_confs: dict = {}
                 seed_kwargs = {"conf_out": det_confs}
+                if unified_result is not None:
+                    seed_kwargs["unified_result"] = unified_result
                 if not _is_main_cam(view):
                     seed_kwargs["view_name"] = view.name
                 if getattr(self.config, "motion_gated_conf", False):
@@ -3109,8 +3129,8 @@ class InferenceJob:
                     ground_offset_m=self.config.ground_center_offset_m,
                 )
                 # Per-half roster cap, identical to make_detect_fn: strong
-                # candidates always ride; the subordinate (motion) tier — empty
-                # here — would share the per-alliance quota AFTER strongs.
+                # candidates always ride. Motion candidates share the remaining
+                # per-alliance quota after strong detections.
                 strong_halves = []
                 motion_entries = []   # (candidate_idx, half)
                 for idx in keep:
@@ -3284,6 +3304,7 @@ class InferenceJob:
                     mask_tracker.track_selective,
                     frames_dir=track_kwargs["frames_dir"],
                     detect_frame_fn=frame_detect_fn,
+                    prepare_frames=self._prepare_robot_frames(view) if detector_only else None,
                     cfg=cfg,
                     progress_cb=progress_cb,
                     should_stop=lambda: self._stopped,
@@ -3316,6 +3337,8 @@ class InferenceJob:
         elapsed = time.perf_counter() - t0
         timer = "detector_tracking" if detector_only else "sam3_tracking"
         self.timings[timer] = self.timings.get(timer, 0.0) + elapsed
+        if detector_only:
+            self.timings[f"detector_tracking.{view.name}"] = elapsed
         n = len(view_tracks)
         print(f"  [{self.tracker_tag}] View {view.name}: propagated {n} frames "
               f"in {elapsed:.2f}s ({elapsed / max(1, n) * 1000:.1f} ms/frame)")
@@ -19029,7 +19052,7 @@ async def get_diagnostic(key: str):
 @app.get("/api/tracker_models")
 @app.get("/api/sam2_models")  # legacy path (pre-rename UI builds)
 async def tracker_models():
-    """List the tracking backends (SAM3 default, SAM2 fallback), the selectable
+    """List the tracking backends, detector batch size, the selectable
     SAM2 encoder sizes and whether each checkpoint is downloaded.
 
     The UI uses `available` to disable sizes whose .pt file is missing, since picking
@@ -19053,6 +19076,7 @@ async def tracker_models():
     return {
         "default": SAM2_MODEL_SIZE,
         "default_backend": defaults.tracking_backend,
+        "detector_batch_size": defaults.detector_batch_size,
         "robot_orientation": defaults.robot_orientation,
         "whole_match": defaults.whole_match,
         "vllm_available": vllm_up or vllm_installed,

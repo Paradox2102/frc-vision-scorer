@@ -143,6 +143,24 @@
                                     Resolves team paths after tracking. Requires a match roster and calibrated views.
                                 </small>
                             </div>
+                            <div class="input-group" id="detectorBatchGroup" hidden>
+                                <label for="detectorBatchSize">Robot detector batch size</label>
+                                <select id="detectorBatchSize" aria-describedby="detectorBatchHint" autocomplete="off">
+                                    <option value="">Server default</option>
+                                    <option value="1">1 image</option>
+                                    <option value="2">2 images</option>
+                                    <option value="3">3 images</option>
+                                    <option value="4">4 images</option>
+                                    <option value="5">5 images</option>
+                                    <option value="6">6 images</option>
+                                    <option value="7">7 images</option>
+                                    <option value="8">8 images</option>
+                                </select>
+                                <small id="detectorBatchHint" style="color:var(--muted-foreground);display:block;margin-top:4px;">
+                                    Larger batches can speed up tracking, use more GPU memory and change team assignments.
+                                    Applies to this match only.
+                                </small>
+                            </div>
                             <div class="input-group debug-only" id="teamReaderGroup">
                                 <label for="teamReader">Bumper reader backend:</label>
                                 <select id="teamReader">
@@ -618,6 +636,6 @@
 
     </div>
 
-    <script src="/static/app.js?v=20261227a"></script>
+    <script src="/static/app.js?v=20261228b"></script>
 </body>
 </html>

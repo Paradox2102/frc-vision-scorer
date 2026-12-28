@@ -15,7 +15,8 @@ from web.field.selective_prop import SelectiveConfig
 
 def test_detector_mode_never_requires_sam_or_falls_back(tmp_path):
     scorer = app.InferenceJob.__new__(app.InferenceJob)
-    scorer.config = SimpleNamespace(selective_mask_prop=False, selective_app_weight=0)
+    scorer.config = SimpleNamespace(selective_mask_prop=False, selective_app_weight=0,
+                                    detector_batch_size=1)
     scorer._selective_config = SelectiveConfig
     scorer.tracker_obj_color = {}
     scorer.timings = {}
@@ -34,7 +35,8 @@ def test_detector_mode_never_requires_sam_or_falls_back(tmp_path):
 
     result = run(lambda *args: [((20, 20, 40, 50), "blue")])
     assert result[0]
-    assert scorer.timings.keys() == {"detector_tracking"}
+    assert scorer.timings.keys() == {"detector_tracking", "detector_tracking.main"}
+    assert scorer.timings["detector_tracking"] == scorer.timings["detector_tracking.main"]
     assert list(scorer.tracker_obj_color["main"].values()) == ["blue"]
 
     def fail(*args):

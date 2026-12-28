@@ -5,7 +5,7 @@ priv fn increase(mut counts:Map<str,u64>,key:str,n:u64) {
     counts.insert(key.clone(),total)
 }
 
-priv fn air_summary(mut a:Air,f:Floor,mut timeline:Timeline,labels:Option<Vec<LabeledFrame>>) -> std.json.Value {
+priv fn air_summary(mut a:Air,f:Floor,mut timeline:Timeline,labels:Option<FinalLabels>) -> std.json.Value {
     if a.summary.len() > 0 {return a.summary.clone()}
     flush(mut a,f,mut timeline)
     let row:Map<str,std.json.Value> = Map.new()

@@ -1,0 +1,83 @@
+namespace scoring
+
+// Port of the raw detector coordinates in test_hindsight_delivery.py.
+// The solved display position has already been pushed 70 cm away from the
+// camera, farther than the 60 cm join threshold. Only the raw row can match.
+priv fn solved_fixture() -> std.json.Value {
+    std.json.Value.parse(r#"{"status":"complete","path_source":"whole_match","frames":[{"frame_num":31,"robots":[{"alliance":"blue","team_number":"11","field_pos":[1.3,3]}]}],"solved_frames":[{"frame_num":31,"robots":[{"alliance":"blue","team_number":"11","field_pos":[2,3],"slot":"B2"}]}]}"#) ?? .Null
+}
+
+priv fn solved_game(enabled:bool) -> Game {
+    let cfg = side_config()
+    cfg.fps = 10.0
+    cfg.alliances = std.json.Value.parse(r#"{"red":[9,7,5],"blue":[44,11,22]}"#) ?? .Null
+    if !enabled {cfg.settings = std.json.Value.parse(r#"{"fuel_final_labels":false}"#) ?? .Null}
+    let game = start(cfg)
+    let live = std.json.Value.parse(r#"{"22":{"robot":"22","action":"shooting","x":1.5,"y":3,"alliance":"blue"},"44":{"robot":"44","action":"shooting","x":1.3,"y":3,"alliance":"blue"},"9":{"robot":"9","action":"passing","x":7,"y":3,"alliance":"blue"}}"#) ?? .Null
+    game.timeline.launches.push(Launch {t:3.1,robots:live.clone()})
+    game.match_launches.push(Launch {t:0.1,robots:live.clone()})
+    game.timeline.scores = [Reading {t:2.0,blue:.Some(0)},Reading {t:3.8,period:"auto",blue:.Some(3)}]
+    let snapshot:Map<str,std.json.Value> = Map.new()
+    put(mut snapshot,"frame_num",31i64)
+    put(mut snapshot,"launches",radar(live))
+    put(mut snapshot,"t_match",0.1f64)
+    game.floor.snapshots.push(json(snapshot))
+    let event = example_flight("main",1.3)
+    event.first.t = 3.1
+    event.last.t = 3.6
+    event.source = Origin {id:"44",side:"blue",kind:"shooting",x:1.3,y:3.0}
+    event.pos = [1.3,3.0]
+    event.candidates = [event.source.clone(),Origin {id:"9",side:"red",x:1.3,y:3.0}]
+    game.air.log.events.push(move event)
+    game
+}
+
+test "whole-match fuel remaps launches, radar and airborne attribution on the original clock" {
+    let game = solved_game(true)
+    let replay = solved_fixture()
+    let summary = finish(mut game,replay)
+    assert game.frames == replay.get("solved_frames")?
+    assert game.match_launches[0].t==0.1 && game.timeline.launches[0].t==3.1
+    let launch = game.timeline.launches[0].robots
+    assert launch.len()==1 && game.match_launches[0].robots==launch
+    assert jstr(launch.get("11")?,"robot")=="11" && jnum(launch.get("11")?,"x")==1.3
+    let fuel = fuel_document(game)
+    assert jint(fuel.get("launch_final_labels")?,"states_relabelled")==1
+    let frame = fuel.get("frames")?.at(0)?
+    assert jnum(frame,"t_match")==0.1
+    let states = frame.get("launches")?
+    assert states.len()==3
+    for i in 0..states.len() {
+        let row = states.at(i)?
+        let expected = if jnum(row,"x")==1.3 {"11"} else {"B?"}
+        assert jstr(row,"robot")==expected
+    }
+    assert jstr(game.timeline.ball_events[0],"robot")=="11"
+    assert game.air.log.events[0].live=="44" && game.air.log.events[0].candidates[1].id=="R?"
+    assert jint(child(fuel,"ball_tracking","shots_by_robot"),"11")==1
+    assert jnum(child(game.attribution,"robots","11"),"auto_points")==3.0
+    assert jnum(child(summary,"point_attribution","blue"),"total_points")==3.0
+}
+
+test "explicitly disabled final fuel labels retain live state even for solved paths" {
+    let game = solved_game(false)
+    let _ = finish(mut game,solved_fixture())
+    assert game.timeline.launches[0].robots.len()==3 && game.match_launches[0].robots.len()==3
+    assert game.relabelled.is_none() && jstr(game.timeline.ball_events[0],"robot")=="44"
+    let fuel = fuel_document(game)
+    assert fuel.get_view("launch_final_labels").is_none()
+    assert jint(child(fuel,"ball_tracking","shots_by_robot"),"44")==1
+}
+
+test "unmatched solved evidence removes live guesses without changing legacy attribution" {
+    let game = solved_game(true)
+    let rows = solved_fixture().get("frames")?
+    let final = final_labels(rows,game.cfg,true)
+    assert resolved_robot(final,3.1,1.3,3.0,"blue","44")=="11"
+    assert resolved_robot(final,3.1,7.0,3.0,"blue","44")=="B?"
+    assert resolved_robot(final,3.1,1.3,3.0,"red","9")=="R?"
+    assert resolved_robot(final,3.4,1.3,3.0,"","44")=="?"
+    let legacy = final_labels(rows,game.cfg)
+    assert resolved_robot(legacy,3.1,7.0,3.0,"blue","44")=="44"
+    assert resolved_robot(legacy,3.1,1.3,3.0,"red","9")=="9"
+}

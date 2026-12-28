@@ -96,7 +96,7 @@ test "corners refine the selected shooter before the final identity pass without
     game.air.log.events.push(e)
     game.air.log.corners.push(alt)
     let l = LabeledFrame {t:0.04,labels:[Label {team:"3128",x:2.05,y:4.1,side:"blue"}]}
-    let result = air_summary(mut game.air,game.floor,mut game.timeline,.Some([l]))
+    let result = air_summary(mut game.air,game.floor,mut game.timeline,.Some(FinalLabels{frames:[l]}))
     assert game.timeline.ball_events.len() == 1
     let event = game.timeline.ball_events[0]
     assert jstr(event,"robot") == "3128" && jstr(event,"kind") == "shooting"

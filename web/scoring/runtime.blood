@@ -257,12 +257,15 @@ pub fn step(mut game:Game,frame:vision.Frame,data:FrameData) -> Update {
 
 pub fn finish(mut game:Game,replay:std.json.Value) -> std.json.Value {
     game.complete = fallback(jstr(replay,"status"),"complete") == "complete"
-    game.frames = replay.get("frames") ?? .Null
+    let solved = jstr(replay,"path_source")=="whole_match"
+    // Height and reef sidecars need final slots. Fuel evidence is measured
+    // before centering, so only its join uses the uncorrected coordinates.
+    game.frames = replay.get("solved_frames") ?? replay.get("frames") ?? .Null
     let summary:Map<str,std.json.Value> = Map.new()
     finish_reef(mut game.reef,game.cfg,game.frames,mut summary)
-    let labels:Option<Vec<LabeledFrame>> = .None
-    if game.frames.len() > 0 && enabled(game.cfg.settings,"fuel_final_labels",true) {
-        labels = .Some(final_labels(game.frames,game.cfg))
+    let labels:Option<FinalLabels> = .None
+    if enabled(game.cfg.settings,"fuel_final_labels",true) && replay.get_view("frames") is .Some(fuel) && fuel.len()>0 {
+        labels = .Some(final_labels(fuel,game.cfg,solved))
     }
     if game.floor.snapshots.len() > 0 {
         put(mut summary,"floor_fuel_snapshots",game.floor.snapshots.len())
@@ -272,7 +275,7 @@ pub fn finish(mut game:Game,replay:std.json.Value) -> std.json.Value {
     }
     if !game.timeline.launches.is_empty() {
         if labels is .Some(l) {
-            game.relabelled = .Some(remap(mut game.timeline.launches,mut game.match_launches,l))
+            game.relabelled = .Some(remap(mut game.timeline.launches,mut game.match_launches,l,mut game.floor.snapshots))
         }
         game.attribution = attribute_match_points(game.timeline)
         let offset = game.timeline.launches[0].t-game.match_launches[0].t

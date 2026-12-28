@@ -104,7 +104,7 @@ priv fn fuse_corners(mut log:AirLog,f:Floor,c:AirConfig) -> FusionCounts {
 @derive(std.Json,Copy)
 priv struct BallLabels {balls:u64 = 0,relabelled:u64 = 0,slot_to_team:u64 = 0}
 
-priv fn relabel_balls(mut events:Vec<Flight>,labels:Vec<LabeledFrame>,mut n:BallLabels) {
+priv fn relabel_balls(mut events:Vec<Flight>,labels:FinalLabels,mut n:BallLabels) {
     for i in 0..events.len() {
         n.balls += 1
         let t = events[i].first.t
@@ -112,14 +112,14 @@ priv fn relabel_balls(mut events:Vec<Flight>,labels:Vec<LabeledFrame>,mut n:Ball
         let ids:Map<str,str> = Map.new()
         for j in 0..events[i].candidates.len() {
             let r = events[i].candidates[j].clone()
-            let id = ids.get(r.id) ?? fallback(team_at(labels,t,r.x,r.y,fallback(r.side,al)).id,r.id)
+            let id = ids.get(r.id) ?? resolved_robot(labels,t,r.x,r.y,fallback(r.side,al),r.id)
             ids.insert(r.id.clone(),id.clone())
             events[i].candidates[j].id = id
         }
         if ids.get_view(events[i].main) is .Some(main) {events[i].main = main.to_owned()}
         let old = events[i].source.id.clone()
         if old.is_empty() {continue}
-        let id = if events[i].pos.len() == 2 {team_at(labels,t,events[i].pos[0],events[i].pos[1],al).id}
+        let id = if events[i].pos.len() == 2 {resolved_robot(labels,t,events[i].pos[0],events[i].pos[1],al,old)}
                  else {ids.get(old) ?? ""}
         if id == old || id == "" {continue}
         n.relabelled += events[i].count

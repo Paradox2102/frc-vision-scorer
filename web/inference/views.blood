@@ -18,7 +18,7 @@ pub fn views(event:str,width:u32,height:u32,versions:Map<str,str>) -> Vec<View>
         let camera=cal.prepare() ?? continue
         let panel=!vision.is_main_camera(view.name)
         let corner=panel && models.corner_model.is_some()
-        let weights=if corner {models.corner_model.clone() ?? continue} else {models.fuel_hub_model.clone()}
+        let weights=if corner {models.corner_model ?? continue} else {models.fuel_hub_model}
         let band:Option<str>=.None
         if !corner && weights!=models.bumper_model && (std.sys.Fs.exists(models.bumper_model) ?? false) {
             band=.Some(models.bumper_model.clone())

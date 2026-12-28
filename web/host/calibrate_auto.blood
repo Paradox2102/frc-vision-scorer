@@ -277,8 +277,20 @@ priv fn perform_calibration(job:CalJob)
                     cal_progress(event,name,"failed","The native AprilTag detector is unavailable.",.Some(video.key.clone()))
                     continue
                 }
-                _ => {
-                    cal_progress(event,name,"failed","Could not decode or calibrate this camera.",.Some(video.key.clone()))
+                std.sys.IoError {..} => {
+                    cal_progress(event,name,"failed","Could not save the camera calibration or preview.",.Some(video.key.clone()))
+                    continue
+                }
+                vision.Error.Dimensions | vision.Error.Open | vision.Error.Seek | vision.Error.Decode | vision.Error.InvalidImage => {
+                    cal_progress(event,name,"failed","Could not decode the reference footage.",.Some(video.key.clone()))
+                    continue
+                }
+                vision.Error.Encode | vision.Error.Write => {
+                    cal_progress(event,name,"failed","Could not write the calibration preview.",.Some(video.key.clone()))
+                    continue
+                }
+                vision.Error.InvalidCalibration | vision.Error.NoSolution | vision.Error.Implausible => {
+                    cal_progress(event,name,"failed","Could not calibrate this camera from the reference footage.",.Some(video.key.clone()))
                     continue
                 }
             }

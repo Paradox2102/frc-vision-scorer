@@ -242,7 +242,7 @@ pub fn eliminate_chains(frames:[Frame],windows:[Window],mut lab:Labels,chains:Ch
     let skipped:u64 = 0
     for d in decisions { if d < 0.0 { skipped += 1 } }
     let todo:Vec<Pending> = []
-    for p in pending { if decisions[p.chain] > 0.0 { todo.push(p.clone()) } }
+    for p in pending { if decisions[p.chain] > 0.0 { todo.push(p) } }
     todo.sort_by {a,b => if a.index < b.index {.Less} else if a.index > b.index {.Greater} else {.Equal}}
     let values:Vec<f64> = [1.8]
     for p in todo {

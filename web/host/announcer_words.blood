@@ -63,7 +63,7 @@ priv fn announce_nickname(value:std.json.Value) -> Option<str> {
 priv fn announce_roster(roster:Roster,teams:std.json.Value) -> AnnounceRoster {
     let out=AnnounceRoster{}
     for side in ["red","blue"] {
-        let list=if side=="red" {roster.red.clone()}else{roster.blue.clone()}
+        let list=if side=="red" {roster.red}else{roster.blue}
         for raw in list {
             let key=announce_number(raw)
             if key.is_empty() {continue}

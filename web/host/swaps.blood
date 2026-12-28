@@ -180,7 +180,7 @@ priv fn swap_segments(ids:inference.Registry,e:Evidence,roster:Roster,gallery:Ga
     let rows:Vec<identity.Segment>=[]
     let virtual=ids.clone()
     for offset in [0u64,3u64] {
-        let names=if offset==0 {roster.blue.clone()}else{roster.red.clone()}
+        let names=if offset==0 {roster.blue}else{roster.red}
         let g=swap_grid(e,grid,offset,fps,prox)
         let path=swap_path(mut g,e.reads,names,offset,idx,penalty)
         if for p in path {if p!=path[0] {break true}}else{false} {

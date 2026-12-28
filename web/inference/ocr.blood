@@ -77,8 +77,11 @@ pub fn calibrate_robots(frames:Vec<str>,all:Vec<str>,blue:Vec<str>,red:Vec<str>)
             let rect = b.rect(frame) ?? continue
             let crop = frame.crop(rect) ?? continue
             let digits = bumper_digits(mut worker,crop)?
-            let teams = if item.color=="red" { red.clone() } else if item.color=="blue" { blue.clone() } else { all.clone() }
-            let (team,score) = ocr_match(digits,teams)
+            let (team,score) = match item.color {
+                "red" => ocr_match(digits,red)
+                "blue" => ocr_match(digits,blue)
+                _ => ocr_match(digits,all)
+            }
             let x1 = b.x1.to_i64()
             let y1 = b.y1.to_i64()
             let x2 = b.x2.to_i64()

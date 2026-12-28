@@ -127,7 +127,7 @@ test "final replay offset skips pose gaps, records segments and applies only res
     let pose=vision.Pose{rvec:vision.xyz(0.0,0.0,0.0),tvec:vision.xyz(0.0,0.0,-6.0)}
     let main=vision.Camera.projective(lens,pose,100,100)?
     let view=vision.CameraView{name:"main",crop:vision.Rect{x:0,y:0,width:100,height:100},masks:[],active_until_frame:.Some(1)}
-    let a=inference.View{view:view.clone(),calibration:.Some(main.clone()),weights:""}
+    let a=inference.View{view:view,calibration:.Some(main.clone()),weights:""}
     let b=a.clone()
     b.view.active_until_frame=.None
     b.view.active_from_frame=.Some(2)

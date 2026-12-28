@@ -39,7 +39,7 @@ priv fn gt_stream(mut index:GTIndex,req:http.Request,v:GTSource,id:u64) -> http.
     head=head.with_content_type("video/mp4")?
     head=head.with_header("Accept-Ranges","bytes")?
     head=head.with_header("X-Content-Type-Options","nosniff")?
-    index.streams.insert(id,Transfer{path:v.path.clone(),offset:start,stop:stop,file:v.file.clone()})
+    index.streams.insert(id,Transfer{path:v.path.clone(),offset:start,stop:stop,file:v.file})
     .Pull{head:move head,flight:http.FlightId.new(id)}
 }
 

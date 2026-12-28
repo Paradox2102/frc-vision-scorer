@@ -31,7 +31,7 @@ priv fn digit_anchors(st:Stage,frames:[Frame],team:str) -> Vec<AnchorPick> {
     }
     strong.sort_by(earlier_anchor)
     let out:Vec<AnchorPick> = []
-    for j in even_picks(strong.len(),6) {out.push(strong[j].clone())}
+    for j in even_picks(strong.len(),6) {out.push(strong[j])}
     out
 }
 

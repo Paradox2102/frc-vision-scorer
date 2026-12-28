@@ -51,6 +51,8 @@ pub fn prune_jobs(p:[f64],mut out:[f64]) -> u32 {
 // Inputs include active source ranges, the matched auto start (when found),
 // and local reader availability. A fallback timeline uses the early OCR seed.
 @export("px_prepare")
+pub fn abi_prepare(p:[f64],mut out:[f64]) -> u32 {prepare(p,mut out)}
+
 pub fn prepare(p: [f64], mut out: [f64]) -> u32 {
     if p.len() < 9 || (p.len()-9)%2 != 0 || out.len() != 5 { return 0 }
     let count: f64 = 0.0

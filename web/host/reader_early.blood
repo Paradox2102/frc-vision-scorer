@@ -53,8 +53,8 @@ priv fn early_ocr(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Anal
     if frames.is_empty() || job.roster.all.is_empty() {return}
     let fps=source.info.fps
     let rate=fps/a.stride.to_f64()
-    let offset=std.num.max(0.0,inference.number(job.input.config,"sam3_prompt_offset_seconds",0.0))*rate
-    let n=frames[std.num.min(frames.len()-1,offset.round_ties_even().to_u64())].to_u64()
+    // The optional SAM offset never moves the first identity read.
+    let n=a.plan.prompt_source
     let v=for panel in a.views {
         if panel.calibration.is_some() && vision.is_main_camera(panel.view.name) && panel.view.active_at(n) {
             break panel.clone()
@@ -74,7 +74,16 @@ priv fn early_ocr(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Anal
     let candidates:u64=0
     a.decisions.job=job.id.clone()
     a.decisions.frame=n.to_i64()
+    a.decisions.tick=n
     a.decisions.seconds=precision(n.to_f64()/fps)
+    // This seed update may run later in source time than the first loop
+    // frame. Commit births now so the loop doesn't report reattachments.
+    for r in a.ids.live {
+        let slot=r.slot ?? continue
+        trace_event(mut a.decisions,"identity.created",r.slot,.Some(r.id),.None,Map.new())
+        trace_event(mut a.decisions,"identity.binding_committed",r.slot,.Some(r.id),.None,Map.new())
+        a.decisions.holders.insert(slot,r.id)
+    }
     for t in a.tr.slots {
         let j=a.ids.canonical.get(t.id) ?? continue
         let k=t.detection ?? continue

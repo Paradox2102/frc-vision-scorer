@@ -719,7 +719,7 @@ def test_native_task_and_diagnostic_stream(native_server, tmp_path):
 
 @pytest.mark.parametrize(
     "native_server",
-    ["zero", "warm", "exclusive", "s4_cpu", "s4_missing", "s4_accelerator"],
+    ["zero", "warm", "exclusive", "s4_cpu", "s4_missing", "s4_accelerator", "fallback"],
     indirect=True,
 )
 def test_native_calibrated_job_records_and_renders(native_server, tmp_path, request):
@@ -799,6 +799,10 @@ while line:=source.readline():
         assert q['op']=='sam_load', q
         print('{}',flush=True)
 """)
+    mode = request.node.callspec.params["native_server"]
+    fallback = mode == "fallback"
+    timing = "rate=30:duration=7" if fallback else "rate=6:duration=1"
+    scheduled = list(range(180, 210, 5)) if fallback else list(range(6))
     clip = tmp_path / "fixture.mp4"
     subprocess.run(
         [
@@ -808,7 +812,7 @@ while line:=source.readline():
             "-f",
             "lavfi",
             "-i",
-            "color=c=navy:size=640x480:rate=6:duration=1",
+            f"color=c=navy:size=640x480:{timing}",
             "-pix_fmt",
             "yuv420p",
             str(clip),
@@ -824,7 +828,8 @@ while line:=source.readline():
         "hindsight_capture": True,
         "team_reader": "local",
     }
-    mode = request.node.callspec.params["native_server"]
+    if fallback:
+        config.update(auto_period_only=True, sam3_prompt_offset_seconds=0.15)
     if mode in ("s4_cpu", "s4_missing", "s4_accelerator"):
         config.update(robot_embedder="s4", selective_app_weight=0.3)
     if mode in ("warm", "exclusive"):
@@ -838,11 +843,14 @@ while line:=source.readline():
     key = result.json()["job_id"]
     url = str(client.base_url).replace("http:", "ws:").rstrip("/") + "/ws/infer/" + key
     frames = []
+    warnings = []
     with connect(url, proxy=None, open_timeout=4, close_timeout=1) as ws:
         ws.send('{"type":"robot_identifications","blue_teams":["3128","6773"]}')
         while True:
             msg = json.loads(ws.recv(timeout=12))
             assert msg["type"] != "error", msg
+            if msg["type"] == "degradation_warning":
+                warnings.append(msg)
             if msg["type"] == "frame":
                 assert msg["backend"] == "sam3" and msg["frame_data"]
                 frames.append(msg["frame_num"])
@@ -851,12 +859,24 @@ while line:=source.readline():
                 break
     # The preview queue sheds frames when inference outruns the socket.
     assert frames and frames == sorted(set(frames))
-    assert set(frames).issubset(range(6))
+    assert set(frames).issubset(scheduled)
     meta = client.get(f"/api/replays/{key}/download/data").json()
-    assert [r["frame_num"] for r in meta["frames"]] == list(range(6))
+    assert [r["frame_num"] for r in meta["frames"]] == scheduled
     assert meta["frames"][0]["robots"][0]["field_pos"] == pytest.approx([3.0, 4.0])
     assert {row["robots"][0]["identity_id"] for row in meta["frames"]} == {0}
     assert meta["summary"]["identity_churn"]["births"] == 1
+    saved = meta["summary"]["config"]
+    assert saved["window_labels"] is False and saved["window_labels_reader"] == "student_only"
+    assert saved["auto_period_only"] is fallback and saved["ground_center_offset_m"] == 0
+    if fallback:
+        assert meta["summary"]["processing_ranges"] == [[180, 209]]
+        notices = meta["summary"]["degradation_warnings"]
+        assert notices[0]["component"] == "auto_period_only" and notices[0]["count"] == 1
+        assert "full match" in notices[0]["message"]
+        assert len(warnings) == 1 and warnings[0]["message"] == notices[0]["message"]
+    else:
+        assert meta["summary"]["processing_ranges"] == [[0, 5]]
+    assert saved["sam3_track_fps"] == 6 and saved["frame_knobs_fps_relative"] is True
     if mode in ("s4_cpu", "s4_missing"):
         reason = "needs a GPU" if mode == "s4_cpu" else "checkpoint missing"
         notices = meta["summary"]["degradation_warnings"]
@@ -885,7 +905,7 @@ while line:=source.readline():
     archive = folder / f"detections_{key}.jsonl"
     samples = [json.loads(line) for line in archive.read_text().splitlines()]
     assert samples[0]["view"] == "main"
-    assert samples[0]["source_frame"] == 0 and samples[0]["dets"]
+    assert samples[0]["source_frame"] == scheduled[0] and samples[0]["dets"]
     # The diagnostic archive is private and commits only after every chunk.
     capture = tmp_path / ".parallax-dev/hindsight/captures" / key
     assert capture.stat().st_mode & 0o077 == 0
@@ -901,14 +921,14 @@ while line:=source.readline():
         assert entry["sha256"] == hashlib.sha256(blob).hexdigest()
         records.extend(json.loads(line) for line in gzip.decompress(blob).splitlines())
     updates = [r["data"] for r in records if r["kind"] == "update"]
-    assert [r["frame"] for r in updates] == list(range(6))
-    for i, row in enumerate(updates):
+    assert [r["frame"] for r in updates] == scheduled
+    for i, row in zip(scheduled, updates, strict=True):
         assert row["fusion"][0]["parents"] == [f"{key}/{i}/main/0"]
         assert row["dets"][0]["parents"] == [f"{key}/{i}/fusion/0"]
         assert row["assigned"] == {"0": 0} and row["tracks"][0]["slot"] == 0
     assert records[-2]["kind"] == "boundaries"
     assert records[-1]["kind"] == "delivered"
-    assert [r["frame_num"] for r in records[-1]["data"]] == list(range(6))
+    assert [r["frame_num"] for r in records[-1]["data"]] == scheduled
     assert not (capture / "manifest.tmp").exists()
     identities = client.get(f"/api/replays/{key}/identities").json()["robots"]
     assert [r["identity_id"] for r in identities] == [0]
@@ -923,7 +943,10 @@ while line:=source.readline():
     rows = [json.loads(line) for line in stream.text.splitlines()]
     assert any(row["type"] == "snapshot" for row in rows)
     edges = [row for row in rows if row["type"] == "slot_boundary"]
-    assert edges and edges[0]["frame"] == 0 and "seed" in edges[0]["kinds"]
+    assert edges and edges[0]["frame"] == scheduled[0] and "seed" in edges[0]["kinds"]
+    if fallback:
+        # Early OCR targets the unshifted fallback frame even if SAM snaps to 205.
+        assert any(row["type"] == "vlm_filtered" and row["frame"] == 200 for row in rows)
     stats = meta["summary"]["diagnostics_summary"]
     assert stats["gauges"]["frames"] == 6
     assert stats["counters"]["tracker.assignment"] == 6
@@ -931,7 +954,8 @@ while line:=source.readline():
     trace = tmp_path / "web/replays" / key / "diagnostics.jsonl"
     decisions = [json.loads(line) for line in trace.read_text().splitlines()]
     assert {row["job_id"] for row in decisions} == {key}
-    assert sum(row["event"] == "identity.created" for row in decisions) == 1
+    births = [row for row in decisions if row["event"] == "identity.created"]
+    assert len(births) == 1 and births[0]["source_frame"] == (200 if fallback else 0)
     assert (
         client.get(f"/api/replays/{key}/video", headers={"Range": "bytes=4-7"}).content
         == b"ftyp"

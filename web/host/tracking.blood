@@ -30,6 +30,7 @@ priv fn export_cameras(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut s
 priv fn track_cameras(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut source:vision.Reader,
                       mut a:Analysis,field:vision.FieldModel)
         needs {std.sys.Clock,std.sys.Fs,std.sys.Process,std.sys.Env,vision.Media,std.tasks.Tasks} fails {inference.Error} {
+    if !a.plan.allow_tracking {a.backend="detector";return}
     let s=job.input.config.clone()
     let temp=std.path.join("web/uploads","tracking-${job.id}")
     if std.sys.Fs.exists(temp) ?? true {fail inference.Error{message:"Cannot reserve temporary tracking directory"}}
@@ -40,10 +41,10 @@ priv fn track_cameras(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut so
     let fps=source.info.fps/a.stride.to_f64()
     for i in 0..a.views.len() {
         let dir=std.path.join(temp,"$i")
-        let input=inference.track_inputs(a.views[i],field,a.event,s,frames,fps,dir,a.capture.prisms) ?? continue
+        let input=inference.track_inputs(a.views[i],field,a.event,s,frames,fps,dir,a.capture.prisms,
+                                         a.plan.prompt_source,source.info.fps) ?? continue
         std.sys.Fs.make_dir_all(dir) ?? fail inference.Error{message:"Cannot prepare camera images"}
         input.video=job.input.video.clone()
-        input.source_fps=source.info.fps
         input.mirrors=a.mirrors.clone()
         cameras.push(move input)
     }

@@ -89,7 +89,47 @@ pub struct Period {
 }
 
 pub struct Span {first:u64,last:u64}
-pub struct Windows { periods:Vec<Period> = [], ranges:Vec<Span> = [], fallback:Option<str> = .None }
+pub struct Windows {
+    periods:Vec<Period>=[],ranges:Vec<Span>=[],fallback:Option<str>=.None
+    prompt_source:u64=0,allow_tracking:bool=true,auto_warning:Option<str>=.None
+}
+
+// Clock detection returns unmodified raw spans. Only the scorer drops the
+// 180-frame title card on a fallback. A clip without a frame 200 cannot be a
+// normal full broadcast, so retain its entire range and seed it at frame 0.
+pub fn Windows.prepare_sources(mut plan:Windows,total:u64,auto_only:bool) fails {Error} {
+    if total==0 {fail problem("Video has no frames")}
+    let fallback=plan.fallback.is_some()
+    if plan.fallback is .Some(reason) {
+        plan.ranges=[Span{first:if total>200 {180}else{0},last:total-1}]
+        if auto_only {
+            plan.auto_warning=.Some("auto-period-only requested but the autonomous clock was not found ($reason). Processing the full match instead.")
+        }
+    }
+    let auto=for p in plan.periods {if p.label=="auto" {break Option<i64>.Some(p.start_frame)}}else{.None}
+    let args:Vec<f64>=[total.to_f64(),if auto.is_some(){1.0}else{0.0},(auto ?? 0).to_f64(),
+        if fallback{1.0}else{0.0},if total>200 {200.0}else{0.0},0.0,0.0,0.0,0.0]
+    for r in plan.ranges {args.append_copy([r.first.to_f64(),r.last.to_f64()])}
+    let prepared=Vec.filled<f64>(5,0.0)
+    if scorer.prepare(args,mut prepared)!=1 {fail problem("Invalid processing ranges")}
+    plan.prompt_source=std.num.max(prepared[1],0.0).to_u64()
+    plan.allow_tracking=prepared[2]!=0.0
+}
+
+// Round the offset in source frames before snapping
+// onto the kept-frame grid. Equal distances choose the earlier frame.
+pub fn sam_prompt_index(frames:[f64],source:u64,fps:f64,offset:f64) -> u64 {
+    let target=source.to_f64()+(std.num.max(0.0,fps)*offset).round_ties_even()
+    let best:u64=0
+    let distance=std.f64.INFINITY
+    for i in 0..frames.len() {
+        let d=(frames[i]-target).abs()
+        if d<distance {best=i;distance=d}
+        if frames[i]>=target {break}
+    }
+    best
+}
+
 pub struct Sample { frame:u64, value:Option<i64> }
 
 pub fn cached_clock(path:str) -> Option<Vec<Sample>> needs {std.sys.Fs} {
@@ -214,4 +254,36 @@ pub fn stride(fps:f64,config:Map<str,std.json.Value>) -> u64 {
     let rate = (config.get("sam3_track_fps") ?? .Null).as_f64() ?? 10.0
     if fps<=0.0 || rate<=0.0 { return 1 }
     std.num.max(1u64,(fps/rate).round_ties_even().to_u64())
+}
+
+test "clock fallback skips title frames, warns for auto-only and keeps a short clip usable" {
+    let season=domain.season(2026,false)
+    let info=vision.VideoInfo{frames:210,width:640,height:480,fps:30.0}
+    let full=windows(info,season,[],true,2.0)
+    assert full.ranges[0].first==0
+    full.prepare_sources(info.frames,true)?
+    assert full.ranges[0].first==180 && full.ranges[0].last==209
+    assert full.prompt_source==200 && full.allow_tracking && full.auto_warning.is_some()
+    let short=windows(info,season,[],false,2.0)
+    short.prepare_sources(6,false)?
+    assert short.ranges[0].first==0 && short.ranges[0].last==5
+    assert short.prompt_source==0 && short.allow_tracking && short.auto_warning.is_none()
+}
+
+test "Curie QM8 prompts use the clock start, independent of processing lead and indicator" {
+    let p=Period{label:"auto",start_frame:420,end_frame:1650,start_seconds:20,end_seconds:0,
+        clock_first_frame:210,processing_start_frame:270,processing_end_frame:1830,true_start_frame:.Some(373)}
+    let plan=Windows{periods:[p.clone()],ranges:[Span{first:270,last:1830},Span{first:1860,last:10530}]}
+    plan.prepare_sources(10700,false)?
+    assert plan.prompt_source==420 && plan.allow_tracking && plan.ranges[0].first==270
+    let frames:Vec<f64>=[]
+    for i in 0..261u64 {frames.push(270.0+6.0*i.to_f64())}
+    assert sam_prompt_index(frames,plan.prompt_source,60.0,0.0)==25
+    // +3 source frames ties with the next sample. +3.6 rounds to four.
+    assert sam_prompt_index(frames,plan.prompt_source,60.0,0.05)==25
+    assert sam_prompt_index(frames,plan.prompt_source,60.0,0.06)==26
+    assert sam_prompt_index([1830.0,1860.0,1866.0],420,60.0,23.75)==0
+    let partial=Windows{periods:[p.clone()],fallback:.Some("teleop countdown was not found")}
+    partial.prepare_sources(10700,false)?
+    assert partial.prompt_source==200 && partial.ranges[0].first==180
 }

@@ -129,3 +129,20 @@ test "tracked observations reject masked centers and full-resolution person cove
         assert scene.observations.len()==1
     }
 }
+
+test "corner decimation follows the snapped SAM prompt while elapsed time keeps the unshifted source" {
+    provide {std.sys.Host} {
+        let v=uniform_inputs().view.clone()
+        v.view.name="corner_left"
+        v.view.calibration=.Some(vision.CameraCalibration{image_size:[160,120],mode:"homography"})
+        let field=vision.FieldModel{length_m:16.0,width_m:8.0,season:"synthetic",source_frame:"blue-corner",
+            tag_size_m:0.1651,tag_family:"tag36h11",tags:Map.new()}
+        let s=std.json.decode<Map<str,std.json.Value>>(r#"{"sam3_prompt_offset_seconds":0.06,"corner_dense_seconds":0,"corner_track_stride":3}"#)?
+        let frames:Vec<f64>=[]
+        for i in 0..41u64 {frames.push(270.0+6.0*i.to_f64())}
+        let .Some(inputs)=track_inputs(v,field,"2026sim",s,frames,10.0,"temp",[],420,60.0) else {assert false;return}
+        assert inputs.prompt_source==.Some(420) && inputs.frames[inputs.prompt]==426
+        assert inputs.frames[0]==282 && inputs.frames[1]==300
+        assert seed_elapsed(inputs,inputs.prompt)==0.1
+    }
+}

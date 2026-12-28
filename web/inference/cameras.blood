@@ -11,7 +11,7 @@ pub struct CapturePlan {
     rejected:Vec<RejectedDetection>=[]
     detections:Map<str,Map<u64,Vec<Box>>>=Map.new()
     samples:Map<u64,Vec<Observation>>=Map.new()
-    // Only DINO needs box-local masks when replaying camera observations.
+    // DINO uses box-local masks in all views. Gallery thumbnails need main-view masks regardless of embedder.
     cutouts:Map<u64,Map<str,SelectiveMask>>=Map.new()
     appearance_available:bool=true
     stats:Map<str,std.json.Value>=Map.new()
@@ -37,7 +37,7 @@ pub fn camera_plan(views:Vec<View>,field:vision.FieldModel,settings:Map<str,std.
 }
 
 pub fn track_inputs(v:View,field:vision.FieldModel,event:str,s:Map<str,std.json.Value>,frames:[f64],
-                    rate:f64,folder:str,prisms:[vision.Prism]) -> Option<TrackingInputs> needs {std.sys.Fs,std.sys.Env} {
+                    rate:f64,folder:str,prisms:[vision.Prism],source:u64,source_fps:f64) -> Option<TrackingInputs> needs {std.sys.Fs,std.sys.Env} {
     let cal=v.view.calibration ?? return .None
     let panel= !vision.is_main_camera(v.view.name)
     let stride=if panel {number(s,"corner_track_stride",2.0)}else{1.0}
@@ -47,10 +47,10 @@ pub fn track_inputs(v:View,field:vision.FieldModel,event:str,s:Map<str,std.json.
     let trim=std.sys.Env.var("ROBOT_TRACK_TOP_CROP_ENABLED") ?? "1"
     let top=if trim=="0" || trim=="false" {0.0f64}else{(r.height.to_f64()*cal.robot_track_top_crop).floor()}
     if top<0.0 || top>=r.height.to_f64() || frames.is_empty() {return .None}
-    let initial=std.num.min((frames.len()-1).to_f64(),(number(s,"sam3_prompt_offset_seconds",0.0)*rate).round_ties_even())
+    let initial=sam_prompt_index(frames,source,source_fps,number(s,"sam3_prompt_offset_seconds",0.0))
     let lo=v.view.active_from_frame
     let hi=v.view.active_until_frame
-    let args:Vec<f64>=[initial,stride,dense,if lo.is_some(){1.0}else{0.0},(lo ?? 0).to_f64(),
+    let args:Vec<f64>=[initial.to_f64(),stride,dense,if lo.is_some(){1.0}else{0.0},(lo ?? 0).to_f64(),
                         if hi.is_some(){1.0}else{0.0},(hi ?? 0).to_f64()]
     for f in frames {args.push(f)}
     let result=Vec.filled<f64>(frames.len()+2,0.0)
@@ -72,7 +72,7 @@ pub fn track_inputs(v:View,field:vision.FieldModel,event:str,s:Map<str,std.json.
     if !can_ray {ray=[]}
     .Some(TrackingInputs{folder:folder.clone(),width:(r.width.to_f64()*scale).to_u32(),
         height:((r.height.to_f64()-top)*scale).to_u32(),view:v.clone(),frames:move local,
-        prompt:result[1].to_u64(),prompt_source:.Some(frames[initial.to_u64()].to_u64()),fps:rate/stride,scale:scale,top:top,length:field.length_m,field_width:field.width_m,
+        prompt:result[1].to_u64(),prompt_source:.Some(source),source_fps:source_fps,fps:rate/stride,scale:scale,top:top,length:field.length_m,field_width:field.width_m,
         reseed_age:mask_reseed_age(s,rate),person_limit:person_coverage(),static_zones:move fixed,ray_zones:move ray,user_zones:move zones,stride:stride,
         reprompt_every:std.num.max(1u64,(number(s,"reprompt_seconds",2.0)*rate/stride).round_ties_even().to_u64())})
 }
@@ -228,7 +228,7 @@ pub fn CapturePlan.record(mut plan:CapturePlan,inputs:TrackingInputs,output:Trac
             if weight<=0.0 {continue}
             let col=output.colors.get(id) ?? ""
             let color=if col.is_empty(){"unknown"}else{col.clone()}
-            if dino && hit.mask is .Some(mask) {
+            if (dino || vision.is_main_camera(name)) && hit.mask is .Some(mask) {
                 if local_mask(mask,hit.box) is .Some(cut) {
                     let masks=plan.cutouts.remove(index) ?? Map.new<str,SelectiveMask>()
                     masks.insert("$name:$id",cut.clone())

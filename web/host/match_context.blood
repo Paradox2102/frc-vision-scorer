@@ -1,7 +1,7 @@
 namespace host
 
-// Local TBA fixtures must win over live data. Avoid a second round trip for
-// 2026 matches, whose breakdown was read when the event was loaded.
+// The 2025 reef awards need official snapshots. A local event is
+// authoritative when present, even when it lacks a particular match.
 priv fn match_context(mut config:scoring.Config,job:Job)
     needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
     let key=job.input.key.clone()
@@ -22,20 +22,43 @@ priv fn match_context(mut config:scoring.Config,job:Job)
         }
         return
     }
-    let matches=c_item(job.event.data,"matches")
-    for i in 0..matches.len() {
-        let match_row=matches.at_view(i) ?? continue
-        if (match_row.get("key") ?? .Null).as_str()!=.Some(key.clone()) {continue}
-        let hubs:Map<str,std.json.Value>=Map.new()
-        for side in ["blue","red"] {
-            let hub=match_row.get("${side}_hub") ?? continue
-            if !hub.is_null() && hub.len()>0 {hubs.insert(side.clone(),hub.clone())}
-        }
-        if !hubs.is_empty() {config.tba_hub_scores=cj(hubs)}
-        break
-    }
+    // Match13 supplies relative weights for simultaneous shooters. Keep
+    // the score increments from the video, including on auto-only clips.
+    // Full-match TBA totals are reserved for explicit reconciliation callers.
     let cache=events.match13()
     cache.allow_network= !events.match13_api_key().is_empty()
     let xp=events.get_match_team_xp(mut cache,config.event_key,.Some(key.clone()),true)
     if !xp.is_empty() {config.match13=cj(xp)}
+}
+
+test "partial 2026 replays preserve observed points and honor only explicit official reconciliation" {
+    provide {std.sys.MemFs,std.sys.Env.Test,std.sys.Process.Test} {
+        let job=Job{id:"clip",started_at:0.0,event:Session{data:Map.new()},roster:Roster{},
+            input:Submission{video:"fixture",key:"2026test_qm1",config:Map.new()}}
+        job.event.data.insert("matches",std.json.Value.parse(r#"[{
+            "key":"2026test_qm1","blue_hub":{"auto":27,"teleop":41},"red_hub":{"auto":0,"teleop":0}
+        }]"#)?)
+        std.sys.Fs.make_dir_all(events.MATCH13_CACHE_DIR)?
+        std.sys.write_text("${events.MATCH13_CACHE_DIR}/match13_2026test_matches.json",
+            r#"{"matches":[{"key":"2026test_qm1","teams":{"42":{"xAutoPre":70,"xTelePre":240}}}]}"#)?
+        let config=scoring.Config{event_key:"2026test",match_key:"2026test_qm1",replay_id:"clip",fps:30.0,year:2026}
+        match_context(mut config,job)
+        assert config.tba_hub_scores.is_null()
+        assert config.match13.get("42")?.get("auto_xp")?.as_f64()==.Some(70.0)
+        let states=std.json.Value.parse(r#"{"42":{"action":"shooting","x":1,"y":3}}"#)?
+        let t=scoring.Timeline{
+            launches:[scoring.Launch{t:0.8,robots:states}],match13_xp:config.match13.clone(),
+            scores:[scoring.Reading{t:0.0,blue:.Some(0)},scoring.Reading{t:1.5,blue:.Some(3),period:"auto_pause"}],
+            tba_hub_scores:config.tba_hub_scores.clone()
+        }
+        let observed=scoring.attribute_match_points(t)
+        assert observed.get("reconciled_with_tba")?==.Bool(false)
+        assert observed.get("alliance_totals")?.get("blue")?.get("total_points")?.as_f64()==.Some(3.0)
+        config.tba_hub_scores=std.json.Value.parse(r#"{"blue":{"autoCount":4,"shift1Count":8}}"#)?
+        match_context(mut config,job)
+        t.tba_hub_scores=config.tba_hub_scores.clone()
+        let official=scoring.attribute_match_points(t)
+        assert official.get("reconciled_with_tba")?==.Bool(true)
+        assert official.get("alliance_totals")?.get("blue")?.get("total_points")?.as_f64()==.Some(12.0)
+    }
 }

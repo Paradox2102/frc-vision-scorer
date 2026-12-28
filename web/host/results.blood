@@ -92,18 +92,25 @@ priv fn save_results(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut rep
         smooth_export(mut paths,a.motion,info.fps,a.views,if target>0.0 {target-applied}else{0.0})
     }
     a.times.insert("total",precision(elapsed_s(start)))
-    let warnings:Vec<Map<str,str>>=[]
+    let warnings:Vec<std.json.Value>=[]
+    if a.plan.auto_warning is .Some(message) {
+        let issue=Map.new<str,std.json.Value>()
+        cp_field(mut issue,"component","auto_period_only")
+        cp_field(mut issue,"message",message)
+        cp_field(mut issue,"count",1u64)
+        warnings.push(cj(issue))
+    }
     for msg in a.messages {
         let issue:Map<str,str>=Map.new()
         issue.insert("stage","tracking")
         issue.insert("message",msg.clone())
-        warnings.push(move issue)
+        warnings.push(cj(issue))
     }
     if a.live.warning is .Some(message) {
         let issue=Map.new<str,str>()
         issue.insert("stage","team_reader")
         issue.insert("message",message.clone())
-        warnings.push(move issue)
+        warnings.push(cj(issue))
     }
     if !a.live.usage.is_null() {
         summary.insert("reader_usage",a.live.usage.clone())
@@ -113,7 +120,7 @@ priv fn save_results(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut rep
         let issue=Map.new<str,str>()
         issue.insert("stage","announcer")
         issue.insert("message",message.clone())
-        warnings.push(move issue)
+        warnings.push(cj(issue))
     }
     let engine:Map<str,str>=Map.new()
     engine.insert("name","blood")
@@ -139,7 +146,15 @@ priv fn save_results(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut rep
     cp_field(mut summary,"tracking_backend_used",a.backend)
     cp_field(mut summary,"selective_stats",a.capture.stats)
     if a.capture.blind is .Some(grid) {cp_field(mut summary,"blind_zone",grid.summary())}
-    cp_field(mut summary,"config",config)
+    // Offline relabeling must know which defaults applied when this replay
+    // was scored. In particular, absent tracking rates mean historical 5 Hz.
+    let provenance=config.clone()
+    for key in ["window_labels","window_labels_reader","auto_period_only","ground_center_offset_m",
+                "sam3_track_fps","frame_knobs_fps_relative"] {
+        provenance.insert(key.clone(),job.input.config.get(key) ?? continue)
+    }
+    if !summary.contains("calibration_version") {summary.insert("calibration_version",.Null)}
+    cp_field(mut summary,"config",provenance)
     cp_field(mut summary,"degradation_warnings",warnings)
     cp_field(mut summary,"autonomous_paths",paths)
     if a.post {

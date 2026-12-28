@@ -34,5 +34,13 @@ priv fn scan_clock(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut sourc
     }
     let plan = inference.windows(info,season,samples,auto,gap,lead)
     inference.refine_start(mut plan,mut source)
+    plan.prepare_sources(info.frames,auto)?
+    if plan.auto_warning is .Some(message) {
+        let warning=Map.new<str,str>()
+        warning.insert("type","degradation_warning")
+        warning.insert("component","auto_period_only")
+        warning.insert("message",message.clone())
+        send_job(queue,job.id,std.json.encode(warning))
+    }
     plan
 }

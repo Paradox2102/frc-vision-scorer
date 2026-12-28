@@ -9,9 +9,12 @@ from unittest.mock import patch
 
 from launcher.dev import replay_issues
 from web.field.gt_scoring import replay_from_meta
-from web.field.hindsight import whole_match
+from web.field.hindsight import whole_match as scorer
 
 from .paths import bind
+from .reference import original
+
+whole_match = original("hindsight.whole_match")
 
 
 def load(run, roster_dir):
@@ -67,6 +70,10 @@ def compare(native, args):
             if run:
                 times[name].append(elapsed)
         methods.reverse()
+    if scorer.solve(*args) != expected:
+        raise AssertionError(
+            "End-to-end conflict resolution differs from the reference"
+        )
     return passes, median(times["Python"]), median(times["Native"])
 
 

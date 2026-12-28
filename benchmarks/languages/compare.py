@@ -9,11 +9,12 @@ from pathlib import Path
 from statistics import median
 from time import perf_counter_ns
 
-from web.field.identity_confidence import (
-    ConfidenceConfig,
-    ReadDecision,
-    decide_vlm_read,
-)
+from .reference import original
+
+_reference = original("identity_confidence")
+ConfidenceConfig = _reference.ConfidenceConfig
+ReadDecision = _reference.ReadDecision
+decide_vlm_read = _reference.decide_vlm_read
 
 # A zero return must never silently mean "not due".
 REASONS = {

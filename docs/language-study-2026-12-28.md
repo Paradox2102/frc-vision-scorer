@@ -2,6 +2,8 @@
 
 28 December 2026 · Base `fb85ce493` · [How to run the experiments](../benchmarks/languages/README.md)
 
+> This was the initial two-function study. The [integrated Blood follow-up](blood-pipeline.md) runs the full Curie QM8 pipeline and compares the replays.
+
 **Keep the scorer in Python.** Make the job lifecycle and data contracts easier to review first. Blood is worth a separate experiment in controlling what AI-written code can do. Rust is the stronger candidate for shipping a native Python extension if a measured bottleneck justifies distributing one. Neither prototype changes the running scorer.
 
 ## What an agent needs to know

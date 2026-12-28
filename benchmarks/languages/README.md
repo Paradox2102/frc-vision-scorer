@@ -1,27 +1,22 @@
 # Compare a native implementation with Parallax
 
-These experiments run outside the scorer. Each branch provides the same Python drivers and one implementation. Run from that worktree's root on Linux x86-64 in the [CPU test environment](../../docs/testing.md). The original Python functions supply the expected output. Use a library you built from the corresponding branch.
+This branch runs the [integrated Blood scorer](../../docs/blood-pipeline.md). These separate comparison drivers import reference functions from Git revision `fb85ce493`. Run them from a checkout containing that revision on Linux x86-64 in the [CPU test environment](../../docs/testing.md). The Rust prototype lives in its own worktree.
 
 ## Build the library on your branch
 
 ### Blood
 
-Use [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and Clang 16 or newer. The package pins the version. The compiler can show who calls a function and which services it needs.
+Use [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) with Clang 18. The packages pin the compiler version.
 
 ```bash
 set -e
-out="$PWD/.parallax-dev/languages"
-mkdir -p "$out"
-lib="$out/blood.so"
-(
-  cd web/blood
-  blood test
-  blood check
-  blood lint
-  blood show scorer.decide --callers
-  blood build scorer --emit cdylib --emit-header "$out/blood.h" -o "$lib"
-)
+bash web/blood/build.sh
+lib="$PWD/.parallax-dev/blood/scorer.so"
+(cd web/blood && blood show scorer.decide --callers)
+python -m benchmarks.languages.parity
 ```
+
+This checks the complete optimizer on 40 problems, 100 volley extractions and 100 smoother inputs. The [full-match instructions](../../docs/blood-pipeline.md#compare-two-runs) explain how to compare complete GPU jobs and run six scouting metrics on the same saved inputs.
 
 ### Rust
 

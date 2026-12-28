@@ -1,0 +1,244 @@
+{
+  "original": {
+    "match": "2026cur_qm8",
+    "wall_final_s": 835.7,
+    "peak_vram_mib": 19469,
+    "frames": 1707,
+    "scores": {
+      "blue": 248,
+      "red": 434
+    },
+    "stages_s": {
+      "clock_scan": 17.89,
+      "corner_calib": 20.23,
+      "model_load": 6.47,
+      "frame_export": 23.58,
+      "sam3_tracking": 396.35,
+      "analysis_loop": 254.4,
+      "window_labels.seconds": 71.13,
+      "announcer": 24.32
+    },
+    "fuel": {
+      "fuel_volleys": 66,
+      "floor_fuel_snapshots": 343,
+      "airborne_hub_balls": {
+        "blue": 350,
+        "red": 559
+      },
+      "point_attribution": {
+        "blue": {
+          "auto_points": 66.0,
+          "teleop_points": 182.1,
+          "total_points": 247.9,
+          "non_fuel_ignored": 0.0
+        },
+        "red": {
+          "auto_points": 59.0,
+          "teleop_points": 375.0,
+          "total_points": 434.0,
+          "non_fuel_ignored": 0.0
+        }
+      }
+    },
+    "reader": {
+      "windows": 383,
+      "digit_named": 177,
+      "lineup_named": 48,
+      "reader": "student_only",
+      "errors": 0,
+      "words": 485
+    },
+    "degradations": [],
+    "engine": {
+      "name": "python"
+    },
+    "visible": {
+      "n_robots": 5,
+      "n": 3096,
+      "n_processed": 3085,
+      "coverage": 0.8469,
+      "err": {
+        "mean": 0.366,
+        "median": 0.332,
+        "p90": 0.658
+      },
+      "label_correct": 0.6797,
+      "label_wrong": 0.0175,
+      "unlabeled": 0.1475,
+      "label_present": 0.7656,
+      "label_err": {
+        "mean": 0.504,
+        "median": 0.354,
+        "p90": 0.924
+      },
+      "label_on_wrong_robot": 0.0885,
+      "slot_switches": 125,
+      "n_unknown": 0
+    },
+    "identity": {
+      "lost_s": 119.75,
+      "lost_episodes": 120,
+      "longest_lost_s": 6.25,
+      "misid_s": 13.5,
+      "misid_cross_s": 7.25,
+      "misid_same_s": 6.25,
+      "wrong_colour_rate": 0.066,
+      "wrong_colour_own_half": 0.0328,
+      "wrong_colour_opp_half": 0.1782
+    },
+    "warnings": []
+  },
+  "blood": {
+    "match": "2026cur_qm8",
+    "wall_final_s": 824.3,
+    "peak_vram_mib": 19449,
+    "frames": 1707,
+    "scores": {
+      "blue": 248,
+      "red": 434
+    },
+    "stages_s": {
+      "clock_scan": 17.08,
+      "corner_calib": 29.99,
+      "model_load": 7.58,
+      "frame_export": 29.44,
+      "sam3_tracking": 410.23,
+      "analysis_loop": 217.84,
+      "window_labels.seconds": 69.11,
+      "announcer": 24.42
+    },
+    "fuel": {
+      "fuel_volleys": 68,
+      "floor_fuel_snapshots": 343,
+      "airborne_hub_balls": {
+        "blue": 350,
+        "red": 559
+      },
+      "point_attribution": {
+        "blue": {
+          "auto_points": 66.1,
+          "teleop_points": 182.0,
+          "total_points": 248.1,
+          "non_fuel_ignored": 0.0
+        },
+        "red": {
+          "auto_points": 59.0,
+          "teleop_points": 375.1,
+          "total_points": 434.0,
+          "non_fuel_ignored": 0.0
+        }
+      }
+    },
+    "reader": {
+      "windows": 383,
+      "digit_named": 177,
+      "lineup_named": 57,
+      "reader": "student_only",
+      "errors": 0,
+      "words": 485
+    },
+    "degradations": [],
+    "engine": {
+      "name": "blood",
+      "sha256": "6776a2280cd434211e97d113fd08df99ccb357c18ea8f1934f5a94b146b9e5ab",
+      "calls": {
+        "job": 1708,
+        "scale": 206,
+        "clock": 2,
+        "period": 2,
+        "ranges": 1,
+        "indicator": 1,
+        "prepare": 1,
+        "schedule": 2,
+        "view": 3,
+        "confidence": 10245,
+        "immediate": 8724,
+        "frames": 1,
+        "cluster": 1707,
+        "kalman": 14836,
+        "associate": 840,
+        "assign": 608,
+        "read_time": 1910,
+        "read_decision": 8201,
+        "census": 8201,
+        "balls": 1707,
+        "launch": 1707,
+        "score": 589,
+        "shooter": 20,
+        "goals": 877,
+        "origin": 94,
+        "claims": 3998,
+        "vote": 310,
+        "correct": 4,
+        "credit": 202,
+        "finalize": 1,
+        "alliance": 2,
+        "links": 2,
+        "windows": 6,
+        "digits": 766,
+        "unique": 1,
+        "extend": 61,
+        "nearest": 1,
+        "runs": 1,
+        "bracket": 1,
+        "counts": 208,
+        "volleys": 10,
+        "project": 8939
+      }
+    },
+    "visible": {
+      "n_robots": 5,
+      "n": 3096,
+      "n_processed": 3085,
+      "coverage": 0.8469,
+      "err": {
+        "mean": 0.366,
+        "median": 0.332,
+        "p90": 0.658
+      },
+      "label_correct": 0.6963,
+      "label_wrong": 0.0178,
+      "unlabeled": 0.1306,
+      "label_present": 0.7815,
+      "label_err": {
+        "mean": 0.501,
+        "median": 0.352,
+        "p90": 0.909
+      },
+      "label_on_wrong_robot": 0.0854,
+      "slot_switches": 125,
+      "n_unknown": 0
+    },
+    "identity": {
+      "lost_s": 119.75,
+      "lost_episodes": 120,
+      "longest_lost_s": 6.25,
+      "misid_s": 13.75,
+      "misid_cross_s": 7.25,
+      "misid_same_s": 6.5,
+      "wrong_colour_rate": 0.066,
+      "wrong_colour_own_half": 0.0328,
+      "wrong_colour_opp_half": 0.1782
+    },
+    "warnings": []
+  },
+  "wall_delta_pct": -1.36,
+  "frames_with_changes": {
+    "scores": 0,
+    "labels": 185,
+    "positions": 804,
+    "states": 0
+  },
+  "positions": {
+    "pairs": 8203,
+    "unpaired": 0,
+    "max_delta_m": 7.160723346098895e-15
+  },
+  "fixed_reader": {
+    "same_digit_cache": true,
+    "live_windows": 383,
+    "same_digit_decisions": true,
+    "named": 177,
+    "synthetic_lineup_on_saved_tracks_matched": true
+  }
+}

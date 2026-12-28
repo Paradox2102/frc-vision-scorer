@@ -8,7 +8,10 @@ from time import perf_counter_ns
 
 import numpy as np
 
-from web.field.hindsight.whole_match import RESTART, best_paths, graph
+from .reference import original
+
+_reference = original("hindsight.whole_match")
+RESTART, best_paths, graph = _reference.RESTART, _reference.best_paths, _reference.graph
 
 
 def fixture(seed, frames):

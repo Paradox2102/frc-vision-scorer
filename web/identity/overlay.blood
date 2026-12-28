@@ -1,0 +1,13 @@
+namespace identity
+
+// Respect the scorer ownership token checked by stop_judge.sh. A PID
+// left in use after the handoff means the GPU cannot be reserved.
+pub fn overlay_release_judge() -> bool needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+    if !domain.parse_flag(std.sys.Env.var("JUDGE_PHASE_EXCLUSIVE") ?? "1") {return true}
+    let url=(std.sys.Env.var("JEV_URL") ?? LOCAL_JUDGE).trim()
+    let (_,port)=local_address(url) ?? return true
+    let pid=std.sys.Env.var_non_empty("FRC_JUDGE_PID") ?? ".parallax-dev/blood/run/judge-$port.pid"
+    if !(std.sys.Fs.exists(pid) ?? false) {return true}
+    stop_warm_judge()
+    !(std.sys.Fs.exists(pid) ?? true)
+}

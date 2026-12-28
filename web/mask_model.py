@@ -48,6 +48,17 @@ def _packed(ids, masks, probs, frame):
     }
 
 
+def _prepare_sam3():
+    if sys.platform == "darwin":
+        from web.field import sam3_mps
+
+        sam3_mps.install()
+    else:
+        from web.field import sam3_rocm
+
+        sam3_rocm.install()
+
+
 class MaskModel:
     def __init__(self, path, options):
         self.device = best_device()
@@ -71,14 +82,7 @@ class MaskModel:
             return
         if self.device not in ("cuda", "mps"):
             raise RuntimeError("SAM 3 requires a CUDA or Apple GPU")
-        if sys.platform == "darwin":
-            from web.field import sam3_mps
-
-            sam3_mps.install()
-        else:
-            from web.field import sam3_rocm
-
-            sam3_rocm.install()
+        _prepare_sam3()
 
         from web.field import sam3_bindings as sam
         from web.field.sam3_checkpoint import resolve_sam3_checkpoint
@@ -281,3 +285,49 @@ class MaskModel:
             else:
                 raise ValueError("invalid SAM operation")
         return {}
+
+
+class ImageMasks:
+    """Batched SAM 3 image prompts. Callers own box selection and contours."""
+
+    def __init__(self, checkpoint):
+        self.device = best_device()
+        if self.device not in ("cuda", "mps"):
+            raise RuntimeError("SAM 3 overlays require a supported GPU")
+        if torch.version.hip:
+            from web.rocm_attention import install
+
+            install()
+        _prepare_sam3()
+        from sam3.model.sam3_image_processor import Sam3Processor
+        from sam3.model_builder import build_sam3_image_model
+
+        from web.field.sam3_bindings import build_on_fresh_thread
+        from web.field.sam3_checkpoint import resolve_sam3_checkpoint
+
+        self.model = build_on_fresh_thread(
+            build_sam3_image_model,
+            device=self.device,
+            enable_inst_interactivity=True,
+            checkpoint_path=checkpoint or resolve_sam3_checkpoint(multiplex=False),
+        )
+        self.processor = Sam3Processor(self.model, device=self.device)
+
+    def predict(self, frame, boxes):
+        from contextlib import nullcontext
+
+        from PIL import Image
+
+        precision = (
+            torch.autocast("cuda", dtype=torch.bfloat16)
+            if self.device == "cuda" else nullcontext()
+        )
+        with torch.inference_mode(), precision:
+            state = self.processor.set_image(Image.fromarray(frame[:, :, ::-1].copy()))
+            masks, _, _ = self.model.predict_inst(
+                state, box=np.asarray(boxes, np.float32), multimask_output=False,
+            )
+            if torch.is_tensor(masks):
+                masks = masks.float()
+            planes = _numpy(masks).reshape(len(boxes), *frame.shape[:2]) > 0.5
+            return _packed(range(len(boxes)), planes, None, 0)

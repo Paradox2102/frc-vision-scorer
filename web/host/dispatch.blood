@@ -27,7 +27,7 @@ priv fn mark_progress(mut job:Job,message:str,progress:f64) {
 }
 
 priv fn next_job(mut jobs:Jobs,now_ns:u64) -> Option<Job> {
-    if jobs.closing { return .None }
+    if jobs.closing || reserves_gpu(jobs) { return .None }
     for i in 0..jobs.items.len() {
         if terminal(jobs.items[i]) || jobs.items[i].running || !jobs.items[i].claimed { continue }
         if jobs.items[i].ready_at > now_ns { continue }
@@ -81,9 +81,14 @@ priv fn dispatch(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,db_path:str)
     needs {std.sys.Clock,std.sys.Process,std.sys.Env,std.sys.Fs,vision.Media,storage.SQLite,hud.Draw,scoring.ImageOps,std.tasks.Tasks,std.sys.Random} {
     loop {
         let render=queue.with_mutex {mut jobs => take_render(mut jobs)}
-        if render is .Some(id) {
-            let (code,_)=hud.run_with_status(id,db_path,.None)
-            finish_render_upload(queue,db_path,id,code==0,true)
+        if render is .Some(item) {
+            if item.sam3 {
+                render_overlay_exclusive(queue,db_path,item.id)
+                std.sys.Fs.remove(render_marker(item.dir)) ?? ()
+            } else {
+                let (code,_)=hud.run_with_status(item.id,db_path,.None)
+                finish_render_upload(queue,db_path,item.id,code==0,true)
+            }
             queue.with_mutex {mut jobs => jobs.render_active=.None}
             continue
         }

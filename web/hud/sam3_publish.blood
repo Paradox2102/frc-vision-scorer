@@ -1,0 +1,66 @@
+namespace hud
+
+priv fn overlay_orientation(id:str,dir:str) -> std.json.Value needs {std.sys.Fs} {
+    let prior=read_stats(dir) ?? return .Null
+    if string(prior,"replay_id")!=id {return .Null}
+    let orientation=field(prior,"orientation")
+    if string(orientation,"status")=="available" {
+        for file in ["hud.orientation.mp4","orientation.json"] {
+            let st=std.sys.Fs.lstat(std.path.join(dir,file)) ?? return unavailable("Re-render to restore orientation.")
+            if st.kind!=.File || st.len==0 {return unavailable("Re-render to restore orientation.")}
+        }
+    }
+    orientation
+}
+
+priv fn overlay_backup(path:str) needs {std.sys.Fs} fails {RenderError} {
+    let backup="$path.sam3.previous"
+    if std.sys.Fs.exists(path) ?? fail problem("Cannot inspect $path") {
+        let st=std.sys.Fs.lstat(path) ?? fail problem("Cannot inspect $path")
+        if st.kind!=.File {fail problem("Cannot replace $path")}
+        let linked=try std.sys.Fs.link_os(std.path.OsPath.from_str(path),std.path.OsPath.from_str(backup))
+        if linked.is_err() {
+            let temp="$backup.tmp"
+            let _=std.sys.Fs.copy_file_with(path,temp,std.sys.CopyOptions{overwrite:.FailIfExists}) ??
+                fail problem("Cannot back up $path")
+            std.sys.Fs.rename(temp,backup) ?? fail problem("Cannot stage backup for $path")
+        }
+    } else {
+        std.sys.Fs.write_atomic("$path.sam3.absent","") ?? fail problem("Cannot stage $path")
+    }
+}
+
+// Roll back if a rename, SQLite update or process failed. A successful
+// replacement leaves just the original live backup and published assets.
+// Caller holds the render lock or is recovering an interrupted server.
+pub fn finish_overlay(dir:str,committed:bool) needs {std.sys.Fs} {
+    for name in ["hud.mp4","thumb.jpg","render.json"] {
+        let path=std.path.join(dir,name)
+        let backup="$path.sam3.previous"
+        let missing="$path.sam3.absent"
+        if !committed {
+            if std.sys.Fs.exists(backup) ?? false {
+                std.sys.Fs.rename(backup,path) ?? continue
+            } else if std.sys.Fs.exists(missing) ?? false {
+                std.sys.Fs.remove(path) ?? ()
+            }
+        }
+        std.sys.Fs.remove("$backup.tmp") ?? ()
+        std.sys.Fs.remove(backup) ?? ()
+        std.sys.Fs.remove(missing) ?? ()
+    }
+}
+
+priv fn publish_overlay(dir:str) needs {std.sys.Fs} fails {RenderError} {
+    // Stage and validate every output before replacing even the first file.
+    // Each rename is atomic for an active reader of the old replay.
+    for name in ["hud.mp4","thumb.jpg","render.json"] {
+        overlay_backup(std.path.join(dir,name))?
+    }
+    let staged=["hud.render.mp4","thumb.render.jpg","render.json.tmp"]
+    let final=["hud.mp4","thumb.jpg","render.json"]
+    for i in 0..final.len() {
+        std.sys.Fs.rename(std.path.join(dir,staged[i]),std.path.join(dir,final[i])) ??
+            fail problem("Cannot publish ${final[i]}")
+    }
+}

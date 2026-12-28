@@ -68,9 +68,9 @@ priv fn track_cameras(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut so
     update_progress(queue,job.id,"Waiting for the tracking GPU",15.0)
     loop {
         if !job_control(queue,job.id,0) {fail inference.Error{message:"Stopped while waiting for tracking"}}
-        let lock=std.sys.Fs.try_lock_path(path) ?? fail inference.Error{message:"Cannot lock the tracking phase"}
+        let lock=gpu_phase_lock(path) ?? fail inference.Error{message:"Cannot lock the tracking phase"}
         match move lock { .None => (), .Some(guard) => {
-            defer std.sys.Fs.Lock.release(move guard)
+            defer std.sys.Fs.close_quiet(move guard)
             return track_export(queue,job,mut cameras,mut a,s)?
         } }
         std.sys.Clock.sleep(std.time.millis(125))

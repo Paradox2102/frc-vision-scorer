@@ -1,0 +1,31 @@
+namespace inference
+
+// One image embedding per main-camera crop. Responses use the same packed
+// tensor protocol as propagation, with zero-based indices in prompt order.
+pub fn sam_overlay(mut worker:Worker,frame:vision.Frame,boxes:Vec<Vec<f64>>) -> Vec<Vec<Vec<i32>>>
+        needs {std.sys.Env,vision.Media} fails {Error} {
+    if boxes.is_empty() {return []}
+    let opts:Map<str,std.json.Value>=Map.new()
+    opts.insert("boxes",std.json.Value.parse(std.json.encode(boxes)) ?? fail problem("Invalid SAM 3 boxes"))
+    let result=worker.request(frame,"sam_overlay",configured("SAM3_CHECKPOINT"),move opts)?
+    if result.width!=frame.width || result.height!=frame.height || result.masks.len()!=boxes.len() {
+        fail problem("SAM 3 overlay did not match the image and prompts")
+    }
+    let out:Vec<Vec<Vec<i32>>>=[]
+    for mask in result.masks {
+        if mask.id!=out.len() {fail problem("SAM 3 overlay returned unordered prompts")}
+        let bits=unpack_plane(mask.bits,frame.width.to_u64()*frame.height.to_u64())?
+        let points:Vec<Vec<i32>>=[]
+        for p in vision.mask_outline(bits,frame.width,frame.height) {points.push([p.x.to_i32(),p.y.to_i32()])}
+        out.push(move points)
+    }
+    out
+}
+
+// Only stop managed readers. An external vLLM server is never part of
+// the scorer's GPU reservation.
+pub fn overlay_release_reader() -> bool needs {std.sys.Env,std.sys.Process} {
+    if std.sys.Env.var("TEAM_READER")!=.Some("vllm") || !domain.parse_flag(std.sys.Env.var("VLLM_PHASE_EXCLUSIVE") ?? "1") {return true}
+    if !managed_reader(vllm_url()) || !vlm_script("status",.None) {return true}
+    vlm_script("stop",.None)
+}

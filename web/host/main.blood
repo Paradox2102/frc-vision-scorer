@@ -58,7 +58,7 @@ priv layer Server(move initial:Settings, move db_path:str,move shared:std.sync.S
                 http.Response.json(200,Success {})
             }
             9 => reader_picker(settings.with_mutex { mut s => selected(s,"team_reader") })
-            10 | 11 => tracker_picker(settings.with_mutex { mut s => selected(s,"robot_orientation") == "true" })
+            10 | 11 => tracker_picker(settings.with_mutex { mut s => tracker_defaults(s) })
             40 => session.with_mutex { mut s => score_regions(s) }
             41 | 43 => session.with_mutex { mut s =>
                 set_coordinates(req,mut s,path,req.route_id() == 41) ?? http.Response.status_json(500)
@@ -89,7 +89,7 @@ priv layer Server(move initial:Settings, move db_path:str,move shared:std.sync.S
             71 | 72 | 73 => jobs.with_mutex { mut state => command(mut state,req.param(0) ?? "",req.route_id()-70) }
             74 => retry_job(jobs,session,path,req.param(0) ?? "")
             77 => jobs.with_mutex {mut state => debug_tasks(state)}
-            78 => queue_render(jobs,path,req.param(0) ?? "") ?? http.Response.status_json(500)
+            78 => queue_render(jobs,path,req.param(0) ?? "",req) ?? http.Response.status_json(500)
             75 => submit(req,path,settings,session,jobs)
             34 => {
                 let backend = settings.with_mutex { mut s => selected(s,"robot_embedder") }

@@ -18,7 +18,7 @@ priv fn debug_tasks(jobs:Jobs) -> http.Response {
         } else {stack.push("queued")}
         data.tasks.push(PublicTask{name:j.id.clone(),stack:move stack})
     }
-    if jobs.render_active is .Some(id) {data.tasks.push(PublicTask{name:id.clone(),stack:["host.dispatch","hud.run"]})}
+    if jobs.render_active is .Some(task) {data.tasks.push(PublicTask{name:task.id.clone(),stack:["host.dispatch","hud.run"]})}
     http.Response.json(200,data)
 }
 
@@ -39,22 +39,42 @@ priv fn diagnostic_stream(req:http.Request,id:u64,mut open:Map<u64,Transfer>) ->
 @derive(std.Json)
 priv struct RenderReply {status:str="queued",id:str}
 
-priv fn queue_render(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,db_path:str,id:str) -> http.Response
+priv fn queue_render(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,db_path:str,id:str,req:http.Request) -> http.Response
     needs {std.sys.Fs,storage.SQLite} fails {storage.Error} {
+    let value=std.text.ascii_lower_str(param(req,"sam3_overlay"))
+    let sam3=match value {
+        "1" | "on" | "yes" | "y" | "true" | "t"=>true
+        "" | "0" | "off" | "no" | "n" | "false" | "f"=>false
+        _=>return http.Response.status_json(422)
+    }
     let db=storage.open(db_path)?
     defer storage.close(move db)
     let data=storage.get_replay(db,id)? ?? return not_found("not found")
-    let dir=std.path.parent(text_field(data,"meta_path")) ?? ""
+    let dir=render_directory(data)
     let conflict=http.Response.json(409,BadRequest{error:"a render is running — re-render again when it finishes"})
     if !dir.is_empty() && hud.lock_holder(dir).is_some() {return conflict}
     let accepted=queue.with_mutex {mut jobs =>
-        let busy=jobs.render_active==.Some(id.clone()) || jobs.renders.contains(id)
+        let busy=render_pending(jobs,id)
         if locate(jobs,id) is .Some(i) {busy=busy || jobs.items[i].running}
         let failure:Option<storage.Error>=.None
         if !busy {
-            match try storage.set_render_status(db,id,"queued",.None,Map.new()) {
-                .Ok(_) => jobs.renders.push(id.clone())
-                .Err(e) => failure=.Some(e.clone())
+            // Remember the requested render type across an interrupted queue.
+            let marker=render_marker(dir)
+            if sam3 {
+                if (try std.sys.Fs.write_atomic(marker,std.bytes.of_str(id))).is_err() {
+                    failure=.Some(storage.Error{stage:"queue overlay",code:10})
+                }
+            } else if std.sys.Fs.exists(marker) ?? false {
+                if (try std.sys.Fs.remove(marker)).is_err() {failure=.Some(storage.Error{stage:"queue render",code:10})}
+            }
+            if failure.is_none() {
+                match try storage.set_render_status(db,id,"queued",.None,Map.new()) {
+                    .Ok(_) => jobs.renders.push(RenderTask{id:id.clone(),dir:dir.clone(),sam3:sam3})
+                    .Err(e) => {
+                        if sam3 {std.sys.Fs.remove(marker) ?? ()}
+                        failure=.Some(e.clone())
+                    }
+                }
             }
         }
         (!busy,move failure)
@@ -65,24 +85,37 @@ priv fn queue_render(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,db_path:str,id:
     http.Response.json(200,RenderReply{id:id.clone()})
 }
 
-priv fn pending_renders(db_path:str) -> Vec<str> needs {storage.SQLite} fails {storage.Error} {
+priv fn pending_renders(db_path:str) -> Vec<RenderTask> needs {storage.SQLite,std.sys.Fs} fails {storage.Error} {
     let db=storage.open(db_path)?
     defer storage.close(move db)
     let rows=storage.list_replays_by_render_status(db,["queued","rendering"])?
-    let pending:Vec<str>=[]
+    let pending:Vec<RenderTask>=[]
     for row in rows {
         let id=text_field(row,"id")
-        if text_field(row,"render_status")=="queued" {pending.push(id.clone())}
-        else {storage.set_render_status(db,id,"render_failed",.Some("server restarted"),Map.new())?}
+        let dir=render_directory(row)
+        let marker=render_marker(dir)
+        let overlay=(std.sys.Fs.read_text(marker) ?? "")==id
+        if text_field(row,"render_status")=="queued" {
+            pending.push(RenderTask{id:id.clone(),dir:dir.clone(),sam3:overlay})
+        } else {
+            if overlay && hud.lock_holder(dir).is_none() {
+                hud.finish_overlay(dir,false)
+                std.sys.Fs.remove(marker) ?? ()
+            }
+            storage.set_render_status(db,id,"render_failed",.Some("server restarted"),Map.new())?
+        }
     }
     pending
 }
 
-priv fn take_render(mut jobs:Jobs) -> Option<str> {
+priv fn take_render(mut jobs:Jobs) -> Option<RenderTask> {
     if jobs.closing || jobs.render_active.is_some() || jobs.renders.is_empty() {return .None}
-    let id=jobs.renders.remove(0) ?? return .None
-    jobs.render_active=.Some(id.clone())
-    .Some(move id)
+    if jobs.renders[0].sam3 {
+        for j in jobs.items {if j.running {return .None}}
+    }
+    let task=jobs.renders.remove(0) ?? return .None
+    jobs.render_active=.Some(task.clone())
+    .Some(move task)
 }
 
 priv fn diagnostic(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,a:Analysis,index:i64)

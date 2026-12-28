@@ -1,0 +1,101 @@
+namespace host
+
+priv struct RenderTask {id:str,dir:str,sam3:bool}
+
+priv fn render_marker(dir:str) -> str {std.path.join(dir,"hud.sam3.queued")}
+
+priv fn render_directory(data:Map<str,std.json.Value>) -> str {
+    let dir=std.path.parent(text_field(data,"meta_path")) ?? "."
+    if dir.is_empty() {"."}else{dir}
+}
+
+priv fn render_pending(jobs:Jobs,id:str) -> bool {
+    if jobs.render_active is .Some(active) && active.id==id {return true}
+    for request in jobs.renders {if request.id==id {return true}}
+    false
+}
+
+// Check admission under the same mutex as next_job. Once the overlay
+// reaches the head of the render queue, drain all analysis slots, including
+// paused jobs and readers finishing a match, before starting SAM.
+priv fn reserves_gpu(jobs:Jobs) -> bool {
+    if jobs.render_active is .Some(task) && task.sam3 {return true}
+    !jobs.renders.is_empty() && jobs.renders[0].sam3
+}
+
+priv fn overlay_error(path:str,id:str,message:str) needs {storage.SQLite} {
+    let db=storage.open(path) ?? return
+    defer storage.close(move db)
+    storage.set_render_status(db,id,"render_failed",.Some(message.clone()),Map.new()) ?? ()
+}
+
+priv fn run_overlay(path:str,id:str)
+        needs {std.sys.Clock,std.sys.Env,std.sys.Process,std.sys.Fs,storage.SQLite,vision.Media,hud.Draw} {
+    if !identity.overlay_release_judge() {overlay_error(path,id,"Could not free the local judge GPU for SAM 3");return}
+    if !inference.overlay_release_reader() {overlay_error(path,id,"Could not free the local vLLM GPU for SAM 3");return}
+    let _=hud.run_with_status(id,path,.None,true)
+}
+
+// The configured path itself is shared with flock clients, including
+// launchers on other processes. Fs.try_lock_path creates a sibling lock.
+priv fn gpu_phase_lock(file:str) -> Option<std.os.Fd> needs {std.sys.Fs} fails {std.sys.IoError} {
+    let fd=std.sys.Fs.open(file,.ReadWriteCreateNoFollow)?
+    let result=try std.sys.Fs.lock(fd,.ExclusiveNonBlocking)
+    if result is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        if e.kind==.WouldBlock {return .None}
+        fail e
+    }
+    .Some(move fd)
+}
+
+priv fn render_overlay_exclusive(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,path:str,id:str)
+        needs {std.sys.Clock,std.sys.Env,std.sys.Process,std.sys.Fs,storage.SQLite,vision.Media,hud.Draw} {
+    let file=(std.sys.Env.var("SAM_PHASE_LOCK_FILE") ?? "").trim()
+    if std.sys.Env.var("SAM_PHASE_EXCLUSIVE")==.Some("0") || (file.is_empty() && job_limit()==1) {
+        run_overlay(path,id)
+        return
+    }
+    if file.is_empty() {file="web/uploads/.sam-phase.lock"}
+    let parent=std.path.parent(file) ?? "."
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) ?? return overlay_error(path,id,"Cannot prepare the SAM phase lock")
+    }
+    loop {
+        let closing=queue.with_mutex {mut jobs=>jobs.closing}
+        if closing {overlay_error(path,id,"Server stopped while waiting for SAM 3");return}
+        let lock=gpu_phase_lock(file) ?? return overlay_error(path,id,"Cannot lock the SAM tracking phase")
+        match move lock {
+            .None=>std.sys.Clock.sleep(std.time.millis(125))
+            .Some(guard)=>{
+                defer std.sys.Fs.close_quiet(move guard)
+                run_overlay(path,id)
+                return
+            }
+        }
+    }
+}
+
+test "overlay drains active jobs, blocks new admission and releases the slot" {
+    let jobs=Jobs{}
+    let item=Job{id:"match",started_at:0.0,event:Session{data:Map.new()},roster:Roster{},
+        input:Submission{video:"fixture",key:"",config:Map.new()},claimed:true,running:true}
+    jobs.items.push(item.clone())
+    item.id="next"
+    item.running=false
+    jobs.items.push(move item)
+    jobs.renders.push(RenderTask{id:"standard",dir:".",sam3:false})
+    jobs.renders.push(RenderTask{id:"masks",dir:".",sam3:true})
+    let .Some(first)=take_render(mut jobs) else {assert false;return}
+    assert first.id=="standard"
+    jobs.render_active=.None
+    assert next_job(mut jobs,1).is_none() && take_render(mut jobs).is_none()
+    jobs.items[0].running=false
+    jobs.items[0].status="completed"
+    let .Some(task)=take_render(mut jobs) else {assert false;return}
+    assert task.sam3 && task.id=="masks"
+    assert next_job(mut jobs,2).is_none() && render_pending(jobs,"masks")
+    jobs.render_active=.None
+    let .Some(next)=next_job(mut jobs,3) else {assert false;return}
+    assert next.id=="next"
+}

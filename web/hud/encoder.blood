@@ -18,7 +18,7 @@ priv fn check_deadline(clock:Deadline) needs {std.sys.Clock} fails {RenderError}
 priv struct Encoding {
     width:u32, height:u32, codec:Option<str> = .None, thumb:Vec<u8> = [],
     checked:u64 = 0, mismatches:u64 = 0, hashed:u64 = 0, missing:u64 = 0,
-    legacy:u64 = 0, current:u64 = 0, prefer_legacy:bool = false
+    masks:u64 = 0, legacy:u64 = 0, current:u64 = 0, prefer_legacy:bool = false
 }
 
 priv fn verify_thumb(mut result:Encoding,img:vision.Frame,height:u32,line:std.json.Value) needs {Draw} fails {RenderError} {
@@ -54,13 +54,17 @@ priv fn decode_frame(mut reader:vision.Reader,mf:std.json.Value,index:u64,clock:
     frame ?? fail problem("source video ended at frame $target")
 }
 
-priv fn make_frame(mut play:Playback,mut result:Encoding,img:vision.Frame,mf:std.json.Value,index:u64,corrections:Map<str,Correction>) -> vision.Frame
-    needs {vision.Media,Draw} fails {RenderError} {
+priv fn make_frame(mut overlay:ImageOverlay,mut play:Playback,mut result:Encoding,img:vision.Frame,mf:std.json.Value,index:u64,corrections:Map<str,Correction>) -> vision.Frame
+    needs {vision.Media,Draw,std.sys.Fs,std.sys.Process,std.sys.Env} fails {RenderError} {
     let target = integer(mf,"frame_num",-1)
     let key = integer(mf,"i",index.to_i64())
     let rows = labels_for_frame(mf,corrections,play.roster)
     if play.lines.get_view(key) is .Some(line) && integer(line,"frame_num",target) == target {
         verify_thumb(mut result,img,play.ctx.overhead_height,line)?
+        if overlay.requested {
+            let masked=overlay_line(mut overlay,mut result,play.ctx,img,mf,line)?
+            return draw_frame(mut play.ctx,img,masked,rows,target) ?? fail problem("cannot compose frame $target")
+        }
         observe(mut play.tracker,play.ctx,img,mf,line,index,rows,play.roster)
         return draw_frame(mut play.ctx,img,line,rows,target) ?? fail problem("cannot compose frame $target")
     }
@@ -69,8 +73,11 @@ priv fn make_frame(mut play:Playback,mut result:Encoding,img:vision.Frame,mf:std
 }
 
 priv fn encode_frames(mut reader:vision.Reader,mut rec:vision.Recorder,mut play:Playback,
-                      frames:std.json.Value,corrections:Map<str,Correction>,clock:Deadline) -> Encoding
-    needs {std.sys.Clock,std.sys.Process,vision.Media,Draw} fails {RenderError} {
+                      frames:std.json.Value,corrections:Map<str,Correction>,clock:Deadline,sam3_overlay:bool) -> Encoding
+    needs {std.sys.Clock,std.sys.Process,std.sys.Env,std.sys.Fs,vision.Media,Draw} fails {RenderError} {
+    let overlay=ImageOverlay{requested:sam3_overlay}
+    defer close_overlay(move overlay)
+    if sam3_overlay {play.ctx.flags.robot_mask=true}
     let result = Encoding {width:rec.replay.width,height:rec.replay.height}
     for key in play.lines.keys_view() {
         let .Some(item) = play.lines.get_view(key) else { continue }
@@ -82,7 +89,7 @@ priv fn encode_frames(mut reader:vision.Reader,mut rec:vision.Recorder,mut play:
         let .Some(mf) = frames.at_view(i) else { fail problem("malformed replay metadata") }
         let img = decode_frame(mut reader,mf,i,clock)?
         for view in play.mirrors { img.orient(view) ?? fail problem("cannot orient frame $i") }
-        let composed = make_frame(mut play,mut result,img,mf,i,corrections)?
+        let composed = make_frame(mut overlay,mut play,mut result,img,mf,i,corrections)?
         rec.add_frame(composed,Map.new<str,std.json.Value>(),.None) ?? fail problem("encoder failed at frame $i")
         if i == frames.len()/2 {
             if composed.width != result.width || composed.height != result.height {
@@ -91,6 +98,7 @@ priv fn encode_frames(mut reader:vision.Reader,mut rec:vision.Recorder,mut play:
             } else { result.thumb = composed.jpeg(80) ?? fail problem("cannot encode thumbnail") }
         }
     }
+    if sam3_overlay && result.masks==0 {fail problem("No usable robot masks for this replay")}
     result
 }
 
@@ -101,14 +109,14 @@ priv fn check_video(path:str,expected:u64) needs {std.sys.Fs,vision.Media} fails
     if video.frames != expected { fail problem("encoded video has ${video.frames} frames, expected $expected") }
 }
 
-priv fn encode(mut reader:vision.Reader,mut play:Playback,dir:str,frames:std.json.Value,corrections:Map<str,Correction>,clock:Deadline) -> Encoding
+priv fn encode(mut reader:vision.Reader,mut play:Playback,dir:str,frames:std.json.Value,corrections:Map<str,Correction>,clock:Deadline,sam3_overlay:bool) -> Encoding
     needs {std.sys.Clock,std.sys.Process,std.sys.Fs,std.sys.Env,vision.Media,Draw} fails {RenderError} {
     let w = reader.info.width
     let h = play.ctx.overhead_height
     let layout = dashboard_layout(w,h,pt(0,0),[])
     let blank = vision.Frame.black(w,h+layout.height.to_u32()) ?? fail problem("invalid frame size")
     let rec = vision.Recorder.open(dir,"hud.render.mp4",blank,play.fps,true) ?? fail problem("cannot open video encoder")
-    let result = encode_frames(mut reader,mut rec,mut play,frames,corrections,clock) catch {
+    let result = encode_frames(mut reader,mut rec,mut play,frames,corrections,clock,sam3_overlay) catch {
         RenderError {message} => { vision.Recorder.abort(move rec); fail problem(message) }
     }
     let finished = vision.Recorder.close_video(move rec) ?? fail problem("cannot close video encoder")
@@ -120,7 +128,7 @@ priv fn encode(mut reader:vision.Reader,mut play:Playback,dir:str,frames:std.jso
     result
 }
 
-priv fn publish_video(dir:str,thumb:[u8]) -> bool needs {std.sys.Fs} fails {RenderError} {
+priv fn keep_live(dir:str) -> bool needs {std.sys.Fs} fails {RenderError} {
     let final = std.path.join(dir,"hud.mp4")
     let live = std.path.join(dir,"hud.live.mp4")
     let stats = std.path.join(dir,"render.json")
@@ -130,6 +138,12 @@ priv fn publish_video(dir:str,thumb:[u8]) -> bool needs {std.sys.Fs} fails {Rend
             let _ = std.sys.Fs.copy_file_with(final,live,std.sys.CopyOptions {overwrite:.FailIfExists}) ?? fail problem("cannot save live video")
         }
     }
+    keep
+}
+
+priv fn publish_video(dir:str,thumb:[u8]) -> bool needs {std.sys.Fs} fails {RenderError} {
+    let final=std.path.join(dir,"hud.mp4")
+    let keep=keep_live(dir)?
     std.sys.Fs.rename(std.path.join(dir,"hud.render.mp4"),final) ?? fail problem("cannot replace hud.mp4")
     if !thumb.is_empty() {
         std.sys.Fs.write_atomic(std.path.join(dir,"thumb.jpg"),thumb) ?? fail problem("cannot write thumb.jpg")

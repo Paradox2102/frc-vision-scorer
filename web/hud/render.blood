@@ -32,6 +32,7 @@ priv fn describe_render(id:str,dir:str,clock:Deadline,play:Playback,result:Encod
     out.push("rendered_at",.Str(date[0].replace("Z","")))
     out.push("seconds",std.json.Value.from_f64((elapsed_s(clock)*100.0).round_ties_even()/100.0))
     out.push("frames",std.json.Value.from_u64(count))
+    out.push("sam3_overlay_masks",std.json.Value.from_u64(result.masks))
     out.push("source",.Str(if play.ctx.approx { "approx" } else { "draw_list" }))
     out.push("decode_checked",std.json.Value.from_u64(result.checked))
     out.push("decode_mismatches",std.json.Value.from_u64(result.mismatches))
@@ -53,7 +54,7 @@ priv fn describe_render(id:str,dir:str,clock:Deadline,play:Playback,result:Encod
     std.json.ObjectBuilder.finish(move out)
 }
 
-priv fn render_replay(db:storage.Database,row:Map<str,std.json.Value>,id:str,dir:str,clock:Deadline) -> std.json.Value
+priv fn render_replay(db:storage.Database,row:Map<str,std.json.Value>,id:str,dir:str,clock:Deadline,sam3_overlay:bool) -> std.json.Value
     needs {storage.SQLite,std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Process,vision.Media,Draw} fails {RenderError} {
     let path = row_string(row,"meta_path")
     let raw = std.sys.Fs.read(path) ?? fail problem("meta.json missing: $path")
@@ -70,7 +71,17 @@ priv fn render_replay(db:storage.Database,row:Map<str,std.json.Value>,id:str,dir
     let reader = vision.Reader.open(src) ?? fail problem("cannot open source video: $src")
     defer vision.Reader.close(move reader)
     let play = prepare_replay(row,dir,summary,frames,reader.info)?
-    let result = encode(mut reader,mut play,dir,frames,corrections,clock)?
+    let result = encode(mut reader,mut play,dir,frames,corrections,clock,sam3_overlay)?
+    if sam3_overlay {
+        let prior=overlay_orientation(id,dir)
+        let kept=keep_live(dir)?
+        let changes=describe_corrections(frames,corrections)
+        let stats=describe_render(id,dir,clock,play,result,kept,changes,!history.is_empty(),frames.len(),prior)
+        let encoded=stats.encode()
+        std.sys.Fs.write_atomic(std.path.join(dir,"thumb.render.jpg"),result.thumb) ?? fail problem("Cannot stage thumb.jpg")
+        std.sys.Fs.write_atomic(std.path.join(dir,"render.json.tmp"),std.bytes.of_str(encoded)) ?? fail problem("Cannot stage render.json")
+        return stats
+    }
     let kept = publish_video(dir,result.thumb)?
     let orientation = orientation_video(dir,mut play,frames,field(meta,"result"),reader.info.width,clock) catch {
         RenderError {message} => {
@@ -96,7 +107,7 @@ priv fn record_failure(db:storage.Database,id:str,message:str) -> (u8,std.json.V
     failure(id,message,1)
 }
 
-pub fn run_with_status(replay_id:str,db_path:str,deadline_s:Option<f64>) -> (u8,std.json.Value)
+pub fn run_with_status(replay_id:str,db_path:str,deadline_s:Option<f64>,sam3_overlay:bool=false) -> (u8,std.json.Value)
     needs {storage.SQLite,std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Process,vision.Media,Draw} {
     let db = storage.open(db_path) ?? return failure(replay_id,"cannot open replay database",1)
     defer storage.close(move db)
@@ -118,10 +129,21 @@ pub fn run_with_status(replay_id:str,db_path:str,deadline_s:Option<f64>) -> (u8,
     defer remove_leftovers(dir)
     storage.set_render_status(db,replay_id,"rendering",.None,Map.new()) ?? return failure(replay_id,"cannot record render start",1)
     let clock = Deadline {start:std.sys.Clock.now(),seconds:deadline_s}
-    let stats = render_replay(db,row,replay_id,dir,clock) catch { RenderError {message} => return record_failure(db,replay_id,message) }
+    let stats = render_replay(db,row,replay_id,dir,clock,sam3_overlay) catch { RenderError {message} => return record_failure(db,replay_id,message) }
+    if sam3_overlay {
+        finish_overlay(dir,true)
+        publish_overlay(dir) catch {RenderError{message}=>{
+            finish_overlay(dir,false)
+            return record_failure(db,replay_id,message)
+        }}
+    }
     let artifacts = Map.new<str,std.json.Value>()
     for key in ["width","height","codec","video_path","thumb_path"] { artifacts.insert(key.clone(),field(stats,key)) }
-    storage.set_render_status(db,replay_id,"rendered",.None,artifacts) ?? return failure(replay_id,"cannot record render completion",1)
+    if (try storage.set_render_status(db,replay_id,"rendered",.None,artifacts)).is_err() {
+        if sam3_overlay {finish_overlay(dir,false)}
+        return record_failure(db,replay_id,"cannot record render completion")
+    }
+    if sam3_overlay {finish_overlay(dir,true)}
     (0,move stats)
 }
 

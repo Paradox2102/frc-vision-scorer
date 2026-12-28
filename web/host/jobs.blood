@@ -41,8 +41,8 @@ priv struct Jobs {
     closing:bool = false
     classes:std.json.Value = .Null
     upgrades:Map<u64,str> = Map.new()
-    renders:Vec<str>=[]
-    render_active:Option<str>=.None
+    renders:Vec<RenderTask>=[]
+    render_active:Option<RenderTask>=.None
     peers:Vec<Peer> = []
     drive:events.DriveQueue = events.drive_queue()
     push:events.PushQueue = events.push_queue()

@@ -94,7 +94,7 @@ priv fn label_field(row:std.json.Value,key:str,value:std.json.Value) -> std.json
     let out = std.json.object()
     if row is .Object {keys,values} {
         for i in 0..keys.len() {
-            if keys.get(i)==key {out.push(key.clone(),value)}
+            if keys.get(i)==key {out.push(key,value)}
             else {out.push(keys.get(i).clone(),values.get(i).clone())}
         }
     }

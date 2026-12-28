@@ -184,7 +184,7 @@ priv fn associate_detections(inputs:TrackingInputs,cfg:SelectiveConfig) -> (TbdT
     (move tr,move colors)
 }
 
-@derive(std.Json)
+@derive(Copy,std.Json)
 priv struct AppearanceCounts {frames_embedded:u64,dets_embedded:u64}
 
 priv fn merge_tracks(inputs:TrackingInputs,tr:TbdTracker,colors:Map<u64,str>,outcomes:Vec<WindowOutcome>,counts:EpisodeStats)

@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Curie QM8 · Bumper overlays</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0e141d;color:#f7f9fc;font:16px system-ui,sans-serif;color-scheme:dark}
+main{margin:clamp(16px,6vh,64px) auto;padding:0 16px;max-width:1080px}
+header,nav,.controls,.caption{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+header,.caption{justify-content:space-between}
+h1{font-size:clamp(23px,3vw,32px);letter-spacing:-.04em;font-weight:650;margin:3px 0 0}
+header strong{color:#ffe435;font-size:15px;font-weight:600}
+small,footer,.caption{color:#afbecd;font-size:14px}
+small{font-size:12px;font-weight:bold;letter-spacing:.16em}
+nav{margin:22px 0 14px}
+button,select{border:1px solid #354354;background:#18222e;color:inherit;min-height:44px;padding:9px 13px;font:inherit;font-size:15px;border-radius:8px;cursor:pointer}
+button:hover{background:#283644}
+nav button{flex:auto;white-space:nowrap}
+nav button[aria-pressed=true]{background:#f5f7fa;color:#0d141d;font-weight:600}
+section{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+figure{margin:0}
+canvas{display:block;width:100%;background:#171f29;border-radius:8px}
+.caption{padding:8px 2px;font-variant-numeric:tabular-nums}
+.caption b{font-size:18px;color:#ff8787}
+figure+figure b{color:#85c6ff}
+.controls{padding:12px 0;border-top:1px solid #324152;margin-top:6px}
+input{accent-color:#ffe435;min-width:100px;flex:auto;cursor:pointer}
+#play{min-width:80px;background:#ffe435;color:#121923;font-weight:650}
+footer{line-height:1.55}
+@media(max-width:620px){
+ section{grid-template-columns:1fr;gap:3px}
+ canvas{width:100%;max-height:28vh;object-fit:contain}
+ nav{margin:12px 0;gap:6px}
+ button,select{font-size:14px;padding:6px 8px}
+ .caption{padding:4px 0}
+ .controls{gap:6px}
+}
+</style>
+<main>
+<header><div><small>CURIE · QUALIFICATION 8</small><h1>Bumper overlays</h1></div><strong>Yellow marks the estimated intake</strong></header>
+<nav aria-label="Overlay style"></nav>
+<section>
+ <figure><canvas width="312" height="214" aria-label="Red robot 6497"></canvas><figcaption class="caption"><b>6497</b><span>0:17.2 – 0:20.2</span></figcaption></figure>
+ <figure><canvas width="312" height="214" aria-label="Blue robot 6773"></canvas><figcaption class="caption"><b>6773</b><span>1:38.6 – 1:41.6</span></figcaption></figure>
+</section>
+<div class="controls">
+ <button id="play">Play</button>
+ <input type="range" min="0" max="89" step="1" value="0" aria-label="Clip frame">
+ <select aria-label="Playback speed"><option value=".75">½×</option><option value="1" selected>⅔×</option><option value="1.5">1×</option></select>
+</div>
+<footer>Each style uses the same two three-second clips and the same estimated bumper positions. Press 1–5 to switch styles or pause and drag to compare a single frame.</footer>
+<video hidden loop muted playsinline src="data:video/mp4;base64,__VIDEO__"></video>
+</main>
+<script>
+const styles=/*STYLES*/[], slots=/*SLOTS*/[];
+const video=document.querySelector('video'),seek=document.querySelector('input'),play=document.getElementById('play');
+const views=[...document.querySelectorAll('canvas')].map(c=>c.getContext('2d'));
+let index=0;
+function draw(){
+ if(video.readyState<2)return;
+ views.forEach((ctx,j)=>{
+  const [x,y,w,h]=slots[index][j];
+  ctx.drawImage(video,x,y,w,h,0,0,w,h);
+ });
+ seek.value=Math.min(89,Math.floor(video.currentTime*20+.0001));
+}
+function select(i){
+ index=i;
+ buttons.forEach((b,k)=>b.setAttribute('aria-pressed',i===k));
+ draw();
+}
+const buttons=styles.map((s,i)=>{
+ const b=document.createElement('button');
+ b.textContent=(i+1)+'  '+s;
+ b.onclick=()=>select(i);
+ document.querySelector('nav').append(b);
+ return b;
+});
+function tick(){if(!video.paused)draw();requestAnimationFrame(tick)}
+play.onclick=()=>video.paused?video.play():video.pause();
+video.onplay=()=>play.textContent='Pause';
+video.onpause=()=>play.textContent='Play';
+video.onseeked=draw;
+video.onloadeddata=draw;
+seek.oninput=()=>{video.pause();video.currentTime=(Number(seek.value)+.1)/20};
+document.querySelector('select').onchange=e=>video.playbackRate=Number(e.target.value);
+document.onkeydown=e=>{if(/^[1-5]$/.test(e.key))select(Number(e.key)-1)};
+select(0);
+if(!matchMedia('(prefers-reduced-motion: reduce)').matches)video.play().catch(()=>draw());
+requestAnimationFrame(tick);
+</script>
+</html>

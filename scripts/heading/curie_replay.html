@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Curie QM8 · Robot headings</title>
+<style>
+:root{color-scheme:dark;--paper:#101722;--edge:#314050;--light:#aebdcd;--accent:#ffdf67;--ink:#f3f6fb}
+*{box-sizing:border-box}
+body{margin:0;background:#0b111b;color:var(--ink);font:15px system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1190px;margin:auto;padding:24px 24px 28px}
+header,nav,.bar,.toolbar,.checks,.teams,footer{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header,.toolbar,footer{justify-content:space-between}
+header{padding-bottom:18px}
+h1{font-size:clamp(24px,3vw,36px);margin:0;letter-spacing:-.035em;font-weight:640}
+.kicker{font-size:11px;letter-spacing:.18em;font-weight:700;color:var(--accent);margin-bottom:4px}
+button,select{border:1px solid var(--edge);border-radius:8px;min-height:38px;color:inherit;font:inherit;background:var(--paper);padding:7px 12px;cursor:pointer}
+button:hover,select:hover{background:#232f41}
+button[aria-pressed=true]{background:#2a394d;border-color:#7b95b0}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.toolbar,footer,.checks{color:var(--light);font-size:13px}
+.toolbar{margin-bottom:10px}
+#stage{border:1px solid var(--edge);border-radius:12px;overflow:hidden;background:#080e15}
+canvas,video{display:block;width:100%;margin:auto}
+video{max-height:65vh}
+[hidden]{display:none!important}
+.bar{background:var(--paper);padding:11px 14px}
+#play{font-weight:700;min-width:90px;color:#131924;background:var(--accent);border:0}
+#seek{min-width:80px;flex:1;accent-color:var(--accent);cursor:pointer;margin:0}
+#time{font:14px ui-monospace,monospace}
+.teams{margin:15px 0;gap:8px}
+.teams button{flex:1;min-width:158px;padding:9px;text-align:left;display:flex;gap:10px;align-items:center;position:relative}
+.teams button[aria-pressed=true]{border-color:var(--team);box-shadow:0 0 0 1px var(--team)}
+.teams img{width:56px;height:60px;object-fit:cover;border-radius:4px}
+.teams b{font-size:19px;color:var(--team);font-weight:670}
+.teams small{display:block;margin-top:4px;color:#c6d2df;white-space:nowrap}
+.teams i{font-style:normal;color:#a9bace;font-size:11px;display:block}
+.checks{border-top:1px solid var(--edge);padding:14px 0}
+.checks button{min-height:36px;color:var(--ink);font-size:13px}
+footer{line-height:1.55}a{color:inherit}
+#message{margin:12px;color:var(--accent)}#inspection{color:var(--accent)} select{max-width:100%}
+@media(max-width:800px){main{padding:14px}button,select{min-height:44px}.teams button{min-width:140px}.bar{padding:10px}#seek{order:-1;flex-basis:100%}#time{flex:1;text-align:center}.teams img{width:42px;height:50px}.teams b{font-size:17px}.teams small{font-size:11px}.teams button{gap:6px;padding:6px}footer{font-size:12px}}
+</style>
+<main>
+<header>
+ <div><div class="kicker">PARALLAX &nbsp; / &nbsp; HEADING REPLAY</div><h1>Curie · Qualification 8</h1></div>
+ <nav aria-label="View"><button id="mapMode" aria-pressed="true">Field</button><button id="videoMode" aria-pressed="false">Broadcast</button></nav>
+</header>
+<div class="toolbar">
+ <span id="legend">Yellow arrows point toward the estimated intake. Gray arrows hold the last estimate for up to 0.5 s.</span>
+ <select id="mode" aria-label="Heading model and camera inputs">
+  <optgroup label="Curie references including QM8">
+   <option value="2">QM8 + other matches · 3 cameras</option>
+   <option value="4">QM8 + other matches · main only</option>
+  </optgroup>
+  <optgroup label="No QM8 training images">
+   <option value="6">Other matches · 3 cameras</option>
+   <option value="8">Other matches · main only</option>
+   <option value="10">Simulation · main only</option>
+  </optgroup>
+ </select>
+</div>
+<div id="stage">
+ <canvas id="map" width="1580" height="792" role="img" aria-label="Field with blue alliance on the left and red alliance on the right. The team controls show each robot’s field heading."></canvas>
+ <video hidden muted playsinline preload="none" id="clip" src="Curie-QM8-Heading.mp4"></video>
+ <p hidden id="message" role="alert">Keep Curie-QM8-Heading.mp4 beside this replay to play the broadcast. The field works independently.</p>
+ <div class="bar"><button id="play">▶ &nbsp;Play</button><input id="seek" aria-label="Replay seconds" type="range" min="0" step=".1" value="0"><output id="time"></output>
+ <select id="speed" aria-label="Playback speed"><option value=".25">¼×</option><option value=".5">½×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></div>
+</div>
+<div class="teams" id="teams" aria-label="Focus a team"></div>
+<div class="checks">Inspect a corner view
+ <button data-time="21.5" data-index="3">0:21.5 · 2724</button>
+ <button data-time="29.5" data-index="2">0:29.5 · 2637</button>
+ <button data-time="13.5" data-index="2">0:13.5 · 2637</button>
+ <button id="reset">All teams</button>
+ <span role="status" id="inspection"></span>
+</div>
+<footer><div>Select a team to isolate its arrow on the field. The images show references from other Curie matches. The broadcast and CSV use all three cameras and include QM8 references.<br>
+0° points right and 90° points up. The view under each team contributed the strongest signal. A dash means the heading is unknown.<br>
+Reviewed positions · Visual estimates at 10 Hz · No reliable track for 9066 · Field artwork from AdvantageScope</div>
+<a href="Curie-QM8-headings.csv" download>Combined CSV ↓</a></footer>
+</main>
+<script>
+const data=/*DATA*/null;
+const el=id=>document.getElementById(id), frames=data.frames, teams=data.teams, end=(frames.length-1)/10;
+const canvas=el('map'), ctx=canvas.getContext('2d'), bg=new Image(), clip=el('clip'), slider=el('seek');
+const source=['Unknown','Main','Left corner','Right corner','Held'], ink='#091320', gold='#ffea66';
+const color=j=>j<2?'#65bcff':'#ff8884';
+let t=0, rate=1, running=false, video=false, focusTeam=-1, last=0, column=2;
+slider.max=end;
+const buttons=teams.map(({number,photo,q},j)=>{
+ const b=document.createElement('button');
+ b.innerHTML='<img alt="" src="'+photo+'"><span><i>REF · QM'+q+'</i><b>'+number+'</b><small></small></span>';
+ b.style.setProperty('--team',color(j));
+ b.onclick=()=>{focusTeam=focusTeam===j?-1:j;draw()};
+ el('teams').appendChild(b);
+ return b;
+});
+function clock(s){return Math.floor(s/60)+':'+(s%60).toFixed(1).padStart(4,'0')}
+function draw(){
+ const sample=Math.min(end*10,Math.round(t*1000)/100), i=Math.floor(sample), u=sample-i;
+ slider.value=t;
+ el('time').textContent=clock(Math.round(t*10)/10)+' / '+clock(end);
+ if(!video && bg.naturalWidth){
+  ctx.globalAlpha=1;ctx.drawImage(bg,0,0);
+  ctx.fillStyle='rgba(6,14,25,.29)';ctx.fillRect(0,0,canvas.width,canvas.height);
+ }
+ const tags=[];
+ let inspection='';
+ for(const [j,team] of teams.entries()){
+  const a=frames[i][j], b=frames[Math.min(i+1,frames.length-1)][j], c=video?2:column;
+  const x=a[0]+u*(b[0]-a[0]), y=a[1]+u*(b[1]-a[1]), status=a[c+1];
+  const heading=a[c]+(b[c]<0?0:u*((b[c]-a[c]+540)%360-180)), phi=-heading*Math.PI/180;
+  const active=focusTeam<0||focusTeam===j;
+  const check=data.checks[i+'-'+j];
+  if(focusTeam===j && check!=null && !running){
+    const error=Math.round(Math.abs((heading-check+540)%360-180));
+    inspection=team.number+' · visual check ≈ '+check+'° · '+(status?'estimate off by ≈ '+error+'°':'no estimate');
+  }
+  buttons[j].setAttribute('aria-pressed',focusTeam===j);
+  buttons[j].querySelector('small').textContent=(status?(Math.round(heading)+360)%360+'°':'—')+' · '+source[status];
+  if(video)continue;
+  ctx.save();ctx.lineJoin=ctx.lineCap='round';
+  ctx.globalAlpha=active?.94:.23;
+  ctx.beginPath();
+  for(let k=Math.max(0,i-16);k<=i;k++)ctx.lineTo(frames[k][j][0],frames[k][j][1]);
+  ctx.lineTo(x,y);ctx.lineWidth=7;ctx.strokeStyle=color(j);ctx.stroke();
+  ctx.translate(x,y);ctx.rotate(phi);
+  ctx.strokeStyle=ink;ctx.lineWidth=6;ctx.fillStyle=ink;
+  ctx.beginPath();ctx.arc(0,0,29,0,Math.PI*2);ctx.stroke();ctx.fill();
+  ctx.strokeStyle=color(j);ctx.lineWidth=5;ctx.stroke();
+  if(status){
+   ctx.fillStyle=status===4?'#d6dfe8':gold;ctx.strokeStyle=ink;ctx.lineWidth=6;
+   ctx.beginPath();ctx.moveTo(70,0);ctx.lineTo(33,-20);ctx.lineTo(39,-7);ctx.lineTo(0,-7);
+   ctx.lineTo(0,7);ctx.lineTo(39,7);ctx.lineTo(33,20);ctx.closePath();ctx.stroke();ctx.fill();
+  }else{
+   ctx.rotate(-phi);ctx.fillStyle='#d7e1ec';ctx.font='bold 29px system-ui';ctx.textAlign='center';ctx.fillText('?',0,10);
+  }
+  ctx.restore();
+  if(active){
+   const options=[[0,-54],[0,54],[-78,0],[78,0],[-60,-52],[60,52]];
+   let label;
+   for(const [dx,dy] of options){
+    label=[x+dx,Math.min(768,Math.max(24,y+dy)),j];
+    if(status&&Math.hypot(dx-57*Math.cos(phi),dy-57*Math.sin(phi))<45)continue;
+    if(!tags.some(([p,q])=>Math.abs(label[0]-p)<90&&Math.abs(label[1]-q)<40))break;
+   }
+   tags.push(label);
+  }
+ }
+ if(el('inspection').textContent!==inspection)el('inspection').textContent=inspection;
+ for(const [x,y,j] of tags){
+  ctx.fillStyle=ink;ctx.beginPath();ctx.roundRect(x-42,y-18,84,36,7);ctx.fill();
+  ctx.fillStyle=color(j);ctx.font='bold 26px system-ui';ctx.textAlign='center';ctx.fillText(teams[j].number,x,y+9);
+ }
+}
+function seek(time){t=Math.max(0,Math.min(end,time));if(video)clip.currentTime=t;draw()}
+function run(on){
+ running=on;last=performance.now();
+ if(on&&t>=end)seek(0);
+ el('play').textContent=on?'Ⅱ  Pause':'▶  Play';
+ if(!on){clip.pause();draw()}
+ else if(video)clip.play().catch(e=>{if(e.name!=='AbortError'){el('message').hidden=false;run(false)}});
+}
+function toggle(useVideo){
+ const resume=running;run(false);video=useVideo;
+ el('mapMode').setAttribute('aria-pressed',!video);
+ el('videoMode').setAttribute('aria-pressed',video);
+ canvas.hidden=video;clip.hidden=!video;el('mode').hidden=video;
+ el('message').hidden=true;
+ if(video&&clip.readyState===0)clip.load();
+ seek(t);run(resume);
+}
+clip.onloadedmetadata=()=>{if(video)clip.currentTime=t};
+clip.onerror=()=>{if(video){run(false);el('message').hidden=false}};
+clip.onended=()=>{run(false);seek(end)};
+el('play').onclick=()=>run(!running);
+el('mapMode').onclick=()=>toggle(false);
+el('videoMode').onclick=()=>toggle(true);
+el('speed').onchange=e=>{rate=clip.playbackRate=+e.target.value};
+el('mode').onchange=e=>{column=+e.target.value;draw()};
+el('reset').onclick=()=>{focusTeam=-1;draw()};
+slider.oninput=()=>seek(+slider.value);
+for(const b of document.querySelectorAll('[data-time]')){
+ b.onclick=()=>{run(false);focusTeam=+b.dataset.index;seek(+b.dataset.time)};
+}
+document.addEventListener('keydown',e=>{
+ if(e.target.matches('select,input,button'))return;
+ if(e.code==='Space'){e.preventDefault();run(!running)}
+ if(['ArrowRight','ArrowLeft'].includes(e.code)){e.preventDefault();run(false);seek(t+(e.code==='ArrowRight'?.1:-.1))}
+});
+function tick(now){
+ if(running){
+  t=video?clip.currentTime:Math.min(end,t+Math.max(0,now-last)*rate/1000);
+  last=now;draw();if(t>=end)run(false);
+ }
+ requestAnimationFrame(tick);
+}
+bg.onload=draw;bg.src=data.field;draw();requestAnimationFrame(tick);
+</script>
+</html>

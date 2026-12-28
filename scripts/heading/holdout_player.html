@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Curie · Playoff headings</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101721;color:#f4f6f9;font:15px/1.5 system-ui,sans-serif;color-scheme:dark}
+main{max-width:1730px;margin:auto;padding:24px clamp(12px,2.6vw,42px)}
+header,nav,.controls,.legend,.stats{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header,.controls,.stats{justify-content:space-between}header{margin-bottom:18px}
+h1,h2,p{margin:0}h1{font-size:clamp(24px,2.3vw,34px);letter-spacing:-.03em;line-height:1.15;font-weight:640}
+small{color:#ffdc61;font-weight:650;letter-spacing:.14em;font-size:11px}h2{font-size:19px;font-weight:630}.review-title{display:flex;align-items:center;justify-content:space-between}#miss{font-size:14px;color:#ffcd98;padding:5px 10px}
+button,select{font:inherit;cursor:pointer;background:#1e2b3d;border:1px solid #41526a;color:#f5f8fb;border-radius:7px;padding:8px 13px;font-weight:520}
+button:hover{background:#304661}button[aria-pressed=true]{background:#e6eef7;color:#0c1520}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) 322px;gap:24px}
+.stage{position:relative;aspect-ratio:16/9;background:#020508;border-radius:9px;overflow:hidden}
+video{display:block;width:100%;height:100%}
+#marker{position:absolute;transform:translate(-50%,-115%);background:#ffdd65;color:#141718;border-radius:4px;padding:1px 6px;font-size:clamp(11px,1.2vw,18px);font-weight:720;pointer-events:none;box-shadow:0 1px 3px #0008}
+#marker:after{content:"";position:absolute;left:50%;top:100%;transform:translateX(-50%);border:5px solid transparent;border-top-color:#ffdd65}
+.controls{margin:12px 0;font-size:14px;color:#c6d1df}
+#turns{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:7px 0 12px}#turns button{font-size:14px;padding:6px 10px}
+.legend{margin:12px 0}strong{color:#ffdc61;font-weight:600}
+.note{color:#acbdce;font-size:14px;margin-top:7px}
+.stats{margin:12px 0;font-size:14px;color:#baccdb}.stats b{display:block;font-size:23px;color:white;font-weight:620;line-height:1.2}
+.teams{margin-top:12px;display:grid;grid-template-columns:repeat(3,1fr);gap:6px}.teams button{padding:7px 0;font-variant-numeric:tabular-nums}
+.teams button:before{content:"";display:inline-block;height:9px;width:9px;border-radius:50%;background:var(--c);margin-right:7px}
+#review{font-weight:580;margin-top:14px;font-size:15px}
+#times{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:8px;font-variant-numeric:tabular-nums}
+#times button{font-size:14px;display:flex;justify-content:space-between;padding:6px 10px}
+.miss{color:#ffbb80}.hit{color:#a0dfc1}button[aria-pressed=true] span{color:inherit}
+a{color:#bbdafa}footer{border-top:1px solid #364353;padding:14px 0;margin-top:20px}
+@media(max-width:1100px){.grid{grid-template-columns:1fr;gap:14px}#times{grid-template-columns:repeat(auto-fit,minmax(128px,1fr))}.stats{justify-content:start;gap:32px}.teams{grid-template-columns:repeat(6,1fr)}}
+@media(max-width:630px){main{padding-top:12px}.teams{grid-template-columns:repeat(3,1fr)}.stats{gap:15px}button,#times button{min-height:42px}header{gap:15px}.controls{align-items:start}}
+</style></head>
+<body><main>
+<header><div><small>PARALLAX &nbsp; / &nbsp; CURIE 2026</small><h1>Wireframe #4</h1></div>
+<nav aria-label="Match"><button type="button">Playoff 13</button><button type="button">Final 1</button></nav></header>
+<div class="grid"><section><div class="stage"><video controls playsinline muted preload="auto" aria-label="Full match with bumper wireframes"></video><div hidden id="marker"></div></div>
+<div class="controls"><label>Playback speed &nbsp;<select id="speed"><option value="0.25">¼×</option><option value="0.5">½×</option><option value="1" selected>1×</option></select></label><span>Pause and use ← or → to step a frame.</span></div>
+<h2>Fast turns <span class="note"> · Play at ¼×</span></h2><div id="turns"></div>
+<p class="legend"><strong>Yellow marks the estimated intake.</strong> An unmarked outline means the tracker couldn’t identify the front.</p>
+<p class="note" id="coverage"></p>
+<p id="warning" role="alert" hidden>Keep both MP4 files and this page in the same folder.</p></section>
+<aside>
+<div class="review-title"><h2>Visual checks</h2><button id="miss" type="button">Next miss →</button></div><div class="stats"></div>
+<p class="note">Choose a team, then a time to inspect its heading in the main view.</p>
+<div class="teams"></div><p id="review"></p><p id="team-coverage" class="note"></p><div id="times"></div>
+<p class="note">Each angle shows the difference from a visual estimate. “Next miss” jumps to an error of at least 45° or a missing heading (—).</p>
+</aside></div>
+<footer class="note">References came from Playoffs 3, 7, 9 and 11. The tracker used automatic positions and three cameras. We checked readable main views every ten seconds, beginning at 0:04. A side counts as correct if the angle error is under 45°. These are manual estimates without gyro data. &nbsp; <a href="Curie-heading-checks.csv" download>Download checks</a></footer>
+</main>
+<script>
+const matches=__MATCHES__;
+const get=q=>document.querySelector(q), video=get('video'), marker=get('#marker'), speed=get('#speed');
+const tabs=[...document.querySelectorAll('nav button')];
+function selected(buttons,i){buttons.forEach((b,j)=>b.setAttribute('aria-pressed',String(i===j)))}
+function controls(element,items,fn){
+ element.replaceChildren();
+ return items.map((val,i)=>{const b=document.createElement('button');b.type="button";element.append(b);fn(b,val,i);return b});
+}
+let clip=null;
+function point(team,xy,seconds){
+ marker.hidden=!xy;
+ if(!xy)return;
+ marker.style.left=Math.min(97,Math.max(3,xy[0]/19.2))+'%';
+ marker.style.top=xy[1]/10.8+'%';
+ marker.textContent=team;
+ marker.dataset.time=seconds
+}
+function finishTurn(){
+ if(!clip)return;
+ speed.value=clip.previousRate;
+ video.playbackRate=+speed.value;
+ clip.button.setAttribute('aria-pressed','false');
+ clip=null;marker.hidden=true
+}
+function updateTurn(){
+ if(!clip||video.seeking)return;
+ const n=Math.floor(video.currentTime*30+.001)-clip.start;
+ if(n>=clip.points.length){video.pause();finishTurn()}
+ else if(n>=0)point(clip.team,clip.points[n],video.currentTime)
+}
+function choose(i){
+ finishTurn();
+ const m=matches[i], s=m['bumper-poses'];selected(tabs,i);marker.hidden=true;video.pause();get('#warning').hidden=true;
+ video.src=m.file;video.defaultPlaybackRate=+speed.value;video.load();
+ get('.stats').innerHTML='<div><b>'+s.correct+'/'+s.reports+'</b>Correct side</div><div><b>'+s.median_deg+'°</b>Median error</div><div><b>'+s.reports+'/'+s.n+'</b>Reported</div>';
+ get('#coverage').textContent='Across the full match, at least one camera showed a heading for '+(100*m.heading_count/m.total).toFixed(1)+'% of the six robots’ combined playing time. This includes time spent out of view.';
+ const teamButtons=controls(get('.teams'),m.teams,(b,t,j)=>{
+  b.textContent=t.team;b.style.setProperty('--c',t.color==='red'?'#ff7073':'#66b8ff');
+  b.onclick=()=>{finishTurn();selected(teamButtons,j);marker.hidden=true;
+   get('#review').textContent=t.team+'  ·  '+t.correct+' of '+t.reports+' reported sides correct';
+   get('#team-coverage').textContent='Heading shown for '+t.coverage.toFixed(1)+'% of this team’s match.';
+   const times=controls(get('#times'),m.observations.filter(r=>r.team===t.team),(el,r,k)=>{
+    const t=Math.floor(r.seconds/60)+':'+String(r.seconds%60).padStart(2,'0');
+    const label=r.error===null?'—':r.error.toFixed(1)+'°';
+    el.dataset.seconds=r.seconds;el.innerHTML=t+' <span class="'+(r.error===null?'':r.error<45?'hit':'miss')+'">'+label+'</span>';
+    el.onclick=()=>{finishTurn();selected(times,k);video.pause();video.currentTime=r.seconds;point(r.team,r.marker,r.seconds)
+    }
+   });
+  }
+ });
+ controls(get('#turns'),m.turns,(button,r)=>{
+  const seconds=Math.round((r.start+18)/30);
+  button.textContent='▶ '+r.team+' · '+Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0');
+  button.onclick=()=>{
+   teamButtons[m.teams.findIndex(t=>t.team===r.team)].click();
+   clip={...r,button,previousRate:speed.value};
+   button.setAttribute('aria-pressed','true');
+   speed.value='0.25';video.playbackRate=.25;
+   video.currentTime=r.start/30;
+   video.play().catch(e=>{if(e.name!=='AbortError')finishTurn()})
+  }
+ });
+ const misses=m.observations.filter(r=>r.error===null||r.error>=45);
+ get('#miss').disabled=!misses.length;
+ get('#miss').onclick=()=>{
+  const next=misses.find(r=>r.seconds>video.currentTime+.02)||misses[0];
+  teamButtons[m.teams.findIndex(t=>t.team===next.team)].click();
+  get('#times [data-seconds="'+next.seconds+'"]').click()
+ };
+ teamButtons[0].click()
+}
+video.onerror=()=>get('#warning').hidden=false;
+video.onplay=()=>{if(!clip)marker.hidden=true};
+video.ontimeupdate=updateTurn;
+video.onseeked=updateTurn;
+video.onseeking=()=>{
+ if(clip && (video.currentTime*30<clip.start-.1 || video.currentTime*30>=clip.start+clip.points.length))finishTurn();
+ if(Math.abs(video.currentTime-Number(marker.dataset.time))>.02)marker.hidden=true};
+speed.onchange=()=>{if(clip)clip.previousRate=speed.value;video.playbackRate=+speed.value;speed.blur()};
+tabs.forEach((b,i)=>b.onclick=()=>choose(i));
+document.addEventListener('keydown',e=>{if(!video.paused||e.target.tagName==='SELECT'||!Number.isFinite(video.duration))return;
+ if(['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();video.currentTime=Math.min(video.duration,Math.max(0,video.currentTime+(e.key==='ArrowLeft'?-1:1)/30))}});
+choose(0);
+</script></body></html>

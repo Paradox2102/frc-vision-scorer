@@ -257,3 +257,47 @@ test "an edge extends only until the next track boundary" {
     assert extend([1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0],mut out) == 1
     assert out[0] == 1.0 && out[1] == 1.0 && out[2] == 0.0 && out[3] == 0.0
 }
+
+// Read and gallery votes are different scales. Never transfer evidence to
+// a team outside the caller's roster.
+@export("px_blend_votes")
+pub fn blend_votes(p:[f64], mut out:[f64]) -> u32 {
+    if p.len() != 2+2*out.len() { return 0 }
+    for i in 0..out.len() { out[i] = p[0]*p[2+2*i]+p[1]*p[3+2*i] }
+    1
+}
+
+// Only closed-set readers have a meaningful "none" or "unreadable" escape.
+// Each row supplies eligible, confidence, team probability, escape probability.
+@export("px_evidence_floor")
+pub fn evidence_floor(p:[f64], mut out:[f64]) -> u32 {
+    if p.len() != 3+4*out.len() { return 0 }
+    for i in 0..out.len() {
+        let j = 3+4*i
+        let weak = p[0] > 0.0 && p[j+1] < p[0]-p[2]
+        let close = p[1] > 0.0 && p[j+2]-p[j+3] < p[1]-p[2]
+        out[i] = if p[j] > 0.0 && (weak || close) { 0.0 } else { 1.0 }
+    }
+    1
+}
+
+// Payload: EPS, labelled index (-1 if unknown), scores in lexical team
+// order for runner-up ties. A negative output means unavailable.
+@export("px_label_share")
+pub fn label_share(p:[f64], mut out:[f64]) -> u32 {
+    if p.len() < 2 || out.len() != 3 { return 0 }
+    let total:f64 = 0.0
+    let best = p[0]
+    let winner:f64 = 0.0
+    let other = -1.0
+    for i in 0..(p.len()-2) {
+        let value = std.num.max(0.0,p[2+i])
+        total += value
+        if i.to_f64() == p[1] { winner = value }
+        else if value > best { best = value; other = i.to_f64() }
+    }
+    out[0] = if total > p[0] && p[1] >= 0.0 { winner/total } else { -1.0 }
+    out[1] = other
+    out[2] = if other >= 0.0 { best/total } else { -1.0 }
+    1
+}

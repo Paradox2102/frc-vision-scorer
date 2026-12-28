@@ -44,9 +44,10 @@ their own reads and stitches the rest along feasible links instead.
 """
 from __future__ import annotations
 
-from web import native
 import json
 from dataclasses import dataclass, field
+
+from web import domain_api, native
 
 __all__ = [
     "SlotEvidence",
@@ -91,12 +92,11 @@ def combine_scores(
     ev: SlotEvidence, w_reads: float = 1.0, w_gallery: float = 0.4
 ) -> dict[str, float]:
     """Linear blend of read and gallery scores for every team either mentions."""
-    teams = set(ev.read_scores) | set(ev.gallery_scores)
-    return {
-        team: w_reads * ev.read_scores.get(team, 0.0)
-        + w_gallery * ev.gallery_scores.get(team, 0.0)
-        for team in teams
-    }
+    teams = list(set(ev.read_scores) | set(ev.gallery_scores))
+    values = [w_reads, w_gallery]
+    for team in teams:
+        values.extend((ev.read_scores.get(team, 0.0), ev.gallery_scores.get(team, 0.0)))
+    return dict(zip(teams, native.call("blend_votes", values, len(teams))))
 
 
 def _expected_alliance(slot_id: int) -> str | None:
@@ -256,87 +256,33 @@ def merge_global_assignment(
     actual overrides, each as
     ``{"slot_id", "old_team", "new_team", "score", "margin"}``.
     """
+    team_ids = {None: 0}
+
+    def token(team):
+        return team_ids.setdefault(team, len(team_ids))
+
+    rows = []
+    for sid in dict.fromkeys([*assignment, *slot_meta]):
+        rows.append({
+            "slot": sid,
+            "team": token(assignment.get(sid)),
+            "old": token((slot_meta.get(sid) or {}).get("team_number")),
+            "votes": [{"team": token(t), "score": float(v)} for t, v in scores.get(sid, {}).items()],
+        })
+    changes = domain_api.call("merge_labels", {
+        "rows": rows, "existing": list(slot_meta), "contested": sorted(strip_slots or ()),
+        "threshold": confirm_margin,
+    })
     new_meta = dict(slot_meta)
-    changes: list[dict] = []
-
-    for slot_id, new_team in assignment.items():
-        if new_team is None:
-            continue  # leave existing entry untouched
-
-        existing = slot_meta.get(slot_id, {})
-        old_team = existing.get("team_number")
-        if new_team == old_team:
-            continue  # already correct -> untouched, including confirmed
-
-        slot_scores = scores.get(slot_id, {})
-        winner_score = slot_scores.get(new_team, 0.0)
-        other_scores = [s for t, s in slot_scores.items() if t != new_team]
-        best_other = max(other_scores) if other_scores else 0.0
-        margin = winner_score - best_other
-        confirmed = margin >= confirm_margin
-
-        updated = dict(existing)
-        updated["team_number"] = new_team
-        updated["confirmed"] = confirmed
-        new_meta[slot_id] = updated
-
-        changes.append(
-            {
-                "slot_id": slot_id,
-                "old_team": old_team,
-                "new_team": new_team,
-                "score": winner_score,
-                "margin": margin,
-            }
-        )
-
-    # Contested (tied) slots: strip whatever label the slot still carries.
-    for slot_id in sorted(strip_slots or ()):
-        if assignment.get(slot_id) is not None:
-            continue
-        current = new_meta.get(slot_id)
-        if not current or current.get("team_number") is None:
-            continue
-        updated = dict(current)
-        updated["team_number"] = None
-        updated["confirmed"] = False
-        new_meta[slot_id] = updated
-        changes.append(
-            {
-                "slot_id": slot_id,
-                "old_team": current.get("team_number"),
-                "new_team": None,
-                "score": 0.0,
-                "margin": 0.0,
-                "reason": "tie",
-            }
-        )
-
-    # Collision sweep: a team this pass assigned to one slot must not survive
-    # as a kept label on another (None-assigned or absent slots skipped the
-    # loop above and were never part of the solve's constraint set).
-    assigned = {t for t in assignment.values() if t is not None}
-    for slot_id, existing in slot_meta.items():
-        team = (existing or {}).get("team_number")
-        if team is None or team not in assigned or assignment.get(slot_id) == team:
-            continue
-        current = new_meta.get(slot_id, existing)
-        if current.get("team_number") != team:
-            continue  # already overridden to a non-colliding team above
-        updated = dict(current)
-        updated["team_number"] = None
-        updated["confirmed"] = False
-        new_meta[slot_id] = updated
-        changes.append(
-            {
-                "slot_id": slot_id,
-                "old_team": team,
-                "new_team": None,
-                "score": 0.0,
-                "margin": 0.0,
-            }
-        )
-
+    for change in changes:
+        sid = change["slot_id"]
+        current = slot_meta.get(sid) or {}
+        change["old_team"] = current.get("team_number")
+        change["new_team"] = assignment.get(sid)
+        new_meta[sid] = {**current, "team_number": change["new_team"],
+                         "confirmed": change.pop("confirmed")}
+        if change.pop("tie"):
+            change["reason"] = "tie"
     return new_meta, changes
 
 
@@ -482,23 +428,21 @@ def apply_evidence_floor(
     """
     if vlm_read_rows is None or (min_conf <= 0.0 and min_margin <= 0.0):
         return vlm_read_rows, 0
-    kept: list[dict] = []
-    dropped = 0
+    data = [min_conf, min_margin, SCORE_EPS]
     for row in vlm_read_rows:
         team = row.get("matched_team")
         probs = row.get("clef_probs")
         if not isinstance(probs, dict):
             probs = row.get("jev_probs")
-        if team is not None and isinstance(probs, dict):
-            p_team = float(probs.get(str(team), row.get("confidence") or 0.0))
-            conf = float(row.get("confidence") or p_team)
-            margin = p_team - float(probs.get("none", probs.get("unreadable", 0.0)))
-            if (min_conf > 0.0 and conf < min_conf - SCORE_EPS) or (
-                    min_margin > 0.0 and margin < min_margin - SCORE_EPS):
-                dropped += 1
-                continue
-        kept.append(row)
-    return kept, dropped
+        if team is None or not isinstance(probs, dict):
+            data.extend((0, 0, 0, 0))
+            continue
+        p_team = float(probs.get(str(team), row.get("confidence") or 0.0))
+        data.extend((1, float(row.get("confidence") or p_team), p_team,
+                     float(probs.get("none", probs.get("unreadable", 0.0)))))
+    keep = native.call("evidence_floor", data, len(vlm_read_rows))
+    kept = [row for row, ok in zip(vlm_read_rows, keep) if ok]
+    return kept, len(vlm_read_rows) - len(kept)
 
 
 def label_share(scores: dict | None, team) -> dict:
@@ -514,18 +458,17 @@ def label_share(scores: dict | None, team) -> dict:
     suggestion for review); a single-team slot labelled with that team is
     1.0 with no runner-up. Shares are rounded to 4 dp.
     """
-    pos = {str(t): max(0.0, float(v)) for t, v in (scores or {}).items()}
-    total = sum(pos.values())
-    if total <= SCORE_EPS:
-        return {"label_share": None, "runner_up_team": None, "runner_up_share": None}
-    team = None if team is None else str(team)
-    share = None if team is None else round(pos.get(team, 0.0) / total, 4)
-    others = sorted(((v, t) for t, v in pos.items() if t != team and v > SCORE_EPS),
-                    key=lambda vt: (-vt[0], vt[1]))
-    if not others:
-        return {"label_share": share, "runner_up_team": None, "runner_up_share": None}
-    return {"label_share": share, "runner_up_team": others[0][1],
-            "runner_up_share": round(others[0][0] / total, 4)}
+    votes = {str(t): float(v) for t, v in (scores or {}).items()}
+    if team is not None:
+        votes.setdefault(str(team), 0.0)
+    teams = sorted(votes)
+    index = -1 if team is None else teams.index(str(team))
+    share, second, fraction = native.call(
+        "label_share", [SCORE_EPS, index, *(votes[t] for t in teams)], 3,
+    )
+    return {"label_share": None if share < 0 else round(share, 4),
+            "runner_up_team": None if second < 0 else teams[int(second)],
+            "runner_up_share": None if fraction < 0 else round(fraction, 4)}
 
 
 def vlm_read_rows_from_jsonl(lines) -> list[dict]:

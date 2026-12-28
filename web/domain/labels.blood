@@ -1,0 +1,71 @@
+namespace domain
+
+// Names are interned by the caller. Zero means unlabelled. Keep separate
+// orderings for assignments, contested slots and existing slot metadata so
+// the change log stays stable across replays.
+@derive(std.Json)
+priv struct Vote { team:u64, score:f64 }
+@derive(std.Json)
+priv struct Proposal { slot:i64, team:u64, old:u64, votes:Vec<Vote> }
+@derive(std.Json)
+priv struct Merge { threshold:f64, rows:Vec<Proposal>, contested:Vec<i64>, existing:Vec<i64> }
+@derive(std.Json)
+priv struct Change { slot_id:i64, score:f64, margin:f64, confirmed:bool, tie:bool }
+
+priv fn clear_label(slot:i64, tie:bool) -> Change {
+    Change {slot_id:slot,score:0.0,margin:0.0,confirmed:false,tie:tie}
+}
+
+priv fn changes(req:Merge) -> Vec<Change> {
+    let result:Vec<Change> = []
+    let taken:Vec<u64> = []
+    for row in req.rows {
+        if row.team == 0 { continue }
+        taken.push(row.team)
+        if row.old == row.team { continue }
+        let winner:f64 = 0.0
+        let next:f64 = 0.0
+        let found = false
+        for vote in row.votes {
+            if vote.team == row.team { winner = vote.score }
+            else if !found || vote.score > next { next = vote.score; found = true }
+        }
+        let margin = winner-next
+        result.push(Change {slot_id:row.slot, score:winner, margin:margin,
+                            confirmed:margin >= req.threshold, tie:false})
+    }
+    for slot in req.contested {
+        for row in req.rows {
+            if slot == row.slot && row.team == 0 && row.old != 0 {
+                result.push(clear_label(slot,true))
+            }
+        }
+    }
+    for slot in req.existing {
+        if req.contested.contains(slot) { continue }
+        for row in req.rows {
+            if slot == row.slot && row.team == 0 && taken.contains(row.old) {
+                result.push(clear_label(slot,false))
+            }
+        }
+    }
+    result
+}
+
+@export("px_merge_labels")
+pub fn merge_labels(data:[u8], mut buf:[u8]) -> u64 {
+    let req = decode<Merge>(data) ?? return 0
+    write_json(changes(req),mut buf)
+}
+
+test "ties and duplicate labels have distinct reasons" {
+    let req = Merge {threshold:2.0, contested:[2],existing:[0,1,2],rows:[
+        Proposal {slot:0,team:1,old:0,votes:[Vote {team:1,score:4.0},Vote {team:2,score:2.0}]},
+        Proposal {slot:1,team:0,old:1,votes:[]},
+        Proposal {slot:2,team:0,old:3,votes:[]}
+    ]}
+    let log = changes(req)
+    assert log.len() == 3 && log[0].confirmed
+    assert log[1].slot_id == 2 && log[1].tie
+    assert log[2].slot_id == 1 && !log[2].tie
+}

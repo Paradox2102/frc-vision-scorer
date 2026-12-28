@@ -15,6 +15,12 @@ The overlay replaces the HUD video and thumbnail on success. It leaves the recor
 - With no selected match or a partial run, the scorer skips the solve. On a solver failure it keeps the tracker result and records a warning. To intentionally use tracker labels set `{"whole_match":false}` in the job configuration. For a historical SAM 3 comparison also set `"tracking_backend":"sam3"`.
 - [Paired tests on real and simulated matches](whole-match-seasons-2026-12-28.md) motivated the default. Difficult crossings and unreadable bumpers can still produce identity errors.
 
+## What we learned from FRC Vision Scout
+
+Thank you to Jonathan Norris for [introducing FRC Vision Scout on Chief Delphi](https://www.chiefdelphi.com/t/frc-vision-scout-open-scouting-data-from-match-video/527504) and sharing his [source code](https://github.com/jonathannorris/frc-vision-scout/tree/a741ede38d2d9cb943c8f8d4fefdbdd8bb705d63), [models](https://huggingface.co/jonathannorris/frc-vision-scout) and [match exports](https://frcscout.app/data). We used his published tracks to compare robot positions on Hopper QM45 and his scoring estimates to study fuel attribution at Curie.
+
+His detector-based approach prompted us to test whether our [existing whole-match solver](whole-match-2026-12-20.md) could maintain tracking accuracy without SAM 3 mask propagation. The paired runs below compare two Parallax configurations on the same footage.
+
 ## Reproduce a paired run
 
 Use the [local scorer](development.md#first-match) with a calibrated event, a six-team roster, the bumper detector, S1 digits and S4 appearance weights. Use the same machine and reader for both runs. The commands below turn off the cross-match gallery so the first run cannot populate it for the second. They leave the other scoring stages enabled while skipping announcements, robot-height export and deferred HUD rendering. Choose new names for repeats.

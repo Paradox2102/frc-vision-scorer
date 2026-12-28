@@ -216,7 +216,9 @@ Teams whose work is part of this repository or its training data.
 
 ### Learned from
 
-Teams whose public projects we studied and learned from.
+[Jonathan Norris](https://github.com/jonathannorris) shared [FRC Vision Scout](https://github.com/jonathannorris/frc-vision-scout) and its [match data](https://frcscout.app/data). His approach inspired us to [test detector tracking with our whole-match solver](docs/whole-match-jobs.md) and make SAM 3 masks optional.
+
+We also learned from these teams and their public projects.
 
 - 1148, including [Project Vector](https://www.chiefdelphi.com/t/1148-project-vector-ai-scouting-for-rebuilt/519559)
 - 334, [Building AI-assisted FRC scouting: what worked, what failed and what we learned](https://www.chiefdelphi.com/t/building-ai-assisted-frc-scouting-what-worked-what-failed-and-what-we-learned/522442)

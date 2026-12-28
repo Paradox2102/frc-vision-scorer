@@ -5,7 +5,8 @@ import json
 import pytest
 
 from tests.test_native_dev import MATCH, dev, replay, write_json  # noqa: F401
-from tests.test_native_launcher import machine, run  # noqa: F401
+from tests.test_native_launcher import BIN, machine, run  # noqa: F401
+from tests.test_native_pod_job import JOB, pod  # noqa: F401
 
 
 def saved_whole(root, name, job, *, tracking=2.5, solver=1.0):
@@ -131,3 +132,38 @@ def test_compare_rejects_inconsistent_views_or_failed_detector(dev, tmp_path, fa
         summary["degradation_warnings"] = [{"component": "detector"}]
     write_json(path, original)
     dev("compare", "one", "two", "--whole-match", code=1)
+
+
+def test_load_replay_and_score_bridge(dev, tmp_path, monkeypatch):
+    from scripts import score_ground_truth as gt
+
+    saved_whole(tmp_path, "one", "aabb-1234")
+    monkeypatch.setenv("PARALLAX_TEST_LAUNCHER", str(BIN))
+    monkeypatch.setattr(gt, "DB_PATH", tmp_path / "frc_scorer.db")
+    monkeypatch.setattr(gt, "REPLAYS_DIR", tmp_path / "web/replays")
+    opts = {"whole_match": True, "measured_only": True}
+    track = gt.load_replay(gt.replay_row("aabb"), **opts)
+    assert list(track.frame_nums) == [0, 8, 16]
+    assert track.teams[:, 0].tolist() == ["42", None, "42"]
+    score = gt.score_replay("aabb", gt_dir=tmp_path / "data/eval/ground_truth", **opts)
+    assert score["headline"]["coverage"] == 0.5
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_pod_fallback_requires_explicit_solver_request(tmp_path, machine, pod, explicit):
+    def publish(labels=True):
+        original(labels)
+        meta = pod.app / "web/replays" / JOB / "meta.json"
+        row = json.loads(meta.read_text())
+        row["summary"].update(config={"whole_match": True}, whole_match={"status": "failed"})
+        write_json(meta, row)
+
+    original = pod.publish
+    pod.publish = publish
+    flags = ["--config-json", '{"whole_match":true}'] if explicit else []
+    run(tmp_path, machine, *pod.args(*flags), code=int(explicit))
+    record = pod.result()
+    if explicit:
+        assert "Missing whole-match result" in record["error"]
+    else:
+        assert record["status"] == "done" and record["error"] is None

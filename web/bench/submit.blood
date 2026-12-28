@@ -147,9 +147,13 @@ priv fn timed_inference(s:TimedJob,signals:std.sys.SignalWatcher,mut profile:Pod
     num(mut job,"wall_final_s",elapsed(start),1)
     // A completed socket means the preview finished. A requested solver
     // must also have produced its companion file before this job is done.
-    let meta = std.path.join(s.app,"web/replays/$id/meta.json")
-    let summary = child(read_json(meta),"summary")
-    let requested = if s.options.contains("whole_match") {jbool(json(s.options),"whole_match")}
-                    else {jbool(child(summary,"config"),"whole_match")}
-    if requested && !whole_available(meta,summary) {fail err("Missing whole-match result. Check the replay summary.")}
+    // dev run records effective settings. A direct pod-job can omit this
+    // option to allow the scorer's normal tracker fallback on solver failure.
+    let requested = domain.coerce_setting("bool",s.options.get("whole_match") ?? .Bool(false)) ?? .Bool(false)
+    if requested.as_bool()==.Some(true) {
+        let meta = std.path.join(s.app,"web/replays/$id/meta.json")
+        if !whole_available(meta,child(read_json(meta),"summary")) {
+            fail err("Missing whole-match result. Check the replay summary.")
+        }
+    }
 }

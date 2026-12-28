@@ -1,0 +1,77 @@
+namespace host
+
+test "whole-match delivery uses the event's processed index even across a pause" {
+    let frames:Vec<Map<str,std.json.Value>>=[]
+    let trace:Vec<DetectorSnapshot>=[]
+    let paths:Vec<PathFrame>=[]
+    let events:Vec<Map<str,std.json.Value>>=[]
+    let numbers:Vec<u64>=[60,66,300]
+    for i in 0..numbers.len() {
+        let n=numbers[i]
+        let map=Map.new<str,std.json.Value>()
+        let live=RobotRow{slot:"B3",alliance:"blue",team_number:.Some("3128"),confirmed:true,
+            field_pos:[3.3,4.0],state:"visible",tracker_prob:.Some(0.9),det_conf:.Some(0.8)}
+        let robots:Vec<RobotRow>=[move live]
+        cp_field(mut map,"robots",robots)
+        cp_field(mut map,"frame_num",n)
+        frames.push(move map)
+        let snap=DetectorSnapshot{frame:n}
+        snap.det_to_slot.insert("0",2)
+        snap.fused.push(SnapshotDetection{pos:[3.0,4.0],color:"blue",main_box:.Some([0.0,0.0,50.0,50.0]),has_main_box:true})
+        trace.push(move snap)
+        let side=PathRobot{slot:"path/3128/0",alliance:"blue",team_number:"3128",field_pos:[3.3,4.0],
+            state:if i==1 {"estimated"}else{"visible"},source:if i==1 {.None}else{.Some("fused/0")}}
+        paths.push(PathFrame{frame_num:n,robots:[move side]})
+    }
+    let event=std.json.decode<Map<str,std.json.Value>>(r#"{"frame_num":2,"slot":"B3","alliance":"blue","team_number":"42"}"#)?
+    events.push(event.clone())
+    cp_field(mut event,"alliance","red")
+    events.push(event.clone())
+    cp_field(mut event,"frame_num",0u64)
+    cp_field(mut event,"alliance","blue")
+    events.push(move event)
+    let plan=inference.Windows{}
+    plan.periods.push(inference.Period{label:"auto",start_frame:60,end_frame:180,start_seconds:2,end_seconds:0,
+        true_start_frame:.Some(60),clock_first_frame:60,processing_start_frame:0,processing_end_frame:180})
+    let teams:Vec<str>=["3128","1","2","3","4","5"]
+    let result=whole_delivery(frames,events,cj(paths),trace,teams,plan,60.0)?
+    assert result.visible==2 && result.estimated==1 && result.spans.len()==3
+    assert result.robots[0].scores==2 && result.robots[1].team_number.is_none()
+    assert result.frames[0].robots[0].confirmed && result.frames[0].robots[0].scores==1
+    assert result.frames[0].robots[0].det_conf==.Some(0.8)
+    let guessed=result.frames[1].robots[0]
+    assert guessed.tracking_slot==.Some("B3") && guessed.slot=="B1" && guessed.scores==1
+    assert !guessed.confirmed && guessed.tracker_prob.is_none() && guessed.det_conf.is_none()
+    assert result.fuel[0].robots[0].field_pos[0]==3.0 && result.fuel[1].robots[0].field_pos[0]==3.3
+    let auto=result.auto.get("B1")?
+    assert auto.len()==2 && auto[1].state=="estimated" && auto[1].timestamp==1.1
+    assert text_field(result.events[0],"team_number")=="3128" && text_field(result.events[0],"slot")=="B1"
+    assert optional_int(result.events[0],"frame_num")==.Some(300) && optional_int(result.events[0],"processed_frame")==.Some(2)
+    assert c_item(result.events[1],"team_number").is_null() && text_field(result.events[1],"robot_label")=="Unassigned"
+    assert result.frames[2].robots[0].scores==2
+    paths[0].frame_num=61
+    assert (try whole_delivery(frames,events,cj(paths),trace,teams,plan,60.0)) is .Err(_)
+    paths[0].frame_num=60
+    let duplicate=paths[0].robots[0].clone()
+    paths[0].robots.push(move duplicate)
+    assert (try whole_delivery(frames,events,cj(paths),trace,teams,plan,60.0)) is .Err(_)
+}
+
+test "draw evidence follows a live binding and cannot migrate to an unlinked path" {
+    let doc=std.json.decode<Map<str,std.json.Value>>(r#"{"main":[{"slot":"B3","mask_poly":[[1,1]]},{"slot":"B1"},{"live_text":"stale"}],"corners":{"left":[{"slot":"B3"}]}}"#)?
+    let r=PathRobot{slot:"B1",tracking_slot:.Some("B3"),path_segment:"path/20/0",alliance:"blue",
+                    team_number:"20",field_pos:[3.0,4.0],state:"visible",scores:3,source:.Some("fused/1")}
+    let f=PathFrame{frame_num:5,robots:[move r]}
+    let trails=Map.new<str,Vec<Vec<f64>>>()
+    relabel_draw(mut doc,f,mut trails)
+    let main=c_item(doc,"main")
+    assert main.len()==2 && main.at(0)?.get("slot")?.as_str()==.Some("B1")
+    assert main.at(0)?.get("mask_poly")?.len()==1 && main.at(1)?.get("live_text")?.as_str()==.Some("")
+    let corner=c_item(doc,"corners").get("left")?.at(0)?
+    assert corner.get("slot_id")?.as_i64()==.Some(0) && corner.get("score")?.as_i64()==.Some(3)
+    for _ in 0..20u64 {relabel_draw(mut doc,f,mut trails)}
+    assert c_item(doc,"radar").at(0)?.get("trail")?.len()==16
+    f.robots[0].path_segment="path/20/1"
+    relabel_draw(mut doc,f,mut trails)
+    assert c_item(doc,"radar").at(0)?.get("trail")?.len()==1
+}

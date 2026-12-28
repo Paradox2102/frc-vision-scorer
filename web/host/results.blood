@@ -136,7 +136,7 @@ priv fn save_results(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut rep
                     cp_field(mut issue,"message","Using tracker labels because whole-match paths failed: ${e.message}")
                     cp_field(mut issue,"count",1u64)
                     warnings.push(cj(issue))
-                    issue.insert("type",.Str("warning"))
+                    issue.insert("type",.Str("degradation_warning"))
                     send_job(queue,job.id,std.json.encode(issue))
                 }
             }

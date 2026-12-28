@@ -325,7 +325,12 @@ priv fn run_video(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,db_path:st
     }
     defer identity.ReaderSession.close(move session)
     let replay=vision.Recorder.close_video(move rec) ?? fail inference.Error{message:"Cannot close replay encoder"}
-    update_progress(queue,job.id,"Resolving team identities",98.0)
+    queue.with_mutex {mut jobs =>
+        if locate(jobs,job.id) is .Some(i) {
+            jobs.items[i].status="finalizing"
+            mark_progress(mut jobs.items[i],"Resolving team identities",98.0)
+        }
+    }
     cp_field(mut replay.metadata.summary,"match_key",job.input.key)
     cp_field(mut replay.metadata.summary,"event_key",a.event)
     backward_confirm(mut a,mut replay,job,info.fps)

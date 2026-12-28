@@ -151,6 +151,7 @@ priv fn whole_evidence(job:Job,a:Analysis,roster:Map<str,str>,fps:f64) -> WholeE
             }
             let k=keys.get(key) ?? continue
             let panel=frame.crop(r) ?? fail inference.Error{message:"Invalid $name panel"}
+            if panel.width!=r.width || panel.height!=r.height {fail inference.Error{message:"Invalid $name dimensions"}}
             if name=="main" {
                 for idx in 0..update.fused.len() {
                     let .Some(b)=update.fused[idx].main_box else {continue}

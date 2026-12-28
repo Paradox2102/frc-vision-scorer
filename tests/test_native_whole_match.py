@@ -98,6 +98,7 @@ def test_whole_match_replay(tmp_path, native_server, missing):  # noqa: F811
         env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)},
         cwd=tmp_path,
         capture_output=True,
+        check=False,
         timeout=40,
     )
     record = json.loads(out.read_text()) if out.is_file() else {}

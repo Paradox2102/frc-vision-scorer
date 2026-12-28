@@ -16,10 +16,36 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 GROUPS = {
-    "models": "torch torchvision sam2 sam3 ultralytics huggingface_hub transformers timm triton peft qwen_vl_utils easyocr pytesseract anthropic supervision".split(),
-    "imaging": "cv2 PIL av pupil_apriltags".split(),
-    "array": "numpy scipy".split(),
-    "server": "fastapi starlette uvicorn aiosqlite sqlite3 httpx requests websockets yt_dlp".split(),
+    "models": [
+        "torch",
+        "torchvision",
+        "sam2",
+        "sam3",
+        "ultralytics",
+        "huggingface_hub",
+        "transformers",
+        "timm",
+        "triton",
+        "peft",
+        "qwen_vl_utils",
+        "easyocr",
+        "pytesseract",
+        "anthropic",
+        "supervision",
+    ],
+    "imaging": ["cv2", "PIL", "av", "pupil_apriltags"],
+    "array": ["numpy", "scipy"],
+    "server": [
+        "fastapi",
+        "starlette",
+        "uvicorn",
+        "aiosqlite",
+        "sqlite3",
+        "httpx",
+        "requests",
+        "websockets",
+        "yt_dlp",
+    ],
 }
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
@@ -31,8 +57,9 @@ def count(src):
     for node in ast.walk(tree):
         for child in ast.iter_child_nodes(node):
             owners[child] = node
-    lines = set(range(1, len(src.splitlines()) + 1))
-    result = {"lines": len(lines)}
+    result = {"lines": len(src.splitlines())}
+    touched = set()
+    spans = set()
     for name, modules in GROUPS.items():
         refs, body = set(), set()
         aliases.clear()
@@ -65,9 +92,27 @@ def count(src):
                         parent = owners[parent]
                     if isinstance(parent, FUNCTIONS):
                         body.update(range(parent.lineno, parent.end_lineno + 1))
+        touched.update(refs)
+        spans.update(body | refs)
         result[name] = len(refs)
         result[name + "_scope"] = len(body | refs)
+    result["any_direct"] = len(touched)
+    result["any_scope"] = len(spans)
+    result["outside"] = result["lines"] - result["any_scope"]
     return result
+
+
+def subsystem(path):
+    if path == "web/app.py":
+        return "app"
+    folder = path.split("/")[1]
+    return (
+        folder if folder in {"field", "scouting", "students", "frc_judge"} else "other"
+    )
+
+
+def summarize(files):
+    return {k: sum(f[k] for f in files.values()) for k in next(iter(files.values()))}
 
 
 def audit(ref):
@@ -78,11 +123,22 @@ def audit(ref):
             for entry in src
             if entry.isfile() and entry.name.endswith(".py")
         }
+        blood = {
+            entry.name: len(src.extractfile(entry).read().decode("utf8").splitlines())
+            for entry in src
+            if entry.isfile() and entry.name.endswith(".blood")
+        }
     return {
         "revision": ref,
         "files": len(files),
-        "totals": {
-            k: sum(f[k] for f in files.values()) for k in next(iter(files.values()))
+        "blood_files": len(blood),
+        "blood_lines": sum(blood.values()),
+        "totals": summarize(files),
+        "subsystems": {
+            area: summarize(
+                {path: row for path, row in files.items() if subsystem(path) == area}
+            )
+            for area in sorted({subsystem(path) for path in files})
         },
         "files_referencing": {
             k: sum(bool(f[k]) for f in files.values()) for k in GROUPS

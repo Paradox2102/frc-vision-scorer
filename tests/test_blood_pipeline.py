@@ -236,3 +236,97 @@ def test_evaluation_lineup_requires_six_unique_event_teams(tmp_path):
     teams["blue"]["team_keys"][2] = "frc6"
     event.write_text(json.dumps(fixture))
     assert lineup(event, "2026abc_qm2") == {"red": [1, 2, 3], "blue": [4, 5, 6]}
+
+
+def test_domain_rejection_and_resize_keep_subsequent_calls_usable():
+    from web.domain_api import call
+
+    with pytest.raises(ValueError, match="merge_labels rejected"):
+        call("merge_labels", {"threshold": 0.5})
+    assert call("match_rank", "cuér_qm8") == [0, 0, 8]
+    assert call("match_rank", "cur_sf1m") == [99, 0, 0]
+    # Exercise the second, exact-sized buffer for a large response.
+    catalog = call("store", {})
+    assert len(catalog["schema"].encode()) > 512
+    assert "CREATE TABLE" in catalog["schema"]
+    result = call("render_update", {"status": "rendered", "columns": ["height", "équipe"]})
+    assert result == {
+        "clause": "render_status = ?, render_error = ?, height = ?",
+        "invalid": ["équipe"],
+        "status_ok": True,
+    }
+
+
+def test_legacy_migration_order_and_idempotence():
+    import sqlite3
+
+    from web.domain_api import call
+
+    tables = {
+        "identity": "match_robot_identity",
+        "crop": "match_robot_crop",
+        "segment": "match_robot_identity_segment",
+        "replays": "replays",
+        "gallery": "appearance_gallery",
+    }
+    db = sqlite3.connect(":memory:")
+
+    def migrate():
+        snapshot = {
+            key: [row[1] for row in db.execute(f"PRAGMA table_info({table})")]
+            for key, table in tables.items()
+        }
+        for statement in call("migrations", snapshot):
+            db.execute(statement)
+
+    try:
+        db.executescript("""
+            CREATE TABLE match_robot_crop (
+                id INTEGER PRIMARY KEY, job_id TEXT, slot INTEGER, legibility REAL,
+                embedding BLOB, image BLOB
+            );
+            INSERT INTO match_robot_crop VALUES (7,'a',2,0.5,X'0110',X'0012');
+        """)
+        db.executescript(call("store", {})["schema"])
+        migrate()
+        migrate()
+        assert db.execute(
+            "SELECT id, identity_id, embedding, image, embed_model FROM match_robot_crop"
+        ).fetchall() == [(7, 2, b"\x01\x10", b"\x00\x12", None)]
+    finally:
+        db.close()
+
+
+def test_season_lookup_observes_runtime_changes(monkeypatch):
+    from dataclasses import replace
+
+    from web.field import season
+
+    base = season.season_for_year(2026)
+    custom = replace(base, name="Local field", teleop_s=136.5)
+    monkeypatch.setitem(season.SEASONS, 2026, custom)
+    assert season.season_for_year(2026) == custom
+    monkeypatch.setitem(season.SEASONS, 2026, base)
+    assert season.season_for_year(2026) == base
+
+
+def test_audit_merges_nested_scopes_and_overlapping_imports():
+    from benchmarks.languages.dependencies import count
+
+    result = count(
+        "import torch as t\n"
+        "import numpy as np\n"
+        "def inference(x):\n"
+        "    def convert(y):\n"
+        "        return np.asarray(t.squeeze(y))\n"
+        "    return convert(t.tensor(x))\n"
+        "def api():\n"
+        "    return 0\n"
+    )
+    assert result["lines"] == 8
+    assert result["models"] == 3
+    assert result["models_scope"] == 5
+    assert result["array_scope"] == 3
+    assert result["any_direct"] == 4
+    assert result["any_scope"] == 6
+    assert result["outside"] == 2

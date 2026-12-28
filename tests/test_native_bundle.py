@@ -18,6 +18,10 @@ def test_native_distribution(tmp_path):
         ["bash", "web/host/bundle.sh", "--from-build", dist], cwd=ROOT, check=True
     )
     allowed = set((ROOT / "web/host/model-files.txt").read_text().splitlines())
+    tracked = subprocess.check_output(
+        ["git", "ls-files", "web/*.py", "launcher/*.py"], cwd=ROOT, text=True
+    ).splitlines()
+    assert set(tracked) == allowed
     assert allowed == {str(p.relative_to(dist)) for p in dist.rglob("*.py")}
     assert not list(dist.rglob("*.so"))
     assert not any(
@@ -86,3 +90,37 @@ def test_native_distribution(tmp_path):
     finally:
         run("bash", "web/stop.sh")
     assert not (dist / ".parallax-dev/blood/run/server.pid").exists()
+
+
+def test_direct_rocm_start_requires_reader_opt_in(tmp_path):
+    launcher = ROOT / ".parallax-dev/blood/launcher"
+    probe = tmp_path / "probe"
+    env = {
+        "HOME": str(tmp_path),
+        "PATH": "/usr/bin:/bin",
+        "PARALLAX_MODEL_PYTHON": str(probe),
+    }
+
+    def gate(**options):
+        return subprocess.run(
+            [launcher, "__rocm_gate"],
+            cwd=tmp_path,
+            env={**env, **options},
+            capture_output=True,
+            text=True,
+        )
+
+    blocked = gate(JEV_TYPESAFE_API_TOKEN="example")
+    assert blocked.returncode == 2 and "charges" in blocked.stderr
+    assert gate(JEV_URL="").returncode == 2
+    opted_in = dict(JEV_URL="", JEV_TYPESAFE_API_TOKEN="example")
+    assert gate(**opted_in).returncode == 1
+    probe.write_text("""#!/bin/sh
+case "$4" in
+    inspect) echo '{"backend":"ROCm","device":"test"}' ;;
+    test) echo '{"arithmetic":16,"kept":[0]}' ;;
+    *) exit 1 ;;
+esac
+""")
+    probe.chmod(0o755)
+    assert gate(**opted_in).returncode == 0

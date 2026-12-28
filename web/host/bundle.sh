@@ -23,7 +23,7 @@ copy_file() {
     mkdir -p "$out/$(dirname "$1")"
     cp "$1" "$out/$1"
 }
-for f in parallax pyproject.toml launcher/{index.html,launcher.css,launcher.js} \
+for f in parallax pyproject.toml tools/{box_annotator,gt_annotator,negative_pruner}.html launcher/{index.html,launcher.css,launcher.js} \
          web/{start,stop,scorer_process,start_vllm,stop_vllm,vllm_process,start_judge,stop_judge,judge_process}.sh; do
     copy_file "$f"
 done

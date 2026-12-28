@@ -137,3 +137,37 @@ priv fn capture_lineup(mut st:Stage,rows:Map<str,Row>,name:str,letters:Map<str,s
     row.push("answers",snapshot(answers))
     st.capture.lineups.push(std.json.ObjectBuilder.finish(move row))
 }
+
+test "hindsight stores only fingerprints and bounded reader evidence from the scored samples" {
+    provide {std.sys.Host} {
+        let p=parameters(Map.new(),Map.new(),Roster{blue:["3128"]},30.0,"","sample")
+        let st=stage(p)
+        let images=[vision.Frame.black(8,4) ?? fail std.NotFound{}]
+        let window=Window{wid:0,slot:"B1",run:0,idx:[0],samples:[0]}
+        st.windows.push(move window)
+        let shot=Shots{ks:[1],targets:[Target{u:18.0,v:11.0,side:20}],ranges:[(0,1)],source:"s1"}
+        shot.images.push(images[0].clone())
+        st.shots.push(move shot)
+        let batch=Batch{boxes:[vision.Rect{x:4,y:3,width:8,height:4}],crops:[images[0].clone()]}
+        let response=inference.Read{team:.Some("3128"),probs:Map.new()}
+        response.probs.insert("3128",0.92)
+        capture_student(mut st,batch,[response.clone()])
+        assert st.capture.students.is_empty()
+        st.capture.enabled=true
+        capture_student(mut st,batch,[response.clone()])
+        capture_digits(mut st,p,[],[Frame{number:.Some(31)}])
+        let alternatives=field(st.capture.students[0],"alternatives")
+        let entry=alternatives.at(0) ?? fail std.NotFound{}
+        let sample=st.capture.digits[0].samples[0]
+        assert string(entry,"fingerprint")==sample.tile && sample.tile.len()==64
+        assert field(entry,"box").encode()=="[4,3,12,7]" && sample.frame==31 && sample.k==1
+        assert string(field(entry,"response"),"team")=="3128"
+        let rows=Map.new<str,Row>()
+        rows.insert("3128",Row{images:[images[0].clone()],own:1})
+        let letters=Map.new<str,str>()
+        letters.insert("A","3128")
+        capture_lineup(mut st,rows,"all",letters,[1,2,3],[0],true)
+        assert field(st.capture.lineups[0],"failed").as_bool()==.Some(true)
+        assert field(st.capture.lineups[0],"answers").len()==1
+    }
+}

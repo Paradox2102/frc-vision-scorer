@@ -6,6 +6,7 @@ import torch
 from scripts.teacher.students import digits as D
 from scripts.teacher.students import synth
 from scripts.teacher.students.parseq_plm import plm_loss
+from scripts.training.parseq import decode_ids, from_pretrained, greedy
 from web.students.parseq import PARSeq, DigitTokenizer
 
 TINY = dict(max_label_length=6, embed_dim=48, enc_num_heads=2, enc_mlp_ratio=2, enc_depth=1,
@@ -27,7 +28,7 @@ def test_tokenizer_roundtrip():
     tok = DigitTokenizer()
     t = tok.encode(["254", "10254"])
     assert t.shape == (2, 7) and t[0, 0] == tok.bos_id and t[0, 4] == tok.eos_id and t[0, 5] == tok.pad_id
-    assert tok.decode_ids(t[1, 1:].tolist()) == "10254"
+    assert decode_ids(tok, t[1, 1:].tolist()) == "10254"
 
 
 def test_pretrained_slicing_keeps_digit_rows():
@@ -38,7 +39,7 @@ def test_pretrained_slicing_keeps_digit_rows():
     sd["head.weight"] = torch.randn(n + 1, 48)
     sd["head.bias"] = torch.randn(n + 1)
     sd["pos_queries"] = torch.randn(1, 26, 48)
-    m = PARSeq.from_pretrained(sd, **{k: v for k, v in TINY.items() if k != "max_label_length"})
+    m = from_pretrained(sd, **TINY)
     # upstream charset starts with 0-9 -> rows 1..10; [E]=0; [B],[P] = 95, 96
     assert torch.equal(m.head.weight[1:11], sd["head.weight"][1:11])
     assert torch.equal(m.text_embed.embedding.weight[11], sd["text_embed.embedding.weight"][95])
@@ -51,7 +52,7 @@ def test_scores_are_sequence_log_probs_and_sum_below_one():
     with torch.no_grad():
         mem = m.encode(X)
         lp = m.score_strings(mem, [["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"]] * 2)
-        reads, lp_read = m.greedy(mem)
+        reads, lp_read = greedy(m, mem)
     assert lp.shape == (2, 10) and (lp <= 0).all()
     assert lp.exp().sum(1).max() <= 1.0 + 1e-5          # disjoint strings: total mass <= 1
     with torch.no_grad():                               # greedy string's own teacher-forced score

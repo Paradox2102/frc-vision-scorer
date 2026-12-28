@@ -1,6 +1,8 @@
 namespace host
 
 priv struct Analysis {
+    digests:Map<str,ViewDigest>=Map.new()
+    view_stats:Map<str,Map<str,std.json.Value>>=Map.new()
     live:ReaderState=ReaderState{}
     hindsight:Hindsight=Hindsight{}
     decisions:DecisionLog=DecisionLog{}
@@ -68,6 +70,7 @@ priv fn analyze(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Analys
                 bus:std.sync.Shared<std.sync.Mutex<ReaderBus>>)
     needs {std.sys.Clock,std.sys.Process,std.sys.Env,std.sys.Fs,vision.Media,hud.Draw,scoring.ImageOps,std.tasks.Tasks} fails {inference.Error} {
     let frames=schedule_for_video(a.plan,a.stride)?
+    early_ocr(queue,job,mut a,mut source,mut worker,bus,frames,field)
     let info=source.info
     let roster=hud.roster_alliance_map(cj(job.roster.blue),cj(job.roster.red))
     let launch=std.path.join(inference.model_root(),"models/fuel_launch_net.pt")
@@ -259,22 +262,24 @@ priv fn run_video(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,db_path:st
     let cfg=scoring.Config{prisms:.Some(capture.prisms.clone()),field_m:[field.length_m,field.width_m],event_key:event.clone(),match_key:job.input.key.clone(),replay_id:job.id.clone(),year:season.year,
         fps:info.fps,settings:cj(flags),periods:cj(plan.periods),alliances:cj(ScoreRoster{blue:job.roster.blue.clone(),red:job.roster.red.clone()})}
     cfg.reef_faces=scoring.reef_faces(field)
-    match_context(mut cfg,job)
+    if !job.view_bench {match_context(mut cfg,job)}
     for v in views {
         if v.view.calibration is .Some(cal) {cfg.calibrations.insert(v.view.name.clone(),cal.clone());cfg.crops.insert(v.view.name.clone(),v.view.crop.as_vec())}
     }
-    let rate=info.fps/inference.stride(info.fps,flags).to_f64()
+    let stride=inference.tracking_stride(info.fps,flags,plan)
+    let rate=info.fps/stride.to_f64()
     let tracker=inference.field_tracker(field.length_m,flags,rate,capture.prisms,vision.load_zones("web/uploads",event),capture.blind)
     let a=Analysis{camera_report:cameras.report.clone(),mirrors:cameras.mirrors.clone(),
         capture:move capture,tr:move tracker,views:move views,game:scoring.start(cfg),
         layout:move layout,ctx:move ctx,roi:move roi,plan:move plan,backend:text_field(flags,"tracking_backend"),
-        event:event.clone(),stride:inference.stride(info.fps,flags),
+        event:event.clone(),stride:stride,
         post:inference.enabled(flags,"hud_post_render",true) || inference.enabled(flags,"robot_orientation",false)}
     if !cfg.calibrations.contains("main") {a.messages.push("No main camera calibration. Field positions require a calibrated camera.")}
     a.evidence.overlap=env_decimal("PERSON_OVERLAP_IOS",0.3)
-    a.gallery=image_gallery(job,event,db_path)?
+    if !job.view_bench {a.gallery=image_gallery(job,event,db_path)?}
     track_cameras(queue,job,mut source,mut a,field)?
     a.times.insert("clock_scan",scan_s)
+    if job.view_bench {return finish_views(queue,job,a,elapsed_s(start))?}
     update_progress(queue,job.id,"Scoring tracked frames",60.0)
     let dir=std.path.join("web/replays",job.id)
     let example=hud.draw_frame(mut a.ctx,frame,.Null,Map.new(),0) ?? fail inference.Error{message:"Cannot compose HUD"}

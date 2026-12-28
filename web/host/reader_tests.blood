@@ -122,3 +122,54 @@ test "hard negatives emit a matched image, marked preview and training manifest"
         assert std.sys.Fs.exists("mine/main_00000012_preview.jpg")?
     }
 }
+
+test "same-alliance disappearance requests a joint read only for uncertain returns" {
+    let log=DecisionLog{}
+    let tracker=Occluded{}
+    disappearance(mut tracker,mut log,7,"blue",300)
+    disappearance(mut tracker,mut log,8,"blue",315)
+    disappearance(mut tracker,mut log,9,"red",315)
+    assert tracker.groups.len()==2 && tracker.groups[0].members==[7u64,8u64]
+    let ids=inference.Registry{}
+    let tr=inference.tracker(16.5,Map.new())
+    let detections:Vec<inference.Fused>=[]
+    for j in 0..3u64 {
+        let p=vision.xy(j.to_f64(),2.0)
+        ids.live.push(inference.RobotIdentity{id:7+j,alliance:if j<2 {"blue"}else{"red"},
+            slot:.Some(j),pos:p,born:0,last:320})
+        tr.slots[j].detection=.Some(j)
+        detections.push(inference.Fused{point:p,color:"blue",confidence:0.8,members:[],margin:if j==1 {0.2}else{0.9}})
+    }
+    read_occlusions(mut tracker,mut log,ids,tr,detections,320)
+    assert tracker.uncertain.contains(7) && tracker.uncertain.contains(8) && !tracker.uncertain.contains(9)
+    assert tracker.groups.len()==1
+}
+
+test "appearance alarms only compare matching cameras and reinforcement is applied once" {
+    let r=inference.RobotIdentity{id:3,alliance:"blue",pos:vision.xy(1.0,3.0),born:0,last:8,team:.Some("166")}
+    r.appearances.insert("main",inference.Template{average:[1.0,0.0]})
+    r.appearances.insert("",inference.Template{average:[1.0,0.0]})
+    let ob=inference.Fused{point:r.pos,color:"blue",confidence:0.9,members:[
+        inference.Observation{camera:"corner_left",color:"blue",point:r.pos,appearance:[0.0,1.0]}]}
+    assert !appearance_drift(r,ob,true,0.427)
+    ob.members[0].camera="main"
+    assert appearance_drift(r,ob,true,0.427)
+    read_confidence(mut r,"166")
+    assert (r.confidence-0.65).abs()<1e-6
+}
+
+test "reader diagnostics distinguish dropped and retained evidence without changing trigger totals" {
+    let img=vision.Frame.black(48,24)?
+    let req=fixture_request(img)
+    let state=ReaderState{policy:ReaderPolicy{provider:"clef",multi:true}}
+    let guess=identity.LiveGuess{team_number:.Some("166"),confidence:0.9}
+    count_read(mut state,req,guess,0.9,false)
+    count_trigger(mut state.dropped,"census")
+    count_read(mut state,req,guess,0.9,true)
+    let gauges=Map.new<str,std.json.Value>()
+    reader_gauges(mut gauges,state)
+    for name in ["read_triggers","read_kept_evicted","read_dropped_evicted"] {
+        assert gauges.get(name)?.get("census")?.as_u64()==.Some(1)
+    }
+    assert state.counts.get("reads.total")?==1 && state.votes.get(0)?.get("166")?==0.9
+}

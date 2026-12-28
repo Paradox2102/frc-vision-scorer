@@ -15,7 +15,7 @@ server before every job by default (``--no-restart-each`` to skip).
     swarm sweep report  --name N [--baselines Q0a,Q0b]               rank configs, identity first
 
 Output: data/runpod_pull/sweeps/<name>/ (scores/, audits/, report.{txt,json,md}).
-Stdlib only (scoring runs deploy/runpod/score_pulled.py under the main venv).
+Scoring uses the native Blood launcher and the local truth cache.
 """
 from __future__ import annotations
 
@@ -27,9 +27,9 @@ import re
 import sqlite3
 import statistics
 import subprocess
-import sys
 from pathlib import Path
 
+import native_eval
 import swarm
 
 cli = swarm.cli
@@ -49,32 +49,16 @@ def sweep_dir(name: str) -> Path:
     return cli.PULL_ROOT / "sweeps" / swarm.check_name(name)
 
 
-def _repo_on_path() -> None:
-    if str(cli.REPO) not in sys.path:
-        sys.path.insert(0, str(cli.REPO))
-
-
-# --------------------------------------------------------------------------
-# Eval set
-# --------------------------------------------------------------------------
 def fingerprint(path) -> str:
-    """web.field.ground_truth.video_fingerprint (size + sha1 of the first 4 MB)."""
-    _repo_on_path()
-    from web.field.ground_truth import video_fingerprint
-    return video_fingerprint(path)
+    return native_eval.evaluate("fingerprint", Path(path).resolve())
 
 
 def gt_docs(gt_dir: Path, match_key: str) -> list:
-    """The match's hand-GT docs (web.field.ground_truth.list_gt)."""
-    _repo_on_path()
-    from web.field.ground_truth import list_gt
-    return [d for d in list_gt(match_key, Path(gt_dir)) if isinstance(d, dict) and d.get("team")]
+    return native_eval.evaluate("labels", Path(gt_dir).resolve(), match_key)
 
 
 def gt_matches(gt_dir: Path) -> list:
-    _repo_on_path()
-    from web.field.ground_truth import list_gt_matches
-    return list_gt_matches(Path(gt_dir)) if Path(gt_dir).is_dir() else []
+    return native_eval.evaluate("matches", Path(gt_dir).resolve())
 
 
 def manta_cache_file(manta_dir: Path, event: str, match_key: str) -> Path | None:
@@ -195,7 +179,7 @@ def cmd_evalset(args) -> int:
 # --------------------------------------------------------------------------
 def knob_registry():
     """Check with the native launcher. A source-only checkout still detects typos."""
-    binary = cli.REPO / ".parallax-dev/blood/launcher"
+    binary = native_eval.launcher() if cli.REPO == native_eval.ROOT else cli.REPO / ".parallax-dev/blood/launcher"
     if not binary.is_file():
         sources = (cli.REPO / "web/domain").glob("catalog_*.blood")
         names = {name for path in sources for name in _KNOB_RE.findall(path.read_text())}
@@ -255,8 +239,7 @@ def load_configs(path: Path, registry=None) -> dict:
     if errs:
         raise SystemExit("bad sweep config file " + str(path) + ":\n  " + "\n  ".join(errs))
     if not reg[2]:
-        print("NOTE: web.job_config not importable with this python: knob NAMES checked, values not "
-              "(run with the main checkout's .venv/bin/python for full validation)")
+        print("Only setting names were checked. Build the Blood launcher for value validation.")
     return {"base": base, "baselines": list(baselines),
             "configs": [{"id": c["id"], "knobs": dict(c.get("knobs") or {}), "why": c.get("why", "")}
                         for c in configs]}
@@ -368,18 +351,12 @@ def locate_replay(sw: swarm.Swarm, it: dict) -> tuple:
 
 
 def run_score_pulled(argv: list) -> dict:
-    """deploy/runpod/score_pulled.py under the main checkout's venv; its
-    last stdout line is the JSON result."""
-    py = cli.main_checkout() / ".venv" / "bin" / "python"
-    py = str(py) if py.exists() else sys.executable
-    r = subprocess.run([py, str(cli.HERE / "score_pulled.py")] + argv, capture_output=True, text=True,
-                       cwd=str(cli.REPO))
-    if r.returncode != 0:
-        return {"error": (r.stderr or r.stdout)[-600:]}
+    """Evaluate locally without writing a replay to the main database."""
+    from score_pulled import score
     try:
-        return json.loads(r.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        return {"error": r.stdout[-400:]}
+        return score(argv, cli.main_checkout())
+    except (OSError, ValueError) as exc:
+        return {"error": str(exc)[-600:]}
 
 
 def score_args(row_json: Path, meta: Path, video: str, match_key: str, event: str, cfg: dict,

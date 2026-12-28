@@ -32,6 +32,8 @@ priv struct Job {
     heartbeat:u64 = 0
     client:Option<u64> = .None
     messages:Vec<str> = []
+    view_bench:bool=false
+    benchmark:std.json.Value=.Null
 }
 
 priv struct Jobs {

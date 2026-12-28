@@ -3,7 +3,7 @@ web/model_bench.py
 web/mask_model.py
 web/rocm_attention.py
 web/student_models.py
-web/device.py
+web/model_device.py
 web/students/parseq.py
 web/students/field_keypoints.py
 web/field/sam3_bindings.py

@@ -1,0 +1,162 @@
+namespace host
+
+// Versioned, unambiguous camera digest. Include mask placement as well as
+// pixels. Map traversal order varies across processes, so sort every ID.
+@derive(std.Json)
+priv struct ViewDigest {frames:u64,boxes:u64,masks:u64,digest:str}
+
+priv fn fingerprint_view(out:inference.TrackingOutput) -> ViewDigest {
+    let h=std.crypto.Sha256.new()
+    h.update(std.bytes.of_str("parallax-view-v1\n"))
+    let ids=out.colors.keys()
+    ids.sort()
+    for id in ids {
+        let value=std.json.encode(out.colors.get(id) ?? "")
+        h.update(std.bytes.of_str("color $id $value\n"))
+    }
+    let boxes:u64=0
+    let masks:u64=0
+    let frames=out.history.keys()
+    frames.sort()
+    for index in frames {
+        h.update(std.bytes.of_str("frame $index\n"))
+        let row=out.history.get_view(index) ?? continue
+        let keys=row.keys()
+        keys.sort()
+        for id in keys {
+            let obs=row.get_view(id) ?? continue
+            boxes+=1
+            let coords=std.json.encode(obs.box.coords())
+            let evidence=std.json.encode(obs.evidence)
+            h.update(std.bytes.of_str("box $id $coords $evidence\n"))
+            if obs.mask is .Some(m) {
+                masks+=1
+                h.update(std.bytes.of_str("mask ${m.x} ${m.y} ${m.width} ${m.height} ${m.pixels.len()}\n"))
+                h.update(m.pixels)
+            }
+        }
+    }
+    ViewDigest{frames:frames.len(),boxes:boxes,masks:masks,digest:h_hex(h.finish())}
+}
+
+priv fn finish_views(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,a:Analysis,wall:f64)
+        fails {inference.Error} {
+    if a.views.len()<2 || a.digests.len()!=a.views.len() || (a.times.get("sam_view_retries") ?? 0.0)>0.0 {
+        fail inference.Error{message:"Missing camera or worker retry"}
+    }
+    for view in a.views {
+        let name=view.view.name
+        let digest=a.digests.get_view(name) ?? fail inference.Error{message:"Missing camera $name"}
+        let stats=a.view_stats.get_view(name) ?? fail inference.Error{message:"Missing stats for $name"}
+        if digest.frames==0 || stats.is_empty() {fail inference.Error{message:"No selective tracking data for $name"}}
+    }
+    let procs=inference.enabled(job.input.config,"sam3_view_processes",false)
+    if procs && (a.times.get("sam_view_processes") ?? 0.0)==0.0 {
+        fail inference.Error{message:"Process mode fell back to serial. Check the resource budget."}
+    }
+    let report=Map.new<str,std.json.Value>()
+    cp_field(mut report,"match",job.input.key)
+    cp_field(mut report,"mode",if procs {"procs"}else{"serial"})
+    cp_field(mut report,"period",if inference.enabled(job.input.config,"auto_period_only",false) {"auto"}else{"full"})
+    cp_field(mut report,"fps",inference.number(job.input.config,"sam3_track_fps",10.0))
+    cp_field(mut report,"wall_s",wall)
+    cp_field(mut report,"tracking_s",a.times.get("tracking") ?? wall)
+    cp_field(mut report,"timings",a.times)
+    cp_field(mut report,"stats",a.view_stats)
+    cp_field(mut report,"views",a.digests)
+    queue.with_mutex {mut q => q.items[0].benchmark=cj(report)}
+}
+
+priv fn view_error(msg:str) -> u8 needs {std.sys.Stdio} {std.sys.Stdio.eprintln(msg);2}
+
+priv fn bench_views(args:Vec<str>) -> u8
+    needs {std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Env,std.sys.Fs,vision.Media,storage.SQLite,hud.Draw,scoring.ImageOps,std.tasks.Tasks,std.sys.Stdio} {
+    let usage="bench-views serial|procs --video PATH --out PATH [--match-key KEY] [--fps FPS] [--auto] [--compare PATH]"
+    if args.len()<2 || (args[1]!="serial" && args[1]!="procs") {return view_error(usage)}
+    let options:Vec<str>=["--video","--match-key","--fps","--out","--compare"]
+    let opts=Map.new<str,str>()
+    let auto=false
+    let i:u64=2
+    while i<args.len() {
+        let flag=args[i]
+        if flag=="--auto" {auto=true;i+=1;continue}
+        if !options.contains(flag) || i+1>=args.len() || opts.contains(flag) {return view_error(usage)}
+        opts.insert(flag.clone(),args[i+1].clone())
+        i+=2
+    }
+    let video=opts.get("--video") ?? return view_error(usage)
+    let path=opts.get("--out") ?? return view_error(usage)
+    let key=opts.get("--match-key") ?? "2026cur_qm8"
+    let parts=key.split("_")
+    if parts.len()<2 || !h_safe(key,false) {return view_error("Invalid match key")}
+    let fps=std.num.parse_f64(opts.get("--fps") ?? "10") ?? return view_error(usage)
+    if !fps.is_finite() || fps<=0.0 {return view_error(usage)}
+    let before:Option<std.json.Value>=.None
+    if opts.contains("--compare") {
+        let src=opts.get("--compare") ?? return view_error(usage)
+        if (std.sys.Fs.resolve(src) ?? src.clone())==(std.sys.Fs.resolve(path) ?? path.clone()) {return view_error("Choose a separate output path")}
+        let text=std.sys.Fs.read_text(src) ?? return view_error("Cannot read baseline")
+        let base=std.json.Value.parse(text) ?? return view_error("Cannot parse baseline")
+        if (base.get("mode") ?? .Null)!=cj("serial") || (base.get("match") ?? .Null)!=cj(key) ||
+           (base.get("fps") ?? .Null).as_f64()!=.Some(fps) || (base.get("period") ?? .Null)!=cj(if auto {"auto"}else{"full"}) {
+            return view_error("Expected a serial baseline with matching match key, FPS and period")
+        }
+        before=.Some(move base)
+    }
+    let flags=Map.new<str,std.json.Value>()
+    cp_field(mut flags,"tracking_backend","sam3")
+    cp_field(mut flags,"selective_mask_prop",true)
+    cp_field(mut flags,"sam3_view_processes",args[1]=="procs")
+    cp_field(mut flags,"sam3_track_fps",fps)
+    cp_field(mut flags,"auto_period_only",auto)
+    for name in ["sam3_parallel_views","corner_per_match_calib","camera_segments","calib_auto_on_move",
+                  "gallery_enabled","judge_phase_exclusive","vllm_phase_exclusive","stream_analysis"] {
+        cp_field(mut flags,name,false)
+    }
+    let config=snapshot(read_settings(),flags) catch { ConfigError{message} => return view_error(message) }
+    let event=Session{data:Map.new()}
+    cp_field(mut event.data,"event_key",parts[0])
+    let uuid=std.Uuid.v4() ?? return view_error("Cannot allocate job ID")
+    let task=Job{id:"bench-${uuid.text()}",event:move event,roster:Roster{},started_at:0.0,view_bench:true,
+                 input:Submission{key:key.clone(),video:video.clone(),config:move config}}
+    let queue=std.sync.Shared.new_mutex<Jobs>(Jobs{items:[task.clone()]})
+    defer queue.release_mutex()
+    run_video(queue,task,"") catch { inference.Error{message} => return view_error(message) }
+    let result=queue.with_mutex {mut q => q.items[0].benchmark.clone()}
+    std.sys.Fs.write_atomic(path,std.bytes.of_str(std.json.encode(result))) ?? return view_error("Cannot write $path")
+    let tracking=(result.get("tracking_s") ?? .Null).as_f64() ?? return 1
+    let wall=(result.get("wall_s") ?? .Null).as_f64() ?? return 1
+    std.sys.Stdio.write_out("Tracking ${tracking}s, through tracking ${wall}s\n") ?? ()
+    if before is .Some(base) {
+        if (base.get("views") ?? .Null)!=(result.get("views") ?? .Null) {return view_error("Camera data differs. Compare both reports.")}
+        let time=(base.get("tracking_s") ?? .Null).as_f64() ?? return 1
+        std.sys.Stdio.write_out("All views match. Tracking speedup ${time/tracking}x\n") ?? ()
+    }
+    0
+}
+
+test "camera digest covers evidence, colors and actual mask bytes" {
+    let mask=inference.SelectiveMask{x:0,y:0,width:2,height:2,pixels:[1,0,0,1]}
+    let obs=inference.SelectiveResult{box:inference.Box{x1:0.0,y1:0.0,x2:2.0,y2:2.0},
+        mask:.Some(mask.clone()),evidence:inference.SelectiveEvidence{kind:"detect",det_conf:.Some(1.0)}}
+    let out=inference.TrackingOutput{}
+    out.colors.insert(1,"blue")
+    let row=Map.new<u64,inference.SelectiveResult>()
+    row.insert(1,obs.clone())
+    out.history.insert(0,row.clone())
+    let ref=fingerprint_view(out)
+    assert ref.frames==1 && ref.masks==1 && ref.boxes==1
+    out.colors.insert(1,"red")
+    assert fingerprint_view(out).digest!=ref.digest
+    out.colors.insert(1,"blue")
+    mask.pixels[0]=0
+    let other=obs.clone()
+    other.mask=.Some(mask.clone())
+    row.insert(1,other.clone())
+    out.history.insert(0,row.clone())
+    assert fingerprint_view(out).digest!=ref.digest
+    obs.evidence.det_conf=.Some(0.9)
+    row.insert(1,obs.clone())
+    out.history.insert(0,row.clone())
+    assert fingerprint_view(out).digest!=ref.digest
+}

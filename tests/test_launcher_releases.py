@@ -183,47 +183,6 @@ def test_amd_device_groups(monkeypatch):
     )
 
 
-def test_direct_rocm_start_requires_reader_opt_in(monkeypatch, tmp_path):
-    from deploy.docker import check
-
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
-    monkeypatch.setenv("FRC_TORCH_THREADS", "4")
-    monkeypatch.setattr(check.sys, "argv", ["check", "--serve-rocm"])
-    monkeypatch.delenv("JEV_URL", raising=False)
-    monkeypatch.setenv("JEV_TYPESAFE_API_TOKEN", "example")
-    monkeypatch.delenv("WINDOW_LABELS_LINEUP_MIN_P", raising=False)
-    with pytest.raises(SystemExit, match="Charges"):
-        check.main()
-    monkeypatch.setenv("JEV_URL", "")
-    monkeypatch.delenv("JEV_TYPESAFE_API_TOKEN")
-    with pytest.raises(SystemExit, match="JEV_TYPESAFE_API_TOKEN"):
-        check.main()
-    monkeypatch.setenv("JEV_TYPESAFE_API_TOKEN", "example")
-
-    def missing_gpu(backend):
-        assert backend == "ROCm"
-        raise RuntimeError("No GPU")
-
-    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
-    monkeypatch.setattr(check, "accelerator", missing_gpu)
-    with pytest.raises(SystemExit) as failed:
-        check.main()
-    assert failed.value.code == 1
-    assert os.environ["OMP_NUM_THREADS"] == "4"
-    monkeypatch.setattr(check, "accelerator", lambda backend: "GPU ready")
-
-    def launch(executable, args):
-        assert args == [executable, "web/app.py"]
-        raise SystemExit(0)
-
-    monkeypatch.setattr(os, "execv", launch)
-    with pytest.raises(SystemExit) as launched:
-        check.main()
-    assert launched.value.code == 0
-
-
-@pytest.mark.skipif(not shutil.which("docker"), reason="requires Docker Compose")
 def test_compose_gpu_paths_are_mutually_exclusive():
     def service(access):
         output = subprocess.check_output(

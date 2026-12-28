@@ -3,9 +3,9 @@ namespace identity
 // CPython Random(seed).shuffle uses MT19937 seeded by a one-word integer
 // array for a CRC32. Keeping this draw order makes cached lineup cards and
 // the corresponding letter answers reproducible across runtimes.
-priv struct Twister { words:Vec<u32>,cursor:u64 = 624 }
+pub struct Twister { words:Vec<u32>,cursor:u64 = 624 }
 
-priv fn twister(seed:u32,upper:u32=0) -> Twister {
+pub fn twister(seed:u32,upper:u32=0) -> Twister {
     let mt = Vec.filled<u32>(624,0)
     mt[0] = 19650218
     for i in 1..624u64 {
@@ -25,7 +25,7 @@ priv fn twister(seed:u32,upper:u32=0) -> Twister {
     Twister {words:move mt}
 }
 
-priv fn next_word(mut rng:Twister) -> u32 {
+pub fn next_word(mut rng:Twister) -> u32 {
     if rng.cursor == 624 {
         for i in 0..624u64 {
             let joined = (rng.words[i] & 2147483648) | (rng.words[(i+1)%624] & 2147483647)

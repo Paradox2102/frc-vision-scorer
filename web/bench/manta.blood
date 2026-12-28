@@ -1,0 +1,146 @@
+namespace bench
+
+// Manta scouting uses a 100 by 52.5 grid with red on the low-X side.
+// Keep the longest usable observation from a single scout per station.
+priv struct Path {
+    name:str,pos:u64,points:Vec<vision.XY> = [],start:f64 = 0.0,stop:f64 = 0.0,tracked:f64 = 0.0
+}
+
+priv fn scouted(robot:std.json.Value) -> Vec<vision.XY> {
+    let best:Vec<vision.XY> = []
+    let list = robot.get_view("scouts") ?? return best
+    for i in 0..list.len() {
+        let field = child(child(list.at(i) ?? continue,"data"),"auto_field")
+        if !field.is_array() || field.len() <= best.len() {continue}
+        let path:Vec<vision.XY> = []
+        for j in 0..field.len() {
+            let v = (field.at(j) ?? continue).as_str() ?? continue
+            let parts = v.split(",")
+            if parts.len()!=2 {continue}
+            let x = std.num.parse_f64(parts[0].trim()) ?? continue
+            let y = std.num.parse_f64(parts[1].trim()) ?? continue
+            if x.is_finite() && y.is_finite() {path.push(vision.xy((1.0-x/100.0)*16.541,y/52.5*8.069))}
+        }
+        if path.len()>best.len() {best=move path}
+    }
+    best
+}
+
+priv fn tracked_path(slot:str,station:u64,rows:std.json.Value) -> Option<Path> {
+    if !rows.is_array() || rows.len()<2 {return .None}
+    let result = Path {name:slot.clone(),pos:station}
+    let previous:f64=0.0
+    let segment:f64=0.0
+    for i in 0..rows.len() {
+        let row=rows.at_view(i) ?? return .None
+        let xy=position(child(row,"field_pos")) ?? return .None
+        let t=jnum(row,"timestamp")
+        if !t.is_finite() {return .None}
+        if i==0 {segment=t;result.start=t;result.stop=t}
+        if i>0 && t-previous>1.0 {result.tracked+=previous-segment;segment=t}
+        previous=t
+        result.start=std.num.min(result.start,t)
+        result.stop=std.num.max(result.stop,t)
+        result.points.push(xy)
+    }
+    result.tracked+=previous-segment
+    .Some(result)
+}
+
+priv fn nearest_mean(a:[vision.XY],b:[vision.XY]) -> f64 {
+    let total:f64=0.0
+    for p in a {
+        let closest:f64=1e30
+        for q in b {closest=std.num.min(closest,p.distance(q))}
+        total+=closest
+    }
+    total/a.len().to_f64()
+}
+
+priv fn path_distance(a:Path,b:Path) -> f64 {
+    rounded(0.5*(nearest_mean(a.points,b.points)+nearest_mean(b.points,a.points)),3)
+}
+
+priv fn manta(id:str,meta:std.json.Value,truth:std.json.Value,matching:bool) -> std.json.Value {
+    let paths=child(child(meta,"summary"),"autonomous_paths")
+    let robots=child(truth,"robots")
+    let measured:Map<str,Vec<Path>> = Map.new()
+    let start:f64=1e30
+    let stop:f64= -1e30
+    for side in ["blue","red"] {
+        let rows:Vec<Path> = []
+        for p in 1..4u64 {
+            let slot=if side=="blue" {"B$p"}else{"R$p"}
+            let tracked=tracked_path(slot,p,child(paths,slot)) ?? continue
+            start=std.num.min(start,tracked.start)
+            stop=std.num.max(stop,tracked.stop)
+            rows.push(tracked)
+        }
+        measured.insert(side.clone(),rows)
+    }
+    if !matching || stop<start {
+        let short=id[0..std.num.min(8u64,id.len())]
+        return error_record("stale replay scored (job $short exported no paths; newest with paths: [])")
+    }
+    let result:Map<str,std.json.Value>=Map.new()
+    let slots:Map<str,str>=Map.new()
+    let sum:f64=0.0
+    let count:u64=0
+    let errors:u64=0
+    for side in ["blue","red"] {
+        let ours=measured.get(side) ?? []
+        let other:Vec<Path> = []
+        for p in 1..4u64 {
+            let selected:Option<Path> = .None
+            for i in 0..robots.len() {
+                let robot=robots.at_view(i) ?? continue
+                if jstr(robot,"alliance")!=side || child(robot,"position").as_u64()!=.Some(p) {continue}
+                let pts=scouted(robot)
+                if pts.len()<2 {continue}
+                selected=.Some(Path {name:text(child(robot,"team_number")),pos:p,points:pts})
+            }
+            if selected is .Some(row) {other.push(row.clone())}
+        }
+        let costs:Vec<f64> = []
+        for a in ours {for b in other {costs.push(path_distance(a,b))}}
+        let matches=scoring.assign(costs,ours.len(),other.len())
+        let cov:Map<str,i64>=Map.new()
+        let lag:Map<str,f64>=Map.new()
+        let total:f64=0.0
+        let n:u64=0
+        for i in 0..ours.len() {
+            let j=matches[i]
+            if j>=other.len() {continue}
+            let actual=ours[i]
+            let reference=other[j]
+            total+=costs[i*other.len()+j]
+            n+=1
+            if actual.pos!=reference.pos {errors+=1}
+            slots.insert(actual.name.clone(),"${reference.pos}:${reference.name}")
+            let frac=if stop>start {rounded(actual.tracked/(stop-start),4)} else {1.0}
+            cov.insert(reference.name.clone(),(frac*100.0).round_ties_even().to_i64())
+            lag.insert(reference.name.clone(),rounded(rounded(actual.start-start,4),1))
+        }
+        put(mut result,"n_$side",n)
+        put(mut result,"${side}_cov",cov)
+        put(mut result,"${side}_lag",lag)
+        num(mut result,"${side}_meanNN",if n==0 {std.f64.NAN} else {total/n.to_f64()},3)
+        count+=n
+        sum+=total
+    }
+    if count==0 {return error_record("no pairs")}
+    num(mut result,"agg_meanNN",sum/count.to_f64(),3)
+    put(mut result,"mislabel",errors)
+    put(mut result,"slot_map",slots)
+    json(result)
+}
+
+test "Manta pairs within alliances and measures late starts against the whole match" {
+    let meta=std.json.Value.parse(r#"{"summary":{"autonomous_paths":{"R1":[{"timestamp":5,"field_pos":[16.541,0]},{"timestamp":8,"field_pos":[16.541,0]}],"B2":[{"timestamp":6,"field_pos":[0,0]},{"timestamp":7,"field_pos":[0,8.069]}]}}}"#)?
+    let truth=std.json.Value.parse(r#"{"robots":[{"alliance":"blue","team_number":42,"position":1,"scouts":[{"data":{"auto_field":["100,0","bad"]}},{"data":{"auto_field":["100,0","100,52.5"]}}]},{"alliance":"red","team_number":81,"position":1,"scouts":[{"data":{"auto_field":["0,0","0,0"]}}]}]}"#)?
+    let result=manta("abcd",meta,truth,true)
+    assert jstr(child(result,"slot_map"),"B2")=="1:42" && jint(result,"mislabel")==1
+    assert jnum(result,"agg_meanNN")==0.0 && jint(child(result,"blue_cov"),"42")==33
+    assert jnum(child(result,"blue_lag"),"42")==1.0 && jint(child(result,"red_cov"),"81")==0
+    assert jstr(manta("abcd",meta,.Null,false),"error").contains("stale")
+}

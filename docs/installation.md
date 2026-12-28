@@ -254,7 +254,7 @@ uv pip install --python .venv/bin/python --reinstall --no-deps \
   "$(grep '^opencv-python-headless==' deploy/runpod/requirements-runpod.txt)"
 SAM2_BUILD_CUDA=0 uv pip install --python .venv/bin/python --no-deps --no-build-isolation \
   -r deploy/runpod/requirements-runpod-git.txt
-.venv/bin/python -c 'from web.device import best_device; print(best_device())'
+.venv/bin/python -c 'from web.model_device import best_device; print(best_device())'
 ```
 
 Expect `cuda` for NVIDIA **or ROCm**, and `mps` for Apple Silicon. If you see

@@ -1,6 +1,33 @@
 # Native identity stage
 
-The host calls `identity.run` on a completed replay, passing the worker,
+## Live reads
+
+The host reads the prompt frame from the main camera, filters people, masks
+and illegible bumper bands, then uses the live scheduler as tracking advances.
+The scheduler uses source video time by default. It prioritizes reattachments,
+low association margins, divergent appearance and roster conflicts. Confirmed
+labels remain eligible for audits and the periodic census. Only one batch can
+be in flight. The host drains it before committing the final labels.
+
+For `team_reader=jev` the native host sends image and choice requests to the
+configured judge. Cloudflare Clef accepts up to four fresh frames per identity
+when `clef_multiframe` is enabled. Clef and Jev stop requesting on a quota or
+authorization failure. Neither starts a fallback model. Local Qwen generation
+and the EasyOCR step of the DeepSeek reader use a separate tensor worker.
+The vLLM reader can wake the configured server or use local Qwen if startup
+fails. The Blood host decodes every reply, including tentative reads and the
+runner-up option, then resolves duplicate claims and checks vote gates.
+
+The source-frame detector archive lives in `web/uploads/detections_<id>.jsonl`.
+The `det_gated_vlm_reads` setting gates the early OCR pass only. It rejects
+unmatched boxes on sampled frames and allows reads where there is no recent
+detector sample. Optional equipment adjudication records diagnostics only.
+Enable `hardneg_mine` to save up to 200 hard-negative frames with annotations
+and manifests under `web/uploads/hard_negatives_<id>`.
+
+## Replay labels
+
+The host calls `identity.run_with_session` on a completed replay, passing the worker,
 source video, prepared camera views, roster, job settings, source FPS, database
 path and job ID. Merge the returned fields into the replay summary. The stage
 updates the frame and event rows and writes the segmented labels to SQLite.

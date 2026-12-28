@@ -44,7 +44,7 @@ class Models:
 
     def digits(self, header, frame):
         import torch
-        from web.device import best_device
+        from web.model_device import best_device
         from web.students.parseq import PARSeq
 
         path = header["weights"]
@@ -98,7 +98,7 @@ class Models:
     def embeddings(self, header, frame):
         import torch
         from pathlib import Path
-        from web.device import best_device
+        from web.model_device import best_device
         from web.student_models import load_net
 
         path = header["weights"]
@@ -142,7 +142,7 @@ class Models:
 
         if self.launch_net is None:
             from web.student_models import make_launch_net
-            from web.device import best_device
+            from web.model_device import best_device
 
             state = torch.load(header["weights"], weights_only=True, map_location="cpu")
             net = make_launch_net()
@@ -174,14 +174,15 @@ class Models:
             from web.mask_model import MaskModel
 
             self.sam = MaskModel(header["weights"], header["options"])
+            result = {"sam_device": self.sam.device}
             if self.sam.device == "cuda":
                 import torch
 
                 try:
-                    return {"free_bytes": int(torch.cuda.mem_get_info(0)[0])}
+                    result["free_bytes"] = int(torch.cuda.mem_get_info(0)[0])
                 except RuntimeError:
                     pass
-            return {}
+            return result
         if op.startswith("sam_"):
             if self.sam is None:
                 raise RuntimeError("missing SAM predictor")
@@ -191,7 +192,7 @@ class Models:
         if op == "detect":
             from ultralytics import YOLO
 
-            from web.device import place_detector
+            from web.model_device import place_detector
 
             path = header["weights"]
             if path not in self.detectors:

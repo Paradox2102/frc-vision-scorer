@@ -8,7 +8,7 @@ import threading
 from typing import Any
 
 import numpy as np
-from web.device import best_device
+from web.model_device import best_device
 
 
 def build_on_fresh_thread(fn, *args, **kwargs):

@@ -15,7 +15,15 @@ priv fn list_label_keys(dir:str) -> Vec<str> needs {std.sys.Fs} {
     keys
 }
 
-priv fn tool(args:Vec<str>) -> std.json.Value needs {std.sys.Env,std.sys.Process,std.sys.Fs} fails {Error} {
+priv fn tool(args:Vec<str>) -> std.json.Value needs {std.sys.Env,std.sys.Process,std.sys.Fs,storage.SQLite,vision.Media} fails {Error} {
+    if args.len()>=2 && (args[1]=="pulled" || args[1]=="score") {return score_tool(args,args[1]=="pulled")?}
+    if args.len()==5 && args[1]=="shift" {
+        if !match_key(args[3]) {fail err("Invalid match key.")}
+        let distance=std.num.parse_f64(args[4]) ?? fail err("Invalid shift.")
+        let doc=read_json(args[2])
+        if !doc.is_object() {fail err("Invalid replay.")}
+        return shift_frames(doc,args[3],distance,"web/uploads",true)
+    }
     if args.len()==3 && args[1]=="fingerprint" {return .Str(fingerprint(args[2])?)}
     if args.len()==3 && args[1]=="matches" {return json(list_label_keys(args[2]))}
     if args.len()==4 && args[1]=="labels" {
@@ -26,13 +34,14 @@ priv fn tool(args:Vec<str>) -> std.json.Value needs {std.sys.Env,std.sys.Process
         let id=args[2]
         if id.is_empty() || !allowed(id,"_-",128) {fail err("Invalid video ID.")}
         let path=args[3]
+        let dir=std.path.parent(path) ?? ".";if !dir.is_empty() {std.sys.Fs.make_dir_all(dir) ?? fail err("Cannot create video directory.")}
         events.download_video("https://www.youtube.com/watch?v=$id",path) ?? fail err("Video download failed.")
         return .Str(path.clone())
     }
     fail err("Usage: parallax evaluate fingerprint VIDEO | matches DIRECTORY | labels DIRECTORY MATCH | download ID PATH")
 }
 
-pub fn tools(args:Vec<str>) -> u8 needs {std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Fs} {
+pub fn tools(args:Vec<str>) -> u8 needs {std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Fs,storage.SQLite,vision.Media} {
     match try tool(args) {
         .Ok(result)=>{emit(result.encode());0}
         .Err(error)=>{error_line(error.message);1}

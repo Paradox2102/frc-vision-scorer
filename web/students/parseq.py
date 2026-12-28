@@ -11,7 +11,7 @@
 #
 # Changes from upstream: no pytorch-lightning / hydra / strhub imports; the model is built with a
 # digits-only vocabulary ([E] 0-9 [B] [P]) whose embeddings and head rows are sliced out of the
-# 94-char pretrained checkpoint (``from_pretrained``); teacher-forced sequence log-likelihood
+# 94-char pretrained checkpoint by scripts/training/parseq.py. Teacher-forced log-likelihood
 # (``score_strings``) for roster-constrained decoding. The permutation-LM training loss
 # (upstream system.py) lives in scripts/teacher/students/parseq_plm.py (training only).
 """PARSeq (Bautista & Atienza, ECCV 2022) restricted to digit strings."""
@@ -25,13 +25,7 @@ from torch import Tensor, nn
 from torch.nn.modules import transformer
 from timm.models.vision_transformer import PatchEmbed, VisionTransformer
 
-PRETRAINED_URL = "https://github.com/baudm/parseq/releases/download/v1.0.0/parseq-bb5792a6.pt"
-PRETRAINED_CHARSET = ("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-                      "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
 IMG_H, IMG_W = 32, 128
-BASE_CFG = dict(img_size=(IMG_H, IMG_W), patch_size=(4, 8), embed_dim=384, enc_num_heads=6,
-                enc_mlp_ratio=4, enc_depth=12, dec_num_heads=12, dec_mlp_ratio=4, dec_depth=1,
-                dropout=0.1)
 
 
 class DigitTokenizer:
@@ -53,14 +47,6 @@ class DigitTokenizer:
             ids = [self.bos_id] + [1 + int(c) for c in s] + [self.eos_id]
             out[i, :len(ids)] = torch.as_tensor(ids)
         return out.to(device) if device is not None else out
-
-    def decode_ids(self, ids: Sequence[int]) -> str:
-        s = []
-        for i in ids:
-            if i == self.eos_id or i > 10:
-                break
-            s.append(self.charset[i - 1])
-        return "".join(s)
 
 
 def _init_weights(module: nn.Module, name: str = "", exclude: Sequence[str] = ()) -> None:
@@ -176,27 +162,6 @@ class PARSeq(nn.Module):
         _named_apply(lambda module, name: _init_weights(module, name, exclude=["encoder"]), self)
         nn.init.trunc_normal_(self.pos_queries, std=0.02)
 
-    # ------------------------------------------------------------------ pretrained weights
-    @classmethod
-    def from_pretrained(cls, state_dict: Optional[dict] = None, max_label_length: int = 6,
-                        **kw) -> "PARSeq":
-        """Base PARSeq weights with the 94-char vocab sliced down to [E] 0-9 [B] [P]."""
-        if state_dict is None:
-            state_dict = torch.hub.load_state_dict_from_url(PRETRAINED_URL, map_location="cpu",
-                                                            check_hash=True)
-        m = cls(max_label_length=max_label_length, **kw)
-        sd = dict(state_dict)
-        n_chars = len(PRETRAINED_CHARSET)
-        digit_rows = [1 + PRETRAINED_CHARSET.index(c) for c in DigitTokenizer.charset]
-        # upstream embedding layout: [E]=0, chars 1..94, [B]=95, [P]=96; head: [E]=0, chars 1..94
-        sd["text_embed.embedding.weight"] = sd["text_embed.embedding.weight"][
-            [0] + digit_rows + [n_chars + 1, n_chars + 2]]
-        sd["head.weight"] = sd["head.weight"][[0] + digit_rows]
-        sd["head.bias"] = sd["head.bias"][[0] + digit_rows]
-        sd["pos_queries"] = sd["pos_queries"][:, :max_label_length + 1]
-        m.load_state_dict(sd)
-        return m
-
     # ------------------------------------------------------------------ core
     def encode(self, img: Tensor) -> Tensor:
         return self.encoder(img)
@@ -211,37 +176,6 @@ class PARSeq(nn.Module):
             tgt_query = self.pos_queries[:, :L].expand(N, -1, -1)
         tgt_query = self.dropout(tgt_query)
         return self.decoder(tgt_query, tgt_emb, memory, tgt_query_mask, tgt_mask, tgt_padding_mask)
-
-    @torch.no_grad()
-    def greedy(self, memory: Tensor) -> tuple:
-        """Greedy AR decode -> (strings, sequence log-prob of each string)."""
-        bs, dev = memory.shape[0], memory.device
-        steps = self.max_label_length + 1
-        mask = torch.triu(torch.ones((steps, steps), dtype=torch.bool, device=dev), 1)
-        tgt_in = torch.full((bs, steps), self.tok.pad_id, dtype=torch.long, device=dev)
-        tgt_in[:, 0] = self.tok.bos_id
-        lp_tot = torch.zeros(bs, device=dev)
-        done = torch.zeros(bs, dtype=torch.bool, device=dev)
-        pos = self.pos_queries[:, :steps].expand(bs, -1, -1)
-        out_ids = []
-        for i in range(steps):
-            j = i + 1
-            o = self.decode(tgt_in[:, :j], memory, mask[:j, :j], tgt_query=pos[:, i:j],
-                            tgt_query_mask=mask[i:j, :j])
-            lp = self.head(o)[:, 0].float().log_softmax(-1)
-            if i == steps - 1:            # force [E] at the last slot
-                nxt = torch.full((bs,), self.tok.eos_id, dtype=torch.long, device=dev)
-            else:
-                nxt = lp.argmax(-1)
-            lp_tot = lp_tot + torch.where(done, torch.zeros_like(lp_tot), lp.gather(1, nxt[:, None])[:, 0])
-            done = done | (nxt == self.tok.eos_id)
-            out_ids.append(nxt)
-            if j < steps:
-                tgt_in[:, j] = nxt
-            if bool(done.all()):
-                break
-        ids = torch.stack(out_ids, 1).tolist()
-        return [self.tok.decode_ids(r) for r in ids], lp_tot
 
     def score_strings(self, memory: Tensor, cands: List[List[str]]) -> Tensor:
         """Teacher-forced log P(string, [E] | image) under the forward (left-to-right) order.

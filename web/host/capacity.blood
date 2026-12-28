@@ -66,7 +66,7 @@ priv fn view_count(s:Map<str,std.json.Value>,views:u64,free:u64)
     // Isolated interpreter processes always have independent CUDA contexts.
     // Without separate streams the legacy shared-stream mode serializes GPU
     // execution. Use one predictor to enforce that ordering across contexts.
-    if !inference.enabled(s,"sam3_view_processes",false) &&
+    if !process_mode(s) &&
         (!inference.enabled(s,"sam3_parallel_views",false) || !inference.enabled(s,"sam3_parallel_streams",true)) {return 1}
     let count=std.num.min(views,inference.number(s,"sam3_parallel_max",3.0).to_u64())
     let cpus=effective_cpus()
@@ -87,4 +87,39 @@ test "parallel masks reserve RAM, CPU and GPU per additional predictor" {
     assert slots(b,2)==1
     b.free=0
     assert slots(b,3)==1
+}
+
+priv fn process_mode(s:Map<str,std.json.Value>) -> bool {
+    inference.enabled(s,"selective_mask_prop",true) && inference.enabled(s,"sam3_view_processes",false)
+}
+
+priv fn view_process_env(threads:u64) -> Vec<str> needs {std.sys.Env} {
+    let env:Vec<str>=[]
+    let keys:Vec<str>=["OMP_NUM_THREADS","OPENBLAS_NUM_THREADS","MKL_NUM_THREADS","NUMEXPR_NUM_THREADS"]
+    for (name,value) in std.sys.Env.vars() {
+        if name=="JEV_TYPESAFE_API_TOKEN" || name=="TBA_API_KEY" || keys.contains(name) {continue}
+        env.push("$name=$value")
+    }
+    for key in keys {
+        let prior=std.num.parse_u64(std.sys.Env.var(key) ?? "") ?? threads
+        let n=std.num.max(1u64,std.num.min(threads,prior))
+        env.push("$key=$n")
+    }
+    env
+}
+
+test "SAM process mode requires selective propagation and bounds model threads" {
+    let settings=Map.new<str,std.json.Value>()
+    assert !process_mode(settings)
+    settings.insert("sam3_view_processes",.Bool(true))
+    assert process_mode(settings)
+    settings.insert("selective_mask_prop",.Bool(false))
+    assert !process_mode(settings)
+    provide {std.sys.Host} {
+        let env=view_process_env(1)
+        assert env.contains("OMP_NUM_THREADS=1") && env.contains("MKL_NUM_THREADS=1")
+        for line in env {
+            assert !line.starts_with("JEV_TYPESAFE_API_TOKEN=") && !line.starts_with("TBA_API_KEY=")
+        }
+    }
 }

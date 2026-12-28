@@ -79,12 +79,12 @@ priv struct Trackers {
     backends:Vec<Backend>, models:Vec<SamModel>
 }
 
-priv fn sam2_present(size:str) -> bool needs {std.sys.Fs} {
+priv fn sam2_present(size:str) -> bool needs {std.sys.Fs,std.sys.Env} {
     (size == "tiny" || size == "small" || size == "base_plus" || size == "large") &&
-        exists("checkpoints/sam2.1_hiera_$size.pt")
+        exists("${inference.model_root()}/checkpoints/sam2.1_hiera_$size.pt")
 }
 
-priv fn sam2(size:str,label:str,detail:str) -> SamModel needs {std.sys.Fs} {
+priv fn sam2(size:str,label:str,detail:str) -> SamModel needs {std.sys.Fs,std.sys.Env} {
     SamModel {size:size.clone(),label:label.clone(),detail:detail.clone(),available:sam2_present(size)}
 }
 
@@ -96,12 +96,12 @@ priv fn vllm_up() -> bool needs {std.sys.Env,std.sys.Process} {
         stdout:.Null,stderr:.Null
     }
     let response = std.sys.Process.run(cmd) ?? return false
-    !response.timed_out
+    !response.timed_out && response.status==.Code(0)
 }
 
 priv fn tracker_picker(orientation:bool) -> http.Response needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
     let online = vllm_up()
-    let installed = exists(".venv-vllm/bin/vllm")
+    let installed = exists("${inference.model_root()}/.venv-vllm/bin/vllm")
     http.Response.json(200,Trackers {
         default:std.text.lower(std.sys.Env.var("SAM2_MODEL_SIZE") ?? "small"),
         default_backend:std.text.lower(std.sys.Env.var("TRACKING_BACKEND") ?? "sam3"),

@@ -1,6 +1,7 @@
 """tune arm Q plumbing: vLLM pre-start/stop around reader arms (no pod)."""
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import types
@@ -97,12 +98,11 @@ def test_failed_prestart_records_error_and_skips_job(monkeypatch):
     assert res["rungs"]["R1M"]["status"] == "done"
 
 
-def test_vllm_ctl_unknown_model_reports_json(capsys):
-    sys.path.insert(0, str(REPO))
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("vllm_ctl", RUNPOD / "vllm_ctl.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    rc = mod.main(["start", "no-such-model", "--timeout", "1"])
-    out = capsys.readouterr().out.strip().splitlines()[-1]
-    assert rc == 1 and '"ok": false' in out
+def test_vllm_ctl_unknown_model_reports_json(tmp_path):
+    result = subprocess.run(
+        [REPO / ".parallax-dev/blood/launcher", "vllm", "start", "no-such-model", "--timeout", "1"],
+        cwd=tmp_path, capture_output=True, text=True,
+    )
+    assert result.returncode == 1
+    error = json.loads(result.stdout)
+    assert error["ok"] is False and "no-such-model" in error["error"]

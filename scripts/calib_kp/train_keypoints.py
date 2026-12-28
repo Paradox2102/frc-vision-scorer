@@ -35,6 +35,7 @@ from torch.utils.data import DataLoader, Dataset
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
+from scripts.training.field_keypoints import letterbox_image  # noqa: E402
 from web.field.calibration import CameraCalibration  # noqa: E402
 from web.field.keypoint_calib import (  # noqa: E402
     evaluate_calibration_ground_error,
@@ -46,7 +47,6 @@ from web.students.field_keypoints import (  # noqa: E402
     IMAGENET_MEAN,
     IMAGENET_STD,
     FieldKeypointNet,
-    letterbox_image,
 )
 
 

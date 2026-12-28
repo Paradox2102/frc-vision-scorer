@@ -87,7 +87,7 @@ def test_s4_embedder_matches_the_cpu():
 
 @apple_gpu
 def test_field_keypoints_match_the_cpu():
-    from web.students.field_keypoints import FieldKeypointDetector
+    from scripts.training.field_keypoints import FieldKeypointDetector
     ck = _weights(MODELS / "field_keypoints_2026.pt")
     mac = FieldKeypointDetector(ck)
     assert mac.device.type == "mps"

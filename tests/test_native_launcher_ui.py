@@ -119,6 +119,8 @@ def test_ui_configuration_and_commands(launcher_ui, tmp_path):
     assert loaded["browser"] is True and loaded["max_jobs"] == 4
     assert loaded["defaults"] == loaded["settings"]
     assert "nvidia-24gb" in loaded["profiles"]
+    assert isinstance(loaded["references"], list)
+    assert isinstance(loaded["replays"], list)
     for action in ("preview", "start", "save"):
         body = {"settings": {"port": client.base_url.port}}
         assert "port" in api(launcher_ui, action, body, 400)["error"]

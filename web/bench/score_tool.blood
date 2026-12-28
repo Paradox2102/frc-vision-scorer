@@ -1,0 +1,113 @@
+namespace bench
+
+priv fn roster(path:str,key:str) -> Map<str,str> needs {storage.SQLite} {
+    let teams:Map<str,str> = Map.new()
+    let db = storage.open_readonly(path) ?? return teams
+    defer {storage.close(move db)}
+    let row = (storage.get_match_by_key(db,key) ?? .None) ?? return teams
+    let robots = row.get("robots") ?? return teams
+    for i in 0..robots.len() {
+        let robot = robots.at(i) ?? continue
+        let token = team(child(robot,"team_number"))
+        if !token.is_empty() {teams.insert(token,jstr(robot,"alliance"))}
+    }
+    teams
+}
+
+priv fn required_arg(args:Vec<str>,key:str) -> str fails {Error} {
+    let value=arg(args,key) ?? fail err("Missing $key.")
+    if value.is_empty() {fail err("Missing $key.")}
+    value
+}
+
+priv fn amount(args:Vec<str>,key:str,default_value:f64) -> f64 fails {Error} {
+    let token=arg(args,key) ?? return default_value
+    let x=std.num.parse_f64(token) ?? fail err("Invalid $key.")
+    if !x.is_finite() {fail err("Invalid $key.")}
+    x
+}
+
+priv fn error_record(message:str) -> std.json.Value {
+    let out:Map<str,std.json.Value> = Map.new()
+    put(mut out,"error",message)
+    json(out)
+}
+
+priv fn applied_push(meta:std.json.Value) -> f64 {
+    let summary=meta.get_view("summary") ?? return 0.0
+    let value=jnum(child(summary,"output_center_push"),"m")
+    if value.is_finite() {value} else {0.0}
+}
+
+priv fn short_metrics(result:std.json.Value,options:ScoringOptions) -> std.json.Value {
+    let h=child(result,"headline")
+    let identity=child(result,"identity")
+    let v:Map<str,std.json.Value> = Map.new()
+    for k in ["n_robots","n_processed","coverage","label_correct","label_wrong","unlabeled","slot_switches"] {
+        v.insert(k.clone(),child(h,k))
+    }
+    for k in ["misid_s","lost_s"] {v.insert(k.clone(),child(identity,k))}
+    v.insert("err_median_m",child(child(h,"err"),"median"))
+    v.insert("err_p90_m",child(child(h,"err"),"p90"))
+    v.insert("warnings",child(result,"warnings"))
+    put(mut v,"score_shift_m",options.shift)
+    put(mut v,"period",options.config.period)
+    json(v)
+}
+
+priv fn score_tool(args:Vec<str>,pulled:bool) -> std.json.Value
+    needs {std.sys.Fs,std.sys.Env,storage.SQLite,vision.Media} fails {Error} {
+    let root = arg(args,"--root") ?? "."
+    let gt = arg(args,"--gt-dir") ?? std.path.join(root,LABELS)
+    let row = if arg(args,"--replay-json") is .Some(path) {map_of(read_json(path))}
+              else {lookup(required_arg(args,"--replay")?)?}
+    let id = text(row.get("id") ?? .Null)
+    if !replay_id(id) {fail err("Invalid replay id.")}
+    let key = text(row.get("match_key") ?? .Null)
+    if !match_key(key) {fail err("Malformed match key in replay $id.")}
+    let video = arg(args,"--video")
+    if video is .Some(source) {put(mut row,"source_video_path",source)}
+    let meta_path = arg(args,"--meta")
+    let path = meta_path.clone() ?? relocated("web/replays/$id/meta.json") ??
+               relocated(text(row.get("meta_path") ?? .Null)) ?? fail err("meta.json missing for replay $id")
+    let meta = read_json(path)
+    if !meta.is_object() {fail err("meta.json missing for replay $id")}
+    let docs = if arg(args,"--gt-docs") is .Some(file) {std.json.decode<Vec<std.json.Value>>(std.sys.Fs.read_text(file) ?? "") ?? fail err("Invalid --gt-docs.")}
+               else {labels(key,gt)}
+    let period=arg(args,"--period") ?? "full"
+    if period!="full" && period!="auto" {fail err("Expected full or auto for --period.")}
+    let db=arg(args,"--db") ?? if pulled {std.path.join(root,"frc_scorer.db")} else {db_path()}
+    let config = Evaluation {period:period,eval_step_s:amount(args,"--eval-step",0.25)?,lag_ms:amount(args,"--lag-ms",0.0)?,
+        match_radius_m:amount(args,"--match-radius",1.0)?,details:args.contains("--details"),
+        force:args.contains("--force"),roster:roster(db,key)}
+    let options = ScoringOptions {config:config,shift:amount(args,"--score-shift",if pulled {0.475} else {0.0})?,
+        meta_path:if pulled {.None} else {meta_path.clone()},uploads:std.path.join(root,"web/uploads")}
+    if pulled {options.shift=std.num.max(0.0,options.shift-applied_push(meta))}
+    let message="no ground truth for $key in $gt"
+    if !pulled {
+        if docs.is_empty() {fail err(message)}
+        return score_document(row,meta,docs,options)?
+    }
+    let out:Map<str,std.json.Value> = Map.new()
+    put(mut out,"replay_id",id)
+    let result = if docs.is_empty() {error_record(message)} else {
+        match try score_document(row,meta,docs,options) {
+            .Ok(v)=>short_metrics(v,options)
+            .Err(e)=>error_record(e.message)
+        }
+    }
+    out.insert("gt",result)
+    if args.contains("--no-manta") {
+        let skip:Map<str,std.json.Value> = Map.new()
+        put(mut skip,"skipped","no cached Manta truth for this match")
+        put(mut out,"manta",skip)
+    } else {
+        let parts=key.split("_")
+        let event=arg(args,"--event") ?? parts[0].clone()
+        if !allowed(event,"-",64) || event.is_empty() {fail err("Invalid event key.")}
+        let number=std.num.parse_u64(arg(args,"--match") ?? "8") ?? fail err("Invalid match number.")
+        let truth=read_json(std.path.join(root,"data/manta_cache/${event}_qual_$number.json"))
+        out.insert("manta",manta(id,meta,truth,key == "${event}_qm$number"))
+    }
+    json(out)
+}

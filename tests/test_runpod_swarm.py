@@ -24,8 +24,10 @@ if str(RUNPOD) not in sys.path:
 
 import runpod_cli as cli  # noqa: E402
 import swarm  # noqa: E402
-from web.database import SCHEMA  # noqa: E402
-from web.field.event_anchors import DDL as ANCHOR_DDL  # noqa: E402
+
+# Pull/import tests use the real schema without opening the production DB.
+SCHEMA = (REPO / "web/domain/store.blood").read_text().split('schema: r#"', 1)[1].split('"#', 1)[0]
+ANCHOR_DDL = (REPO / "web/storage/schema.blood").read_text().split('ANCHORS:str = r#"', 1)[1].split('"#', 1)[0]
 
 REAL_REMOTE = swarm.remote      # the autouse fixture replaces it with a tripwire
 REAL_ACTIVE = swarm.server_active_job

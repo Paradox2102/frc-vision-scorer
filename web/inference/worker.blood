@@ -5,7 +5,7 @@ pub struct Error { message:str }
 
 priv fn problem(text:str) -> Error { Error {message:text.clone()} }
 
-pub linear struct Worker { priv child:std.sys.IoChild }
+pub linear struct Worker { priv child:std.sys.IoChild,priv sam:Residency=Residency{} }
 
 pub fn Worker.open(env:Option<Vec<str>> = .None) -> Worker needs {std.sys.Env,std.sys.Process,std.sys.Fs} fails { Error } {
     let interpreter = std.sys.Env.var("PARALLAX_MODEL_PYTHON") ??
@@ -27,7 +27,7 @@ pub fn Worker.open(env:Option<Vec<str>> = .None) -> Worker needs {std.sys.Env,st
 }
 
 pub fn Worker.close(move w:Worker) needs {std.sys.Process} {
-    let Worker {child} = move w
+    let Worker {child,sam:_} = move w
     std.sys.IoChild.abort(move child)
 }
 
@@ -46,7 +46,7 @@ pub struct Generation { text:str,tokens:Vec<str>=[],probs:Vec<f64>=[] }
 pub struct Prediction {
     generations:Vec<Generation>=[]
     benchmark:std.json.Value = .Null
-    free_bytes:u64=0
+    free_bytes:u64=0,sam_device:str=""
     field_spec:Option<FieldSpec> = .None
     active_ids:Vec<u64>=[],propagated:Vec<u64>=[]
     vectors:Vec<Vec<f64>>=[], probabilities:Vec<f64>=[]

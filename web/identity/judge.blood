@@ -195,10 +195,21 @@ pub fn tag_judge(body:str) -> Option<Map<str,f64>> needs {std.sys.Env,std.sys.Fs
 
 // A scorer job keeps a single judge across visual reading and speech. Keep
 // credentials and the launch token private to the identity package.
-pub struct ReaderSession {priv judge:Judge,capture:ReaderCapture=ReaderCapture{}}
+pub struct ReaderSession {priv judge:Judge,priv model_key:str,capture:ReaderCapture=ReaderCapture{}}
 
 pub fn reader_session() -> ReaderSession needs {std.sys.Env,std.sys.Fs} {
-    ReaderSession {judge:open_judge()}
+    ReaderSession {judge:open_judge(),model_key:std.sys.Env.var_non_empty("JEV_MODEL") ?? "jev-1.14.0"}
+}
+
+pub fn ReaderSession.model(session:ReaderSession) -> str {session.model_key.clone()}
+
+pub fn ReaderSession.ask(mut session:ReaderSession,mut stats:Map<str,std.json.Value>,bodies:[str],question:str,start:u64)
+        -> Vec<Option<Map<str,f64>>> needs {std.tasks.Tasks,std.sys.Process,std.sys.Env,std.sys.Clock} fails {inference.Error} {
+    if bodies.is_empty() {return []}
+    match try ask(mut session.judge,mut stats,bodies,question,start) {
+        .Ok(replies)=>move replies
+        .Err(err)=>fail inference.Error{message:err.why.clone()}
+    }
 }
 
 pub fn ReaderSession.local(session:ReaderSession) -> bool {session.judge.port!=0}

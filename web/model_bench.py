@@ -8,7 +8,7 @@ def tensor_probe(models, op, options):
 
     import torch
 
-    from web.device import best_device
+    from web.model_device import best_device
 
     device = best_device()
     if op == "bench_device":

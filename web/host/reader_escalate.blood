@@ -1,0 +1,165 @@
+namespace host
+
+priv struct OccludedGroup {
+    id:u64,side:str,last:i64,hidden:Map<u64,i64>=Map.new(),members:Vec<u64>=[],
+    returned:Set<u64>=Set.new(),pending:bool=false
+}
+priv struct Occluded {
+    next:u64=0,groups:Vec<OccludedGroup>=[],prior:Map<u64,str>=Map.new(),uncertain:Set<u64>=Set.new()
+}
+
+priv fn disappearance(mut tracker:Occluded,mut log:DecisionLog,id:u64,side:str,n:i64) {
+    let join=tracker.groups.len()
+    for i in 0..tracker.groups.len() {
+        let group=tracker.groups[i]
+        if group.hidden.contains(id) {tracker.groups[i].last=n;return}
+        if join==tracker.groups.len() && group.side==side && n-group.last<=15 && group.returned.is_empty() {join=i}
+    }
+    if join==tracker.groups.len() {
+        tracker.groups.push(OccludedGroup{id:tracker.next,side:side.clone(),last:n})
+        tracker.next+=1
+    }
+    tracker.groups[join].hidden.insert(id,n)
+    tracker.groups[join].members.push(id)
+    tracker.groups[join].last=n
+    if tracker.groups[join].members.len()==2 {
+        let info=Map.new<str,std.json.Value>()
+        cp_field(mut info,"alliance",side)
+        cp_field(mut info,"event_id",tracker.groups[join].id)
+        cp_field(mut info,"identity_ids",tracker.groups[join].members)
+        trace_event(mut log,"occlusion_group.opened",.None,.None,.None,info)
+    }
+}
+
+priv fn read_occlusions(mut tracker:Occluded,mut log:DecisionLog,ids:inference.Registry,tr:inference.Tracker,
+                         fused:[inference.Fused],n:i64) {
+    let active=Map.new<u64,str>()
+    let available=Set.new<u64>()
+    let margins=Map.new<u64,f64>()
+    for r in ids.live {
+        let _=available.insert(r.id)
+        let slot=r.slot ?? continue
+        let k=tr.slots[slot].detection ?? continue
+        if tr.slots[slot].missed>0 || k>=fused.len() {continue}
+        active.insert(r.id,r.alliance.clone())
+        margins.insert(r.id,fused[k].margin)
+    }
+    let prior=std.mem.take(mut tracker.prior)
+    for id in prior.keys_view() {
+        if active.contains(id) || !available.contains(id) {continue}
+        disappearance(mut tracker,mut log,id,prior.get(id) ?? continue,n)
+    }
+    tracker.prior=move active
+    tracker.uncertain=Set.new()
+    let open:Vec<OccludedGroup>=[]
+    for group in mut tracker.groups {
+        let stale=false
+        for id in group.members {
+            if !available.contains(id) {stale=true;break}
+            let start=group.hidden.get(id) ?? n
+            if n-start>45 && !group.returned.contains(id) {stale=true;break}
+            let margin=margins.get(id) ?? continue
+            let fresh=group.returned.insert(id)
+            if margin<0.3 {group.pending=true}
+            if group.pending && fresh && group.members.len()>=2 {
+                let info=Map.new<str,std.json.Value>()
+                cp_field(mut info,"event_id",group.id)
+                cp_field(mut info,"margin",margin)
+                trace_event(mut log,"occlusion_group.reemerged",.None,.Some(id),.None,info)
+            }
+        }
+        if stale {continue}
+        if group.pending && group.members.len()>=2 {
+            for id in group.members {let _=tracker.uncertain.insert(id)}
+        }else if group.returned.len()==group.members.len() {continue}
+        open.push(group.clone())
+    }
+    tracker.groups=move open
+}
+
+priv fn group_reads(mut a:Analysis,wave:ReadWave) -> Map<u64,u64> {
+    let changed=Map.new<u64,u64>()
+    if a.live.occlusion.uncertain.is_empty() {return changed}
+    let reads=Map.new<u64,str>()
+    for i in 0..std.num.min(wave.requests.len(),wave.guesses.len()) {
+        let req=wave.requests[i]
+        let g=wave.guesses[i]
+        if req.item.classify || g.confidence<0.85 || g.tentative || g.error.is_some() {continue}
+        let j=a.ids.canonical.get(req.slot) ?? continue
+        if a.ids.live[j].id!=req.identity_id || a.ids.live[j].slot!=.Some(req.slot) ||
+            a.tr.slots[req.slot].generation!=req.generation {continue}
+        let team=g.team_number ?? continue
+        reads.insert(req.identity_id,team.clone())
+    }
+    let open:Vec<OccludedGroup>=[]
+    for group in a.live.occlusion.groups {
+        if !group.pending || group.members.len()<2 {open.push(group.clone());continue}
+        let info=Map.new<str,std.json.Value>()
+        cp_field(mut info,"event_id",group.id)
+        if !a.ids.resolve_occlusion(group.members,reads,a.decisions.frame) {
+            let complete=for id in group.members {if !reads.contains(id) {break false}}else{true}
+            cp_field(mut info,"reason",if complete {"alliance_conflict"}else{"unreadable_result"})
+            trace_event(mut a.decisions,"occlusion_group.unresolved",.None,.None,.None,info)
+            open.push(group.clone())
+            continue
+        }
+        for id in group.members {
+            flush_bands(mut a.live,id,"co_occlusion")
+            let _=a.live.occlusion.uncertain.remove(id)
+        }
+        for r in a.ids.live {
+            if !group.members.contains(r.id) {continue}
+            let slot=r.slot ?? continue
+            changed.insert(slot,r.id)
+            let _=a.decisions.cuts.insert(slot)
+            cp_field(mut info,"$slot",r.id)
+        }
+        trace_event(mut a.decisions,"occlusion_group.resolved",.None,.None,.None,info)
+    }
+    a.live.occlusion.groups=move open
+    changed
+}
+
+priv fn appearance_drift(r:inference.RobotIdentity,d:inference.Fused,per_camera:bool,threshold:f64) -> bool {
+    if r.appearances.is_empty() {return false}
+    let same=per_camera && r.appearances.len()>1
+    let best:Option<f64>=.None
+    let merged:Vec<f64>=[]
+    for item in d.members {
+        if item.appearance.is_empty() {continue}
+        if same {
+            let ref=r.appearances.get_view(item.camera) ?? continue
+            if ref.average.len()==item.appearance.len() {
+                best=.Some(std.num.max(best ?? -1.0,inference.similarity(item.appearance,ref.average)))
+            }
+        }else{
+            if merged.is_empty() {merged=Vec.filled<f64>(item.appearance.len(),0.0)}
+            if merged.len()!=item.appearance.len() {continue}
+            for i in 0..merged.len() {merged[i]+=item.appearance[i]}
+        }
+    }
+    if !same && !merged.is_empty() {
+        let ref=r.appearances.get_view("") ?? return false
+        if merged.len()==ref.average.len() {best=.Some(inference.similarity(merged,ref.average))}
+    }
+    (best ?? 1.0)<threshold
+}
+
+priv fn escalation(ids:inference.Registry,j:u64,ob:inference.Fused,p:ReaderPolicy) -> str {
+    let r=ids.live[j]
+    if ob.margin<p.margin {return "low_margin"}
+    if appearance_drift(r,ob,p.by_camera,p.divergent) {return "appearance_divergent"}
+    if r.team.is_some() {
+        for other in ids.live {if other.id!=r.id && other.team==r.team {return "roster_conflict"}}
+    }
+    ""
+}
+
+priv fn read_confidence(mut r:inference.RobotIdentity,team:str) {
+    let agrees=r.team==.Some(team.clone())
+    if !agrees && !r.confirmed {return}
+    let out=Vec.filled<f64>(8,0.0)
+    let q:Vec<f64>=[r.confidence,reader_float(r.confirmed),1.0,1.0,1.0,reader_float(agrees),
+        reader_float(!agrees),1.0,0.85,0.1,0.0,0.0,0.0,0.15,0.30,0.0]
+    if scorer.confidence(q,mut out)==1 {r.confidence=out[0]}
+}

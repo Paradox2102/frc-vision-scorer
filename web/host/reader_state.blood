@@ -9,6 +9,7 @@ priv struct Attempt {
 }
 priv struct Visit {at:f64,point:vision.XY}
 priv struct ReaderPolicy {
+    by_camera:bool=true,margin:f64=0.048,divergent:f64=0.427,
     provider:str="jev",census:bool=true,period:f64=2.0,honor:bool=false,clock_fix:bool=true,
     multi:bool=false,frames:u64=4,window:f64=3.0,capacity:u64=96,jump:f64=2.0,
     deinterlace:bool=true,keep_evicted:bool=true,occlusion:bool=true,novel:bool=true,
@@ -24,6 +25,9 @@ priv struct ReaderStatus {
 }
 
 priv struct ReaderState {
+    occlusion:Occluded=Occluded{}
+    triggers:Map<str,u64>=Map.new(),dropped:Map<str,u64>=Map.new(),kept:Map<str,u64>=Map.new()
+    flushes:Map<str,u64>=Map.new(),pushes:u64=0,added:u64=0,through:f64= -1.0
     status:ReaderStatus=ReaderStatus{},payload:std.json.Value=.Null
     samples:Map<str,Vec<u64>>=Map.new()
     policy:ReaderPolicy=ReaderPolicy{},attempts:Map<u64,Attempt>=Map.new()
@@ -42,7 +46,10 @@ priv fn reader_policy(s:Map<str,std.json.Value>,fps:f64,stride:u64,cameras:u64) 
     let provider=optional_text(s,"team_reader") ?? "jev"
     let window=inference.number(s,"clef_mf_window_s",3.0)
     let cap=std.num.max(32u64,(window*fps*cameras.to_f64()*1.25/std.num.max(1u64,stride).to_f64()).ceil().to_u64())
+    let dino=optional_text(s,"robot_embedder")==.Some("dinov3")
     ReaderPolicy{
+        by_camera:inference.enabled(s,"identity_per_cam_appearance",true),
+        margin:if dino {0.10}else{0.048},divergent:if dino {0.70}else{0.427},
         census:inference.enabled(s,"read_census",true),period:inference.number(s,"read_census_interval_s",2.0),
         honor:inference.enabled(s,"read_census_honor_backoff",false),clock_fix:reader_flag("VLM_READ_CLOCK_FIX"),
         multi:provider=="clef" && inference.enabled(s,"clef_multiframe",false),provider:provider.clone(),

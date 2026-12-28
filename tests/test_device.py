@@ -1,11 +1,11 @@
-"""web/device.py: which GPU a model runs on (NVIDIA, Apple, or none)."""
+"""web/model_device.py: which GPU a model runs on (NVIDIA, Apple, or none)."""
 from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 
-from web import device as dev
+from web import model_device as dev
 
 REPO = Path(__file__).resolve().parents[1]
 GIB = 1024 ** 3
@@ -61,15 +61,18 @@ def test_gpu_memory_reads_unified_memory_on_the_mac(monkeypatch):
     _hosts(monkeypatch, cuda=False, mps=True)
     monkeypatch.setattr(torch.mps, "recommended_max_memory", lambda: 18 * GIB)
     monkeypatch.setattr(torch.mps, "driver_allocated_memory", lambda: 5 * GIB)
-    assert dev.gpu_free_total_bytes("mps") == (13 * GIB, 18 * GIB)
+    from web import device as legacy
+    assert legacy.gpu_free_total_bytes("mps") == (13 * GIB, 18 * GIB)
 
 
 def test_gpu_memory_reads_the_card_on_cuda(monkeypatch):
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda i=0: (3 * GIB, 24 * GIB))
-    assert dev.gpu_free_total_bytes("cuda") == (3 * GIB, 24 * GIB)
+    from web import device as legacy
+    assert legacy.gpu_free_total_bytes("cuda") == (3 * GIB, 24 * GIB)
 
 
 def test_release_cache_empties_the_gpu_in_use(monkeypatch):
+    from web import device as legacy
     calls = []
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: calls.append("cuda.sync"))
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append("cuda.empty"))
@@ -77,7 +80,7 @@ def test_release_cache_empties_the_gpu_in_use(monkeypatch):
     monkeypatch.setattr(torch.mps, "empty_cache", lambda: calls.append("mps.empty"))
     for cuda, mps in ((True, False), (False, True), (False, False)):
         _hosts(monkeypatch, cuda=cuda, mps=mps)
-        dev.release_gpu_cache()
+        legacy.release_gpu_cache()
     assert calls == ["cuda.sync", "cuda.empty", "mps.sync", "mps.empty"]
 
 
@@ -95,7 +98,8 @@ def test_a_real_detector_runs_on_the_apple_gpu():
     ("mps", 8, True),    # one shared memory: a "CPU" copy costs the same bytes
 ])
 def test_tracker_state_placement(device, free_gib, keep):
-    assert dev.keep_tracker_state_on_gpu(device, free_gib * GIB, min_free_gib=16) is keep
+    from web import device as legacy
+    assert legacy.keep_tracker_state_on_gpu(device, free_gib * GIB, min_free_gib=16) is keep
 
 
 # ── the app on a Mac ─────────────────────────────────────────────────────

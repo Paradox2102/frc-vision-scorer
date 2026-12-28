@@ -48,7 +48,7 @@ priv fn read_diag(job:Job,req:ReadRequest,g:identity.LiveGuess,provider:str,weig
     let row=Map.new<str,std.json.Value>()
     let crop=""
     if !req.item.images.is_empty() {
-        if (try req.item.images[0].jpeg(95)) is .Ok(jpg) {crop=std.enc.base64_str(jpg,.Standard)}
+        if (try req.item.images[0].jpeg(90)) is .Ok(jpg) {crop=std.enc.base64_str(jpg,.Standard)}
     }
     cp_field(mut row,"type","vlm_read")
     cp_field(mut row,"frame",req.n)
@@ -111,13 +111,16 @@ priv fn live_vote(mut a:Analysis,job:Job,j:u64,req:ReadRequest,g:identity.LiveGu
     -> str needs {std.sys.Fs,std.sys.Clock} {
     let p=a.live.policy
     let attempt=a.live.attempts.remove(req.identity_id) ?? Attempt{}
-    if g.team_number.is_none() || g.tentative || g.error.is_some() {
+    if req.trigger=="early_ocr" {
+        // One-shot reads do not set the regular retry clock.
+    }else if g.team_number.is_none() || g.tentative || g.error.is_some() {
         failed_attempt(mut attempt,req.time,p)
         if g.error==.Some("tracklet_inconsistent") {
-            let _=a.live.crops.remove(req.identity_id)
+            flush_bands(mut a.live,req.identity_id,"inconsistent")
             for_reread(mut attempt,a.live.last,p,"tracklet_inconsistent")
         }
     }else{
+        read_confidence(mut a.ids.live[j],g.team_number ?? "")
         attempt.success=req.time
         attempt.failures=0
         attempt.until= -999.0
@@ -139,7 +142,7 @@ priv fn live_vote(mut a:Analysis,job:Job,j:u64,req:ReadRequest,g:identity.LiveGu
             let retry=a.live.attempts.remove(req.identity_id) ?? Attempt{}
             for_reread(mut retry,a.live.last,p,"contradiction")
             a.live.attempts.insert(req.identity_id,move retry)
-            let _=a.live.crops.remove(req.identity_id)
+            flush_bands(mut a.live,req.identity_id,"contradiction")
             let row=Map.new<str,std.json.Value>()
             cp_field(mut row,"type","overturn")
             cp_field(mut row,"frame",req.n)
@@ -158,10 +161,16 @@ priv fn live_vote(mut a:Analysis,job:Job,j:u64,req:ReadRequest,g:identity.LiveGu
 }
 
 priv fn count_read(mut state:ReaderState,req:ReadRequest,g:identity.LiveGuess,weight:f64,evicted:bool) {
-    if evicted {live_count(mut state,"reads.kept_evicted");return}
+    if evicted {
+        live_count(mut state,"reads.kept_evicted")
+        count_trigger(mut state.kept,req.trigger)
+        return
+    }
+    count_trigger(mut state.triggers,req.trigger)
     live_count(mut state,"reads.trigger.${req.trigger}")
     live_count(mut state,"reads.total")
-    if state.start<0.0 {state.start=req.time}
+    if state.start<0.0 || state.start>req.time {state.start=req.time}
+    state.through=std.num.max(state.through,req.time)
     if !state.policy.census {return}
     let team=g.team_number ?? return
     let tallies=state.votes.remove(req.slot) ?? Map.new<str,f64>()
@@ -178,20 +187,23 @@ priv fn apply_wave(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Ana
     }
     let provider=a.live.policy.provider.clone()
     let won=winning_claims(wave)
+    let remap=group_reads(mut a,wave)
     let results:Vec<Map<str,std.json.Value>>=[]
     let crops:Vec<Map<str,std.json.Value>>=[]
     for i in 0..wave.requests.len() {
         let req=wave.requests[i]
         let g=if i<wave.guesses.len() {wave.guesses[i].clone()}else{identity.LiveGuess{error:.Some("Missing read result")}}
         if g.error.is_some() && a.live.status.last_error.is_none() {a.live.status.last_error=g.error.clone()}
-        let j=for k in 0..a.ids.live.len() {if a.ids.live[k].id==req.identity_id {break k}}else{a.ids.live.len()}
-        let evicted=j>=a.ids.live.len() || a.ids.live[j].slot!=.Some(req.slot)
+        let holder=remap.get(req.slot) ?? req.identity_id
+        let j=for k in 0..a.ids.live.len() {if a.ids.live[k].id==holder {break k}}else{a.ids.live.len()}
+        let evicted=j>=a.ids.live.len() || a.ids.live[j].slot!=.Some(req.slot) || a.tr.slots[req.slot].generation!=req.generation
         if req.item.classify {
             if !evicted {observe_verdict(mut a.live,job,req,g)}
             continue
         }
         if evicted {
             live_count(mut a.live,"reads.dropped_evicted")
+            count_trigger(mut a.live.dropped,req.trigger)
             if !a.live.policy.keep_evicted {continue}
         }
         let out=Vec.filled<f64>(2,0.0)
@@ -201,7 +213,10 @@ priv fn apply_wave(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Ana
         let item=read_diag(job,req,g,provider,weight,evicted)
         count_read(mut a.live,req,g,weight,evicted)
         if g.team_number is .Some(team) {
-            if g.confidence>=inference.number(job.input.config,"clef_min_evidence_conf",0.0) {
+            let floor=if provider=="clef" || provider=="jev" {
+                inference.number(job.input.config,"clef_min_evidence_conf",0.0)
+            }else{0.0}
+            if g.confidence>=floor {
                 a.evidence.reads.push(SlotRead{n:req.n,slot:req.slot,team:team.clone(),weight:weight})
             }
         }
@@ -238,8 +253,8 @@ priv fn read_metrics(mut a:Analysis) {
         a.times.insert(key.clone(),(a.live.counts.get(key) ?? 0).to_f64())
     }
     let n=a.live.counts.get("reads.trigger.census") ?? 0
-    if n>0 && a.live.start>=0.0 && a.live.last>a.live.start {
-        a.times.insert("reads.census_per_s",n.to_f64()/(a.live.last-a.live.start))
+    if n>0 && a.live.start>=0.0 && a.live.through>a.live.start {
+        a.times.insert("reads.census_per_s",n.to_f64()/(a.live.through-a.live.start))
     }
     if p!="jev" && p!="clef" {return}
     for key in ["requests","input_tokens","output_tokens","errors","quota_errors","latency_p50_s","mf_reads","mf_images","inconsistent","cost_usd"] {
@@ -247,4 +262,28 @@ priv fn read_metrics(mut a:Analysis) {
         if key=="cost_usd" {a.times.insert("$p.cost_cents",value*100.0)}
         else {a.times.insert("$p.$key",value)}
     }
+}
+
+priv fn count_trigger(mut counts:Map<str,u64>,key:str) {
+    counts.insert(key.clone(),(counts.get(key) ?? 0)+1)
+}
+
+priv fn reader_gauges(mut gauges:Map<str,std.json.Value>,state:ReaderState) {
+    if !state.triggers.is_empty() || !state.dropped.is_empty() {cp_field(mut gauges,"read_triggers",state.triggers)}
+    if !state.dropped.is_empty() {cp_field(mut gauges,"read_dropped_evicted",state.dropped)}
+    if !state.kept.is_empty() {cp_field(mut gauges,"read_kept_evicted",state.kept)}
+    let p=state.policy.provider
+    if (p=="jev" || p=="clef") && !state.usage.is_null() {gauges.insert("${p}_usage",state.usage.clone())}
+    if !state.policy.multi {return}
+    let buffer=Map.new<str,std.json.Value>()
+    let entries:u64=0
+    for pool in state.crops.values_view() {entries+=pool.len()}
+    cp_field(mut buffer,"identities",state.crops.len())
+    cp_field(mut buffer,"entries",entries)
+    cp_field(mut buffer,"pushes",state.pushes)
+    cp_field(mut buffer,"entries_pushed",state.added)
+    cp_field(mut buffer,"flushes",state.flushes)
+    cp_field(mut buffer,"single",state.counts.get("clef.mf_single_fallbacks") ?? 0)
+    cp_field(mut buffer,"multi",(state.usage.get("mf_reads") ?? .Null).as_u64() ?? 0)
+    cp_field(mut gauges,"clef_mf_buffer",buffer)
 }

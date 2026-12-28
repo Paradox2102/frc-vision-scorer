@@ -407,7 +407,7 @@ def val_report(model, dev, colour_eps: float, seen: set, cache: dict,
 # ----------------------------------------------------------------------------- training
 def cmd_train(a) -> None:
     import torch
-    from web.students.parseq import BASE_CFG, PARSeq
+    from scripts.training.parseq import BASE_CFG, from_pretrained
     from scripts.teacher.students.parseq_plm import plm_loss
     _, _, MODELS = _paths()
     torch.manual_seed(a.seed)
@@ -432,7 +432,7 @@ def cmd_train(a) -> None:
 
     sd = torch.load(a.pretrained, map_location="cpu", weights_only=True) if a.pretrained else None
     cfg = dict(BASE_CFG, max_label_length=6)
-    model = PARSeq.from_pretrained(sd, **cfg).to(dev)
+    model = from_pretrained(sd, **cfg).to(dev)
     model.trim = a.trim
     ds = TrainSet(rows, blobs, bgs, a.synth, seed=a.seed, trim=a.trim)
     dl = torch.utils.data.DataLoader(ds, batch_size=a.bs, shuffle=True, num_workers=a.workers,

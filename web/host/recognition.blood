@@ -69,7 +69,6 @@ priv fn select_panels(mut a:Analysis,job:Job,t:inference.Track,scene:inference.S
         }
         if !reading && !a.live.policy.multi {continue}
         if blocked && a.live.policy.occlusion {choice.reason="occluded";continue}
-        if !corroborated(a,d.camera,index.to_u64(),box) {choice.reason="no-detection";continue}
         let vote=inference.vote_decision(inference.VoteInput{center:d.center,detection:.Some(d.point),crop:.Some(ob.point)},
                                           [],job.input.config)
         if !vote.permitted {choice.reason=vote.reason.clone();continue}
@@ -88,10 +87,12 @@ priv fn sync_attempt(mut state:ReaderState,mut at:Attempt,t:inference.Track,ob:i
     let change=at.slot.is_some() && (at.slot!=.Some(t.id) || at.generation!=t.generation ||
         (at.seen.is_some() && ob.track_id.is_some() && at.seen!=ob.track_id) || cut)
     if change {
-        let _=state.crops.remove(id)
+        flush_bands(mut state,id,"rebind")
         at.history=[]
         at.equipment_streak=0
-        for_reread(mut at,time,state.policy,"reattached")
+    }
+    if change || at.slot.is_none() {
+        for_reread(mut at,time,state.policy,"re_attachment")
     }
     at.slot=.Some(t.id)
     at.generation=t.generation
@@ -114,6 +115,12 @@ priv fn propose(mut a:Analysis,job:Job,t:inference.Track,j:u64,scene:inference.S
     let id=a.ids.live[j].id
     let attempt=a.live.attempts.remove(id) ?? Attempt{}
     sync_attempt(mut a.live,mut attempt,t,ob,id,time,a.decisions.cuts.contains(t.id))
+    if a.live.occlusion.uncertain.contains(id) {
+        for_reread(mut attempt,time,p,"co_occlusion_ambiguous")
+    }else if attempt.immediate.is_empty() {
+        let reason=escalation(a.ids,j,ob,p)
+        if !reason.is_empty() {for_reread(mut attempt,time,p,reason)}
+    }
     let adjudicate=stationary(mut attempt,p,time,ob.point) && free
     let (priority,why)=read_due(a.live,attempt,a.ids.live[j],t.id,time,unconfirmed)
     let due=priority>0.0 && free && !job.roster.all.is_empty()
@@ -157,6 +164,7 @@ priv fn read_robots(mut a:Analysis,bus:std.sync.Shared<std.sync.Mutex<ReaderBus>
     let p=a.live.policy
     if scorer.read_time([0.0,reader_float(p.clock_fix),index.to_f64(),a.done.to_f64(),fps],mut clock)!=1 {return}
     a.live.last=clock[0]
+    read_occlusions(mut a.live.occlusion,mut a.decisions,a.ids,a.tr,fused,index)
     let free=collect_reads(queue,job,mut a,bus)
     let unconfirmed:u32=0
     let active=Set.new<u64>()
@@ -171,7 +179,7 @@ priv fn read_robots(mut a:Analysis,bus:std.sync.Shared<std.sync.Mutex<ReaderBus>
     for id in a.live.attempts.keys_view() {if !active.contains(id) {expired.push(id)}}
     for id in expired {
         let _=a.live.attempts.remove(id)
-        let _=a.live.crops.remove(id)
+        flush_bands(mut a.live,id,"evicted")
     }
     let proposed:Vec<ReadRequest>=[]
     for s in 0..a.tr.slots.len() {

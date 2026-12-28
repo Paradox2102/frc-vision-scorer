@@ -87,9 +87,9 @@ priv fn replay_issues(summary:std.json.Value) -> Vec<str> {
     out
 }
 
-priv fn shift_frames(meta:std.json.Value,key:str,offset:f64) -> std.json.Value needs {std.sys.Fs} {
+priv fn shift_frames(meta:std.json.Value,key:str,offset:f64,uploads:str = "web/uploads",preserve:bool = false) -> std.json.Value needs {std.sys.Fs} {
     let event = key.split("_")
-    let versions = vision.load_versions("web/uploads",event[0],"main",false) ?? return meta.clone()
+    let versions = vision.load_versions(uploads,event[0],"main",false) ?? return meta.clone()
     let selected = vision.select_epoch(versions,key,false) ?? return meta.clone()
     let cam = selected.calibration.prepare() ?? return meta.clone()
     let frames = meta.get_view("frames") ?? return meta.clone()
@@ -108,12 +108,12 @@ priv fn shift_frames(meta:std.json.Value,key:str,offset:f64) -> std.json.Value n
             }
             rows.push(row)
         }
-        let item:Map<str,std.json.Value> = Map.new()
+        let item:Map<str,std.json.Value> = if preserve {map_of(frame)} else {Map.new()}
         item.insert("frame_num",child(frame,"frame_num"))
         put(mut item,"robots",rows)
         output.push(item)
     }
-    let result:Map<str,std.json.Value> = Map.new()
+    let result:Map<str,std.json.Value> = if preserve {map_of(meta)} else {Map.new()}
     result.insert("summary",child(meta,"summary"))
     put(mut result,"frames",output)
     json(result)
@@ -132,7 +132,19 @@ pub fn score_replay(prefix:str,options:Evaluation = Evaluation {},gt_dir:str = "
                relocated(text(row.get("meta_path") ?? .Null)) ?? fail err("meta.json missing for replay $id")
     let meta = read_json(path)
     if !meta.is_object() {fail err("meta.json missing for replay $id")}
-    let config = options.clone()
+    score_document(row,meta,docs,ScoringOptions {config:options.clone(),shift:score_shift_m,meta_path:meta_path.clone(),issues:issues})?
+}
+
+// A pulled replay is evaluated directly from its row and metadata. It never
+// needs a synthetic SQLite database, file copies or a live scorer process.
+priv struct ScoringOptions {
+    config:Evaluation = Evaluation {},shift:f64 = 0.0,meta_path:Option<str> = .None,
+    issues:bool = false,uploads:str = "web/uploads"
+}
+priv fn score_document(row:Map<str,std.json.Value>,meta:std.json.Value,docs:Vec<std.json.Value>,options:ScoringOptions) -> std.json.Value
+    needs {std.sys.Fs,vision.Media} fails {Error} {
+    let key = text(row.get("match_key") ?? .Null)
+    let config = options.config.clone()
     config.match_key = key.clone()
     if relocated(text(row.get("source_video_path") ?? .Null)) is .Some(source) {
         config.fingerprint = fingerprint(source)?
@@ -145,19 +157,20 @@ pub fn score_replay(prefix:str,options:Evaluation = Evaluation {},gt_dir:str = "
             if !token.is_empty() {config.roster.insert(token,side.clone())}
         }
     }
-    if score_shift_m != 0.0 {meta = shift_frames(meta,key,score_shift_m)}
-    let result = score_match(meta,docs,config)?
+    let result = if options.shift != 0.0 {
+        score_match(shift_frames(meta,key,options.shift,options.uploads),docs,config)?
+    } else {score_match(meta,docs,config)?}
     let output = map_of(result)
     for field in ["id","match_key","created_at"] {
         output.insert(if field == "id" {"replay_id"} else {field.clone()},row.get(field) ?? .Null)
     }
     let params = map_of(child(result,"params"))
-    put(mut params,"score_shift_m",score_shift_m)
-    put(mut params,"meta",meta_path)
+    put(mut params,"score_shift_m",options.shift)
+    put(mut params,"meta",options.meta_path)
     put(mut output,"params",params)
     let warnings = std.json.decode<Vec<str>>(child(result,"warnings").encode()) ?? []
     if config.fingerprint.is_empty() {warnings.push("replay source video not found; no fingerprint check")}
-    if issues {for issue in replay_issues(child(meta,"summary")) {warnings.push(issue.clone())}}
+    if options.issues {for issue in replay_issues(child(meta,"summary")) {warnings.push(issue.clone())}}
     put(mut output,"warnings",warnings)
     json(output)
 }

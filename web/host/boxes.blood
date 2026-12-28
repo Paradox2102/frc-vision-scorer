@@ -1,0 +1,155 @@
+namespace host
+
+// Local hard-negative curation. This router is never mounted on the scorer.
+priv const BOX_ROOT:str="data/hard_negatives/boxes"
+
+@derive(std.Json)
+priv struct CropItem {path:str,event:str,label:str,box:str,frame:str}
+@derive(std.Json)
+priv struct CropList {images:Vec<CropItem>,count:u64}
+@derive(std.Json)
+priv struct BoxSave {saved:str,n:u64}
+@derive(std.Json)
+priv struct CropDelete {deleted:str}
+
+priv fn crop_ext(name:str) -> u64 {
+    let lower=std.text.lower(name)
+    if lower.ends_with(".jpg") || lower.ends_with(".png") {return 4}
+    if lower.ends_with(".jpeg") {return 5}
+    0
+}
+
+priv fn crop_order(a:CropItem,b:CropItem) -> std.Ordering {
+    if a.event!=b.event {return if a.event<b.event {.Less}else{.Greater}}
+    if a.label!=b.label {return if a.label<b.label {.Less}else{.Greater}}
+    if a.box!=b.box {return if a.box<b.box {.Less}else{.Greater}}
+    if a.frame!=b.frame {return if a.frame<b.frame {.Less}else{.Greater}}
+    .Equal
+}
+
+priv fn crop_list(batch:str) -> http.Response needs {std.sys.Fs} {
+    if batch!="equipment" && batch!="all" && batch!="legacy" {return http.Response.status_json(422)}
+    let rows:Vec<CropItem>=[]
+    for dir in std.sys.Fs.list(BOX_ROOT) ?? [] {
+        if dir.kind!=.Dir {continue}
+        let equipment=dir.name.starts_with("equipment_")
+        if batch!="all" && equipment!=(batch=="equipment") {continue}
+        let event=if equipment {dir.name[10..dir.name.len()].clone()}else{dir.name.clone()}
+        for part in std.sys.Fs.list("$BOX_ROOT/${dir.name}") ?? [] {
+            if part.kind!=.Dir {continue}
+            let rel="${dir.name}/${part.name}"
+            let end=part.name.len()
+            while end>0 && std.text.is_ascii_digit(part.name.byte(end-1)) {end-=1}
+            let label=part.name[0..end].clone()
+            for f in std.sys.Fs.list("$BOX_ROOT/$rel") ?? [] {
+                if f.kind!=.File || !f.name.starts_with("frame") {continue}
+                let ext=crop_ext(f.name)
+                if ext==0 {continue}
+                rows.push(CropItem{path:"$rel/${f.name}",event:event.clone(),label:label.clone(),
+                    box:part.name.clone(),frame:f.name[5..(f.name.len()-ext)].clone()})
+            }
+        }
+    }
+    rows.sort_by(crop_order)
+    let n=rows.len()
+    http.Response.json(200,CropList{images:move rows,count:n})
+}
+
+priv fn box_asset(root:str,file:str,delete:bool) -> http.Response needs {std.sys.Fs} {
+    let path=regular_path(root,file) ?? return missing()
+    if delete {
+        std.sys.Fs.remove(path) ?? return missing()
+        return http.Response.json(200,CropDelete{deleted:file.clone()})
+    }
+    let bytes=std.sys.Fs.read(path) ?? return missing()
+    http.Response.bytes(200,move bytes).with_content_type(media_type(std.text.lower(path)))
+}
+
+priv fn box_frame(name:str) -> bool {
+    name.starts_with("frame_") && name.ends_with(".png") && !name.contains("/") &&
+        !name.contains("\\") && !name.contains("%") && !name.contains("..")
+}
+
+priv fn box_record(name:str) -> str {"${name[0..(name.len()-4)]}.json"}
+
+priv fn box_submit(req:http.Request) -> http.Response needs {std.sys.Fs} {
+    let fields=std.json.decode_bytes<Map<str,std.json.Value>>(req.body_bytes()) ?? return bad("Invalid request")
+    let name=text_field(fields,"frame")
+    if !box_frame(name) || regular_path("tools",name).is_none() {return missing()}
+    let boxes=fields.get("boxes") ?? cj(Vec.new<str>())
+    if !boxes.is_array() {return bad("Expected an array of boxes")}
+    std.sys.Fs.make_dir_all(BOX_ROOT) ?? return http.Response.status_json(500)
+    let path="$BOX_ROOT/${box_record(name)}"
+    std.sys.Fs.write_atomic(path,std.bytes.of_str(boxes.encode())) ?? return http.Response.status_json(500)
+    http.Response.json(200,BoxSave{saved:std.sys.Fs.resolve(path) ?? path.clone(),n:boxes.len()})
+}
+
+priv layer BoxServer: http.App needs {std.sys.Fs} {
+    fn routes(mut b:http.RouterBuilder) fails {http.RouteConflict} {
+        b.add(.Get,"/",1)?
+        b.add(.Get,"/prune",2)?
+        b.add(.Get,"/api/frames",3)?
+        b.add(.Get,"/api/frame/{name}",4)?
+        b.add(.Get,"/api/boxes/{name}",5)?
+        b.add(.Post,"/api/save",6)?
+        b.add(.Get,"/api/prune/images",7)?
+        b.add(.Get,"/api/prune/image",8)?
+        b.add(.Delete,"/api/prune/image",9)?
+    }
+    fn handle(mut req:http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) {return response}
+        if req.route_id()==6 || req.route_id()==9 {
+            let host=req.header("host") ?? ""
+            if req.header("origin") is .Some(origin) {
+                if origin!="http://$host" && origin!="https://$host" {return http.Response.status_json(403)}
+            }
+        }
+        match req.route_id() {
+            1 => box_asset("tools","box_annotator.html",false)
+            2 => box_asset("tools","negative_pruner.html",false)
+            3 => {
+                let frames:Vec<str>=[]
+                for row in std.sys.Fs.list("tools") ?? [] {
+                    if row.kind==.File && box_frame(row.name) {frames.push(row.name.clone())}
+                }
+                frames.sort()
+                http.Response.json(200,frames)
+            }
+            4 | 5 => {
+                let name=req.param(0) ?? return missing()
+                if !box_frame(name) {return missing()}
+                if req.route_id()==4 {return box_asset("tools",name,false)}
+                let key=box_record(name)
+                if regular_path(BOX_ROOT,key).is_none() {return http.Response.json(200,Vec.new<str>())}
+                box_asset(BOX_ROOT,key,false)
+            }
+            6 => box_submit(req)
+            7 => crop_list(query_params(req).get("batch") ?? "equipment")
+            8 | 9 => {
+                let rel=param(req,"path")
+                let filename=std.path.file_name(rel) ?? return missing()
+                if filename.starts_with("_") || crop_ext(filename)==0 || rel.contains("%") {return missing()}
+                box_asset(BOX_ROOT,rel,req.route_id()==9)
+            }
+            _ => missing()
+        }
+    }
+}
+
+priv fn serve_boxes(args:Vec<str>) -> u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Net,std.sys.Signals,std.sys.Poll,std.sys.Clock,std.sys.Env}
+    fails {std.sys.IoError,http.RouteConflict} {
+    let port=8765u64
+    if args.len()==3 && args[1]=="--port" {port=std.num.parse_u64(args[2]) ?? return 2}
+    else if args.len()!=1 {return 2}
+    if port==0 || port>65535 {return 2}
+    let signals=std.sys.Signals.open([.Int,.Term])?
+    defer signals.close() ?? ()
+    provide {BoxServer,http.Exchange.FromApp,http.Ticker.None,http.SseHub.None,http.WorkerLane.None,http.PipeLane.None} {
+        let (server,handle)=http.BoundServer.bind(http.ServerConfig{addr:http.LOOPBACK,port:port.to_u16()})?
+        defer handle.release()
+        std.sys.Stdio.write_out("Box annotator listening on http://127.0.0.1:$port\n") ?? ()
+        server.run_on_signals(signals)?
+    }
+    0
+}

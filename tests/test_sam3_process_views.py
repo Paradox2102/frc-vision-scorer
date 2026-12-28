@@ -180,22 +180,6 @@ def test_sparse_decode_matches_dense_on_video(tmp_path):
         sparse.release()
 
 
-def test_benchmark_checks_contents_not_only_counts():
-    from deploy.runpod.bench_views import summarize_view
-
-    mask = np.eye(3, dtype=bool)
-    obs = {"box": (0, 0, 3, 3), "mask": mask, "evidence": {"det_conf": 1.0}}
-    tracks = {0: {1: obs}}
-    reference = summarize_view(tracks, {1: "blue"})
-    assert reference["masks"] == reference["boxes"] == reference["frames"] == 1
-    assert summarize_view(tracks, {1: "red"}) != reference
-    mask[0, 0] = False
-    assert summarize_view(tracks, {1: "blue"}) != reference
-    mask[0, 0] = True
-    obs["evidence"]["det_conf"] = 0.9
-    assert summarize_view(tracks, {1: "blue"}) != reference
-
-
 def test_dispatch_merges_child_output_and_releases_worker():
     from web.app import InferenceJob
     from web.field.detection_archive import DetectionArchive

@@ -79,6 +79,7 @@ priv fn track_cameras(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut so
 priv fn track_export(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut cameras:Vec<inference.TrackingInputs>,
                      mut a:Analysis,s:Map<str,std.json.Value>)
         needs {std.sys.Clock,std.sys.Fs,std.sys.Process,std.sys.Env,vision.Media,std.tasks.Tasks} fails {inference.Error} {
+    let loading=std.sys.Clock.now()
     let worker=inference.Worker.open()?
     defer inference.Worker.close(move worker)
     let model:Option<inference.Appearance>=.None
@@ -91,6 +92,7 @@ priv fn track_export(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut cam
     }
     update_progress(queue,job.id,"Loading ${a.backend}",15.0)
     let free=inference.sam_capacity(mut worker,s)?
+    a.times.insert("model_load",elapsed_s(loading))
     let simultaneous=view_count(s,cameras.len(),free)
     let stream=inference.enabled(s,"stream_analysis",true)
     let background=a.times.contains("video_io_workers")
@@ -119,29 +121,53 @@ priv fn track_export(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut cam
 priv fn track_batches(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut worker:inference.Worker,cameras:Vec<inference.TrackingInputs>,
                       mut a:Analysis,s:Map<str,std.json.Value>,model:Option<inference.Appearance>,limit:u64)
         needs {std.sys.Clock,std.sys.Fs,std.sys.Process,std.sys.Env,vision.Media,std.tasks.Tasks} fails {inference.Error} {
+    let start=std.sys.Clock.now()
     let simultaneous=limit
+    let processes=limit>1 && process_mode(s)
+    let settings=s.clone()
+    let threads=1u64
+    if limit>1 {
+        // Every extra model has its own native BLAS and frame-loader pool.
+        // Divide the actual CPU allowance, including the cgroup quota.
+        threads=std.num.max(1u64,effective_cpus()/limit)
+        let loaders=inference.number(s,"sam3_frame_load_workers",0.0).to_u64()
+        settings.insert("sam3_frame_load_workers",std.json.Value.from_u64(if loaders==0 {threads}else{std.num.min(loaders,threads)}))
+        if processes {a.times.insert("sam_view_processes",limit.to_f64())}
+    }
+    let work=0.0
     let base:u64=0
     while base<cameras.len() {
         let count=std.num.min(simultaneous,cameras.len()-base)
-        let batch=try camera_batch(queue,job.id,mut worker,cameras,s,model,base,count)
+        let batch=try camera_batch(queue,job.id,mut worker,cameras,settings,model,base,count,threads)
         let rows=match move batch {
             .Ok(data)=>data
             .Err(err)=>{
                 if count==1 || !job_control(queue,job.id,0) {fail err}
                 // Drop every extra process before retrying a failed batch.
                 a.messages.push("Parallel camera tracking unavailable: ${err.message}. Retrying sequentially.")
+                let retries=(a.times.get("sam_view_retries") ?? 0.0)+1.0
+                a.times.insert("sam_view_retries",retries)
                 simultaneous=1
                 continue
             }
         }
         for row in rows {
             let name=row.camera.view.view.name
+            if job.view_bench {
+                a.digests.insert(name.clone(),fingerprint_view(row.output))
+                a.view_stats.insert(name.clone(),row.output.stats.clone())
+            }
             a.capture.record(row.camera,row.output,s)
+            work+=row.detected+row.tracked
             a.times.insert("detect.$name",row.detected)
             a.times.insert("tracking.$name",row.tracked)
         }
         base+=count
     }
+    let wall=elapsed_s(start)
+    a.times.insert("tracking",wall)
+    a.times.insert("sam3_tracking",work)
+    if limit>1 {a.times.insert("sam_views_wall",wall)}
 }
 
 priv struct CameraResult {camera:inference.TrackingInputs,output:inference.TrackingOutput,detected:f64,tracked:f64}
@@ -210,9 +236,9 @@ priv fn one_camera(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,id:str,mut worker
 }
 
 priv fn private_camera(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,id:str,cameras:Vec<inference.TrackingInputs>,
-                       s:Map<str,std.json.Value>,model:Option<inference.Appearance>,i:u64)
+                       s:Map<str,std.json.Value>,model:Option<inference.Appearance>,i:u64,threads:u64)
         -> CameraResult needs {std.sys.Clock,std.sys.Fs,std.sys.Env,std.sys.Process,vision.Media} fails {inference.Error} {
-    let worker=inference.Worker.open()?
+    let worker=inference.Worker.open(.Some(view_process_env(threads)))?
     defer inference.Worker.close(move worker)
     if model.is_some() {let _=inference.appearance(mut worker,s)?}
     inference.sam_load(mut worker,s)?
@@ -223,7 +249,7 @@ priv fn private_camera(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,id:str,camera
 // Append in source order to keep association deterministic across devices.
 priv fn camera_batch(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,id:str,mut worker:inference.Worker,
                      cameras:Vec<inference.TrackingInputs>,s:Map<str,std.json.Value>,model:Option<inference.Appearance>,
-                     base:u64,count:u64) -> Vec<CameraResult>
+                     base:u64,count:u64,threads:u64) -> Vec<CameraResult>
         needs {std.sys.Clock,std.sys.Fs,std.sys.Env,std.sys.Process,vision.Media,std.tasks.Tasks} fails {inference.Error} {
     if count==1 {return [one_camera(queue,id,mut worker,cameras[base],s,model,base,cameras.len())?]}
     let results:Vec<CameraResult>=[]
@@ -232,9 +258,9 @@ priv fn camera_batch(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,id:str,mut work
         let i=base+count-1
         let task=fork {
             let local=env.clone()
-            provide {std.sys.Env.Fixed(move local)} {try private_camera(queue,id,cameras,s,model,i)}
+            provide {std.sys.Env.Fixed(move local)} {try private_camera(queue,id,cameras,s,model,i,threads)}
         }
-        let primary=try camera_batch(queue,id,mut worker,cameras,s,model,base,count-1)
+        let primary=try camera_batch(queue,id,mut worker,cameras,s,model,base,count-1,threads)
         let joined=std.tasks.Task.join<std.Result<CameraResult,inference.Error>,std.tasks.NoError>(move task)
         let extra=match move joined {
             .Ok(output)=>output

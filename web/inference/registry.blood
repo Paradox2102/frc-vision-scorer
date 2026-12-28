@@ -299,3 +299,71 @@ pub fn Registry.advance(mut reg:Registry,tr:Tracker,fused:Vec<Fused>,rate:f64,n:
     }
     reg.assign(obs,tr.settings,rate,n)?
 }
+
+// Every returned team must be unique and every known team in this group
+// must have been read. Compute a complete permutation before mutating any
+// identity or ending a binding interval.
+pub fn Registry.resolve_occlusion(mut reg:Registry,members:[u64],reads:Map<u64,str>,n:i64) -> bool {
+    if members.len()<2 || members.len()>3 {return false}
+    let seen=Set.new<str>()
+    let indices=Map.new<u64,u64>()
+    let expected=Map.new<str,u64>()
+    let side=""
+    for id in members {
+        let result=reads.get(id) ?? return false
+        if result.is_empty() || !seen.insert(result.clone()) {return false}
+        let j=for i in 0..reg.live.len() {if reg.live[i].id==id {break i}}else{return false}
+        let r=reg.live[j]
+        if !side.is_empty() && r.alliance!=side {return false}
+        side=r.alliance.clone()
+        if r.slot.is_none() {return false}
+        if r.team is .Some(team) {
+            if expected.contains(team) {return false}
+            expected.insert(team.clone(),j)
+        }
+        indices.insert(id,j)
+    }
+    for team in expected.keys_view() {if !seen.contains(team) {return false}}
+    let targets=Set.new<u64>()
+    let slots=Set.new<u64>()
+    let assignments:Vec<(u64,u64,vision.XY,str)>=[]
+    for id in members {
+        let team=reads.get(id) ?? return false
+        let j=indices.get(id) ?? return false
+        let target=expected.get(team) ?? j
+        let slot=reg.live[j].slot ?? return false
+        if !slots.insert(slot) || !targets.insert(target) {return false}
+        assignments.push((target,slot,reg.live[j].pos,team.clone()))
+    }
+    for (j,slot,p,team) in assignments {
+        reg.live[j].slot=.Some(slot)
+        reg.live[j].pos=p
+        reg.live[j].confidence=std.num.max(reg.live[j].confidence,0.85)
+        if reg.live[j].team.is_none() {
+            reg.live[j].team=.Some(team.clone())
+            reg.live[j].confirmed=true
+        }
+    }
+    reg.rebind(n)
+    reg.count("occlusion_groups_resolved")
+    true
+}
+
+test "an incomplete or duplicated co-occlusion read cannot rewrite canonical slots" {
+    let ids=Registry{}
+    for k in 0..2u64 {
+        ids.live.push(RobotIdentity{id:7+k,alliance:"blue",slot:.Some(k),pos:vision.xy(k.to_f64(),0.0),
+            born:1,last:1,team:.Some(if k==0 {"166"}else{"254"}),confirmed:true})
+    }
+    ids.rebind(1)
+    let reads=Map.new<u64,str>()
+    reads.insert(7,"254")
+    assert !ids.resolve_occlusion([7,8],reads,10)
+    reads.insert(8,"254")
+    assert !ids.resolve_occlusion([7,8],reads,10)
+    assert ids.history.len()==2 && ids.canonical.get(0)?==0
+    reads.insert(8,"166")
+    assert ids.resolve_occlusion([7,8],reads,10)
+    assert ids.canonical.get(0)?==1 && ids.live[0].slot==.Some(1) && ids.live[0].pos.x==1.0
+    assert ids.history.len()==4 && ids.history[0].end_frame==.Some(10) && ids.history[3].start_frame==10
+}

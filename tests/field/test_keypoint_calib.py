@@ -17,7 +17,8 @@ from web.field.keypoints_2026 import (
     keypoints_3d_array,
     project_keypoints,
 )
-from web.students.field_keypoints import FieldKeypointNet, letterbox_image
+from scripts.training.field_keypoints import letterbox_image
+from web.students.field_keypoints import FieldKeypointNet
 
 
 def _synthetic_main_camera(w: int = 1920, h: int = 720, k1: float = -0.18) -> CameraCalibration:

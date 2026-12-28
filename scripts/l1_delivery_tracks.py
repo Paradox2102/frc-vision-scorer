@@ -104,13 +104,14 @@ SCORE_STEP = 6
 def prepare_scores(matches, folder, output, fps, reread=False):
     """Read Galileo's 1080p blue/red totals at ~5 Hz. -1 means unreadable."""
     import torch
+    from scripts.training.parseq import greedy
     from web.students.digit_reader import DigitReader, preprocess
 
     def read_batch(crops):
         images = torch.from_numpy(np.stack([preprocess(c) for c in crops]))
         with torch.no_grad():
             tokens = reader.model.encode(images.to(next(reader.model.parameters())))
-            digits, _ = reader.model.greedy(tokens)
+            digits, _ = greedy(reader.model, tokens)
         return [int(value) if value.isdigit() else None for value in digits]
 
     reader = None

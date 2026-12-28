@@ -64,10 +64,11 @@ priv fn trace_result(a:Analysis) -> vision.Diagnostics {
         let values=a.decisions.timings.get_view(k) ?? continue
         if !values.is_empty() {timings.insert(k.clone(),trace_distribution(values))}
     }
-    let gauges=Map.new<str,u64>()
-    gauges.insert("frames",a.done)
-    gauges.insert("identity.live",a.ids.live.len())
-    gauges.insert("identity.bindings",a.ids.history.len())
+    let gauges=Map.new<str,std.json.Value>()
+    cp_field(mut gauges,"frames",a.done)
+    cp_field(mut gauges,"identity.live",a.ids.live.len())
+    cp_field(mut gauges,"identity.bindings",a.ids.history.len())
+    reader_gauges(mut gauges,a.live)
     let summary=Map.new<str,std.json.Value>()
     cp_field(mut summary,"gauges",gauges)
     cp_field(mut summary,"timings",timings)

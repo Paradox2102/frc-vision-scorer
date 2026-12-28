@@ -108,10 +108,14 @@ priv fn add_history(mut state:ReaderState,mut req:ReadRequest,fps:f64) needs {vi
 priv fn buffer_band(mut state:ReaderState,id:u64,band:Band) {
     if !state.policy.multi {return}
     let pool=state.crops.remove(id) ?? Vec.new<Band>()
+    if pool.is_empty() || pool[pool.len()-1].n!=band.n {state.pushes+=1}
+    state.added+=1
     if !pool.is_empty() {
         let n=pool.len()-1
         if pool[n].n>band.n || pool[n].position.distance(band.position)>state.policy.jump {
+            let reason=if pool[n].n>band.n {"rewind"}else{"jump"}
             pool=[]
+            count_trigger(mut state.flushes,reason)
             live_count(mut state,"clef.buffer_flush")
         }
     }
@@ -120,4 +124,10 @@ priv fn buffer_band(mut state:ReaderState,id:u64,band:Band) {
     }
     pool.push(band.clone())
     state.crops.insert(id,move pool)
+}
+
+priv fn flush_bands(mut state:ReaderState,id:u64,reason:str) {
+    if !state.policy.multi {return}
+    let old=state.crops.remove(id) ?? return
+    if !old.is_empty() {count_trigger(mut state.flushes,reason)}
 }

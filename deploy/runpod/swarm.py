@@ -43,6 +43,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import native_eval
 import runpod_cli as cli
 
 SWARM_DIR = cli.HERE / ".swarm"
@@ -513,12 +514,9 @@ def find_video(match_key: str, dirs: list) -> Path | None:
 
 
 def default_downloader(video_key: str, out_path: Path) -> Path:
-    """YouTube download from THIS machine (home IP: no datacenter bot block),
-    via the app's own recipe (web/field/auto_calibrate.download_match_video)."""
-    if str(cli.REPO) not in sys.path:
-        sys.path.insert(0, str(cli.REPO))
-    from web.field.auto_calibrate import download_match_video
-    return download_match_video(video_key, out_path)
+    """Use the scorer's local yt-dlp recipe, including its cookie settings."""
+    native_eval.evaluate("download", video_key, out_path.resolve())
+    return out_path
 
 
 def build_plan(event: str, spec: str, *, local_db: Path, pull_root: Path, run: dict | None,

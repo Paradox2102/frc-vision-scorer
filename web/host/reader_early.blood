@@ -1,0 +1,132 @@
+namespace host
+
+// Before the regular scheduler, use the first prompt frame to give the slots
+// a main-camera read. This is the only read path with a hard legibility floor
+// and a detector-archive gate. Live retries keep their own independent clocks.
+priv fn early_scene(mut worker:inference.Worker,a:Analysis,frame:vision.Frame,n:u64,v:inference.View,
+                    field:vision.FieldModel,job:Job) -> inference.Scene
+    needs {std.sys.Fs,std.sys.Env} fails {inference.Error} {
+    if a.stream.scenes.get_view(n) is .Some(cache) {return cache.to_owned()}
+    let settings=job.input.config.clone()
+    settings.insert("floor_fuel_track",.Bool(false))
+    inference.observe(mut worker,frame,n,[v.clone()],field.length_m,field.width_m,settings)?
+}
+
+priv fn early_candidates(scene:inference.Scene,v:inference.View,job:Job) -> Vec<inference.Fused>
+    needs {std.sys.Env} {
+    let candidates:Vec<inference.Observation>=[]
+    let camera=v.view.name
+    let data=scene.cameras.get_view(camera) ?? return []
+    let person_limit=env_decimal("PERSON_ROBOT_REJECT_COVERAGE",0.6)
+    let top=if v.view.calibration is .Some(cal) {
+        if reader_flag("ROBOT_TRACK_TOP_CROP_ENABLED") {cal.robot_track_top_crop*v.view.crop.height.to_f64()}else{0.0}
+    }else{0.0}
+    for d in scene.observations {
+        if d.camera!=camera || d.occluded {continue}
+        let b=d.box ?? continue
+        if b.height()<=0.0 || b.width()<b.height()*0.5 || b.y2<top {continue}
+        let covered=for p in data.persons {
+            if p.len()<4 {continue}
+            let person=inference.Box{x1:p[0],y1:p[1],x2:p[2],y2:p[3]}
+            if b.coverage(person)>=person_limit {break true}
+        }else{false}
+        if !covered {candidates.push(d.clone())}
+    }
+    inference.fuse(candidates,job.input.config)
+}
+
+priv fn filtered_band(job:Job,id:u64,n:u64,crop:vision.Frame,quality:f64) needs {vision.Media,std.sys.Clock,std.sys.Fs} {
+    let image=crop.jpeg(60) ?? []
+    let info=Map.new<str,std.json.Value>()
+    cp_field(mut info,"type","vlm_filtered")
+    cp_field(mut info,"robot_id",id)
+    cp_field(mut info,"frame",n)
+    cp_field(mut info,"crop_b64",std.enc.base64_str(image,.Standard))
+    cp_field(mut info,"legibility",quality)
+    cp_field(mut info,"reason","below_legibility_floor")
+    diagnostic_line(job,move info)
+}
+
+priv fn early_ocr(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Analysis,mut source:vision.Reader,
+                   mut worker:inference.Worker,bus:std.sync.Shared<std.sync.Mutex<ReaderBus>>,
+                   frames:[f64],field:vision.FieldModel) needs {vision.Media,std.sys.Fs,std.sys.Env,std.sys.Clock} {
+    if frames.is_empty() || job.roster.all.is_empty() {return}
+    let fps=source.info.fps
+    let rate=fps/a.stride.to_f64()
+    let offset=std.num.max(0.0,inference.number(job.input.config,"sam3_prompt_offset_seconds",0.0))*rate
+    let n=frames[std.num.min(frames.len()-1,offset.round_ties_even().to_u64())].to_u64()
+    let v=for panel in a.views {
+        if panel.calibration.is_some() && vision.is_main_camera(panel.view.name) && panel.view.active_at(n) {
+            break panel.clone()
+        }
+    }else{return}
+    if !job_control(queue,job.id,n.to_i64()) {return}
+    let frame=source.at(n) ?? return
+    orient_job(mut frame,a.mirrors) ?? return
+    let img=v.view.extract(frame) ?? return
+    let scene=early_scene(mut worker,a,frame,n,v,field,job) ?? return
+    let fused=early_candidates(scene,v,job)
+    if fused.is_empty() {return}
+    let camera=v.view.name
+    a.tr.advance(fused,1.0/rate,Map.new())
+    a.ids.advance(a.tr,fused,rate,n.to_i64()) ?? return
+    let batch:Vec<ReadRequest>=[]
+    let candidates:u64=0
+    a.decisions.job=job.id.clone()
+    a.decisions.frame=n.to_i64()
+    a.decisions.seconds=precision(n.to_f64()/fps)
+    for t in a.tr.slots {
+        let j=a.ids.canonical.get(t.id) ?? continue
+        let k=t.detection ?? continue
+        let b=fused[k].box ?? continue
+        let id=a.ids.live[j].id
+        if t.occluded || t.missed>0 || a.ids.live[j].slot!=.Some(t.id) {continue}
+        candidates+=1
+        if !corroborated(a,camera,n,b) {
+            trace_read(mut a.decisions,"vlm.deferred",t.id,id,.None,"no-detection",0.0,camera)
+            live_count(mut a.live,"reads.det_gate_skip")
+            continue
+        }
+        let image=robot_crop(img,b) ?? continue
+        let strip=observed_band(scene,img,camera,b,image)
+        let score=inference.legibility(strip)
+        if score<0.005 {
+            filtered_band(job,id,n,strip,score)
+            continue
+        }
+        let ready=encode_band(strip,a.live.policy.deinterlace) ?? continue
+        let item=identity.LiveItem{images:[move ready],expected:t.alliance.clone()}
+        let req=ReadRequest{identity_id:id,slot:t.id,generation:t.generation,n:n.to_i64(),time:n.to_f64()/fps,
+            priority:score,trigger:"early_ocr",cam:camera.clone(),quality:score,weight:1.0,point:fused[k].point,
+            prob:t.probability,item:move item}
+        trace_read(mut a.decisions,"vlm.scheduled",t.id,id,.None,req.trigger,score,camera)
+        batch.push(move req)
+    }
+    if batch.is_empty() {return}
+    batch.sort_by(|x,y| if x.quality>y.quality {.Less}else if x.quality<y.quality {.Greater}else{.Equal})
+    a.live.status.calls+=1
+    a.live.status.last_frame=.Some(n.to_i64())
+    a.live.status.last_candidates=candidates
+    a.live.status.last_sent=batch.len()
+    bus.with_mutex {mut lane=>dispatch_reads(mut lane,move batch)}
+    while !collect_reads(queue,job,mut a,bus) {
+        if !job_control(queue,job.id,n.to_i64()) {return}
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+test "early main-camera seeds reject implausible shapes and high person overlap" {
+    provide {std.sys.Env.Test} {
+        let scene=inference.Scene{}
+        scene.cameras.insert("main",inference.CameraData{persons:[[10.0,10.0,90.0,90.0]]})
+        let view=inference.View{view:vision.CameraView{name:"main",crop:vision.Rect{x:0,y:0,width:500,height:300},masks:[]},weights:"unused"}
+        for x in [10.0f64,90.0,200.0] {
+            let box=inference.Box{x1:x,y1:10.0,x2:x+if x>100.0 {2.0}else{60.0},y2:70.0}
+            scene.observations.push(inference.Observation{camera:"main",color:"blue",point:vision.xy(x/40.0,3.5),box:.Some(box)})
+        }
+        let job=Job{id:"test",input:Submission{video:"",key:"",config:Map.new()},roster:Roster{},
+            event:Session{data:Map.new()},started_at:0.0}
+        let fused=early_candidates(scene,view,job)
+        assert fused.len()==1 && (fused[0].box ?? inference.Box{x1:0.0,y1:0.0,x2:0.0,y2:0.0}).x1==90.0
+    }
+}

@@ -53,11 +53,15 @@ pub fn sam_capacity(mut w:Worker,config:Map<str,std.json.Value>) -> u64 needs {s
         compile:enabled(config,"sam3_compile",false),capacity:if multiplex{64}else{20},
         skip_heads:enabled(config,"sam3_skip_detector_heads",true),
         workers:number(config,"sam3_frame_load_workers",0.0).to_u64()}
-    sam_op(mut w,"sam_load",path,settings)?.free_bytes
+    let model=sam_op(mut w,"sam_load",path,settings)?
+    let floor=std.num.parse_f64(std.sys.Env.var("SAM3_STATE_GPU_MIN_FREE_GB") ?? "") ?? 16.0
+    w.sam=residency(model.sam_device,model.free_bytes,floor,number(config,"sam3_max_gpu_frames",0.0)>0.0)
+    model.free_bytes
 }
 
 pub fn sam_open(mut w:Worker,folder:str) fails {Error} {
-    let _=sam_op(mut w,"sam_open","",OpenOptions{path:folder.clone()})?
+    let opts=OpenOptions{path:folder.clone(),offload_video:!w.sam.video,offload_state:!w.sam.state}
+    let _=sam_op(mut w,"sam_open","",opts)?
 }
 
 pub fn sam_prompt(mut w:Worker,frame:u64,oid:u64,b:Box,width:u32,height:u32,sam2:bool,negative:[vision.XY]) -> bool fails {Error} {
@@ -139,4 +143,41 @@ test "unpadded SAM tensor extents and packed bit order" {
     let bits=unpack_plane("gYA=",9)?
     assert bits.len()==9 && bits[0]==1 && bits[1]==0 && bits[7]==1 && bits[8]==1
     assert (try unpack_plane("AA==",9)).is_err()
+}
+
+// SAM video and state are independent allocations. Metal has unified memory.
+// The explicit frame budget is the only mode keeping the video on the GPU.
+@derive(Copy)
+priv struct Residency {video:bool=false,state:bool=false}
+
+priv fn residency(device:str,free:u64,min_gib:f64,fitted:bool) -> Residency {
+    if fitted {return Residency{state:true,video:true}}
+    let resident=device=="mps" || (device=="cuda" && free.to_f64()>=min_gib*1073741824.0)
+    Residency{state:resident}
+}
+
+pub fn tracking_stride(fps:f64,config:Map<str,std.json.Value>,periods:Windows) -> u64 {
+    let requested=stride(fps,config)
+    let budget=number(config,"sam3_max_gpu_frames",0.0)
+    if budget<1.0 || !budget.is_finite() {return requested}
+    let source=0.0
+    for r in periods.ranges {if r.last>=r.first {source+=(r.last-r.first).to_f64()+1.0}}
+    std.num.max(requested,(source/budget).ceil().to_u64())
+}
+
+test "SAM residency respects unified memory, CUDA headroom, and explicit video budgets" {
+    let mps=residency("mps",0,16.0,false)
+    assert mps.state && !mps.video
+    assert !residency("cpu",0,0.0,false).state
+    assert !residency("cuda",16*1073741824-1,16.0,false).state
+    assert residency("cuda",16*1073741824,16.0,false).state
+    let resident=residency("cuda",1,16.0,true)
+    assert resident.state && resident.video
+    let periods=Windows{ranges:[Span{first:10,last:49},Span{first:70,last:130}]}
+    let config=Map.new<str,std.json.Value>()
+    assert tracking_stride(30.0,config,periods)==3
+    config.insert("sam3_max_gpu_frames",std.json.Value.from_i64(20))
+    assert tracking_stride(30.0,config,periods)==6
+    config.insert("sam3_max_gpu_frames",std.json.Value.from_i64(1000))
+    assert tracking_stride(30.0,config,periods)==3
 }

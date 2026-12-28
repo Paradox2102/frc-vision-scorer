@@ -1,8 +1,7 @@
 """Score pipeline replays against hand-annotated ground-truth robot tracks.
 
-GT docs: ``data/eval/ground_truth/<match_key>/<team>.json`` (web/field/
-ground_truth.py). Pipeline: the replay's ``meta.json`` ``frames``. Metric
-definitions live in web/field/gt_scoring.py.
+The native evaluator in web/bench aligns hand labels from
+data/eval/ground_truth/<match_key>/<team>.json with the replay's frames.
 
 Usage
 -----
@@ -19,16 +18,15 @@ import argparse
 import json
 import sqlite3
 import sys
+import tempfile
 from pathlib import Path
 from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from web.field.ground_truth import GT_DIR, list_gt, video_fingerprint  # noqa: E402
-from web.field.gt_scoring import (  # noqa: E402
-    AlignmentError, replay_from_meta, score_match,
-)
+from deploy.runpod.native_eval import evaluate  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
+GT_DIR = REPO / "data/eval/ground_truth"
 DB_PATH = REPO / "frc_scorer.db"
 REPLAYS_DIR = REPO / "web" / "replays"
 _COLS = "id, created_at, match_key, source_video_path, meta_path, status"
@@ -107,55 +105,23 @@ def match_roster(match_key: str) -> dict:
         return {}
 
 
+def list_gt(match_key: str, gt_dir: Path = GT_DIR) -> list:
+    return evaluate("labels", Path(gt_dir).resolve(), match_key)
+
+
+def video_fingerprint(path) -> str:
+    return evaluate("fingerprint", Path(path).resolve())
+
+
 def _shift_meta(meta: dict, event_key: str, match_key: str, offset_m: float) -> dict:
-    """Scoring-side half-robot correction: push every pipeline position
-    ``offset_m`` away from the main camera (same geometry as the pipeline's
-    ground_center_offset_m knob) so a robot tracked at its near bumper edge is
-    not counted as lost. No-op for 0 or when no calibration is found."""
     if not offset_m:
         return meta
-    from web.field import store as field_store
-    from web.field.match_order import select_epoch
-    from web.field.calibration import push_from_camera
-    v = select_epoch(field_store.load_versions(event_key, "main"), match_key)
-    if not v:
-        return meta
-    cal = v["calibration"]
-    meta = json.loads(json.dumps(meta))
-    for f in meta.get("frames") or []:
-        for r in f.get("robots") or []:
-            if r.get("field_pos"):
-                r["field_pos"] = list(push_from_camera(cal, r["field_pos"], offset_m))
-    return meta
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "meta.json"
+        path.write_text(json.dumps(meta))
+        return evaluate("shift", path, match_key, offset_m)
 
 
-def load_replay(row: dict, score_shift_m: float = 0.0, meta_path=None):
-    """-> ReplayTrack for a replay row (fingerprint + fps from its source video).
-    ``meta_path``: score this meta.json instead of the replay's own (e.g. an
-    offline relabel from scripts/event_relabel.py); the video stays the
-    replay's."""
-    if meta_path:
-        meta_p = Path(meta_path)
-    else:
-        meta_p = REPLAYS_DIR / row["id"] / "meta.json"
-        if not meta_p.exists():
-            meta_p = _resolve(row.get("meta_path"))
-    if meta_p is None or not meta_p.exists():
-        raise FileNotFoundError(f"meta.json missing for replay {row['id']}"
-                                + (f" ({meta_path})" if meta_path else ""))
-    meta = json.loads(meta_p.read_text())
-    if score_shift_m:
-        mk = row.get("match_key") or ""
-        meta = _shift_meta(meta, mk.split("_")[0], mk, score_shift_m)
-    vid = _resolve(row.get("source_video_path"))
-    fp = video_fingerprint(vid) if vid else None
-    fps = _probe_fps(vid) if vid else None
-    return replay_from_meta(meta, src_fps=fps, fingerprint=fp)
-
-
-# --------------------------------------------------------------------------- #
-# Scoring API
-# --------------------------------------------------------------------------- #
 def score_replay(replay_id: str, *, period: str = "full", match_radius_m: float = 1.0,
                  gt_dir: Path = GT_DIR, force: bool = False, eval_step_s: float = 0.25,
                  lag_ms: float = 0.0, details: bool = False,
@@ -165,25 +131,42 @@ def score_replay(replay_id: str, *, period: str = "full", match_radius_m: float 
     failures (no GT, alignment, missing files): returns ``{"error": ...}``."""
     try:
         row = replay_row(replay_id)
-        docs = gt_docs if gt_docs is not None else [
-            d for d in list_gt(row["match_key"], Path(gt_dir))
-            if isinstance(d, dict) and d.get("team") and "keyframes" in d]
-        base = {"replay_id": row["id"], "match_key": row["match_key"],
-                "created_at": row["created_at"]}
-        if not docs:
-            return {**base, "error": f"no ground truth for {row['match_key']} in {gt_dir}"}
-        rt = load_replay(row, score_shift_m, meta_path)
-        res = score_match(docs, rt, match_radius_m=match_radius_m, period=period,
-                          eval_step_s=eval_step_s, lag_ms=lag_ms, force=force,
-                          details=details, roster=match_roster(row["match_key"]),
-                          match_key=row["match_key"])
-        res["params"]["score_shift_m"] = score_shift_m
-        res["params"]["meta"] = meta_path
-        if rt.fingerprint is None:
-            res["warnings"].append("replay source video not found; no fingerprint check")
-        return {**base, **res}
-    except (AlignmentError, LookupError, FileNotFoundError, ValueError) as e:
-        return {"replay_id": replay_id, "error": str(e)}
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            source = _resolve(row.get("source_video_path"))
+            if source:
+                row["source_video_path"] = str(source.resolve())
+            meta = REPLAYS_DIR / row["id"] / "meta.json"
+            if meta.exists():
+                row["meta_path"] = str(meta.resolve())
+            path = directory / "row.json"
+            path.write_text(json.dumps(row))
+            args = [
+                "score", "--replay-json", path,
+                "--gt-dir", Path(gt_dir).resolve(), "--db", DB_PATH.resolve(),
+                "--period", period, "--match-radius", match_radius_m,
+                "--eval-step", eval_step_s, "--lag-ms", lag_ms,
+                "--score-shift", score_shift_m,
+            ]
+            if gt_docs is not None:
+                docs_path = directory / "labels.json"
+                docs_path.write_text(json.dumps(gt_docs))
+                args.extend(["--gt-docs", docs_path])
+            if meta_path:
+                args.extend(["--meta", Path(meta_path).resolve()])
+            if force:
+                args.append("--force")
+            if details:
+                args.append("--details")
+            result = evaluate(*args)
+            if meta_path:
+                result["params"]["meta"] = str(meta_path)
+            return result
+    except (LookupError, OSError, ValueError) as exc:
+        if str(exc).startswith("no ground truth for "):
+            return {"replay_id": row["id"], "match_key": row["match_key"],
+                    "created_at": row["created_at"], "error": str(exc)}
+        return {"replay_id": replay_id, "error": str(exc)}
 
 
 # --------------------------------------------------------------------------- #

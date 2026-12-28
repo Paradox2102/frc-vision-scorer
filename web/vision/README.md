@@ -14,6 +14,16 @@ The OpenCV headers are expected in `/usr/include/opencv4`. Tag detection uses
 `libapriltag.so.3` at runtime. Without that library, decoding and projection
 still work and detection reports `MissingDetector`.
 
+On Apple Silicon, use the arm64 Blood toolchain and Xcode Command Line
+Tools. The native packages use Homebrew's default prefix at
+`/opt/homebrew`. Install `opencv`, `ffmpeg` and `apriltag` there. Check that
+`ffmpeg -encoders` lists `libx264`. The launcher can also locate the
+`pupil_apriltags` dylib in the selected model environment. Camera projection,
+tag detection, solving and video I/O use the same native paths on both
+platforms. macOS uses Chrome app mode when available and otherwise opens
+the loopback interface in the default browser. Model inference uses the
+Apple Silicon profile and the PyTorch MPS backend.
+
 Run these from the repository root.
 
 ```sh
@@ -41,7 +51,11 @@ inference, GPU or event credentials.
 - `load_layout`, `load_views` and `select_epoch` resolve a physical camera
   and its calibration for a match. `CameraView.active_at` accounts for cuts.
   `inspect_cameras` checks motion and orientation. `register_views` estimates
-  overlap before transferring a solution between related views.
+  overlap before transferring a solution between related views. With
+  `camera_segments_transfer` enabled, a corner can reuse its previous lens
+  through a measured pan or zoom. The transfer fits the rotation, focal scale
+  and principal point, checks keypoint inliers and rejects solutions that
+  disagree with visible field tags. Broadcast cuts remain check-only.
 - `run_camera` and `calibrate_prepared` aggregate detected field landmarks,
   solve candidate lenses and validate the pose. The host schedules calibration,
   stores version history and applies operator review. Keypoint inference and

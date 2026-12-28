@@ -48,6 +48,7 @@ import numpy as np
 
 from web.scouting import ranking
 from web.scouting.barrier_crossings import lane_of
+from web.scouting.compute import batch
 from web.scouting.geometry import MIRROR, field_dims, field_symmetry
 
 DEFAULTS = {"contact_m": 1.6, "press_m": 2.0, "guard_dy_m": 1.25, "guard_reach_m": 3.5,
@@ -149,49 +150,27 @@ def build_grid(md, params) -> tuple:
 def attempts(tg, gt, az, bf, G, rules, p) -> list:
     """Inbound (neutral -> own zone) crossing attempts of one gridded robot
     (all periods; ``i0``/``i1`` are grid indices)."""
-    tax, tay, speed = gt["ax"], gt["ay"], gt["speed"]
-    out, side, att, last = [], None, None, None
-    for i in np.flatnonzero(gt["ok"]):
-        if last is not None and tg[i] - tg[last] > p["gap_reset_s"] + _EPS:
-            side, att = None, None
-        last = i
-        x = tax[i]
-        if att is None:
-            if x > bf + p["approach_m"]:
-                side = "N"
-            elif x <= az - p["settle_m"]:
-                side = "H"
-            elif side == "N":
-                att = {"i0": int(i), "iband": None, "stuck": 0.0}
-                side = None
-        if att is not None:
-            if az - 0.15 <= x <= bf + 0.15:
-                if att["iband"] is None:
-                    att["iband"] = int(i)
-                if speed[i] < 0.3:
-                    att["stuck"] += G
-            done = ("success" if x <= az - p["settle_m"]
-                    else ("abort" if x > bf + p["abort_m"] else None))
-            if done:
-                ib = att["iband"]
-                att.update(i1=int(i), outcome=done, t0=float(tg[att["i0"]]), t1=float(tg[i]),
-                           dur=float(tg[i] - tg[att["i0"]]),
-                           lane=lane_of(float(gt["y"][ib]), rules) if ib is not None else None)
-                out.append(att)
-                side, att = ("H" if done == "success" else "N"), None
+    settings = (az, bf, G, p["gap_reset_s"], p["approach_m"], p["settle_m"], p["abort_m"])
+    rows = batch("attempts", settings, (tg, gt["ok"], gt["ax"], gt["speed"]),
+                 4 * len(tg)).reshape(-1, 4)
+    out = []
+    for end in np.flatnonzero(rows[:, 0]):
+        outcome, start, band, stuck = rows[end]
+        i, j = int(start), int(end)
+        ib = int(band) if band >= 0 else None
+        out.append({"i0": i, "iband": ib, "stuck": float(stuck),
+                    "i1": j, "outcome": "success" if outcome == 1 else "abort",
+                    "t0": float(tg[i]), "t1": float(tg[j]), "dur": float(tg[j] - tg[i]),
+                    "lane": lane_of(float(gt["y"][ib]), rules) if ib is not None else None})
     return out
 
 
 def hidden_gaps(gt, az, bf, G, p) -> list:
     """[(i0, i1, own-frame y)] teleop tracking gaps of a target that start and end at its own barrier."""
-    out = []
-    idx = np.flatnonzero(gt["ok"] & gt["teleop"])
-    for a, b in zip(idx[:-1], idx[1:]):
-        gap = (b - a) * G
-        if (p["hold_min_gap_s"] - _EPS <= gap <= p["hold_max_gap_s"] + _EPS
-                and az - 0.5 <= gt["ax"][a] <= bf + 2.5 and gt["ax"][b] <= bf + 2.5):
-            out.append((int(a), int(b), float(gt["ay"][a])))
-    return out
+    settings = (az, bf, G, p["hold_min_gap_s"], p["hold_max_gap_s"])
+    starts = batch("gaps", settings, (gt["ok"] & gt["teleop"], gt["ax"]), len(gt["ax"]))
+    return [(int(starts[j]) - 1, int(j), float(gt["ay"][int(starts[j]) - 1]))
+            for j in np.flatnonzero(starts)]
 
 
 def shoot_mask(md, team, tg, pad, action="shooting") -> np.ndarray:
@@ -291,7 +270,6 @@ def analyze_match(md, params: Optional[dict] = None, rules=None, exclude=None) -
         hx, hy = to_frame(gd["x"], gd["y"], opp, md.year)
         live = gd["ok"] & gd["teleop"]
         side = live & (hx <= bf + p["side_margin_m"])
-        reach = live & (hx <= L / 2 + 0.5)
         present[opp] |= side
         res.side_s[d] = float(side.sum() * G)
         if d in excluded:
@@ -308,34 +286,19 @@ def analyze_match(md, params: Optional[dict] = None, rules=None, exclude=None) -
             gt = g[t]
             if gt["alliance"] == gd["alliance"]:
                 continue
-            tax, tay = gt["ax"], gt["ay"]
-            both = reach & gt["ok"]
-            dist = np.hypot(gd["x"] - gt["x"], gd["y"] - gt["y"])
-            block = ((hx <= tax + 0.3) & (tax - hx <= p["guard_reach_m"])
-                     & (np.abs(hy - tay) <= p["guard_dy_m"]))
-            cross = both & inatt[t] & ((dist <= p["press_m"]) | block)
-            inhome = both & (tax <= az - 0.3) & ~inatt[t]
-            zone = inhome & (dist <= p["contact_m"])
-            nzm = (both & ~inatt[t] & (tax > bf + p["approach_m"]) & (tax <= L / 2 + 0.5)
-                   & (hx > bf) & (hx <= tax + 0.3) & (dist <= p["nz_contact_m"]))
-            hid = np.zeros(n, bool)
+            settings = (az, bf, L, G, p["guard_reach_m"], p["guard_dy_m"], p["press_m"],
+                        p["contact_m"], p["approach_m"], p["nz_contact_m"], p["hold_dy_m"],
+                        p["hold_min_s"])
+            gap_end, gap_y = np.zeros((2, n))
             for a, b, ya in gaps[t]:
-                k = np.arange(a + 1, b)
-                gk = (gd["ok"][k] & gd["teleop"][k] & (hx[k] >= az - 2.0) & (hx[k] <= bf + 1.5)
-                      & (np.abs(hy[k] - ya) <= p["hold_dy_m"]))
-                if gk.sum() * G + _EPS >= max(p["hold_min_s"], 0.4 * (b - a) * G):
-                    hid[k[gk]] = True
-            zone_shoot = zone & shoot[t]
-            dsc = np.where(np.isnan(dist), 1.9, dist)
-            for mask, code, pri, is_hid in ((cross, 1, 0, False), (hid, 1, 0, True),
-                                            (zone_shoot, 2, 1, False), (zone, 2, 3, False),
-                                            (nzm, 3, 4, False)):
-                sc = pri * 100 + dsc
-                better = mask & (sc < score)
-                lab[better] = code
-                tgt[better] = t
-                score[better] = sc[better]
-                hidm[better] = is_hid
+                gap_end[a], gap_y[a] = b, ya
+            dist = np.hypot(gd["x"] - gt["x"], gd["y"] - gt["y"])
+            inputs = (live, hx, hy, gt["ok"], gt["ax"], gt["ay"], dist,
+                      inatt[t], shoot[t], gap_end, gap_y)
+            code, hidden, priority = batch("contest", settings, inputs, 3 * n).reshape(-1, 3).T
+            better = (code > 0) & (priority < score)
+            lab[better], tgt[better] = code[better], t
+            score[better], hidm[better] = priority[better], hidden[better]
         eps = episodes(tg, lab, tgt, hidm, G, p)
         eps_by_def[d] = eps
         wd = {"defender": {}, "target": {}}

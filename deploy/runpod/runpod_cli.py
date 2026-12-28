@@ -33,6 +33,7 @@ import getpass
 import io
 import json
 import os
+import platform
 import shlex
 import sqlite3
 import subprocess
@@ -320,6 +321,31 @@ class BundlePlan:
         return out
 
 
+def _bundle_native(src: tarfile.TarFile, dst: tarfile.TarFile, names: list,
+                   folder: str, target: str) -> None:
+    """Build from the requested revision. A local binary might include uncommitted edits."""
+    if f"{folder}/package.blood" not in names:
+        return
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        raise SystemExit("Build the GPU bundle on Linux x86-64 with Blood 0.0.25.")
+    with tempfile.TemporaryDirectory(prefix="parallax-scorer-") as td:
+        package = Path(td) / "src"
+        package.mkdir()
+        for member in src:
+            path = Path(member.name)
+            if member.isfile() and path.parent == Path(folder) and path.suffix == ".blood":
+                (package / path.name).write_bytes(src.extractfile(member).read())
+        library = Path(td) / f"{target}.so"
+        try:
+            subprocess.run(["blood", "build", target, "--emit", "cdylib", "-o", str(library)],
+                           cwd=package, check=True, stdout=subprocess.DEVNULL)
+        except FileNotFoundError:
+            raise SystemExit("Install Blood 0.0.25 and Clang to build this revision.") from None
+        name = f".parallax-dev/blood/{target}.so"
+        dst.add(library, arcname=name, recursive=False)
+        names.append(name)
+
+
 def filtered_code_tar(ref: str, repo: Path = REPO) -> tuple[bytes, list]:
     # paths missing from an older ref (e.g. deploy/runpod before it existed) are skipped
     present = [p for p in CODE_PATHS if git("ls-tree", "--name-only", ref, "--", p, repo=repo)]
@@ -336,6 +362,8 @@ def filtered_code_tar(ref: str, repo: Path = REPO) -> tuple[bytes, list]:
             names.append(m.name)
         elif m.isdir() or m.issym():
             dst.addfile(m)
+    _bundle_native(src, dst, names, "web/blood", "scorer")
+    _bundle_native(src, dst, names, "web/scouting/blood", "scouting")
     dst.close()
     return buf.getvalue(), names
 

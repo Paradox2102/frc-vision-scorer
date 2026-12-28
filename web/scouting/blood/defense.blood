@@ -1,0 +1,128 @@
+namespace scouting
+
+// Grid rows t, observed, home x, speed. Write one record at the end of
+// each complete inbound attempt. Do not infer a crossing across a long gap.
+@export("px_attempts")
+pub fn attempts(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() < 7 || (p.len()-7)%4 != 0 || out.len() != p.len()-7 { return 0 }
+    let neutral = false
+    let active = false
+    let last: u64 = 0
+    let start: u64 = 0
+    let band: f64 = -1.0
+    let stuck: f64 = 0.0
+    for i in 0..(out.len()/4) {
+        let row = 7+4*i
+        out[4*i] = 0.0
+        if p[row+1] == 0.0 { continue }
+        if last > 0 && p[row]-p[last] > p[3]+1e-9 {
+            neutral = false
+            active = false
+        }
+        last = row
+        let x = p[row+2]
+        let home = x <= p[0]-p[5]
+        if !active {
+            if x > p[1]+p[4] { neutral = true }
+            else if home { neutral = false }
+            else if neutral {
+                active = true
+                start = i
+                band = -1.0
+                stuck = 0.0
+            }
+        }
+        if !active { continue }
+        if x >= p[0]-0.15 && x <= p[1]+0.15 {
+            if band < 0.0 { band = i.to_f64() }
+            if p[row+3] < 0.3 { stuck += p[2] }
+        }
+        if home || x > p[1]+p[6] {
+            out[4*i] = if home { 1.0 } else { 2.0 }
+            out[4*i+1] = start.to_f64()
+            out[4*i+2] = band
+            out[4*i+3] = stuck
+            active = false
+            neutral = !home
+        }
+    }
+    1
+}
+
+// Teleop gaps with both endpoints close to the target's own barrier.
+@export("px_gaps")
+pub fn gaps(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() < 5 || p.len()-5 != 2*out.len() { return 0 }
+    let last: u64 = 0
+    for i in 0..out.len() {
+        out[i] = 0.0
+        let row = 5+2*i
+        if p[row] == 0.0 { continue }
+        if last > 0 {
+            let gap = ((row-last)/2).to_f64()*p[2]
+            if gap >= p[3]-1e-9 && gap <= p[4]+1e-9 &&
+                    p[last+1] >= p[0]-0.5 && p[last+1] <= p[1]+2.5 && p[row+1] <= p[1]+2.5 {
+                out[i] = ((last-5)/2+1).to_f64()
+            }
+        }
+        last = row
+    }
+    1
+}
+
+// For every defender/target pair score crossing, hidden hold, zone and
+// neutral contact. Lower scores win, in team order for exact ties.
+// Rows: live, hx, hy, seen, target x/y, separation, crossing, firing,
+// last gap index (zero if none), target y at the start of the gap.
+@export("px_contest")
+pub fn contest(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() < 12 || (p.len()-12)%11 != 0 { return 0 }
+    let n = (p.len()-12)/11
+    if out.len() != 3*n { return 0 }
+    let hidden = Vec.filled<u64>(n,0)
+    for i in 0..n {
+        let row = 12+11*i
+        if p[row+9] == 0.0 { continue }
+        let end = p[row+9].to_u64()
+        if end <= i || end >= n { return 0 }
+        let count: f64 = 0.0
+        for j in (i+1)..end {
+            let d = 12+11*j
+            if p[d] != 0.0 && p[d+1] >= p[0]-2.0 && p[d+1] <= p[1]+1.5 &&
+                    (p[d+2]-p[row+10]).abs() <= p[10] {
+                hidden[j] = 1
+                count += 1.0
+            }
+        }
+        if count*p[3]+1e-9 < std.num.max(p[11],0.4*(end-i).to_f64()*p[3]) {
+            for j in (i+1)..end { hidden[j] = 0 }
+        }
+    }
+    for i in 0..n {
+        let a = 12+11*i
+        let hx = p[a+1]
+        let tx = p[a+4]
+        let dist = p[a+6]
+        let both = p[a] != 0.0 && hx <= p[2]*0.5+0.5 && p[a+3] != 0.0
+        let block = hx <= tx+0.3 && tx-hx <= p[4] && (p[a+2]-p[a+5]).abs() <= p[5]
+        let cross = both && p[a+7] != 0.0 && (dist <= p[6] || block)
+        let zone = both && p[a+7] == 0.0 && tx <= p[0]-0.3 && dist <= p[7]
+        let neutral = both && p[a+7] == 0.0 && tx > p[1]+p[8] && tx <= p[2]*0.5+0.5 &&
+                hx > p[1] && hx <= tx+0.3 && dist <= p[9]
+        out[3*i] = if cross || hidden[i] != 0 { 1.0 }
+            else if zone { 2.0 } else if neutral { 3.0 } else { 0.0 }
+        out[3*i+1] = if !cross && hidden[i] != 0 { 1.0 } else { 0.0 }
+        let offset: f64 = if cross || hidden[i] != 0 { 0.0 }
+            else if zone && p[a+8] != 0.0 { 100.0 }
+            else if zone { 300.0 } else { 400.0 }
+        out[3*i+2] = offset + (if dist != dist { 1.9 } else { dist })
+    }
+    1
+}
+
+test "unobserved crossings reset before an attempt" {
+    let out = Vec.filled<f64>(12,0.0)
+    assert attempts([4.0,6.0,0.1,0.5,0.1,0.1,0.5,
+        0.0,1.0,8.0,1.0, 1.0,1.0,5.0,1.0, 1.1,1.0,3.0,1.0],mut out) == 1
+    assert out[8] == 0.0
+}

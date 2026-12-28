@@ -34,12 +34,12 @@ label jumping between robots) are set to unknown and counted.
 """
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from typing import Optional
 
 import numpy as np
 
+from web.scouting.compute import batch
 from web.scouting.geometry import MIRROR, field_dims, field_symmetry
 
 DEFAULTS = {"held_s": 0.5, "gap_s": 0.6, "smooth_s": 1.0, "speed_window_s": 1.0,
@@ -79,44 +79,6 @@ def motion_params(params: Optional[dict]) -> dict:
     return {k: float((params or {}).get(k, v)) for k, v in DEFAULTS.items()}
 
 
-def _held_mask(ax: np.ndarray, ay: np.ndarray, t: np.ndarray, dt: np.ndarray,
-               held_s: float, gap_s: float = 0.6, settle_m: float = 0.3) -> tuple:
-    """(invalid mask, held seconds, runs, kept seconds): repeats of
-    bit-identical runs lasting > held_s, unless the run SETTLES (the next
-    sample comes within gap_s and within settle_m of the held position: the
-    robot sat still), in which case the repeats stay valid (kept seconds)."""
-    n = len(ax)
-    bad = np.zeros(n, dtype=bool)
-    if n < 2:
-        return bad, 0.0, 0, 0.0
-    same = (ax[1:] == ax[:-1]) & (ay[1:] == ay[:-1])
-    # run starts: i where sample i differs from i-1
-    starts = np.flatnonzero(np.concatenate(([True], ~same)))
-    ends = np.concatenate((starts[1:], [n])) - 1
-    secs, runs, kept = 0.0, 0, 0.0
-    for a, b in zip(starts, ends):
-        if b > a and (t[b] - t[a] + dt[a]) > held_s + 1e-9:
-            e = b + 1
-            if (e < n and t[e] - t[b] <= gap_s + 1e-9
-                    and math.hypot(ax[e] - ax[a], ay[e] - ay[a]) <= settle_m):
-                kept += float(dt[a + 1:b + 1].sum())
-                continue
-            bad[a + 1:b + 1] = True
-            secs += float(dt[a + 1:b + 1].sum())
-            runs += 1
-    return bad, secs, runs, kept
-
-
-def _rolling_median(v: np.ndarray, k: int) -> np.ndarray:
-    """Centred median over k samples (k odd), shrinking at the ends."""
-    if k <= 1 or len(v) < 2:
-        return v.copy()
-    h = k // 2
-    pad = np.concatenate((np.full(h, np.nan), v, np.full(h, np.nan)))
-    win = np.lib.stride_tricks.sliding_window_view(pad, k)
-    return np.nanmedian(win, axis=1)
-
-
 def _to_absolute(ax: np.ndarray, ay: np.ndarray, alliance: str, year: int) -> tuple:
     """Alliance perspective -> absolute (the transform is its own inverse)."""
     if alliance != "red":
@@ -138,49 +100,22 @@ def clean_track(samples: list, alliance: str, year: int,
     rax = np.fromiter((s.ax for s in ss), float, n)
     ray = np.fromiter((s.ay for s in ss), float, n)
     teleop = np.fromiter((s.period == "teleop" for s in ss), bool, n)
-    slots = [s.slot for s in ss]
-
-    invalid, held_secs, held_runs, held_kept = _held_mask(
-        rax, ray, t, dt, p["held_s"], p["gap_s"], p["held_settle_m"])
-    valid = ~invalid
-    seg = np.full(n, -1, dtype=int)
-    sax, say = np.full(n, np.nan), np.full(n, np.nan)
-    speed = np.full(n, np.nan)
+    slot_ids = {}
+    slots = [slot_ids.setdefault(s.slot, len(slot_ids)) for s in ss]
+    info = batch("samples", (p["held_s"], p["gap_s"], p["held_settle_m"]),
+                 (t, dt, rax, ray, slots), n + 3)
+    held_secs, held_runs, held_kept = float(info[0]), int(info[1]), float(info[2])
+    seg = info[3:].astype(int)
+    valid = seg >= 0
     vi = np.flatnonzero(valid)
-    n_implausible = 0
-    if len(vi):
-        tv = t[vi]
-        cut = np.zeros(len(vi), dtype=bool)
-        cut[0] = True
-        if len(vi) > 1:
-            cut[1:] = np.diff(tv) > p["gap_s"]
-            for j in range(1, len(vi)):
-                if slots[vi[j]] != slots[vi[j - 1]]:
-                    cut[j] = True
-        sid = np.cumsum(cut) - 1
-        seg[vi] = sid
-        med_dt = float(np.median(dt[vi])) if len(vi) else 0.2
-        k = max(1, int(round(p["smooth_s"] / med_dt)) if med_dt > 0 else 1)
-        k += (k + 1) % 2                        # odd
-        bounds = np.flatnonzero(np.concatenate((cut, [True])))
-        hw = p["speed_window_s"] / 2.0
-        for a, b in zip(bounds[:-1], bounds[1:]):
-            idx = vi[a:b]
-            mx, my = _rolling_median(rax[idx], k), _rolling_median(ray[idx], k)
-            sax[idx], say[idx] = mx, my
-            ts = t[idx]
-            lo = np.searchsorted(ts, ts - hw - 1e-9, side="left")
-            hi = np.searchsorted(ts, ts + hw + 1e-9, side="right") - 1
-            span = ts[hi] - ts[lo]
-            ok = span >= _MIN_SPAN * p["speed_window_s"]
-            sp = np.full(len(idx), np.nan)
-            if ok.any():
-                d = np.hypot(mx[hi[ok]] - mx[lo[ok]], my[hi[ok]] - my[lo[ok]])
-                sp[ok] = d / span[ok]
-            wild = sp > p["max_speed_mps"]
-            n_implausible += int(wild.sum())
-            sp[wild] = np.nan
-            speed[idx] = sp
+    med_dt = float(np.median(dt[vi])) if vi.size else 0.2
+    k = max(1, int(round(p["smooth_s"] / med_dt)) if med_dt > 0 else 1)
+    result = batch("motion", (k // 2, p["speed_window_s"], _MIN_SPAN,
+                              p["max_speed_mps"], np.nan),
+                   (t[vi], seg[vi], rax[vi], ray[vi]), 1 + 3 * len(vi))
+    n_implausible = int(result[0])
+    sax, say, speed = np.full((3, n), np.nan)
+    sax[vi], say[vi], speed[vi] = result[1:].reshape(-1, 3).T
     sx, sy = _to_absolute(sax, say, alliance, year)
     return Track(t=t, dt=dt, teleop=teleop, valid=valid, seg=seg, ax=sax, ay=say,
                  x=sx, y=sy, speed=speed, held_s=held_secs, n_held_runs=held_runs, held_kept_s=held_kept,
@@ -204,21 +139,9 @@ def sustained_max(track: Track, sustain_s: float, mask: Optional[np.ndarray] = N
     window spanning >= sustain_s) of the window's minimum speed. A label jump
     spikes the speed for about one speed window only, so a sustain longer than
     ``speed_window_s`` keeps such spikes out. ``mask`` restricts the samples."""
-    best = None
-    sel = ~np.isnan(track.speed) & (track.seg >= 0)
+    selected = ~np.isnan(track.speed)
     if mask is not None:
-        sel &= mask
-    for a, b in runs(sel):
-        idx = np.arange(a, b + 1)
-        # split where the segment changes inside the run
-        cuts = np.flatnonzero(np.diff(track.seg[idx]) != 0) + 1
-        for part in np.split(idx, cuts):
-            ts, sp = track.t[part], track.speed[part]
-            if len(part) < 2 or ts[-1] - ts[0] < sustain_s - 1e-9:
-                continue
-            hi = np.searchsorted(ts, ts + sustain_s - 1e-9, side="left")
-            for i in np.flatnonzero(hi < len(ts)):
-                v = float(sp[i:hi[i] + 1].min())
-                if best is None or v > best:
-                    best = v
-    return best
+        selected &= mask
+    segments = np.where(selected, track.seg, -1)
+    best = batch("sustained", (sustain_s,), (track.t, segments, track.speed), 1)[0]
+    return float(best) if best >= 0 else None

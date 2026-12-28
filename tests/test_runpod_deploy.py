@@ -304,6 +304,11 @@ def test_filtered_code_tar_from_head():
     assert len(data) < 20_000_000
     tf = tarfile.open(fileobj=io.BytesIO(data))
     assert set(tf.getnames()) >= set(names)
+    for folder, target in (("web/blood", "scorer"), ("web/scouting/blood", "scouting")):
+        assert f"{folder}/package.blood" in names
+        library = f".parallax-dev/blood/{target}.so"
+        assert library in names
+        assert tf.extractfile(library).read(4) == b"\x7fELF"
 
 
 def test_shell_scripts_parse():

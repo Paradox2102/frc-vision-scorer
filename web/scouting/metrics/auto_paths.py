@@ -49,6 +49,7 @@ from scipy.spatial.distance import squareform
 
 from web.field.season import season_for_year
 from web.scouting import field_rules, geometry
+from web.scouting.compute import batch
 from web.scouting.model import MatchData, Sample
 from web.scouting.registry import Metric, register
 
@@ -64,33 +65,9 @@ def match_sort_key(md: MatchData) -> tuple:
 def resample(path: list[Sample], auto_s: float, grid_s: float, max_gap_s: float) -> np.ndarray:
     """(n_grid, 2) array of (ax, ay) on t = 0, grid_s, .. auto_s; NaN where unseen."""
     n = int(round(auto_s / grid_s)) + 1
-    out = np.full((n, 2), np.nan)
-    if not path:
-        return out
-    pts = sorted(path, key=lambda s: s.t_match)
-    ts, xs, ys = [], [], []
-    for s in pts:                        # drop duplicate timestamps (keep the first)
-        if ts and s.t_match <= ts[-1]:
-            continue
-        ts.append(float(s.t_match)); xs.append(float(s.ax)); ys.append(float(s.ay))
-    t = np.asarray(ts)
-    grid = np.arange(n) * grid_s
-    eps = 1e-9
-    for i, g in enumerate(grid):
-        if g < t[0] - eps or g > t[-1] + eps:
-            continue
-        j = int(np.searchsorted(t, g + eps, side="right")) - 1   # t[j] <= g
-        if abs(t[j] - g) <= eps:
-            out[i] = (xs[j], ys[j])
-            continue
-        if j + 1 >= len(t):
-            continue
-        gap = t[j + 1] - t[j]
-        if gap > max_gap_s + eps:
-            continue
-        w = (g - t[j]) / gap
-        out[i] = (xs[j] + w * (xs[j + 1] - xs[j]), ys[j] + w * (ys[j + 1] - ys[j]))
-    return out
+    pts = sorted(path, key=lambda sample: sample.t_match)
+    rows = ([s.t_match for s in pts], [s.ax for s in pts], [s.ay for s in pts])
+    return batch("resample", (grid_s, max_gap_s, np.nan), rows, 2 * n).reshape(n, 2)
 
 
 def _valid(grid: np.ndarray) -> np.ndarray:
@@ -101,24 +78,8 @@ def path_distance(a: np.ndarray, b: np.ndarray, grid_s: float, max_shift_s: floa
                   min_overlap_frac: float, min_overlap_s: float) -> float:
     """Mean point distance of a(t) vs b(t+s), minimised over shifts s; inf if
     no shift has enough overlap."""
-    va, vb = _valid(a), _valid(b)
-    shorter_s = min(int(va.sum()), int(vb.sum())) * grid_s
-    need = max(min_overlap_s, min_overlap_frac * shorter_s)
-    n = len(a)
-    k_max = int(round(max_shift_s / grid_s))
-    best = math.inf
-    for k in range(-k_max, k_max + 1):
-        # pair a[i] with b[i + k]
-        lo, hi = max(0, -k), min(n, n - k)
-        if hi <= lo:
-            continue
-        both = va[lo:hi] & vb[lo + k:hi + k]
-        cnt = int(both.sum())
-        if cnt == 0 or cnt * grid_s < need - 1e-9:
-            continue
-        d = np.linalg.norm(a[lo:hi][both] - b[lo + k:hi + k][both], axis=1).mean()
-        best = min(best, float(d))
-    return best
+    settings = (grid_s, round(max_shift_s / grid_s), min_overlap_frac, min_overlap_s, math.inf)
+    return float(batch("distance", settings, (a, b), 1)[0])
 
 
 def _reflect(grid: np.ndarray, width: float) -> np.ndarray:

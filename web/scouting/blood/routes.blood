@@ -1,0 +1,131 @@
+namespace scouting
+
+// Own=1, neutral=2. Start a visit at the first sample of a confirmed
+// dwell. A gap erases the state, a barrier only pauses the dwell clock.
+// Output contains the gap count and rows [zone, start, dwell, return, cycle].
+@export("px_cycles")
+pub fn cycles(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() < 5 || (p.len()-5)%3 != 0 { return 0 }
+    let n = (p.len()-5)/3
+    if out.len() != 1+5*n { return 0 }
+    for i in 0..out.len() { out[i] = 0.0 }
+    let state: u64 = 0
+    let candidate: u64 = 0
+    let start: f64 = 0.0
+    let dwell: f64 = 0.0
+    let last: f64 = 0.0
+    let have_last = false
+    let visit: u64 = 0
+    for i in 0..n {
+        let row = 5+3*i
+        let t = p[row]
+        let x = p[row+1]
+        if i > 0 && t-p[row-3] > p[4] {
+            out[0] += 1.0
+            state = 0
+            candidate = 0
+            have_last = false
+        }
+        let zone: u64 = if x <= p[0] { 1 }
+            else if x >= p[1] && x <= p[2] { 2 } else { 0 }
+        if zone == 0 { continue }
+        if zone == state {
+            out[visit+2] += p[row+2]
+            candidate = 0
+            continue
+        }
+        if candidate != zone {
+            candidate = zone
+            start = t
+            dwell = 0.0
+        }
+        dwell += p[row+2]
+        if dwell+1e-9 < p[3] { continue }
+        visit = 1+5*i
+        out[visit] = zone.to_f64()
+        out[visit+1] = start
+        out[visit+2] = dwell
+        if zone == 1 && state == 2 { out[visit+3] = 1.0 }
+        out[visit+4] = -1.0
+        if zone == 2 {
+            if have_last && state == 1 { out[visit+4] = start-last }
+            last = start
+            have_last = true
+        }
+        state = zone
+        candidate = 0
+    }
+    1
+}
+
+// Interpolate a sorted path once, keeping the first of coincident samples.
+// The grid outside the covered time or inside a long gap stays unknown.
+@export("px_resample")
+pub fn resample(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() < 3 || (p.len()-3)%3 != 0 || out.len()%2 != 0 { return 0 }
+    let n = (p.len()-3)/3
+    for i in 0..out.len() { out[i] = p[2] }
+    if n == 0 { return 1 }
+    let a: u64 = 3
+    let b: u64 = 6
+    for i in 0..(out.len()/2) {
+        let g = i.to_f64()*p[0]
+        if g < p[3]-1e-9 || g > p[3*n]+1e-9 { continue }
+        while b < p.len() && p[b] <= g+1e-9 {
+            if p[b] > p[a] { a = b }
+            b += 3
+        }
+        if (p[a]-g).abs() <= 1e-9 {
+            out[2*i] = p[a+1]
+            out[2*i+1] = p[a+2]
+        } else if b < p.len() && p[b]-p[a] <= p[1]+1e-9 {
+            let w = (g-p[a])/(p[b]-p[a])
+            for j in 1..3u64 { out[2*i+j-1] = p[a+j]+w*(p[b+j]-p[a+j]) }
+        }
+    }
+    1
+}
+
+// Compare two autonomous paths under bounded positive and negative time shifts.
+@export("px_distance")
+pub fn distance(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() < 5 || (p.len()-5)%4 != 0 || out.len() != 1 || p[1] < 0.0 { return 0 }
+    let n = (p.len()-5)/4
+    let na: f64 = 0.0
+    let nb: f64 = 0.0
+    for i in 0..n {
+        let a = p[5+4*i]
+        let b = p[7+4*i]
+        if a == a { na += 1.0 }
+        if b == b { nb += 1.0 }
+    }
+    let need = std.num.max(p[3],p[2]*(std.num.min(na,nb)*p[0]))
+    let limit = std.num.min(n.to_f64(),p[1]).to_u64()
+    out[0] = p[4]
+    for shift in 0..(limit+1) {
+        for direction in 0..2u64 {
+            if shift == 0 && direction == 1 { continue }
+            let count: f64 = 0.0
+            let total: f64 = 0.0
+            for i in 0..(n-shift) {
+                let a = 5+4*(i+shift*direction)
+                let b = 7+4*(i+shift*(1-direction))
+                if p[a] != p[a] || p[b] != p[b] { continue }
+                let dx = p[a]-p[b]
+                let dy = p[a+1]-p[b+1]
+                total += (dx*dx+dy*dy).sqrt()
+                count += 1.0
+            }
+            if count > 0.0 && count*p[0] >= need-1e-9 && total/count < out[0] {
+                out[0] = total/count
+            }
+        }
+    }
+    1
+}
+
+test "a gap cannot create a cycle" {
+    let result = Vec.filled<f64>(11,0.0)
+    assert cycles([4.0,6.0,10.0,0.1,0.5,0.0,7.0,0.1,2.0,2.0,0.1],mut result) == 1
+    assert result[0] == 1.0 && result[9] == 0.0
+}

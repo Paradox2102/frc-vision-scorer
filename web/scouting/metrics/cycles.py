@@ -20,6 +20,7 @@ from __future__ import annotations
 import numpy as np
 
 from web.scouting import field_rules, ranking
+from web.scouting.compute import batch
 from web.scouting.geometry import field_dims
 from web.scouting.ranking import r
 from web.scouting.registry import Metric, register
@@ -35,49 +36,18 @@ def run_cycles(tr, own_max: float, neu_lo: float, neu_hi: float, min_dwell: floa
     if tr is None:
         return out
     vi = np.flatnonzero(tr.valid)
-    state = None
-    cand, cand_t0, cand_dwell = None, None, 0.0
-    visit_dwell = 0.0            # in-zone seconds of the current counted visit
-    last_neutral_t = None        # entry time of the counted neutral visit before now
-    prev_t = None
-    for i in vi:
-        t, ax, dt = float(tr.t[i]), float(tr.ax[i]), float(tr.dt[i])
-        if prev_t is not None and t - prev_t > max_gap:
-            if state is not None:
-                out["visits"][state].append(visit_dwell)
-            out["gaps"] += 1
-            state, cand, cand_dwell, visit_dwell, last_neutral_t = None, None, 0.0, 0.0, None
-        prev_t = t
-        if ax <= own_max:
-            z = OWN
-        elif neu_lo <= ax <= neu_hi:
-            z = NEUTRAL
-        else:
-            z = None
-        if z is not None and z == state:
-            visit_dwell += dt
-            cand, cand_dwell = None, 0.0          # back home: pending switch cancelled
-            continue
-        if z is None:
-            continue                               # barrier / opponent zone: no change
-        if cand != z:
-            cand, cand_t0, cand_dwell = z, t, 0.0
-        cand_dwell += dt
-        if cand_dwell + 1e-9 >= min_dwell:
-            if state is not None:
-                out["visits"][state].append(visit_dwell)
-            if state == NEUTRAL and z == OWN:
-                period = "teleop" if _period_at(tr, cand_t0) else "auto"
-                out["cycles"][period] += 1
-                out["cycle_return_times"].append(cand_t0)
-            if z == NEUTRAL:
-                if last_neutral_t is not None and state == OWN:
-                    out["cycle_times"].append(cand_t0 - last_neutral_t)
-                last_neutral_t = cand_t0
-            state, visit_dwell = z, cand_dwell
-            cand, cand_dwell = None, 0.0
-    if state is not None:
-        out["visits"][state].append(visit_dwell)
+    result = batch("cycles", (own_max, neu_lo, neu_hi, min_dwell, max_gap),
+                   (tr.t[vi], tr.ax[vi], tr.dt[vi]), 1 + 5 * len(vi))
+    out["gaps"] = int(result[0])
+    visits = result[1:].reshape(-1, 5)
+    for zone, start, dwell, returned, interval in visits[visits[:, 0] > 0]:
+        out["visits"][OWN if zone == 1 else NEUTRAL].append(float(dwell))
+        if returned:
+            period = "teleop" if _period_at(tr, start) else "auto"
+            out["cycles"][period] += 1
+            out["cycle_return_times"].append(float(start))
+        if interval >= 0:
+            out["cycle_times"].append(float(interval))
     return out
 
 

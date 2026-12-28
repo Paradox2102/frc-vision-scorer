@@ -218,7 +218,7 @@ def render_dotenv(secrets: dict) -> str:
 # --------------------------------------------------------------------------
 def main_checkout(repo: Path = REPO) -> Path:
     """The main checkout (weights, data, .env live there even in worktrees —
-    same rule as web/students/paths.py)."""
+    same location as the model checkpoints)."""
     try:
         common = subprocess.run(["git", "-C", str(repo), "rev-parse", "--git-common-dir"],
                                 capture_output=True, text=True, check=True).stdout.strip()
@@ -261,25 +261,22 @@ class WeightSpec:
     judge: bool = False  # local FRC Judge only; skipped by `up --no-judge`
     sam2: bool = False   # skipped by `up --no-sam2-fallback`
 
-# Every weight file the DEFAULT config loads (Nov 12 2026), resolved the same
-# way the code does: PROJECT_ROOT-relative in app.py, main-checkout-relative in
-# web/students/paths.py (which falls back to the repo root when there is no
-# git checkout, i.e. on the pod). Unused variants (s1_nosynth, s4_r*, base
-# bumper/hub fallbacks, gapfill, sam2 large/base+) are deliberately absent.
+# The deployment baseline uses the split hub and bumper detectors.
+# Load actual checkpoints from the model checkout, never LFS pointers.
 WEIGHTS = (
     WeightSpec("runs/train/hub_zone_yolo26s_2026cur_v2/weights/best.pt",
-               "app.py MODEL_PATH (main 3-class detector; preferred over hub_zone_yolo26s base)"),
+               "hub detector (main 3-class detector; preferred over hub_zone_yolo26s base)"),
     WeightSpec("runs/train/frc_bumpers_equipment_hardneg/weights/best.pt",
-               "app.py BUMPER_MODEL_PATH (hard-negative bumper detector; preferred over frc_bumpers base)"),
+               "bumper detector (hard-negative bumper detector; preferred over frc_bumpers base)"),
     WeightSpec("runs/train/frc_bumpers_2026cur_v3/weights/best.pt",
-               "web/students/paths.py BUMPER_WEIGHTS (window-label student detector)"),
+               "web/inference/student.blood (window-label student detector)"),
     WeightSpec("yolo26n.pt", "person detector (bootstrap downloads it if absent)", required=False),
     WeightSpec("data/teacher/models/s1_digits.pt",
                "window_labels_reader=student_only (S1 digit reader)"),
     WeightSpec("data/teacher/models/s4_embedder.pt",
                "robot_embedder=s4 (S4 same-robot embedder)"),
     WeightSpec("data/teacher/models/frc_judge_e4b_v3.tar",
-               "web/frc_judge/server.py (Gemma 4 E4B FRC Judge v3 LoRA adapter)", judge=True),
+               "web/judge (Gemma 4 E4B FRC Judge v3 LoRA adapter)", judge=True),
     WeightSpec("checkpoints/sam2.1_hiera_small.pt",
                "tracking_backend=sam2 fallback only (if facebook/sam3 access fails)",
                required=False, sam2=True),
@@ -367,8 +364,12 @@ def filtered_code_tar(ref: str, repo: Path = REPO) -> tuple[bytes, list]:
         workers = set(src.extractfile(manifest).read().decode().splitlines())
         if not workers or workers.difference(src.getnames()):
             raise ValueError("Incomplete model worker manifest")
+    native_driver = "web/bench/pod_job.blood" in src.getnames()
+    if native_driver and workers is None:
+        raise ValueError("Native pod missing the model worker manifest")
     for m in src.getmembers():
-        if workers is not None and m.name.startswith("web/") and m.name.endswith(".py") and m.name not in workers:
+        if (workers is not None and (native_driver or m.name.startswith("web/"))
+                and m.name.endswith(".py") and m.name not in workers):
             continue
         if m.name == "pax_global_header" or not code_member_ok(m.name):
             continue
@@ -781,6 +782,7 @@ def push_tar(st: dict, tar_path: Path, *, replace_code: bool, out=None) -> None:
         clear = (f"cd {POD_APP} && rm -rf src web/field web/scouting web/static web/students data/field "
                  "web/host web/bench web/inference web/judge web/launch web/domain web/vision "
                  "web/storage web/scoring web/hud web/events web/blood web/identity web/insights web/frc_judge && "
+                 "rm -f deploy/runpod/pod_job.py deploy/runpod/host_bench.py deploy/runpod/ensure_person_detector.py && "
                  "{ [ ! -d web ] || find web -maxdepth 1 -type f "
                  "\\( -name '*.py' -o -name '*.sh' -o -name '*.md' \\) -delete; } && ")
     t0 = time.time()
@@ -1373,7 +1375,7 @@ HOST_BENCH_SECONDS = 8
 
 
 def parse_host_bench_output(text: str) -> dict:
-    """Last JSON object line of host_bench.py's stdout."""
+    """Last JSON object line of the hardware probe output."""
     for line in reversed((text or "").strip().splitlines()):
         line = line.strip()
         if line.startswith("{"):
@@ -1381,7 +1383,7 @@ def parse_host_bench_output(text: str) -> dict:
                 return json.loads(line)
             except ValueError:
                 continue
-    return {"error": f"no JSON from host_bench.py: {(text or '').strip()[-200:]!r}"}
+    return {"error": f"no JSON from the hardware probe: {(text or '').strip()[-200:]!r}"}
 
 
 def ensure_host(st: dict, res: dict, redo: bool = False) -> dict:
@@ -1399,12 +1401,13 @@ def ensure_host(st: dict, res: dict, redo: bool = False) -> dict:
         return host
     print(f"host: measuring CPU/GPU fingerprint on the pod (~{HOST_BENCH_SECONDS} s)...", flush=True)
     try:
-        out = ssh_out(st, f"mkdir -p {POD_TUNE} && cd {POD_APP} && .venv/bin/python "
-                          f"deploy/runpod/host_bench.py --seconds {HOST_BENCH_SECONDS} 2>/dev/null "
-                          f"| tee {POD_TUNE}/host.json", timeout=240, check=False)
+        command = pod_entry("hardware")
+        out = ssh_out(st, f"mkdir -p {POD_TUNE} && cd {POD_APP} && {command} && "
+                          f'PARALLAX_MODEL_PYTHON="$PWD/.venv/bin/python" "$@" --seconds {HOST_BENCH_SECONDS} '
+                          f"2>/dev/null | tee {POD_TUNE}/host.json", timeout=240, check=False)
         host = parse_host_bench_output(out)
     except subprocess.TimeoutExpired:
-        host = {"error": "host_bench.py timed out"}
+        host = {"error": "hardware probe timed out"}
     res["host"] = host
     save_tune(res)
     print(profiling.format_host_line(host), flush=True)
@@ -1460,20 +1463,33 @@ def ensure_test_video(st: dict, local_video: Path) -> str:
     return remote
 
 
+def pod_entry(action: str) -> str:
+    """Choose the entry point shipped by the requested Git revision.
+
+    Old comparison refs shipped only Python drivers. A failed native command
+    never retries against a different implementation.
+    """
+    historical = {"job": "pod_job.py", "hardware": "host_bench.py"}[action]
+    return (f"if [ -f web/bench/pod_job.blood ]; then set -- ./parallax pod-{action}; "
+            f"elif [ -f deploy/runpod/{historical} ]; then set -- .venv/bin/python deploy/runpod/{historical}; "
+            "else echo 'Missing pod driver' >&2; exit 1; fi")
+
+
 def pod_job_command(*, video: str, match_key: str, event: str, label: str, config: dict,
                     out: str, log: str, profile: bool = True, extra: str = "") -> str:
-    """Shell command that launches deploy/runpod/pod_job.py DETACHED on the pod.
+    """Shell command that launches the job driver DETACHED on the pod.
     setsid -f forks and returns at once; with a trailing `&` the list ran in a
     background subshell that held ssh's stdout open, so ssh never returned
     (Nov 12 R0 launch hit the 120 s timeout)."""
     jobs_dir = shlex.quote(out.rsplit("/", 1)[0])   # quote() leaves plain paths unchanged
-    return (f"mkdir -p {jobs_dir} && cd {POD_APP} && setsid -f nohup .venv/bin/python "
-            f"deploy/runpod/pod_job.py --video {shlex.quote(video)} --match-key {shlex.quote(match_key)} "
+    command = pod_entry("job")
+    return (f"mkdir -p {jobs_dir} && cd {POD_APP} && {command} && "
+            f'setsid -f nohup "$@" --video {shlex.quote(video)} --match-key {shlex.quote(match_key)} '
             f"--event {shlex.quote(event)} --label {shlex.quote(label)} "
             f"--config-json {shlex.quote(json.dumps(config))} "
             f"--host 127.0.0.1:{POD_PORT} {'' if profile else '--no-profile '}"
             f"{extra.strip() + ' ' if extra and extra.strip() else ''}"
-            f"--out {shlex.quote(out)} > {shlex.quote(log)} 2>&1 < /dev/null; echo started")
+            f"--out {shlex.quote(out)} > {shlex.quote(log)} 2>&1 < /dev/null && echo started")
 
 
 def read_remote_json(st: dict, path: str, timeout: float = 120) -> dict | None:
@@ -1488,7 +1504,7 @@ def read_remote_json(st: dict, path: str, timeout: float = 120) -> dict | None:
 
 
 def pod_job_alive(st: dict, state: dict | None) -> bool:
-    """Is the pod_job.py driver that wrote ``state`` still running?"""
+    """Is the pod job driver that wrote ``state`` still running?"""
     if not state or state.get("status") in ("done", "error"):
         return False
     return ssh_run(st, f"kill -0 {int(state.get('pid', 0))} 2>/dev/null", check=False).returncode == 0
@@ -1496,10 +1512,10 @@ def pod_job_alive(st: dict, state: dict | None) -> bool:
 
 def run_rung_remote(st: dict, rung: profiles.Rung, video: str, poll_s: float = 20,
                     profile: bool = True) -> dict:
-    """Launch (or re-attach to) the detached pod_job.py for this rung and
+    """Launch (or re-attach to) the detached driver for this rung and
     poll its result file until it finishes. With ``profile`` (default) the
     pod-side driver also runs py-spy + nvidia-smi for the job's lifetime
-    (profiling.JobProfiler) and the result carries a ``profile`` summary."""
+    (Blood pod-job) and the result carries a ``profile`` summary."""
     out = f"{POD_TUNE}/jobs/{rung.name}.json"
     state = read_remote_json(st, out)
     alive = pod_job_alive(st, state)
@@ -1527,7 +1543,7 @@ def run_rung_remote(st: dict, rung: profiles.Rung, video: str, poll_s: float = 2
         if not cur:
             if time.time() - t0 > 300:
                 log = ssh_out(st, f"tail -n 30 {POD_TUNE}/jobs/{rung.name}.log", check=False)
-                raise SystemExit(f"pod_job.py wrote nothing after 5 min:\n{log}")
+                raise SystemExit(f"pod-job wrote nothing after 5 min:\n{log}")
             continue
         try:
             state = json.loads(cur)
@@ -1553,19 +1569,15 @@ def score_locally(st: dict, row: dict, local_video: Path, score_shift: float) ->
             return {"error": "could not pull meta.json"}
     rj = dest / "replay_row.json"
     rj.write_text(json.dumps(row.get("replay") or {"id": job_id, "match_key": TUNE_MATCH_KEY}))
-    py = main_checkout() / ".venv" / "bin" / "python"
-    if not py.exists():
-        py = Path(sys.executable)
-    r = subprocess.run([str(py), str(HERE / "score_pulled.py"), "--replay-json", str(rj),
-                        "--meta", str(meta), "--video", str(local_video),
-                        "--match", str(TUNE_MATCH_NUMBER), "--score-shift", str(score_shift)],
-                       capture_output=True, text=True, cwd=str(REPO))
-    if r.returncode != 0:
-        return {"error": (r.stderr or r.stdout)[-600:]}
+    from native_eval import evaluate
+    root = main_checkout()
+    gt = REPO / "data/eval/ground_truth"
     try:
-        return json.loads(r.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        return {"error": r.stdout[-400:]}
+        return evaluate("pulled", "--root", root, "--gt-dir", gt if gt.is_dir() else root / "data/eval/ground_truth",
+                        "--replay-json", rj.resolve(), "--meta", meta.resolve(), "--video", local_video.resolve(),
+                        "--match", TUNE_MATCH_NUMBER, "--score-shift", score_shift)
+    except (OSError, ValueError) as exc:
+        return {"error": str(exc)[-600:]}
 
 
 def _pct(v):
@@ -1807,6 +1819,17 @@ def cmd_pull(args) -> int:
     return 0
 
 
+def pod_snapshot_command() -> str:
+    legacy = ("import sqlite3,sys; s=sqlite3.connect('file:frc_scorer.db?mode=ro', uri=True); "
+              "d=sqlite3.connect(sys.argv[1]); s.backup(d); d.close()")
+    return (
+        f"set -e; cd {POD_APP}; dir=$(mktemp -d); "
+        """trap 'rm -f "$dir/db"; rmdir "$dir"' EXIT; """
+        'if [ -f web/bench/pod_job.blood ]; then ./parallax pod-snapshot "$dir/db"; '
+        f'else .venv/bin/python -c {shlex.quote(legacy)} "$dir/db"; fi; cat "$dir/db"'
+    )
+
+
 def pull_pod(st: dict, with_video: bool = False, out=print) -> dict:
     """Copy one pod's DB snapshot, new replays, event-state files and tune
     results into data/runpod_pull/<podId>/ (never the local DB or
@@ -1815,11 +1838,17 @@ def pull_pod(st: dict, with_video: bool = False, out=print) -> dict:
     dest = PULL_ROOT / pod_id
     dest.mkdir(parents=True, exist_ok=True)
     # 1. consistent DB snapshot on the pod, then copy
-    ssh_run(st, f"cd {POD_APP} && .venv/bin/python -c \"import sqlite3; s=sqlite3.connect('file:frc_scorer.db?mode=ro', "
-                f"uri=True); d=sqlite3.connect('/tmp/frc_pull.db'); s.backup(d); d.close()\"")
     db_out = dest / "frc_scorer.db"
-    with open(db_out, "wb") as f:
-        subprocess.run(ssh_base(st) + ["cat /tmp/frc_pull.db && rm -f /tmp/frc_pull.db"], stdout=f, check=True)
+    with tempfile.NamedTemporaryFile(dir=dest, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            subprocess.run(ssh_base(st) + [pod_snapshot_command()], stdout=f, check=True)
+            f.flush()
+            if tmp.stat().st_size < 100:
+                raise ValueError("No database in pod snapshot")
+            tmp.replace(db_out)
+        finally:
+            tmp.unlink(missing_ok=True)
     out(f"DB -> {db_out} ({fmt_mb(db_out.stat().st_size)})")
     # 2. replays not pulled yet (+ event-state files: calibrations made at the event)
     rdir = dest / "web" / "replays"

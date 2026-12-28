@@ -66,3 +66,8 @@ int32_t pxdb_column_name(sqlite3_stmt *s, int32_t col, uint8_t *dest, size_t len
     if (n <= len) memcpy(dest, src, n);
     return (int32_t)n;
 }
+
+// Both handles refer to the main schema. SQLite takes C strings here.
+sqlite3_backup *pxdb_backup(sqlite3 *dest, sqlite3 *source) {
+    return sqlite3_backup_init(dest, "main", source, "main");
+}

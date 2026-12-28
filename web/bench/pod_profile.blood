@@ -1,0 +1,332 @@
+namespace bench
+
+// Handles are owned by the job. Only children we launched and have not yet
+// reaped can receive signals. No PID from an old job file is ever signalled.
+priv struct ProfileConfig {
+    app:str,dir:str,label:str,port:u16,rate:u64,proc:str="/proc",pidfile:str="",
+    pyspy:str="",smi:str="",duration:u64=7200,check_ns:u64=150000000
+}
+
+priv struct ProfileState {
+    cfg:ProfileConfig,enabled:bool=false,server:Option<ProfileProcess>=.None,
+    worker:Option<ProfileProcess>=.None,existing:Map<u64,u64>=Map.new(),
+    info:Map<str,std.json.Value>=Map.new(),start:u64=0,next_check:u64=0,
+    py_start:u64=0,retry:bool=false,stacks:str=""
+}
+
+priv linear struct PodProfile {
+    state:ProfileState,py:Option<std.sys.IoChild>,gpu:Option<std.sys.IoChild>
+}
+
+priv fn profile_file(cfg:ProfileConfig,suffix:str) -> str {
+    std.path.join(cfg.dir,"${cfg.label}.$suffix")
+}
+
+priv fn profile_valid_label(label:str) -> bool {
+    if label.is_empty() || label.len()>200 || label=="." || label==".." {return false}
+    for i in 0..label.len() {
+        let c=label.byte(i)
+        if !std.text.is_ascii_alnum(c) && c!='.' && c!='-' && c!='_' {return false}
+    }
+    true
+}
+
+priv fn profile_prepare(cfg:ProfileConfig) -> bool needs {std.sys.Fs} {
+    if !profile_valid_label(cfg.label) {return false}
+    std.sys.Fs.make_dir_all(cfg.dir) ?? return false
+    let suffixes:Vec<str>=["pyspy.txt","pyspy.log","gpu.csv"]
+    for suffix in suffixes {
+        let file=profile_file(cfg,suffix)
+        if (try std.sys.Fs.lstat(file)) is .Ok(st) {if st.kind!=.File {return false}}
+    }
+    for suffix in suffixes {
+        let file=profile_file(cfg,suffix)
+        if std.sys.Fs.exists(file) ?? false {std.sys.Fs.remove(file) ?? return false}
+    }
+    true
+}
+
+priv fn profile_binary(app:str) -> str needs {std.sys.Fs,std.sys.Env} {
+    let local=std.path.join(app,".venv/bin/py-spy")
+    if std.sys.Fs.exists(local) ?? false {return local}
+    std.sys.which("py-spy",.AllowScripts) ?? ""
+}
+
+priv fn profile_command(argv:Vec<str>) -> std.sys.Command needs {std.sys.Env} {
+    let cmd=std.sys.argv_command(argv)
+    let env:Vec<str>=[]
+    for key in ["PATH","HOME","TMPDIR","LANG","LD_LIBRARY_PATH","CUDA_VISIBLE_DEVICES","NVIDIA_VISIBLE_DEVICES"] {
+        if std.sys.Env.var(key) is .Some(value) {env.push("$key=$value")}
+    }
+    cmd.env=.Some(move env)
+    cmd
+}
+
+priv fn profile_spawn_gpu(mut state:ProfileState) -> Option<std.sys.IoChild>
+        needs {std.sys.Process,std.sys.Env,std.sys.Fs} {
+    let cfg=state.cfg
+    if cfg.smi.is_empty() {state.info.insert("gpu_error",.Str("nvidia-smi not found"));return .None}
+    let args:Vec<str>=[]
+    // Bound the lifetime even if the driver is killed and cannot reap its
+    // children. Normal shutdown signals our own timeout process, which
+    // forwards TERM to its nvidia-smi child.
+    if std.sys.which("timeout",.AllowScripts) is .Some(timer) {
+        args.push(timer.clone())
+        args.push("--kill-after=10s")
+        args.push("${cfg.duration}s")
+    }
+    args.push(cfg.smi.clone())
+    args.push("--query-gpu=timestamp,index,utilization.gpu,memory.used")
+    args.push("--format=csv,nounits")
+    args.push("-l")
+    args.push("1")
+    args.push("-f")
+    args.push(profile_file(cfg,"gpu.csv"))
+    let opts=std.sys.SpawnOptions{stdin:.Null,stdout:.Null,stderr:.Null,own_group:true,reset_sigpipe:true}
+    let child=std.sys.spawn_io(profile_command(args),opts) ?? {
+        state.info.insert("gpu_error",.Str("could not start nvidia-smi"))
+        return .None
+    }
+    .Some(move child)
+}
+
+priv fn profile_log(cfg:ProfileConfig) -> str needs {std.sys.Fs} {
+    let bytes=std.sys.Fs.read(profile_file(cfg,"pyspy.log")) ?? return ""
+    let i=if bytes.len()>400 {bytes.len()-400}else{0u64}
+    std.text.from_utf8_lossy(bytes[i..bytes.len()]).trim()
+}
+
+priv fn profile_exit(status:std.sys.Exit) -> str {
+    match status {
+        .Code(n)=>"$n"
+        .Signal(n)=>"-$n"
+        .Unknown=>"unknown"
+    }
+}
+
+priv fn profile_launch(mut state:ProfileState,worker:ProfileProcess) -> Option<std.sys.IoChild>
+        needs {std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Fs} {
+    let cfg=state.cfg
+    let .Some(server)=state.server else {return .None}
+    for retry in [false,true] {
+        if !retry && state.retry {continue}
+        // Check identities again just before each launch, particularly on
+        // the second attempt, where the first worker may already have exited.
+        if !profile_checkout(cfg.proc,server.pid,cfg.app) || profile_current(cfg.proc,server).is_none() {return .None}
+        let target=profile_worker(cfg.proc,cfg.app,worker.pid,server) ?? return .None
+        if target.born!=worker.born {return .None}
+        let args:Vec<str>=[cfg.pyspy.clone(),"record","--gil","--rate","${cfg.rate}","--format","raw",
+            "--duration","${cfg.duration}","--output",profile_file(cfg,"pyspy.txt"),"--pid","${worker.pid}"]
+        if retry {args.push("--nonblocking")}
+        let mode=if retry {"nonblocking"}else{"blocking"}
+        let opts=std.sys.SpawnOptions{stdin:.Null,stdout:.File{path:profile_file(cfg,"pyspy.log"),append:true},
+                                     stderr:.MergeStdout,own_group:true,reset_sigpipe:true}
+        let py=std.sys.spawn_io(profile_command(args),opts) ?? {
+            state.info.insert("pyspy_error",.Str("could not start py-spy"))
+            return .None
+        }
+        state.py_start=std.sys.Clock.now()
+        state.retry=retry
+        if (py.wait_within(cfg.check_ns) ?? .None) is .Some(exit) {
+            std.sys.IoChild.abort(move py)
+            let code=profile_exit(exit)
+            let tail=profile_log(cfg)
+            state.info.insert("pyspy_error",.Str("py-spy exited rc=$code ($mode): $tail"))
+            continue
+        }
+        state.info.insert("pyspy_mode",.Str(mode.clone()))
+        let _=state.info.remove("pyspy_error")
+        return .Some(move py)
+    }
+    .None
+}
+
+priv fn profile_begin(move cfg:ProfileConfig,enabled:bool) -> PodProfile
+        needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock} {
+    let state=ProfileState{cfg:move cfg,enabled:enabled}
+    if !enabled {return PodProfile{state:move state,py:.None,gpu:.None}}
+    put(mut state.info,"pyspy_rate",state.cfg.rate)
+    if !profile_prepare(state.cfg) {
+        state.info.insert("profile_error",.Str("Could not prepare safe profiler sidecars."))
+        return PodProfile{state:move state,py:.None,gpu:.None}
+    }
+    state.start=std.sys.Clock.now()
+    state.server=profile_server(state.cfg.proc,state.cfg.app,state.cfg.pidfile,state.cfg.port)
+    if state.server is .Some(owner) {
+        put(mut state.info,"server_pid",owner.pid)
+        state.info.insert("server_pid_from",.Str("port"))
+        // Preexisting workers belong to other jobs.
+        for child in profile_children(state.cfg.proc,state.cfg.app,owner) {
+            state.existing.insert(child.pid,child.born)
+        }
+        if state.cfg.pyspy.is_empty() {
+            state.info.insert("pyspy_error",.Str("py-spy not installed (.venv/bin/py-spy or PATH)"))
+        }else if state.cfg.rate==0 || state.cfg.rate>10000 {
+            state.info.insert("pyspy_error",.Str("invalid py-spy sampling rate"))
+        }
+    }else{
+        state.info.insert("server_pid",.Null)
+        state.info.insert("server_pid_from",.Str("not found"))
+        state.info.insert("pyspy_error",.Str("No verified local scorer listening on :${state.cfg.port}"))
+    }
+    let gpu=profile_spawn_gpu(mut state)
+    PodProfile{state:move state,py:.None,gpu:move gpu}
+}
+
+priv fn pod_profile_start(dir:str,label:str,app_dir:str,port:u16,rate:u64,enabled:bool) -> PodProfile
+        needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock} {
+    let app=std.sys.Fs.resolve(app_dir) ?? app_dir.clone()
+    let cfg=ProfileConfig{app:move app,dir:dir.clone(),label:label.clone(),port:port,rate:rate}
+    if enabled {
+        let logs=std.sys.Env.var_non_empty("FRC_LOGS") ?? "/workspace/logs"
+        cfg.pidfile=std.sys.Env.var_non_empty("FRC_SCORER_PID") ?? std.path.join(logs,"server.pid")
+        cfg.pyspy=profile_binary(cfg.app)
+        cfg.smi=std.sys.which("nvidia-smi",.AllowScripts) ?? ""
+    }
+    profile_begin(move cfg,enabled)
+}
+
+priv fn pod_profile_status(p:PodProfile) -> std.json.Value {
+    if !p.state.enabled {return .Null}
+    let row:Map<str,std.json.Value>=Map.new()
+    if p.state.server is .Some(server) {put(mut row,"server_pid",server.pid)}
+    if p.gpu is .Some(child) {put(mut row,"gpu_log_pid",child.pid())}
+    if p.py is .Some(child) {put(mut row,"pyspy_pid",child.pid())}
+    json(row)
+}
+
+priv fn profile_reap(move child:Option<std.sys.IoChild>,signal:i32,wait_ns:u64) -> Option<str>
+        needs {std.sys.Process} {
+    match move child {
+        .None=>.None
+        .Some(c)=>{
+            defer std.sys.IoChild.abort(move c)
+            let status=c.try_wait() ?? return .Some("could not query profiler")
+            if status is .Some(code) {
+                if code!=.Code(0) {return .Some("exited early rc=${profile_exit(code)}")}
+            }else{
+                std.sys.Process.kill(c.pid().to_u64(),signal) ?? return .Some("could not signal profiler")
+                if (c.wait_within(wait_ns) ?? .None).is_none() {return .Some("did not flush on shutdown")}
+            }
+            .None
+        }
+    }
+}
+
+priv fn profile_advance(mut state:ProfileState,move active:Option<std.sys.IoChild>) -> Option<std.sys.IoChild>
+        needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock} {
+    // A native job uses successive Python model workers. Keep one sampler at
+    // a time so concurrent camera workers cannot double-count wall time.
+    match move active {
+        .None=>()
+        .Some(py)=>{
+            let target_alive=if state.worker is .Some(worker) {
+                profile_current(state.cfg.proc,worker).is_some()
+            }else{false}
+            let exit=py.try_wait() ?? .None
+            if target_alive && exit.is_none() {return .Some(move py)}
+            let error=profile_reap(.Some(move py),2,60000000000)
+            if target_alive {
+                if !state.retry && elapsed(state.py_start)<3.0 && error.is_some() {
+                    state.retry=true
+                    if state.worker is .Some(worker) {return profile_launch(mut state,worker)}
+                }
+                let reason=error ?? "exited"
+                let tail=profile_log(state.cfg)
+                state.info.insert("pyspy_error",.Str("py-spy $reason: $tail"))
+                return .None
+            }
+            let output=profile_file(state.cfg,"pyspy.txt")
+            if (try std.sys.Fs.read(output)) is .Ok(bytes) {
+                std.sys.Fs.remove(output) ?? {
+                    state.info.insert("pyspy_error",.Str("Could not rotate profiler output"))
+                    return .None
+                }
+                state.stacks.push(std.text.from_utf8_lossy(bytes))
+                if !state.stacks.ends_with("\n") {state.stacks.push("\n")}
+            }
+            state.worker=.None
+            state.retry=false
+        }
+    }
+    let .Some(server)=state.server else {return .None}
+    for child in profile_children(state.cfg.proc,state.cfg.app,server) {
+        if state.existing.lookup(child.pid)==.Some(child.born) {continue}
+        state.existing.insert(child.pid,child.born)
+        state.worker=.Some(child)
+        put(mut state.info,"model_worker_pid",child.pid)
+        return profile_launch(mut state,child)
+    }
+    .None
+}
+
+priv fn pod_profile_tick(mut p:PodProfile) needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock} {
+    if !p.state.enabled || p.state.info.contains("pyspy_error") || p.state.server.is_none() {return}
+    let now=std.sys.Clock.now()
+    if now<p.state.next_check {return}
+    p.state.next_check=now+250000000
+    let active=p.py.take()
+    let next=profile_advance(mut p.state,move active)
+    let _=profile_reap(std.mem.replace(mut p.py,move next),2,60000000000)
+}
+
+priv fn profile_summary(move state:ProfileState,wall:f64,ticks:Option<u64>) -> std.json.Value needs {std.sys.Fs} {
+    if !state.enabled {return .Null}
+    let files:Vec<str>=[]
+    if !state.info.contains("profile_error") {
+        num(mut state.info,"profiled_s",wall,1)
+        if ticks is .Some(delta) {
+            // Linux procfs reports these four counters in USER_HZ (100).
+            if wall>0.0 {num(mut state.info,"server_cpu_cores_mean",delta.to_f64()/100.0/wall,2)}
+        }
+        let py=profile_file(state.cfg,"pyspy.txt")
+        if !state.stacks.is_empty() {
+            if (try std.sys.Fs.read(py)) is .Ok(last) {state.stacks.push(std.text.from_utf8_lossy(last))}
+            std.sys.Fs.write_atomic(py,std.bytes.of_str(state.stacks)) ?? {
+                state.info.insert("pyspy_error",.Str("Could not flush combined profiler output"))
+            }
+        }
+        if (try std.sys.Fs.read(py)) is .Ok(raw) {
+            let roots=profile_module_roots(state.cfg.app)
+            let samples=profile_pyspy(mut state.info,std.text.from_utf8_lossy(raw),roots)
+            let seconds=rounded(wall,1)
+            if seconds>0.0 && state.cfg.rate>0 {
+                num(mut state.info,"gil_held_frac",samples.to_f64()/(seconds*state.cfg.rate.to_f64()),3)
+            }
+            files.push("${state.cfg.label}.pyspy.txt")
+        }else if !state.info.contains("pyspy_error") {
+            let msg=if state.worker.is_some() {"no output file: ${profile_log(state.cfg)}"}
+                    else{"no new Python model worker observed"}
+            state.info.insert("pyspy_error",.Str(move msg))
+        }
+        let gpu=profile_file(state.cfg,"gpu.csv")
+        if (try std.sys.Fs.read(gpu)) is .Ok(raw) {
+            profile_gpu(mut state.info,std.text.from_utf8_lossy(raw))
+            files.push("${state.cfg.label}.gpu.csv")
+        }else if !state.info.contains("gpu_error") {
+            state.info.insert("gpu_error",.Str("no nvidia-smi output file"))
+        }
+    }
+    put(mut state.info,"files",files)
+    json(state.info)
+}
+
+priv fn pod_profile_finish(move p:PodProfile) -> std.json.Value
+        needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    let PodProfile{state,py,gpu}=move p
+    let seconds=elapsed(state.start)
+    let ticks:Option<u64>=.None
+    if state.server is .Some(owner) {
+        if profile_current(state.cfg.proc,owner) is .Some(end) {
+            if end.ticks>=owner.ticks {ticks=.Some(end.ticks-owner.ticks)}
+        }
+    }
+    if profile_reap(move gpu,15,10000000000) is .Some(error) {
+        state.info.insert("gpu_error",.Str("nvidia-smi $error"))
+    }
+    if profile_reap(move py,2,60000000000) is .Some(error) {
+        let tail=profile_log(state.cfg)
+        state.info.insert("pyspy_error",.Str("py-spy $error: $tail"))
+    }
+    profile_summary(move state,seconds,ticks)
+}

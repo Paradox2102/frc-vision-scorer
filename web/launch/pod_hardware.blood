@@ -1,0 +1,299 @@
+namespace launch
+
+// The pod tuning driver expects one JSON record on stdout. Hardware discovery,
+// timing budgets, units and aggregation live here. Only the CPython loop and
+// SAM loader operations cross into the model environment.
+priv fn hardware_round(n:f64,digits:u64) -> f64 {
+    std.num.parse_f64(std.text.fmt_f64_fixed_ties_even(n,digits)) ?? n
+}
+
+priv fn hardware_quota(quota:str,period:str) -> Option<f64> {
+    let q=std.num.parse_f64(quota.trim()) ?? return .None
+    let p=std.num.parse_f64(period.trim()) ?? return .None
+    if !q.is_finite() || !p.is_finite() || q<=0.0 || p<=0.0 {return .None}
+    .Some(hardware_round(q/p,2))
+}
+
+priv fn hardware_v2(raw:str) -> Option<f64> {
+    let parts=std.text.split_whitespace(raw)
+    if parts.is_empty() || parts[0]=="max" {return .None}
+    hardware_quota(parts[0],if parts.len()>=2 {parts[1].clone()}else{"100000"})
+}
+
+priv fn hardware_limit() -> (Option<f64>,str) needs {std.sys.Fs} {
+    let path="/sys/fs/cgroup"
+    let raw=sys_text("$path/cpu.max")
+    if !raw.is_empty() {return (hardware_v2(raw),"v2")}
+    for name in ["cpu","cpu,cpuacct"] {
+        let quota=sys_text("$path/$name/cpu.cfs_quota_us")
+        let period=sys_text("$path/$name/cpu.cfs_period_us")
+        if !quota.is_empty() && !period.is_empty() {return (hardware_quota(quota,period),"v1")}
+    }
+    (.None,"none")
+}
+
+priv fn hardware_ram(info:str) -> Option<f64> {
+    for row in info.lines() {
+        if !row.starts_with("MemTotal:") {continue}
+        let parts=std.text.split_whitespace(row)
+        if parts.len()<2 {return .None}
+        let kib=std.num.parse_u64(parts[1]) ?? return .None
+        return .Some(hardware_round(kib.to_f64()/1048576.0,1))
+    }
+    .None
+}
+
+priv fn hardware_memory_limit() -> Option<f64> needs {std.sys.Fs} {
+    for file in ["/sys/fs/cgroup/memory.max","/sys/fs/cgroup/memory/memory.limit_in_bytes"] {
+        let raw=std.sys.Fs.read_text(file) ?? continue
+        let bytes=std.num.parse_u64(raw.trim()) ?? return .None
+        if bytes>=1152921504606846976 {return .None}
+        return .Some(hardware_round(bytes.to_f64()/1073741824.0,1))
+    }
+    .None
+}
+
+priv fn hardware_affinity(status:str) -> Option<u64> {
+    // nproc may respect OMP_NUM_THREADS or a quota. Preserve the kernel's
+    // actual affinity mask separately from the effective scheduling budget.
+    for row in status.lines() {
+        let values=row.strip_prefix("Cpus_allowed_list:") ?? continue
+        let count=0u64
+        for part in values.trim().split(",") {
+            let bounds=part.split("-")
+            let lo=std.num.parse_u32(bounds[0]) ?? return .None
+            let hi=if bounds.len()==1 {lo}else{std.num.parse_u32(bounds[1]) ?? return .None}
+            if hi<lo || bounds.len()>2 {return .None}
+            count+=hi.to_u64()-lo.to_u64()+1
+        }
+        if count>0 {return .Some(count)}
+    }
+    .None
+}
+
+priv fn hardware_topology(cpuinfo:str,lscpu:str) -> Map<str,std.json.Value> {
+    let out:Map<str,std.json.Value>=Map.new()
+    for row in lscpu.lines() {
+        let i=row.find(":") ?? continue
+        let key=row[0..i].trim()
+        let v=row[i+1..row.len()].trim()
+        if key=="Model name" && !v.is_empty() {out.insert("model",.Str(move v));continue}
+        if key=="CPU max MHz" || key=="CPU min MHz" {
+            let x=std.num.parse_f64(v) ?? continue
+            if x.is_finite() {out.insert(if key=="CPU max MHz" {"mhz_max"}else{"mhz_min"},std.json.Value.from_f64(x))}
+            continue
+        }
+        let target=match key {
+            "Socket(s)"=>"sockets"
+            "Core(s) per socket"=>"cores_per_socket"
+            "Thread(s) per core"=>"threads_per_core"
+            _=>continue
+        }
+        let n=std.num.parse_u64(v) ?? continue
+        out.insert(move target,std.json.Value.from_u64(n))
+    }
+    let first=true
+    let mhz=0.0
+    let seen=0u64
+    for row in cpuinfo.lines() {
+        let i=row.find(":") ?? continue
+        let key=row[0..i].trim()
+        if key=="model name" && first {
+            let model=row[i+1..row.len()].trim()
+            if !model.is_empty() {out.insert("model",.Str(move model));first=false}
+        }else if key=="cpu MHz" {
+            let value=std.num.parse_f64(row[i+1..row.len()].trim()) ?? continue
+            if value.is_finite() {mhz+=value;seen+=1}
+        }
+    }
+    if seen>0 {out.insert("mhz_now_mean",std.json.Value.from_i64((mhz/seen.to_f64()).round_ties_even().to_i64()))}
+    out
+}
+
+priv fn hardware_cpu() -> (Map<str,std.json.Value>,u64) needs {std.sys.Fs,std.sys.Process} {
+    let out=hardware_topology(sys_text("/proc/cpuinfo"),probe(["env","LC_ALL=C","lscpu"]))
+    if !out.contains("model") {out.insert("model",.Str(probe(["uname","-m"])))}
+    let logical=std.num.parse_u64(probe(["getconf","_NPROCESSORS_ONLN"])) ??
+                std.num.parse_u64(probe(["nproc","--all"])) ?? 1
+    let affinity=hardware_affinity(sys_text("/proc/self/status")) ?? logical
+    let (quota,kind)=hardware_limit()
+    out.insert("logical",std.json.Value.from_u64(logical))
+    out.insert("affinity",std.json.Value.from_u64(affinity))
+    out.insert("cgroup_cpu_quota",json(quota))
+    out.insert("cgroup",.Str(move kind))
+    (move out,affinity)
+}
+
+priv fn hardware_error(msg:str) -> std.json.Value {
+    let fields=std.json.object()
+    fields.push("error",.Str(msg.clone()))
+    std.json.ObjectBuilder.finish(move fields)
+}
+
+priv fn hardware_gpu(output:str,err:str) -> std.json.Value {
+    let lines=output.trim().split("\n")
+    if !lines.is_empty() {
+        let fields=lines[0].split(",")
+        if fields.len()>=3 {
+            let mem=std.num.parse_f64(fields[2].trim()) ?? return hardware_error("invalid GPU memory reading")
+            if !mem.is_finite() || mem<0.0 || mem>1e15 {return hardware_error("invalid GPU memory reading")}
+            let data=std.json.object()
+            data.push("name",.Str(fields[0].trim()))
+            data.push("driver",.Str(fields[1].trim()))
+            data.push("vram_mib",std.json.Value.from_u64(mem.to_u64()))
+            data.push("count",std.json.Value.from_u64(lines.len()))
+            return std.json.ObjectBuilder.finish(move data)
+        }
+    }
+    let msg=if err.trim().is_empty() {output.trim()}else{err.trim()}
+    if msg.is_empty() {return hardware_error("no output")}
+    let n=std.text.floor_char_boundary(msg,std.num.min(msg.len(),200u64))
+    hardware_error(msg[0..n])
+}
+
+priv fn hardware_probe_gpu(enabled:bool) -> std.json.Value needs {std.sys.Process} {
+    if !enabled {
+        let skipped=std.json.object()
+        skipped.push("skipped",.Bool(true))
+        return std.json.ObjectBuilder.finish(move skipped)
+    }
+    let cmd=std.sys.argv_command(["nvidia-smi","--query-gpu=name,driver_version,memory.total","--format=csv,noheader,nounits"])
+    cmd.timeout_ns=20000000000
+    cmd.stdout=.Capture
+    cmd.stderr=.Capture
+    let status=std.sys.Process.run_status(cmd) ?? return hardware_error("nvidia-smi missing or unavailable")
+    hardware_gpu(status.stdout,status.stderr)
+}
+
+@derive(std.Json)
+priv struct LoaderTimings {
+    python:str,pil:Option<str>,iterations:u64,loop_s:f64,jpeg_bytes:u64=0,
+    pil_s:f64=0.0,pil_n:u64=0,load_op:str="",single_s:f64=0.0,single_n:u64=0,
+    parallel_s:f64=0.0,parallel_n:u64=0
+}
+
+priv fn hardware_loader(seconds:f64,threads:u64) -> LoaderTimings
+        needs {std.sys.Env,std.sys.Fs,std.sys.Process} fails {Error} {
+    let local=std.path.join(model_root(),".venv/bin/python")
+    let python=std.sys.Env.var_non_empty("PARALLAX_MODEL_PYTHON") ??
+        if std.sys.Fs.exists(local) ?? false {local.clone()}else{"python3"}
+    let cmd=std.sys.argv_command([move python,"-B","-m","web.model_bench","--host-loader",
+            "${seconds*0.25}","${seconds*0.15}","${seconds*0.3}","$threads"])
+    let env:Vec<str>=[]
+    for key in ["PATH","HOME","TMPDIR","LD_LIBRARY_PATH","PYTHONPATH","LANG","VIRTUAL_ENV","PYTHONNOUSERSITE"] {
+        if std.sys.Env.var(key) is .Some(v) {env.push("$key=$v")}
+    }
+    env.push("CUDA_VISIBLE_DEVICES=")
+    env.push("HIP_VISIBLE_DEVICES=")
+    env.push("OMP_NUM_THREADS=1")
+    env.push("OPENBLAS_NUM_THREADS=1")
+    cmd.env=.Some(move env)
+    cmd.stdout=.Capture
+    cmd.stderr=.Capture
+    cmd.timeout_ns=((120.0+3.0*seconds)*1e9).to_u64()
+    let status=std.sys.Process.run_status(cmd) ?? fail problem("Failed to start the model loader benchmark.")
+    if status.status!=.Code(0) {fail problem("Model loader benchmark failed. Check PARALLAX_MODEL_PYTHON and the model environment.")}
+    let result=std.json.decode<LoaderTimings>(status.stdout) ?? fail problem("Invalid timing reply from the model loader.")
+    if result.loop_s<=0.0 || result.iterations==0 {fail problem("Missing CPython loop timing.")}
+    if result.pil.is_some() && (result.single_n==0 || result.parallel_n==0 || result.pil_n==0 ||
+                              result.single_s<=0.0 || result.parallel_s<=0.0 || result.pil_s<=0.0) {
+        fail problem("Missing image loader timing.")
+    }
+    result
+}
+
+priv fn hardware_metrics(t:LoaderTimings,seconds:f64,threads:u64) -> Map<str,std.json.Value> {
+    let out:Map<str,std.json.Value>=Map.new()
+    out.insert("seconds",json(seconds))
+    out.insert("py_mops",json(hardware_round(t.iterations.to_f64()/t.loop_s/1e6,2)))
+    if t.pil.is_some() {
+        let one=t.single_s*1000.0/t.single_n.to_f64()
+        let many=t.parallel_s*1000.0/t.parallel_n.to_f64()
+        out.insert("jpeg_bytes",json(t.jpeg_bytes))
+        out.insert("pil_ms_per_frame",json(hardware_round(t.pil_s*1000.0/t.pil_n.to_f64(),2)))
+        out.insert("load_op",.Str(t.load_op.clone()))
+        out.insert("load_ms_per_frame",json(hardware_round(one,2)))
+        out.insert("load_frames_1t",json(t.single_n))
+        out.insert("load_threads",json(threads))
+        out.insert("load_ms_per_frame_nt",json(hardware_round(many,2)))
+        out.insert("load_frames_nt",json(t.parallel_n))
+        out.insert("thread_speedup",json(hardware_round(one/many,2)))
+    }
+    out
+}
+
+priv fn hardware_run(args:Vec<str>) -> std.json.Value
+        needs {std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Clock} fails {Error} {
+    let seconds=8.0
+    let gpu=true
+    let threads=0u64
+    let i=1u64
+    while i<args.len() {
+        if args[i]=="--no-gpu" {gpu=false;i+=1;continue}
+        let parts=args[i].split("=")
+        let key=parts[0]
+        let value=if parts.len()==2 {parts[1].clone()}else{
+            if parts.len()>2 || i+1>=args.len() {fail problem("Missing or malformed hardware option.")}
+            i+=1
+            args[i].clone()
+        }
+        if key=="--seconds" {
+            seconds=std.num.parse_f64(value) ?? fail problem("Invalid --seconds.")
+            if !seconds.is_finite() || seconds<0.0 || seconds>1e9 {fail problem("Invalid --seconds.")}
+        }else if key=="--threads" {
+            threads=std.num.parse_u64(value) ?? fail problem("Invalid --threads.")
+            if threads==0 {fail problem("--threads must be positive.")}
+        }else{fail problem("Unknown hardware option.")}
+        i+=1
+    }
+    let start=std.sys.Clock.now()
+    let wall=std.sys.Clock.wall().ns.to_f64()/1e9
+    let (cpu,affinity)=hardware_cpu()
+    if threads==0 {threads=std.num.max(1u64,std.num.min(16u64,affinity))}
+    let result=std.json.object()
+    result.push("hostname",.Str(probe(["uname","-n"])))
+    result.push("kernel",.Str(probe(["uname","-r"])))
+    result.push("cpu",json(cpu))
+    result.push("ram_gb",json(hardware_ram(sys_text("/proc/meminfo"))))
+    result.push("cgroup_mem_gb",json(hardware_memory_limit()))
+    result.push("gpu",hardware_probe_gpu(gpu))
+    let raw=hardware_loader(seconds,threads)?
+    result.push("python",.Str(raw.python.clone()))
+    result.push("pil",json(raw.pil))
+    result.push("bench",json(hardware_metrics(raw,seconds,threads)))
+    result.push("elapsed_s",json(hardware_round((std.sys.Clock.now()-start).to_f64()/1e9,1)))
+    result.push("measured_at",json(wall.round_ties_even().to_i64()))
+    std.json.ObjectBuilder.finish(move result)
+}
+
+priv fn pod_hardware(args:Vec<str>) -> u8
+        needs {std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Stdio} {
+    if args.contains("--help") || args.contains("-h") {
+        emit("Usage: parallax pod-hardware [--seconds N] [--threads N] [--no-gpu]")
+        return 0
+    }
+    match try hardware_run(args) {
+        .Ok(report)=>{emit(report.encode());0}
+        .Err(e)=>{emit(hardware_error(e.message).encode());1}
+    }
+}
+
+test "pod hardware separates CPU affinity and fractional cgroup quotas" {
+    assert hardware_v2("max 100000\n").is_none()
+    assert hardware_v2("400000 100000")==.Some(4.0) && hardware_v2("150000 100000")==.Some(1.5)
+    assert hardware_quota("-1\n","100000\n").is_none()
+    assert hardware_quota("800000","100000")==.Some(8.0)
+    assert hardware_ram("MemTotal:       32000000 kB\nMemFree: 1 kB\n")==.Some(30.5)
+    assert hardware_affinity("Cpus_allowed_list:\t1-4,8,12-16")==.Some(10)
+    let raw="model name\t: AMD EPYC\ncpu MHz: 3000.0\ncpu MHz: 1000.0\n"
+    let topology="Model name: fallback\nCPU max MHz: 3799.0703\nSocket(s): 2\nCore(s) per socket: 32\nThread(s) per core: 2\n"
+    let cpu=hardware_topology(raw,topology)
+    assert cpu.get("model")?.as_str()==.Some("AMD EPYC")
+    assert cpu.get("mhz_now_mean")?.as_i64()==.Some(2000)
+    assert cpu.get("mhz_max")?.as_f64()==.Some(3799.0703)
+    assert cpu.get("sockets")?.as_i64()==.Some(2) && cpu.get("cores_per_socket")?.as_i64()==.Some(32)
+    assert cpu.get("threads_per_core")?.as_i64()==.Some(2)
+    let gpu=hardware_gpu("Example GPU, 121.3, 24576\nOther, 121.3, 25600\n","")
+    assert gpu.get("count")?.as_i64()==.Some(2) && gpu.get("vram_mib")?.as_i64()==.Some(24576)
+    assert hardware_gpu("","no card").get("error")?.as_str()==.Some("no card")
+}

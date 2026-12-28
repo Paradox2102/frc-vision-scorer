@@ -5,7 +5,7 @@ pod by bootstrap.sh (system python3, before the app venv exists) to write the
 starting ``profile.env``.
 
 A "profile" is a set of environment variables exported before web/app.py
-starts. Every knob in web/job_config.py resolves per-job override > runtime
+starts. Every knob in web/domain/catalog_*.blood resolves per-job override > runtime
 setting > env > default, so the env is the server-wide default and the tuner
 can still try a rung per job via ``config_json`` without restarting.
 
@@ -53,7 +53,7 @@ from pathlib import Path
 
 # ---------------------------------------------------------------------------
 # Knob <-> env mapping for the knobs this module touches (must match
-# web/job_config.py KNOBS; tests/test_runpod_deploy.py cross-checks it).
+# web/domain/catalog_*.blood; tests/test_runpod_deploy.py cross-checks it).
 # ---------------------------------------------------------------------------
 KNOB_ENV = {
     "corner_track_stride": "CORNER_TRACK_STRIDE",
@@ -61,7 +61,7 @@ KNOB_ENV = {
     "sam3_chunk_frames": "SAM3_CHUNK_FRAMES",
 }
 
-# Keep the baseline in sync with web/job_config.py.
+# Keep the baseline in sync with web/domain/catalog_*.blood.
 REPO_DEFAULTS = {
     "corner_track_stride": 2,
     "sam3_track_fps": 10.0,
@@ -79,8 +79,8 @@ BASE_ENV = {
     "JUDGE_PHASE_EXCLUSIVE": "1",
     # no vLLM on the pod (see module docstring)
     "VLLM_PHASE_EXCLUSIVE": "0",
-    # Finished jobs kept in the server's in-memory `jobs` dict (web/app.py).
-    # Nothing on a pod reads old ones (pod_job.py polls the DB + replay files),
+    # Finished jobs kept in the server's job queue.
+    # Nothing on a pod reads old ones (pod-job polls the DB + replay files),
     # and at full-SAM3 settings each retained job pins 4-7 GiB of host RAM:
     # Nov 14 2026 vast run, Q2/Q9 idle anon climbed 0 -> 31 GiB over 8 jobs
     # with the default 4.

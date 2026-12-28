@@ -376,7 +376,8 @@ def test_local_backend_runs_sweep_with_fake_pod_job_then_scores(tmp_path, monkey
     monkeypatch.setattr(swarm, "LOCAL_POD_JOB", fake)
     try:
         _sweep_swarm(tmp_path, "loc", [], keys=("2026cur_qm8",))   # no pods at all: local only
-        rc = sweep.cmd_run(_run_args("loc", local=True, local_url=url, poll_s=0.05))
+        rc = sweep.cmd_run(_run_args("loc", local=True, local_url=url, poll_s=0.05,
+                                     local_app_dir=str(cli.main_checkout())))
         out = capsys.readouterr().out
     finally:
         srv.shutdown()
@@ -427,8 +428,12 @@ def test_local_transport_launch_guard_and_driver_alive(tmp_path):
 
 def test_pod_job_has_app_dir_flag():
     import subprocess
-    r = subprocess.run([sys.executable, str(RUNPOD / "pod_job.py"), "--help"], capture_output=True, text=True)
-    assert "--app-dir" in r.stdout
+    from deploy.runpod.native_eval import launcher
+
+    r = subprocess.run(
+        [launcher(), "pod-job", "--help"], capture_output=True, text=True, timeout=10,
+    )
+    assert r.returncode == 0 and "--app-dir" in r.stdout
 
 
 # ----------------------------------------------------------------- scoring: pod replays need a marked pull

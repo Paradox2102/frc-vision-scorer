@@ -128,7 +128,7 @@ PY="$FRC_APP/.venv/bin/python"
 # ---------------------------------------------------------------- 4. prefetch
 if [ "$PREFETCH" = 1 ]; then
   step "person detector"
-  "$PY" "$HERE/ensure_person_detector.py"
+  ./parallax pod-detector
   step "prefetch model weights into $FRC_CACHE"
   "$PY" - <<'PYEOF' || echo "[bootstrap] WARNING: prefetch had failures (see above); first job will retry the downloads"
 import os, sys, traceback
@@ -239,7 +239,7 @@ PYEOF
 step "knob profile"
 PROF_ARGS=(--write-profile "$FRC_APP/profile.env")
 [ "$JUDGE" = 0 ] && PROF_ARGS+=(--no-judge)
-python3 "$HERE/profiles.py" "${PROF_ARGS[@]}"
+./parallax pod-profile "${PROF_ARGS[@]}"
 grep -v '^#' "$FRC_APP/profile.env"
 
 # ---------------------------------------------------------------- 7. server

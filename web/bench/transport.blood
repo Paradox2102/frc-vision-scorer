@@ -1,26 +1,47 @@
 namespace bench
 
-priv fn request(port:u16,route:str,post:Option<std.json.Value>) -> std.json.Value needs {std.sys.Process} fails {Error} {
-    let url = "http://127.0.0.1:$port$route"
-    let args:Vec<str> = ["curl","--disable","--silent","--fail","--globoff","--noproxy","*","--proto","=http",
-                         "--max-time",if post.is_some() {"300"} else {"10"},"--header","Content-Type: application/json"]
-    if post.is_some() {args.push("--data-binary");args.push("@-")}
-    args.push("--url");args.push(url)
-    let out = events.pipe_input(std.sys.argv_command(args),if post is .Some(body) {body.encode()} else {""}) ??
-              fail err("Cannot contact the local scorer. Check --port.")
-    if out.status != .Code(0) {fail err("$route failed. Start ./parallax start in this checkout or check --port.")}
-    std.json.Value.parse(out.stdout) ?? fail err("Invalid reply from $route.")
+// Poll the child between reads so SIGTERM interrupts long event loads and
+// video uploads. Config values travel in the request body through stdin.
+priv fn http_reply(args:Vec<str>,body:str,route:str,signals:std.sys.SignalWatcher) -> std.json.Value
+    needs {std.sys.Process,std.sys.Signals} fails {Error} {
+    let cmd=std.sys.argv_command(args)
+    let opts=std.sys.SpawnOptions.piped()
+    opts.stderr=.Null
+    let child=std.sys.spawn_io(cmd,opts) ?? fail err("Cannot start curl.")
+    defer {std.sys.IoChild.abort(move child)}
+    if !body.is_empty() {child.write_all(body) ?? fail err("Cannot send data to the scorer.")}
+    child.close_stdin()
+    let raw=std.bytes.Bytes.new()
+    loop {
+        check_signal(signals)?
+        let n=child.read_stdout_within(mut raw,250000000) catch {
+            std.sys.IoError {kind,..}=>if kind==.TimedOut {continue} else {fail err("Cannot read scorer response.")}
+        }
+        if n==0 {break}
+        if raw.len()>33554432 {fail err("Oversized scorer response.")}
+    }
+    if (child.wait_within(5000000000) ?? .None)!=.Some(.Code(0)) {fail err("Cannot reach $route. Check the scorer address and log.")}
+    std.json.Value.parse_bytes(raw.view_of()) ?? fail err("Invalid reply from $route.")
 }
 
-priv fn ready(port:u16,key:str) -> Map<str,std.json.Value> needs {std.sys.Process} fails {Error} {
+priv fn request(signals:std.sys.SignalWatcher,port:u16,route:str,post:Option<std.json.Value>,host:str="127.0.0.1",timeout:str="") -> std.json.Value needs {std.sys.Process,std.sys.Signals} fails {Error} {
+    let url = "http://$host:$port$route"
+    let args:Vec<str> = ["curl","--disable","--silent","--fail","--globoff","--noproxy","*","--proto","=http",
+                         "--max-time",if !timeout.is_empty() {timeout.clone()} else if post.is_some() {"300"} else {"10"},"--header","Content-Type: application/json"]
+    if post.is_some() {args.push("--data-binary");args.push("@-")}
+    args.push("--url");args.push(url)
+    http_reply(args,if post is .Some(body) {body.encode()} else {""},route,signals)?
+}
+
+priv fn ready(signals:std.sys.SignalWatcher,port:u16,key:str) -> Map<str,std.json.Value> needs {std.sys.Process,std.sys.Signals} fails {Error} {
     let event = key.split("_")[0]
-    if jbool(request(port,"/api/job/active",.None)?,"job_id") {fail err("Scorer busy. Wait for the current match to finish.")}
-    let data = if jstr(request(port,"/api/status",.None)?,"event_key") == event {
-        request(port,"/api/event/current",.None)?
+    if jbool(request(signals,port,"/api/job/active",.None)?,"job_id") {fail err("Scorer busy. Wait for the current match to finish.")}
+    let data = if jstr(request(signals,port,"/api/status",.None)?,"event_key") == event {
+        request(signals,port,"/api/event/current",.None)?
     } else {
         let body:Map<str,std.json.Value> = Map.new()
         put(mut body,"event_key",event)
-        request(port,"/api/event/load",.Some(json(body)))?
+        request(signals,port,"/api/event/load",.Some(json(body)))?
     }
     let matches = child(data,"matches")
     let ok = for i in 0..matches.len() {
@@ -28,8 +49,8 @@ priv fn ready(port:u16,key:str) -> Map<str,std.json.Value> needs {std.sys.Proces
         if jstr(m,"key") == key {break child(m,"red_teams").len() == 3 && child(m,"blue_teams").len() == 3}
     } else {false}
     if !ok {fail err("Missing match or roster for $key. Check the event in the scorer.")}
-    let status = request(port,"/api/calibration/auto/status?event=$event",.None)?
-    let versions = child(request(port,"/api/calibration/versions?event=$event",.None)?,"versions")
+    let status = request(signals,port,"/api/calibration/auto/status?event=$event",.None)?
+    let versions = child(request(signals,port,"/api/calibration/versions?event=$event",.None)?,"versions")
     let blocked = jbool(status,"running") || versions.len() == 0
     let cameras = child(status,"cameras")
     if cameras is .Object {keys,values} {for i in 0..keys.len() {
@@ -37,7 +58,7 @@ priv fn ready(port:u16,key:str) -> Map<str,std.json.Value> needs {std.sys.Proces
         if state == "running" || state == "ready" || state == "failed" {blocked = true}
     }}
     if blocked {fail err("Finish calibration for $event at http://127.0.0.1:$port/calibrate, check all views and retry.")}
-    let settings = child(request(port,"/api/settings",.None)?,"knobs")
+    let settings = child(request(signals,port,"/api/settings",.None)?,"knobs")
     let base:Map<str,std.json.Value> = Map.new()
     for i in 0..settings.len() {
         let item = settings.at(i) ?? continue
@@ -47,18 +68,22 @@ priv fn ready(port:u16,key:str) -> Map<str,std.json.Value> needs {std.sys.Proces
     base
 }
 
-priv fn upload(port:u16,key:str,video:str,settings:Map<str,std.json.Value>) -> str needs {std.sys.Process} fails {Error} {
-    let url = "http://127.0.0.1:$port/api/infer"
+priv fn upload(s:TimedJob,signals:std.sys.SignalWatcher) -> str
+    needs {std.sys.Process,std.sys.Signals} fails {Error} {
+    let url="http://${s.target.name}:${s.target.port}/api/infer"
+    let video=s.video
+    let key=s.key
     let escaped = std.text.replace(std.text.replace(video,"\\","\\\\"),"\"","\\\"")
-    let args:Vec<str> = ["curl","--disable","--silent","--fail","--globoff","--noproxy","*","--proto","=http","--max-time","600",
-        "--form","video_file=@\"$escaped\"","--form-string","match_key=$key","--form-string","config_json=${std.json.encode(settings)}","--url",url]
-    let command = std.sys.argv_command(args)
-    command.stdout = .Capture
-    command.stderr = .Capture
-    let response = std.sys.Process.run(command) ?? fail err("Video submission failed. Check the scorer log.")
-    let row = std.json.Value.parse(response.stdout) ?? fail err("Invalid submission response.")
+    let args:Vec<str> = ["curl","--disable","--silent","--globoff","--noproxy","*","--proto","=http","--max-time","600",
+        "--form","video_file=@\"$escaped\"","--form-string","match_key=$key","--form","config_json=<-","--url",url]
+    let row=http_reply(args,std.json.encode(s.options),"/api/infer",signals)?
     let id = jstr(row,"job_id")
-    if !replay_id(id) {fail err("Scorer did not issue a job ID.")}
+    if !replay_id(id) {
+        let message=jstr(row,"error")
+        if message.is_empty() {message=jstr(row,"detail")}
+        if message.is_empty() {fail err("Scorer did not issue a job ID.")}
+        fail err("submit failed: ${message[0..std.text.floor_char_boundary(message,std.num.min(300u64,message.len()))]}")
+    }
     id
 }
 
@@ -135,38 +160,25 @@ priv fn control(fd:std.os.Fd,op:u8,payload:[u8]) needs {std.sys.Net,std.sys.Rand
     std.sys.Net.send(fd,bytes) ?? fail err("Scorer connection closed.")
 }
 
-priv fn record(path:str,job:Map<str,std.json.Value>) needs {std.sys.Fs} fails {Error} {
-    let raw = events.pretty(json(job))
+priv fn record(path:str,job:Map<str,std.json.Value>) needs {std.sys.Fs,std.sys.Clock} fails {Error} {
+    let out=job.clone()
+    put(mut out,"updated_at",std.sys.Clock.wall().ns.to_f64()*1e-9)
+    let raw = events.pretty(json(out))
     std.sys.Fs.write_atomic(path,raw) ?? fail err("Cannot save $path.")
 }
 
 priv fn elapsed(start:u64) -> f64 needs {std.sys.Clock} {(std.sys.Clock.now()-start).to_f64()*1e-9}
 
-priv fn memory(mut job:Map<str,std.json.Value>) needs {std.sys.Process} {
-    let cmd = std.sys.argv_command(["nvidia-smi","--query-gpu=memory.used","--format=csv,noheader,nounits"])
-    cmd.stdout = .Capture;cmd.stderr = .Capture
-    std.sys.timeout(mut cmd,2000000000)
-    let v = std.sys.Process.run(cmd) ?? return
-    let peak = (job.get("peak_vram_mib") ?? .Null).as_i64() ?? 0
-    let seen = false
-    for line in v.stdout.lines() {
-        let current = std.num.parse_i64(line.trim()) ?? continue
-        peak = std.num.max(peak,current);seen = true
-    }
-    if seen {
-        let count = (job.get("vram_samples") ?? .Null).as_i64() ?? 0
-        put(mut job,"peak_vram_mib",peak)
-        put(mut job,"vram_samples",count+1)
-    }
-}
-
-priv fn drive(port:u16,id:str,path:str,mut job:Map<str,std.json.Value>) -> str
-    needs {std.sys.Fs,std.sys.Net,std.sys.Clock,std.sys.Random,std.sys.Process} fails {Error} {
-    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port),.Some(std.os.Timespec {sec:10,nsec:0})) ??
-             fail err("Cannot connect to scorer progress stream.")
+priv fn drive(plan:TimedJob,id:str,signals:std.sys.SignalWatcher,mut profile:PodProfile,mut sampler:VramSampler,mut job:Map<str,std.json.Value>) -> str
+    needs {std.sys.Fs,std.sys.Net,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Signals,std.sys.Env} fails {Error} {
+    let fd=for addr in plan.target.addresses {
+        check_signal(signals)?
+        let socket=std.sys.Net.connect(addr,.Some(std.os.Timespec {sec:10,nsec:0})) ?? continue
+        break move socket
+    } else {fail err("Cannot connect to scorer progress stream.")}
     defer {std.sys.Net.close_quiet(move fd)}
     let key = std.enc.base64_str(std.sys.Random.bytes(16) ?? fail err("Could not create WebSocket key."),.Standard)
-    let head = "GET /ws/infer/$id HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    let head = "GET /ws/infer/$id HTTP/1.1\r\nHost: ${plan.target.name}:${plan.target.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
     head.push("Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $key\r\n\r\n")
     std.sys.Net.send(fd,head) ?? fail err("Could not request progress stream.")
     std.sys.Net.set_nonblocking(fd,true) ?? fail err("Could not configure progress stream.")
@@ -175,18 +187,24 @@ priv fn drive(port:u16,id:str,path:str,mut job:Map<str,std.json.Value>) -> str
     let completed = false
     let last = std.sys.Clock.now()
     let ping = last
-    let sample:u64 = 0
+    let sample:u64 = if plan.pod {last+2000000000} else {0}
     let log:u64 = 0
     while true {
+        check_signal(signals)?
         let count = std.sys.Net.recv_upto(fd,mut s.pending,65536) catch {
             std.sys.IoError {kind,..} => if kind == .WouldBlock {65537u64} else {0u64}
         }
         if count == 0 {return if completed {"completed"} else {"closed"}}
         let now = std.sys.Clock.now()
-        if now >= sample {memory(mut job);sample = now+2000000000}
+        if plan.profile {pod_profile_tick(mut profile)}
+        if now>=sample {
+            vram_stats(mut sampler,mut job)
+            if plan.profile {job.insert("profiler",pod_profile_status(profile))}
+            sample=now+2000000000
+        }
         if count == 65537 {
-            if elapsed(last) > 1200.0 {return "closed"}
-            if ready && elapsed(ping) >= 20.0 {control(fd,9,[])?;ping = now}
+            if elapsed(last)>1200.0 {return if completed {"completed"} else {"closed"}}
+            if ready && elapsed(ping) >= 20.0 {control(fd,9,[]) ?? return if completed {"completed"} else {"closed"};ping=now}
             std.sys.Clock.sleep(std.time.millis(50))
             continue
         }
@@ -195,21 +213,24 @@ priv fn drive(port:u16,id:str,path:str,mut job:Map<str,std.json.Value>) -> str
         while true {
             let msg = packet(mut s)? ?? break
             if msg.opcode == 8 {return if completed {"completed"} else {"closed"}}
-            if msg.opcode == 9 {control(fd,10,msg.payload)?;continue}
+            if msg.opcode == 9 {control(fd,10,msg.payload) ?? return if completed {"completed"} else {"closed"};continue}
             if msg.opcode != 1 {continue}
             let v = std.json.Value.parse_bytes(msg.payload) ?? continue
             let kind = jstr(v,"type")
             if kind == "complete" {completed = true;continue}
             if kind == "error" || (kind == "status" && jstr(v,"status") == "error") {
                 let line = jstr(v,"error")
-                put(mut job,"error",if line.is_empty() {jstr(v,"message")} else {line})
+                let message=if line.is_empty() {jstr(v,"message")} else {line}
+                put(mut job,"error",message[0..std.text.floor_char_boundary(message,std.num.min(message.len(),500u64))])
                 return "error"
             }
             if kind != "status" {continue}
             if now >= log {
                 job.insert("progress",child(v,"progress"))
-                job.insert("message",child(v,"message"))
-                record(path,job)?
+                let line=jstr(v,"message")
+                put(mut job,"message",line[0..std.text.floor_char_boundary(line,std.num.min(line.len(),200u64))])
+                if plan.profile {job.insert("profiler",pod_profile_status(profile))}
+                record(plan.path,job)?
                 log = now+5000000000
             }
             if jstr(v,"status") == "completed" {return "completed"}

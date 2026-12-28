@@ -8,7 +8,14 @@ pub struct Connection { priv raw:u64 }
 @derive(Copy)
 pub struct Statement { priv raw:u64 }
 
+@repr(transparent)
+@derive(Copy)
+priv struct Backup { priv raw:u64 }
+
 pub shareable extern service SQLite {
+    fn backup(dest:Connection, source:Connection) -> Option<Backup> = "pxdb_backup"
+    fn copy_pages(handle:Backup, pages:i32) -> i32 = "sqlite3_backup_step"
+    fn finish_backup(handle:Backup) -> i32 = "sqlite3_backup_finish"
     fn connect(path:[u8], readonly:i32) -> Option<Connection> = "pxdb_open"
     fn disconnect(c:Connection) -> i32 = "sqlite3_close_v2"
     fn prepare(c:Connection, sql:[u8]) -> Option<Statement> = "pxdb_prepare"
@@ -274,4 +281,19 @@ test "SQLite preserves empty bytes, null, Unicode, precision and embedded zeros"
         let image = rows[0].image.clone().unwrap_or([])
         assert image.len() == 4 && image[1] == 255 && image[3] == 0
     }
+}
+
+
+// The backup API includes committed pages still in a live WAL and preserves
+// rowids. The caller supplies a fresh private destination in the same volume.
+pub fn snapshot(source:str, destination:str) needs { SQLite } fails { Error } {
+    let db=open_readonly(source)?
+    defer close(move db)
+    let target=open(destination)?
+    defer close(move target)
+    let handle=SQLite.backup(target.conn,db.conn) ?? fail Error{stage:"backup",code:SQLite.error(target.conn)}
+    let copied=SQLite.copy_pages(handle,-1)
+    let done=SQLite.finish_backup(handle)
+    if copied!=101 {fail Error{stage:"copy",code:copied}}
+    if done!=0 {fail Error{stage:"finish",code:done}}
 }

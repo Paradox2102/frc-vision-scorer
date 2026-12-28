@@ -95,7 +95,7 @@ priv fn run_name(key:str) -> str needs {std.sys.Clock} {
 }
 
 priv fn run_job(args:Vec<str>,key:str,plan:std.json.Value)
-    needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Net,std.sys.Random,storage.SQLite,vision.Media} fails {Error} {
+    needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Net,std.sys.Signals,std.sys.Random,storage.SQLite,vision.Media} fails {Error} {
     let name = arg(args,"--name") ?? run_name(key)
     let dir = run_dir(name)?
     if std.sys.Fs.exists(dir) ?? true {fail err("Run $name already exists. Choose a different --name.")}
@@ -125,7 +125,7 @@ priv fn usage() needs {std.sys.Stdio} {
 }
 
 priv fn developer(args:Vec<str>,plan:std.json.Value,inputs:Map<str,str>)
-    needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Net,std.sys.Random,storage.SQLite,vision.Media} fails {Error} {
+    needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Net,std.sys.Signals,std.sys.Random,storage.SQLite,vision.Media} fails {Error} {
     if args.len() < 2 || args.contains("--help") || args.contains("-h") {usage();return}
     let task = args[1]
     let positional:Vec<str> = []

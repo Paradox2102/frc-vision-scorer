@@ -1,0 +1,211 @@
+namespace bench
+
+test "job profile weighs leaves separately from recursive project frames and forwarding callers" {
+    let roots:Set<str>=Set.new()
+    for row in ["app.py","field","sam3"] {roots.insert(row.clone())}
+    assert profile_project_file("/x/.venv/site-packages/sam3/a.py",roots)
+    assert !profile_project_file("/x/web/.venv/site-packages/torch/a.py",roots)
+    assert profile_frame("f.<locals> (field/a.py:10)",roots).key=="f.<locals> (field/a.py)"
+    let stacks=r#"<module> (app.py:10);run (uvicorn/main.py:1);job (app.py:20);hot (field/occ.py:5);pip (field/occ.py:9) 60
+<module> (app.py:10);run (uvicorn/main.py:1);job (app.py:20);hot (field/occ.py:6) 10
+<module> (app.py:10);run (uvicorn/main.py:1);job (app.py:20);sam (sam3/x.py:1);fwd (torch/nn.py:3) 20
+bootstrap (threading.py:1);worker (field/occ.py:30);rec (field/r.py:1);rec (field/r.py:2) 10
+garbage line or zero count
+ignore (app.py:55) 0"#
+    let summary:Map<str,std.json.Value>=Map.new()
+    assert profile_pyspy(mut summary,stacks,roots)==100
+    let data=json(summary)
+    assert jnum(data,"passthrough_hidden")==1.0 && jnum(data,"project_share")==1.0
+    let top=child(data,"gil_top")
+    assert jstr(top.at(0)?,"frame")=="job (app.py)" && jnum(top.at(0)?,"samples")==90.0
+    assert jstr(top.at(1)?,"frame")=="hot (field/occ.py)" && jnum(top.at(1)?,"self_share")==0.1
+    assert jnum(top.at(4)?,"samples")==10.0
+    let inner=child(data,"project_self_top").at(0)?
+    assert jstr(inner,"frame")=="pip (field/occ.py)" && jnum(inner,"share")==0.6
+    assert inner.get_view("self_share").is_none()
+    assert profile_pyspy(mut summary," 4\nbad\nx (a.py) -4\n",roots)==4
+    assert jnum(json(summary),"project_share")==0.0
+}
+
+test "profile GPU parser handles mixed devices, repeated headers, units and dmon" {
+    let csv=r#"timestamp, index, utilization.gpu [%], memory.used [MiB]
+11:01, 1, 99 %, 50000 MiB
+11:01, 0, 10, 9000
+11:02, 0, 60, 12000
+timestamp, index, utilization.gpu [%], memory.used [MiB]
+11:03, 0, 80, 15000
+11:04, 0, [N/A], 15100"#
+    let data:Map<str,std.json.Value>=Map.new()
+    profile_gpu(mut data,csv)
+    let stats=json(data)
+    assert jnum(stats,"gpu_samples")==4.0 && jnum(stats,"gpu_busy_frac")==0.667
+    assert jnum(stats,"gpu_util_mean")==50.0 && jnum(stats,"gpu_util_p50")==60.0
+    assert jnum(stats,"gpu_mem_peak_mib")==15100.0
+    let dmon="# gpu  sm  mem  fb\n# Idx % % MB\n 0 77 30 14000\n0 - - -\n0 20 5 15000"
+    profile_gpu(mut data,dmon)
+    assert jnum(json(data),"gpu_util_mean")==48.5 && jnum(json(data),"gpu_busy_frac")==0.5
+    assert jnum(json(data),"gpu_mem_peak_mib")==15000.0
+}
+
+test "profiling requires an exact model worker command and valid scorer generation" {
+    assert !profile_worker_args(["python3","-u","-B","-m","web.model_worker.test"])
+    assert !profile_worker_args(["sh","-u","-B","-m","web.model_worker"])
+    assert profile_worker_args(["/bin/python3.12","-u","-B","-m","web.model_worker"])
+    assert !profile_valid_label("../sample") && profile_valid_label("R4-fast_1")
+    let stat="1234 (python web (app).py) S 1 1234 1234 0 -1 4194560 100 0 0 0 100 20 3 4 20 0 30 0 345"
+    let info=profile_stat(1234,stat).get()?
+    assert info.parent==1 && info.ticks==127 && info.born==345
+    assert profile_stat(1235,stat).is_none() && profile_stat(1234,"bad").is_none()
+    let sockets:Set<str>=Set.new()
+    profile_sockets(mut sockets,"0: 00000000:1F44 0 0A 0 0 0 0 0 42\n1: 00000000:1F44 0 01 0 0 0 0 0 55",8004)
+    assert sockets.contains("socket:[42]") && !sockets.contains("socket:[55]")
+}
+
+// Disposable procfs and executables let CI test the actual command, signal,
+// flush, fallback and summary logic without touching a GPU or real process.
+priv fn profile_stub(path:str,script:str) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let fd=std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,448)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,std.bytes.of_str(script))?
+}
+
+priv fn profile_fixture(root:str) -> ProfileConfig needs {std.sys.Fs} fails {std.sys.IoError} {
+    let proc="$root/proc"
+    let app="$root/app"
+    for dir in ["net","501/task/501","501/fd","502"] {std.sys.Fs.make_dir_all("$proc/$dir")?}
+    std.sys.write_text("$proc/net/tcp","0: 00000000:1F44 0 0A 0 0 0 0 0 42")?
+    std.sys.write_text("$root/server.pid","501\n")?
+    std.sys.write_text("$proc/501/stat","501 (host) S 1 0 0 0 0 0 0 0 0 0 10 0 0 0 20 0 1 0 300")?
+    std.sys.write_text("$proc/502/stat","502 (python) S 501 0 0 0 0 0 0 0 0 0 5 0 0 0 20 0 1 0 320")?
+    std.sys.Fs.symlink("socket:[42]","$proc/501/fd/8")?
+    std.sys.Fs.symlink("$app/.parallax-dev/blood/parallax","$proc/501/exe")?
+    std.sys.Fs.symlink("/bin/python3.12","$proc/502/exe")?
+    for pid in ["501","502"] {std.sys.Fs.symlink(app,"$proc/$pid/cwd")?}
+    let argv:Vec<u8>=[]
+    for arg in ["python3","-u","-B","-m","web.model_worker"] {
+        argv.append_cloned(std.bytes.of_str(arg))
+        argv.push(0)
+    }
+    std.sys.Fs.write("$proc/502/cmdline",argv)?
+    let spy=r#"#!/bin/sh
+set -eu
+nonblocking=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --output) shift; out=$1 ;;
+        --pid) shift; [ "$1" = 502 ] || exit 2 ;;
+        --nonblocking) nonblocking=1 ;;
+    esac
+    shift
+done
+if [ "$nonblocking" = 0 ]; then echo 'Permission denied'; exit 1; fi
+trap 'printf "%s\n" "root;run (model_worker.py:12);fwd (sam3/predict.py:6) 30" > "$out"; exit 0' INT
+while :; do sleep 0.02; done
+"#
+    let gpu=r#"#!/bin/sh
+set -eu
+while [ "$1" != "-f" ]; do shift; done
+printf "%s\n" 'index,utilization.gpu,memory.used' '0,90,2048' > "$2"
+trap 'exit 0' TERM
+while :; do sleep 0.02; done
+"#
+    profile_stub("$root/spy",spy)?
+    profile_stub("$root/smi",gpu)?
+    ProfileConfig{app:move app,dir:"$root/jobs",label:"R4",port:8004,rate:20,proc:move proc,
+                  pidfile:"$root/server.pid",pyspy:"$root/spy",smi:"$root/smi",duration:5,check_ns:150000000}
+}
+
+test "pod profiling uses owned child handles and streams flushed files into the driver summary" {
+    provide {std.sys.Host} {
+        let temp=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root=temp.path()
+        let cfg=profile_fixture(root)?
+        assert profile_server(cfg.proc,cfg.app,cfg.pidfile,7777).is_none()
+        assert profile_server(cfg.proc,"/wrong",cfg.pidfile,8004).is_none()
+        let p=profile_begin(move cfg,true)
+        let seen=pod_profile_status(p)
+        std.sys.write_text("$root/proc/501/task/501/children","502\n") ?? ()
+        std.sys.write_text("$root/proc/501/stat","501 (host) S 1 0 0 0 0 0 0 0 0 0 35 0 0 0 20 0 1 0 300") ?? ()
+        pod_profile_tick(mut p)
+        let started=pod_profile_status(p)
+        // Simulate the next stage reusing the previous PID. Its start time
+        // identifies a new worker and the two captures must be combined.
+        std.sys.write_text("$root/proc/502/stat","502 (python) S 501 0 0 0 0 0 0 0 0 0 2 0 0 0 20 0 1 0 360") ?? ()
+        p.state.next_check=0
+        pod_profile_tick(mut p)
+        let summary=pod_profile_finish(move p)
+        assert jnum(seen,"server_pid")==501.0 && jnum(seen,"gpu_log_pid")>0.0
+        assert jnum(started,"pyspy_pid")>0.0
+        assert jstr(summary,"pyspy_mode")=="nonblocking" && summary.get_view("pyspy_error").is_none()
+        assert jnum(summary,"pyspy_samples")==60.0 && jnum(summary,"server_cpu_cores_mean")>0.0
+        assert jnum(summary,"gpu_samples")==1.0 && jnum(summary,"gpu_mem_peak_mib")==2048.0
+        let files=child(summary,"files")
+        assert files.len()==2 && text(files.at(0)?)=="R4.pyspy.txt" && text(files.at(1)?)=="R4.gpu.csv"
+    }
+}
+
+test "unknown and disabled targets cannot start a stack profiler" {
+    provide {std.sys.Host} {
+        let temp=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root=temp.path()
+        let cfg=ProfileConfig{app:root.clone(),dir:root.clone(),label:"R0",port:1,rate:20,proc:root.clone()}
+        let idle=profile_begin(cfg.clone(),false)
+        assert pod_profile_finish(move idle).is_null()
+        let active=profile_begin(move cfg,true)
+        pod_profile_tick(mut active)
+        let summary=pod_profile_finish(move active)
+        assert !jstr(summary,"pyspy_error").is_empty() && !jstr(summary,"gpu_error").is_empty()
+        assert child(summary,"files").len()==0
+    }
+}
+
+test "the profiler never attaches to a worker already present at submission" {
+    provide {std.sys.Host} {
+        let temp=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root=temp.path()
+        let cfg=profile_fixture(root)?
+        cfg.smi=""
+        std.sys.write_text("$root/proc/501/task/501/children","502\n")?
+        let p=profile_begin(move cfg,true)
+        pod_profile_tick(mut p)
+        let status=pod_profile_status(p)
+        let summary=pod_profile_finish(move p)
+        assert status.get_view("pyspy_pid").is_none()
+        assert jstr(summary,"pyspy_error").contains("no new Python model worker")
+        assert child(summary,"files").len()==0
+    }
+}
+
+test "blocking profile success and denied attachment both leave usable GPU results" {
+    provide {std.sys.Host} {
+        for denied in [false,true] {
+            let temp=std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let root=temp.path()
+            let cfg=profile_fixture(root)?
+            let content=std.sys.Fs.read_text(cfg.pyspy)?
+            let replacement=if denied {"#!/bin/sh\necho 'Permission denied'\nexit 1\n"}
+                            else{content.replace("nonblocking=0","nonblocking=1")}
+            profile_stub("$root/test-spy",replacement)?
+            cfg.pyspy="$root/test-spy"
+            cfg.smi=""
+            std.sys.Fs.make_dir_all(cfg.dir)?
+            std.sys.write_text("$root/jobs/R4.pyspy.txt","stale 999\n")?
+            let p=profile_begin(move cfg,true)
+            std.sys.write_text("$root/proc/501/task/501/children","502\n") ?? ()
+            std.sys.write_text("$root/jobs/R4.gpu.csv","index,utilization.gpu,memory.used\n0,81,200\n") ?? ()
+            pod_profile_tick(mut p)
+            let summary=pod_profile_finish(move p)
+            assert jnum(summary,"gpu_samples")==1.0 && jnum(summary,"gpu_util_mean")==81.0
+            if denied {
+                assert jstr(summary,"pyspy_error").contains("Permission denied")
+                assert summary.get_view("pyspy_samples").is_none() && child(summary,"files").len()==1
+            }else{
+                assert jstr(summary,"pyspy_mode")=="blocking" && jnum(summary,"pyspy_samples")==30.0
+            }
+        }
+    }
+}

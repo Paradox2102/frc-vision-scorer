@@ -22,6 +22,11 @@ priv fn print_help() needs {std.sys.Stdio} {
     emit("  native annotate [--port PORT] Label ground-truth robot tracks on localhost")
     emit("  native boxes [--port PORT]   Annotate and prune training crops on localhost")
     emit("  vllm list | start KEY | stop  Inspect or manage the local reader")
+    emit("  pod-job --help              Submit and monitor a detached job")
+    emit("  pod-hardware [--no-gpu]     Measure CPU and GPU capacity")
+    emit("  pod-snapshot FILE           Back up the live scorer database")
+    emit("  pod-profile [--show]        Inspect or write the deployment profile")
+    emit("  pod-detector                Provision the person detector for this checkout")
     emit("  benchmarks [--check]        Rebuild or verify the hardware comparison table")
     emit("  benchmark [--apply|--presets|--clear] [--export FILE] [--provider NAME] [--json]")
     emit("  start                        Run the scorer in the foreground")
@@ -104,10 +109,15 @@ priv fn ui_port(args:Vec<str>) -> Option<u16> fails {Error} {
 }
 
 priv fn cli(args:Vec<str>) -> u8
-    needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Signals,std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.Stdio,vision.Media,hud.Draw,storage.SQLite,Window,std.tasks.Tasks}
+    needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Signals,std.sys.Net,std.sys.Dns,std.sys.Poll,std.sys.Random,std.sys.Stdio,vision.Media,hud.Draw,storage.SQLite,Window,std.tasks.Tasks}
     fails {Error} {
     if args.is_empty() {return ui_serve(default_action()=="desktop",.None)}
     if args[0]=="evaluate" {return bench.tools(args)}
+    if args[0]=="pod-job" {return bench.pod_job(args)}
+    if args[0]=="pod-hardware" {return pod_hardware(args)}
+    if args[0]=="pod-snapshot" {return pod_snapshot(args)?}
+    if args[0]=="pod-profile" {return pod_profile(args)?}
+    if args[0]=="pod-detector" {return provision_detector(args)?}
     if args.contains("--help") || args.contains("-h") {print_help();return 0}
     let action=args[0]
     if action=="vllm" {return vllm_cli(args)?}

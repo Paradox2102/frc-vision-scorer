@@ -3,7 +3,6 @@ no pods, no RunPod API, no ssh, no YouTube)."""
 from __future__ import annotations
 
 import argparse
-import asyncio
 import io
 import json
 import shutil
@@ -1191,60 +1190,7 @@ def test_stop_one_confirmation_for_all(monkeypatch):
     assert [c[1].rsplit("/", 2)[-2] for c in calls] == ["a", "b"]
 
 
-# ----------------------------------------------------------------- pod_job
-def test_pod_job_keeps_waiting_when_websocket_closes(monkeypatch, tmp_path):
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("pod_job_t", RUNPOD / "pod_job.py")
-    pj = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(pj)
-
-    def http_json(url, body=None, timeout=300):
-        return {"job_id": None} if url.endswith("/api/job/active") else {"event_key": "2026tst"}
-    monkeypatch.setattr(pj, "http_json", http_json)
-    monkeypatch.setattr(pj.subprocess, "run", lambda *a, **k: types.SimpleNamespace(stdout='{"job_id": "J1"}',
-                                                                                     stderr=""))
-
-    class NoSampler:
-        peak, n = 0, 0
-
-        def start(self):
-            pass
-
-        def stop(self):
-            pass
-    monkeypatch.setattr(pj, "VramSampler", NoSampler)
-
-    async def drive(host, job_id, rec):
-        return "closed"
-    monkeypatch.setattr(pj, "drive", drive)
-    checks = {"n": 0}
-
-    def final_ready(job_id, want):
-        checks["n"] += 1
-        return checks["n"] >= 4          # the job finishes a while after the ws dropped
-    monkeypatch.setattr(pj, "final_ready", final_ready)
-    monkeypatch.setattr(pj, "replay_row", lambda job_id: {"id": job_id, "timings": "{}"})
-    monkeypatch.setattr(pj.time, "sleep", lambda s: None)
-    out = tmp_path / "j.json"
-    monkeypatch.setattr(sys, "argv", ["pod_job.py", "--video", "v.mp4", "--match-key", "2026tst_qm2",
-                                      "--event", "2026tst", "--out", str(out), "--no-profile",
-                                      "--final-timeout", "60"])
-    assert pj.main() == 0
-    res = json.loads(out.read_text())
-    assert res["status"] == "done" and res["ws_status"] == "closed" and res["wall_job_s"] is None
-    assert res["wall_final_s"] is not None and checks["n"] >= 4
-    # never final -> an error that says why
-    monkeypatch.setattr(pj, "final_ready", lambda job_id, want: False)
-    monkeypatch.setattr(sys, "argv", ["pod_job.py", "--video", "v.mp4", "--match-key", "m", "--event", "e",
-                                      "--out", str(out), "--no-profile", "--final-timeout", "0"])
-    assert pj.main() == 1
-    res = json.loads(out.read_text())
-    assert res["status"] == "error" and "websocket closed" in res["error"]
-    # a real job error from the websocket still fails immediately
-    async def drive_err(host, job_id, rec):
-        return "error"
-    monkeypatch.setattr(pj, "drive", drive_err)
-    assert pj.main() == 1 and json.loads(out.read_text())["status"] == "error"
+# The native driver is tested against a loopback server in test_native_pod_job.py.
 
 
 # ----------------------------------------------------------------- single-pod commands unchanged
@@ -1260,16 +1206,14 @@ def test_single_pod_helpers_keep_their_commands(monkeypatch):
     sent.clear()
     cli.run_bootstrap({"pod_id": "p"}, poll_s=0, boot_args="--no-vllm", out=lambda m: None)
     assert "bootstrap.sh --no-vllm; echo" in sent[0]
-    # the tune launch string is byte-identical to the pre-refactor one
     cfg = {"sam3_track_fps": 8}
-    old = (f"mkdir -p /workspace/tune/jobs && cd /workspace/frc && setsid -f nohup .venv/bin/python "
-           f"deploy/runpod/pod_job.py --video /workspace/tune/2026cur_qm8.mp4 --match-key 2026cur_qm8 "
-           f"--event 2026cur --label R2 --config-json '{json.dumps(cfg)}' "
-           f"--host 127.0.0.1:8004 --no-profile "
-           f"--out /workspace/tune/jobs/R2.json > /workspace/tune/jobs/R2.log 2>&1 < /dev/null; echo started")
-    assert cli.pod_job_command(video="/workspace/tune/2026cur_qm8.mp4", match_key="2026cur_qm8", event="2026cur",
-                               label="R2", config=cfg, out="/workspace/tune/jobs/R2.json",
-                               log="/workspace/tune/jobs/R2.log", profile=False) == old
+    cmd = cli.pod_job_command(video="/workspace/tune/2026cur_qm8.mp4", match_key="2026cur_qm8", event="2026cur",
+                              label="R2", config=cfg, out="/workspace/tune/jobs/R2.json",
+                              log="/workspace/tune/jobs/R2.log", profile=False)
+    assert 'set -- ./parallax pod-job;' in cmd and 'setsid -f nohup "$@" --video' in cmd
+    assert "--event 2026cur --label R2 --config-json " in cmd and json.dumps(cfg) in cmd
+    assert "--host 127.0.0.1:8004 --no-profile --out /workspace/tune/jobs/R2.json" in cmd
+    assert cmd.endswith("> /workspace/tune/jobs/R2.log 2>&1 < /dev/null && echo started")
 
 
 def test_cmd_pull_delegates_to_pull_pod(monkeypatch):
@@ -1315,7 +1259,6 @@ def test_import_path_is_one_module():
         "print('ONE_MODULE_OK')\n")
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
     assert "ONE_MODULE_OK" in res.stdout, res.stdout[-800:] + res.stderr[-1500:]
-    assert asyncio  # (imported for pod_job's asyncio.run in the closed-ws test)
 
 
 def test_plan_before_up_creates_state_without_pods_and_up_still_needs_count(monkeypatch):

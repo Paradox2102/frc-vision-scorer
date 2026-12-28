@@ -1,13 +1,22 @@
 namespace bench
 
-priv fn completed(id:str,labels:bool,mut job:Map<str,std.json.Value>) -> bool needs {std.sys.Env,std.sys.Fs,storage.SQLite} {
-    let db = storage.open_readonly(db_path()) ?? return false
+priv struct TimedJob {
+    key:str,path:str,video:str,target:Endpoint,options:Map<str,std.json.Value>,database:str,
+    app:str=".",dir:str=".",label:str="",timeout:f64=900.0,profile:bool=false,rate:u64=20,pod:bool=false
+}
+
+priv fn current_row(path:str,id:str) -> Option<Map<str,std.json.Value>> needs {storage.SQLite} {
+    let db=storage.open_readonly(path) ?? return .None
     defer {storage.close(move db)}
-    let replay = storage.get_replay(db,id) ?? return false
-    let row = replay ?? return false
-    if text(row.get("status") ?? .Null) != "complete" {return false}
-    let summary = child(read_json("web/replays/$id/meta.json"),"summary")
-    if !summary.is_object() || (labels && summary.get_view("window_labels").is_none()) {return false}
+    storage.get_replay(db,id) ?? .None
+}
+
+priv fn completed(s:TimedJob,id:str,labels:bool,mut job:Map<str,std.json.Value>) -> bool needs {std.sys.Fs,storage.SQLite} {
+    let row=current_row(s.database,id) ?? Map.new()
+    if !s.pod && text(row.get("status") ?? .Null)!="complete" {return false}
+    let path=std.path.join(s.app,"web/replays/$id/meta.json")
+    let summary=if row.is_empty() {std.json.Value.Null} else {child(read_json(path),"summary")}
+    // Include the partial row and timings in a timeout report as well.
     let selected:Map<str,std.json.Value> = Map.new()
     for k in ["id","match_key","event_key","created_at","blue_teams","red_teams","status"] {
         selected.insert(k.clone(),row.get(k) ?? .Null)
@@ -16,17 +25,21 @@ priv fn completed(id:str,labels:bool,mut job:Map<str,std.json.Value>) -> bool ne
     let timings = row.get("timings") ?? .Null
     if timings.as_str() is .Some(raw) {timings = std.json.Value.parse(raw) ?? .Null}
     if !timings.is_object() {timings = child(summary,"timings")}
-    job.insert("timings",timings)
+    job.insert("timings",if timings.is_object() {timings} else {json(Map.new<str,str>())})
     job.insert("window_labels_aborted",child(child(summary,"window_labels"),"aborted"))
-    true
+    if row.is_empty() || (!s.pod && !summary.is_object()) {return false}
+    if labels {return summary.get_view("window_labels").is_some()}
+    summary.is_object() || file_info(path).is_some()
 }
 
 priv struct Submission {key:str,video:str,name:str,dir:str,port:u16,options:Map<str,std.json.Value>}
 
 priv fn submit(s:Submission) -> std.json.Value
-    needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio,std.sys.Net,std.sys.Clock,std.sys.Random,storage.SQLite} fails {Error} {
+    needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio,std.sys.Net,std.sys.Clock,std.sys.Signals,std.sys.Random,storage.SQLite} fails {Error} {
     let key = s.key;let video = s.video;let name = s.name;let dir = s.dir;let port = s.port;let options = s.options
-    let base = ready(port,key)?
+    let signals=std.sys.Signals.open([.Int,.Term]) ?? fail err("Cannot open signal watcher.")
+    defer {signals.close() ?? ()}
+    let base=ready(signals,port,key)?
     for k in options.keys_view() {base.insert(k.clone(),options.get(k) ?? .Null)}
     let settings = overrides(std.json.encode(base))?
     let cmd = std.sys.argv_command(["git","rev-parse","HEAD"])
@@ -52,48 +65,84 @@ priv fn submit(s:Submission) -> std.json.Value
     job.insert("peak_vram_mib",.Null)
     put(mut job,"vram_samples",0u64)
     record(path,job)?
-    let start = std.sys.Clock.now()
-    put(mut job,"t_submit",std.sys.Clock.wall().ns.to_f64()*1e-9)
-    let id = upload(port,key,video,settings) catch {
-        Error {message} => {
-            put(mut job,"status","error")
-            put(mut job,"error",message)
-            record(path,job)?
-            fail err(message)
-        }
-    }
-    put(mut job,"job_id",id)
-    put(mut job,"status","running")
-    record(path,job)?
-    let ws = drive(port,id,path,mut job) catch {
-        Error {message} => {put(mut job,"error",message);"error"}
-    }
-    put(mut job,"ws_status",ws)
-    if ws == "completed" {num(mut job,"wall_job_s",elapsed(start),1)} else {job.insert("wall_job_s",.Null)}
-    if ws == "error" {
+    let plan=TimedJob {key:key.clone(),path:path.clone(),video:video.clone(),target:local_target(port),
+                       options:settings.clone(),database:db_path()}
+    timed_job(plan,signals,mut job) catch {Error {message}=>{
         put(mut job,"status","error")
+        put(mut job,"error",message)
         record(path,job)?
         fail err("Run $name failed. Check $path and the scorer log.")
-    }
-    put(mut job,"status","finalizing")
-    record(path,job)?
-    let wait = std.sys.Clock.now()
-    let labels = (settings.get("window_labels") ?? .Null).as_bool() ?? true
-    while !completed(id,labels,mut job) {
-        if elapsed(wait) > 900.0 {
-            put(mut job,"status","error")
-            put(mut job,"error","Replay did not reach its final state within 900 seconds.")
-            record(path,job)?
-            fail err("Run $name failed. Check $path and the scorer log.")
-        }
-        std.sys.Clock.sleep(std.time.millis(2000))
-        memory(mut job)
-    }
-    put(mut job,"status","done")
-    job.insert("error",.Null)
-    num(mut job,"wall_final_s",elapsed(start),1)
-    record(path,job)?
+    }}
     let result = json(job)
     let _ = verify(result,json(input))?
     result
+}
+
+priv fn check_signal(signals:std.sys.SignalWatcher) needs {std.sys.Signals} fails {Error} {
+    let caught=std.sys.Signals.try_recv(signals) ?? fail err("Signal watcher failed.")
+    if caught.is_some() {fail err("Interrupted.")}
+}
+
+// Keep profiler cleanup outside every early return in the submission, socket
+// and finalization paths. Publish the terminal state only after cleanup.
+priv fn timed_job(s:TimedJob,signals:std.sys.SignalWatcher,mut job:Map<str,std.json.Value>)
+    needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Net,std.sys.Signals,std.sys.Clock,std.sys.Random,storage.SQLite} fails {Error} {
+    let profile=pod_profile_start(s.dir,s.label,s.app,s.target.port,s.rate,s.profile)
+    let sampler=start_vram()
+    let result=try timed_inference(s,signals,mut profile,mut sampler,mut job)
+    vram_stats(mut sampler,mut job)
+    stop_vram(move sampler)
+    let summary=pod_profile_finish(move profile)
+    if !summary.is_null() {job.insert("profile",summary)}
+    if result is .Err(e) {fail e}
+    put(mut job,"status","done")
+    job.insert("error",.Null)
+    record(s.path,job)?
+}
+
+priv fn timed_inference(s:TimedJob,signals:std.sys.SignalWatcher,mut profile:PodProfile,mut sampler:VramSampler,mut job:Map<str,std.json.Value>)
+    needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Net,std.sys.Signals,std.sys.Clock,std.sys.Random,storage.SQLite} fails {Error} {
+    if s.profile {
+        job.insert("profiler",pod_profile_status(profile))
+        record(s.path,job)?
+    }
+    if s.pod {put(mut job,"peak_vram_mib",0u64);put(mut job,"vram_samples",0u64)}
+    let start=std.sys.Clock.now()
+    put(mut job,"t_submit",std.sys.Clock.wall().ns.to_f64()*1e-9)
+    let id=upload(s,signals)?
+    pod_profile_tick(mut profile)
+    if s.profile {job.insert("profiler",pod_profile_status(profile))}
+    put(mut job,"job_id",id)
+    put(mut job,"status","running")
+    record(s.path,job)?
+    let ws=drive(s,id,signals,mut profile,mut sampler,mut job)?
+    if ws=="closed" && s.pod && current_row(s.database,id).is_some() {ws="completed"}
+    put(mut job,"ws_status",ws)
+    if ws=="completed" {num(mut job,"wall_job_s",elapsed(start),1)} else {job.insert("wall_job_s",.Null)}
+    if ws=="error" {
+        let message=text(job.get("error") ?? .Null)
+        fail err(if message.is_empty() {"job ended: error"} else {message})
+    }
+    vram_stats(mut sampler,mut job)
+    put(mut job,"status","finalizing")
+    if ws=="closed" {put(mut job,"message","websocket closed; job still running, waiting for its replay")}
+    record(s.path,job)?
+    let wait=std.sys.Clock.now()
+    let labels=!s.options.contains("window_labels") || jbool(json(s.options),"window_labels")
+    while !completed(s,id,labels,mut job) {
+        let left=s.timeout-elapsed(wait)
+        if left<=0.0 {
+            job.insert("wall_final_s",.Null)
+            let time=fixed(s.timeout,0)
+            if ws=="closed" {fail err("websocket closed and no final replay after ${time}s")}
+            fail err("replay not final after ${time}s")
+        }
+        pod_profile_tick(mut profile)
+        if s.profile {job.insert("profiler",pod_profile_status(profile))}
+        let ns=(std.num.min(left,2.0)*1e9).to_u64()
+        let caught=std.sys.Signals.wait(signals,.Some(ns)) ?? fail err("Signal watcher failed.")
+        if caught.is_some() {fail err("Interrupted.")}
+        vram_stats(mut sampler,mut job)
+    }
+    num(mut job,"wall_final_s",elapsed(start),1)
 }

@@ -1,0 +1,131 @@
+namespace bench
+
+// A port match or PID file alone is not authority to attach a profiler.
+// Require the scorer executable from the selected checkout, its working
+// directory and its listening socket. At attachment time recheck the launch
+// generation and require the exact Python worker command used by Worker.open.
+@derive(Copy)
+priv struct ProfileProcess {pid:u64,parent:u64,born:u64,ticks:u64}
+
+priv fn profile_stat(pid:u64,line:str) -> Option<ProfileProcess> {
+    let closing=std.text.rfind(line,")") ?? return .None
+    if !line.starts_with("$pid (") {return .None}
+    let parts=std.text.split_whitespace(line[closing+1..line.len()])
+    if parts.len()<20 || parts[0]=="Z" || parts[0]=="X" {return .None}
+    let parent=std.num.parse_u64(parts[1]) ?? return .None
+    let born=std.num.parse_u64(parts[19]) ?? return .None
+    let ticks=0u64
+    for i in 11u64..15u64 {
+        let value=std.num.parse_u64(parts[i]) ?? return .None
+        if value>std.u64.MAX-ticks {return .None}
+        ticks+=value
+    }
+    .Some(ProfileProcess{pid:pid,parent:parent,born:born,ticks:ticks})
+}
+
+priv fn profile_identity(proc:str,pid:u64) -> Option<ProfileProcess> needs {std.sys.Fs} {
+    let line=std.sys.Fs.read_text("$proc/$pid/stat") ?? return .None
+    profile_stat(pid,line)
+}
+
+priv fn profile_current(proc:str,prior:ProfileProcess) -> Option<ProfileProcess> needs {std.sys.Fs} {
+    let .Some(now)=profile_identity(proc,prior.pid) else {return .None}
+    if now.born!=prior.born || prior.parent!=now.parent {return .None}
+    .Some(move now)
+}
+
+priv fn profile_sockets(mut inodes:Set<str>,raw:str,port:u16) {
+    for line in raw.split("\n") {
+        let fields=std.text.split_whitespace(line)
+        if fields.len()<10 || fields[3]!="0A" || fields[9]=="0" {continue}
+        let parts=fields[1].split(":")
+        if parts.len()!=2 {continue}
+        let number=std.num.parse_u64_radix(parts[1],16) ?? continue
+        if number==port.to_u64() {inodes.insert("socket:[${fields[9]}]")}
+    }
+}
+
+priv fn profile_checkout(proc:str,pid:u64,app:str) -> bool needs {std.sys.Fs} {
+    let cwd=std.sys.Fs.read_link("$proc/$pid/cwd") ?? return false
+    if cwd!=app {return false}
+    let exe=std.sys.Fs.read_link("$proc/$pid/exe") ?? return false
+    exe==std.path.join(app,".parallax-dev/blood/parallax")
+}
+
+priv fn profile_owner(proc:str,pid:u64,app:str,sockets:Set<str>) -> Option<ProfileProcess> needs {std.sys.Fs} {
+    if pid<2 || !profile_checkout(proc,pid,app) {return .None}
+    let data=profile_identity(proc,pid) ?? return .None
+    for fd in std.sys.Fs.list("$proc/$pid/fd") ?? [] {
+        let target=std.sys.Fs.read_link("$proc/$pid/fd/${fd.name}") ?? continue
+        if sockets.contains(target) {return profile_current(proc,data)}
+    }
+    .None
+}
+
+priv fn profile_server(proc:str,app:str,pidfile:str,port:u16) -> Option<ProfileProcess> needs {std.sys.Fs} {
+    let sockets:Set<str>=Set.new()
+    for name in ["tcp","tcp6"] {
+        let network=std.sys.Fs.read_text("$proc/net/$name") ?? continue
+        profile_sockets(mut sockets,network,port)
+    }
+    if sockets.is_empty() {return .None}
+    for path in [pidfile.clone(),std.path.join(app,".parallax-dev/blood/run/server.pid")] {
+        let raw=std.sys.Fs.read_text(path) ?? continue
+        let pid=std.num.parse_u64(raw.trim()) ?? continue
+        if profile_owner(proc,pid,app,sockets) is .Some(owner) {return .Some(owner)}
+    }
+    // Foreground scorers may have no PID file. Inspect only executable
+    // links and validate the same ownership rules before selecting one.
+    let expected=std.path.join(app,".parallax-dev/blood/parallax")
+    for entry in std.sys.Fs.list(proc) ?? [] {
+        let pid=std.num.parse_u64(entry.name) ?? continue
+        if (std.sys.Fs.read_link("$proc/$pid/exe") ?? "")!=expected {continue}
+        if profile_owner(proc,pid,app,sockets) is .Some(owner) {return .Some(owner)}
+    }
+    .None
+}
+
+priv fn profile_python(name:str) -> bool {
+    let suffix=name.strip_prefix("python") ?? return false
+    if suffix.is_empty() {return true}
+    for c in suffix.chars() {if (c<'0' || c>'9') && c!='.' {return false}}
+    true
+}
+
+priv fn profile_worker_args(argv:Vec<str>) -> bool {
+    if argv.len()!=5 || argv[1]!="-u" || argv[2]!="-B" || argv[3]!="-m" || argv[4]!="web.model_worker" {return false}
+    profile_python(std.path.file_name(argv[0]) ?? "")
+}
+
+priv fn profile_worker(proc:str,app:str,pid:u64,server:ProfileProcess) -> Option<ProfileProcess> needs {std.sys.Fs} {
+    let current=profile_identity(proc,pid) ?? return .None
+    if current.parent!=server.pid || current.born<server.born || pid<2 {return .None}
+    if (std.sys.Fs.read_link("$proc/$pid/cwd") ?? "")!=app {return .None}
+    let exe=std.sys.Fs.read_link("$proc/$pid/exe") ?? return .None
+    if !profile_python(std.path.file_name(exe) ?? "") {return .None}
+    let bytes=std.sys.Fs.read("$proc/$pid/cmdline") ?? return .None
+    let argv:Vec<str>=[]
+    let start=0u64
+    for i in 0..bytes.len() {
+        if bytes[i]!=0 {continue}
+        argv.push(std.text.from_utf8_slice(bytes[start..i]) ?? return .None)
+        start=i+1
+    }
+    if start!=bytes.len() || !profile_worker_args(argv) {return .None}
+    profile_current(proc,current)
+}
+
+priv fn profile_children(proc:str,app:str,server:ProfileProcess) -> Vec<ProfileProcess> needs {std.sys.Fs} {
+    let out:Vec<ProfileProcess>=[]
+    if profile_current(proc,server).is_none() || !profile_checkout(proc,server.pid,app) {return out}
+    let task="$proc/${server.pid}/task"
+    for tid in std.sys.Fs.list(task) ?? [] {
+        let raw=std.sys.Fs.read_text("$task/${tid.name}/children") ?? continue
+        for item in std.text.split_whitespace(raw) {
+            let pid=std.num.parse_u64(item) ?? continue
+            if profile_worker(proc,app,pid,server) is .Some(child) {out.push(child)}
+        }
+    }
+    out.sort_by_key {child => child.pid}
+    out
+}

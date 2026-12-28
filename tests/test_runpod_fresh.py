@@ -1,7 +1,5 @@
 """Deployment defaults for a fresh checkout, without a provider or GPU."""
 
-import hashlib
-import io
 import os
 import subprocess
 import sys
@@ -11,7 +9,6 @@ import pytest
 
 RUNPOD = Path(__file__).resolve().parents[1] / "deploy" / "runpod"
 sys.path.insert(0, str(RUNPOD))
-import ensure_person_detector as detector
 import runpod_cli as cli
 
 
@@ -22,25 +19,6 @@ def test_bundle_ref_follows_detached_checkout_only(monkeypatch, command):
     monkeypatch.setattr(cli, "git", lambda *args: "")
     assert cli.parse_args(command).ref == "HEAD"
     assert cli.parse_args(command + ["--ref", "other"]).ref == "other"
-
-
-def test_person_detector_downloaded_once(tmp_path, monkeypatch):
-    path = tmp_path / "yolo26n.pt"
-    weights = b"test weights"
-    monkeypatch.setattr(detector, "SHA256", hashlib.sha256(weights).hexdigest())
-    monkeypatch.setattr(detector, "urlopen", lambda url, timeout: io.BytesIO(weights))
-    detector.ensure_detector(path)
-    assert path.read_bytes() == weights
-    monkeypatch.setattr(detector, "urlopen", lambda *a, **kw: pytest.fail("downloaded twice"))
-    detector.ensure_detector(path)
-
-
-def test_bad_download_leaves_no_detector(tmp_path, monkeypatch):
-    path = tmp_path / "yolo26n.pt"
-    monkeypatch.setattr(detector, "urlopen", lambda url, timeout: io.BytesIO(b"truncated"))
-    with pytest.raises(SystemExit, match="checksum"):
-        detector.ensure_detector(path)
-    assert not path.exists()
 
 
 @pytest.mark.parametrize("host, expected", [(None, "127.0.0.1"), ("127.0.0.2", "127.0.0.2")])

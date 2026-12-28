@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import json
 import subprocess
 import sys
 import tarfile
@@ -48,14 +49,23 @@ def test_tier_bounds_are_contiguous():
         assert b.chunk_cap >= a.chunk_cap
 
 
+def registry():
+    from deploy.runpod.native_eval import launcher
+    return {r["name"]: r for r in json.loads(subprocess.check_output([launcher(), "settings"]))}
+
+
+def validated(name, value):
+    from deploy.runpod.native_eval import launcher
+    return json.loads(subprocess.check_output([launcher(), "settings", "--validate", name, json.dumps(value)]))
+
+
 def test_knob_env_matches_job_config_registry():
-    from web.job_config import KNOBS
-    by_name = {k.name: k for k in KNOBS}
+    by_name = registry()
     for name, env in profiles.KNOB_ENV.items():
-        assert by_name[name].env == env
-        assert by_name[name].default == profiles.REPO_DEFAULTS[name], name
+        assert by_name[name]["env"] == env
+        assert json.loads(by_name[name]["initial"]) == profiles.REPO_DEFAULTS[name], name
     # every BASE_ENV knob var is a real knob env (except TEAM_READER's own knob, also real)
-    envs = {k.env for k in KNOBS}
+    envs = {k["env"] for k in by_name.values()}
     for var in ("VLLM_PHASE_EXCLUSIVE", "TEAM_READER"):
         assert var in envs and var in profiles.BASE_ENV
 
@@ -88,12 +98,10 @@ def test_ladder_is_cumulative_and_starts_at_repo_defaults():
 
 
 def test_rung_config_validates_against_jobconfig():
-    from web.job_config import JobConfig
     for tier in profiles.TIERS:
         for r in profiles.ladder(tier):
-            cfg = JobConfig({**r.config(), "auto_period_only": False})
-            assert cfg.sam3_track_fps == r.knobs["sam3_track_fps"]
-            assert cfg.sam3_chunk_frames == r.knobs["sam3_chunk_frames"]
+            for key,value in r.config().items():
+                assert validated(key, value) == r.knobs[key]
 
 
 def test_profile_env_render_roundtrip():
@@ -187,6 +195,8 @@ def test_secret_specs_cover_server_env_reads():
         for m in re.finditer(r"""environ(?:\.get)?\(?\[?\s*["']([A-Z0-9_]+)["']|getenv\(\s*["']([A-Z0-9_]+)["']""",
                              p.read_text(errors="ignore")):
             names.add(m.group(1) or m.group(2))
+    for p in (REPO / "web").rglob("*.blood"):
+        names.update(re.findall(r'Env[.]var(?:_non_empty)?[(]"([A-Z0-9_]+)"',p.read_text()))
     secretish = {n for n in names if re.search(r"(KEY|TOKEN|SECRET|_API$|PASSWORD)", n)}
     specs = {s.name for s in cli.SECRET_SPECS}
     for n in secretish:
@@ -264,14 +274,14 @@ def test_weights_manifest_resolves_in_main_checkout():
 
 def test_weights_manifest_matches_code_paths():
     """The manifest paths are the ones the code resolves (PROJECT_ROOT / main checkout relative)."""
-    from web.students import paths as sp
     rels = {w.rel for w in cli.WEIGHTS}
-    assert str(sp.BUMPER_WEIGHTS.relative_to(sp.MAIN)) in rels
+    bumper = "runs/train/frc_bumpers_2026cur_v3/weights/best.pt"
+    assert bumper in rels and bumper in (REPO / "web/inference/student.blood").read_text()
     assert "data/teacher/models/s1_digits.pt" in rels and "data/teacher/models/s4_embedder.pt" in rels
-    app_src = (REPO / "web" / "app.py").read_text()
-    for rel in ("runs/train/hub_zone_yolo26s_2026cur_v2/weights/best.pt",
-                "runs/train/frc_bumpers_equipment_hardneg/weights/best.pt", '"yolo26n.pt"'):
-        assert rel in app_src
+    detectors = (REPO / "web/inference/detectors.blood").read_text()
+    for name in ("hub_zone_yolo26s_2026cur_v2", "frc_bumpers_equipment_hardneg"):
+        assert f'"{name}"' in detectors and f"runs/train/{name}/weights/best.pt" in rels
+    assert '"yolo26n.pt"' in (REPO / "web/inference/appearance.blood").read_text()
 
 
 def test_code_filter_excludes_runtime_and_training_dirs():
@@ -307,7 +317,7 @@ def test_filtered_code_tar_from_head():
     tf = tarfile.open(fileobj=io.BytesIO(data))
     assert set(tf.getnames()) >= set(names)
     workers = set(tf.extractfile("web/host/model-files.txt").read().decode().splitlines())
-    assert workers == {n for n in names if n.startswith("web/") and n.endswith(".py")}
+    assert workers == {n for n in names if n.endswith(".py")}
     assert not any(n.endswith(".so") for n in names)
     for folder in ("web/host", "web/launch", "web/judge", "web/blood", "web/domain", "web/scouting/blood"):
         assert f"{folder}/package.blood" in names
@@ -326,8 +336,7 @@ def test_requirements_pins():
     assert not any(l.strip().lower().startswith("vllm") for l in req.splitlines())
     assert "yt-dlp==2026.12.6" in req and "yt-dlp-ejs==" in req   # team1241: JS challenge solver
     git_req = (RUNPOD / "requirements-runpod-git.txt").read_text()
-    from launcher.installer import APP, requirements
-    assert Path("deploy/runpod/requirements-runpod-git.txt") in requirements(APP, "CUDA")
+    assert "deploy/runpod/requirements-runpod-git.txt" in (REPO / "web/launch/installer_plan.blood").read_text()
     for commit in ("2b90b9f5ceec907a1c18123530e92e794ad901a4", "8e451d5eb43c817b64ae7577fb7b9ae223db88a9"):
         assert commit in git_req
 
@@ -376,23 +385,15 @@ def test_parallel_views_and_qwen_reader_arms(monkeypatch):
         assert r.knobs == {**base.knobs, **arms[tag].knobs}
         assert r.delta == arms[tag].knobs
         assert arms[tag].rationale
-    # Q's reader really is the escape-prompt / thinking-off Qwen3.5-4B entry,
-    # and on the 96 GB card its default absolute budget is the 12 GiB the pod
-    # bench ran (util 0.126), leaving the card to SAM3.
-    from web import vlm_models
-    assert vlm_models.read_prompt("qwen3.5-4b") == "escape"
-    assert vlm_models.extra_body("qwen3.5-4b") == {
-        "chat_template_kwargs": {"enable_thinking": False}}
-    assert vlm_models.get("qwen3.5-4b").hf_repo == "Qwen/Qwen3.5-4B"
-    assert vlm_models.serve_util("qwen3.5-4b", 95.6) == pytest.approx(12.0 / 95.6, abs=1e-3)
+    # The native inference tests validate the selected model's prompt and VRAM.
+    assert validated("vlm_model", arms["Q"].knobs["vlm_model"]) == "qwen3.5-4b"
 
 
 def test_every_arm_knob_is_a_real_job_config_knob():
     """A knob rename (e.g. sam2 -> sam3) must not silently turn an arm into a
     no-op: arm knobs use canonical names (not aliases), and the per-job
     config the pod submits resolves to the arm's values."""
-    from web.job_config import KNOBS, JobConfig
-    names = {k.name for k in KNOBS}
+    names = registry()
     tier = profiles.tier_for_vram(97887)
     base = profiles.rung_by_name(tier, "R1")
     tags = [a.tag for a in profiles.ARMS]
@@ -400,10 +401,10 @@ def test_every_arm_knob_is_a_real_job_config_knob():
     for arm in profiles.ARMS:
         assert arm.knobs, arm.tag
         for k in arm.knobs:
-            assert k in names, f"arm {arm.tag}: {k!r} is not a web.job_config knob"
-        cfg = JobConfig({**profiles.arm_rung(base, arm).config(), "auto_period_only": False})
+            assert k in names, f"arm {arm.tag}: {k!r} is not a scorer setting"
+        cfg = profiles.arm_rung(base, arm).config()
         for k, v in arm.knobs.items():
-            assert getattr(cfg, k) == v, (arm.tag, k)
+            assert validated(k, cfg[k]) == v, (arm.tag, k)
 
 
 def test_arm_base_prefers_recommendation_then_r1():

@@ -4,7 +4,7 @@ Why: a full match is serial-Python bound (Nov 13, RTX PRO 6000: GPU ~27% busy,
 ~3.5 CPU cores, two jobs in one server only 1.2x), so the scaling answer is
 one job per server and many cheap servers. Each pod is a normal single-pod
 deployment (same bundle, secrets, bootstrap), driven by the same detached
-``pod_job.py`` as ``tune``. Stdlib only; wired as ``runpod_cli.py swarm <sub>``.
+``pod-job`` as ``tune``. Stdlib only; wired as ``runpod_cli.py swarm <sub>``.
 
     swarm up        --name N --count K [--gpu G ...] [--dry-run]   rent + ship + bootstrap
     swarm plan      --name N --event EV [--matches SPEC] [--download]
@@ -41,6 +41,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import urllib.parse
 from pathlib import Path
 
 import native_eval
@@ -1112,7 +1113,7 @@ def read_job_state(m: dict, outp: str) -> tuple[bool, dict | None]:
 
 
 def driver_alive(m: dict, state: dict | None, outp: str) -> bool:
-    """Is this attempt's pod_job.py running? By pid once the state has one,
+    """Is this attempt's pod-job running? By pid once the state has one,
     else by its --out argument ("[-]-out" so pgrep can't match its own shell)."""
     if state and state.get("pid"):
         cmd = f"kill -0 {int(state['pid'])} 2>/dev/null && echo yes || echo no"
@@ -1149,7 +1150,7 @@ def upload_video(m: dict, local: Path, remote_path: str, out, what: str = "video
 def launch_once(m: dict, outp: str, cmd: str) -> str:
     """Launch at most once per attempt: the pod creates ``<out>.launch``
     atomically (mkdir) before starting the driver, so a retry after an ssh
-    drop that hid a successful launch never starts a second pod_job.py."""
+    drop that hid a successful launch never starts a second pod-job."""
     jobs = shlex.quote(outp.rsplit("/", 1)[0])
     q = shlex.quote(outp + ".launch")
     txt = remote(m, f"mkdir -p {jobs} && if mkdir {q} 2>/dev/null; then {cmd}; else echo already; fi")
@@ -1302,42 +1303,25 @@ class PodMember:
             os.unlink(tar_path)
 
 
-LOCAL_PIDFILE = "/tmp/frc-vision-dev.pid"
-LOCAL_POD_JOB = None             # pod_job.py the local backend launches (None: deploy/runpod/pod_job.py)
-_LOCAL_PROCS: dict = {}          # out path -> Popen of a local pod_job.py we started
-
-
-def local_start_cmd() -> str:
-    """How the local :8004 is (re)started: the main-server worktree (README
-    memory: it serves main), else the main checkout's start_all.sh."""
-    main = cli.main_checkout()
-    for p in (main / ".worktrees" / "main-server" / "web" / "start_all.sh", main / "web" / "start_all.sh"):
-        if p.exists():
-            return str(p)
-    return str(main / "web" / "start_all.sh")
+LOCAL_POD_JOB = None  # Optional external test driver. Normal runs use this checkout's launcher.
+_LOCAL_PROCS: dict = {}
 
 
 def local_member(name: str, *, app_url: str = LOCAL_APP, app_dir: Path | None = None,
                  python: str | None = None) -> dict:
-    """The member dict of the LOCAL backend: jobs run against the local app
-    (``app_url``) via pod_job.py as a local subprocess; ``app_dir`` holds the
-    DB + web/replays the app writes (main-server symlinks them to the main
-    checkout)."""
-    main = cli.main_checkout()
-    py = python or str(main / ".venv" / "bin" / "python")
-    if not Path(py).exists():
-        py = sys.executable
+    """Use this checkout by default. Do not restart the main checkout from a worktree."""
+    root = (app_dir or cli.REPO).resolve()
     return {"pod_id": "local", "name": "local", "backend": "local", "status": "ready",
-            "app_url": app_url, "app_dir": str(app_dir or main), "python": py,
-            "pod_job": str(LOCAL_POD_JOB or cli.HERE / "pod_job.py"),
+            "app_url": app_url, "app_dir": str(root), "python": python or sys.executable,
+            "pod_job": str(LOCAL_POD_JOB or cli.REPO / "parallax"),
             "jobs_dir": str(SWARM_DIR / name / "local_jobs"),
-            "pidfile": LOCAL_PIDFILE, "start_cmd": local_start_cmd(),
+            "start_cmd": str(root / "web/start_all.sh"),
             "cost_per_hr": 0, "created_at": _now()}
 
 
 class LocalMember:
     """The local app as a swarm member: no upload (the video is already
-    here), pod_job.py launched as a local subprocess with the same driver
+    here), pod-job launched as a local subprocess with the same driver
     contract, results read from local files, the local DB holds the replay."""
     kind = "local"
 
@@ -1390,7 +1374,11 @@ class LocalMember:
         except FileExistsError:
             return "already"
         hostport = m["app_url"].split("://", 1)[-1].rstrip("/")
-        cmd = [m["python"], m["pod_job"], "--video", video, "--match-key", match_key,
+        driver = Path(m["pod_job"])
+        if driver.name == "pod_job.py" and not driver.exists():
+            driver = cli.REPO / "parallax"
+        entry = [m["python"], str(driver)] if driver.suffix == ".py" else [str(driver), "pod-job"]
+        cmd = [*entry, "--video", video, "--match-key", match_key,
                "--event", event, "--label", label, "--config-json", json.dumps(config),
                "--host", hostport, "--no-profile", "--final-timeout", f"{FINAL_TIMEOUT_S:g}",
                "--app-dir", m["app_dir"], "--out", outp]
@@ -1401,25 +1389,18 @@ class LocalMember:
         return "started"
 
     def restart(self, m, out) -> None:
-        """kill the local app (pidfile), start it again detached, wait for :8004."""
-        out(f"restarting the LOCAL app server ({m['start_cmd']})")
-        pidf = Path(m.get("pidfile") or LOCAL_PIDFILE)
-        pid = 0
-        try:
-            pid = int(pidf.read_text().strip())
-        except (OSError, ValueError):
-            pid = 0
-        if pid:
-            try:
-                os.kill(pid, 15)
-                for _ in range(60):
-                    os.kill(pid, 0)
-                    time.sleep(0.5)
-                os.kill(pid, 9)
-            except ProcessLookupError:
-                pass
-        subprocess.run(["setsid", "-f", "bash", m["start_cmd"]], stdin=subprocess.DEVNULL,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        """Use the selected checkout's ownership check, never a bare PID."""
+        root = Path(m["app_dir"])
+        url = urllib.parse.urlsplit(m["app_url"])
+        if url.hostname not in {"127.0.0.1", "localhost"} or not (root / "web/scorer_process.sh").is_file():
+            raise RemoteError("Restart requires a loopback scorer and a checkout with process ownership checks")
+        out(f"restarting the LOCAL app server in {root}")
+        env = dict(os.environ, FRC_PORT=str(url.port or 80), FRC_HOST="127.0.0.1")
+        for script in ("stop.sh", "start_all.sh"):
+            result = subprocess.run(["bash", root / "web" / script], cwd=root, env=env,
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            if result.returncode:
+                raise RemoteError(f"{script} failed: {result.stderr[-400:]}")
         deadline = time.time() + 300
         while time.time() < deadline:
             try:
@@ -1515,7 +1496,7 @@ def attempt_paths(mk: str, attempt: int) -> tuple[str, str]:
 
 
 def process_item(ctx: RunCtx, m: dict, mk: str) -> tuple[bool, dict]:
-    """Upload, launch (or re-attach to) pod_job.py for ``mk`` on member ``m``,
+    """Upload, launch (or re-attach to) pod-job for ``mk`` on member ``m``,
     prefetch the pod's next video, then poll until done/error."""
     try:
         return _process_item(ctx, m, mk)
@@ -1601,7 +1582,7 @@ def _process_item(ctx: RunCtx, m: dict, key: str) -> tuple[bool, dict]:
                     log = T.tail_log(m, logp)
                 except (Transport, RemoteError):
                     pass
-                return False, {"error": f"pod_job.py wrote nothing in {NOTHING_AFTER_S}s and is not "
+                return False, {"error": f"pod-job wrote nothing in {NOTHING_AFTER_S}s and is not "
                                         f"running: {log[-300:]}"}
             continue
         state, seen = new, True
@@ -1616,7 +1597,7 @@ def _process_item(ctx: RunCtx, m: dict, key: str) -> tuple[bool, dict]:
             _, fin = R(lambda: T.read_job_state(m, outp), "final read")   # it may have just finished
             if fin and fin.get("status") in ("done", "error"):
                 return fin.get("status") == "done", fin
-            return False, {"error": "pod_job.py driver died", "job_id": state.get("job_id")}
+            return False, {"error": "pod-job driver died", "job_id": state.get("job_id")}
     raise KeyboardInterrupt
 
 
@@ -2621,11 +2602,11 @@ def add_parser(sub) -> None:
 def add_member_flags(q) -> None:
     """Flags shared by every dispatching command (run, sweep run, live)."""
     q.add_argument("--local", action="store_true",
-                   help="dispatch to the LOCAL app (:8004) instead of pods: pod_job.py runs here as a "
+                   help="dispatch to the LOCAL app (:8004) instead of pods: pod-job runs here as a "
                         "subprocess, results land in the local DB (nothing rented, nothing pulled)")
     q.add_argument("--local-url", default=LOCAL_APP, help="local app URL (with --local)")
     q.add_argument("--local-app-dir", default=None,
-                   help="dir holding the local app's frc_scorer.db + web/replays (default main checkout)")
+                   help="dir holding the local app's frc_scorer.db + web/replays (default current checkout)")
     g = q.add_mutually_exclusive_group()
     g.add_argument("--restart-each", dest="restart_each", action="store_true", default=None,
                    help="restart the member's app server before EVERY job (the ~0.7 GB/job CUDA leak "

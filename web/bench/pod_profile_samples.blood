@@ -1,0 +1,222 @@
+namespace bench
+
+// Read both the CSV produced by the live logger and the older dmon format.
+priv fn profile_number(raw:str) -> Option<f64> {
+    let value=raw.replace("%","").replace("MiB","").trim()
+    let n=std.num.parse_f64(value) ?? return .None
+    if !n.is_finite() {return .None}
+    .Some(n)
+}
+
+priv fn profile_gpu(mut result:Map<str,std.json.Value>,raw:str) {
+    let columns:Vec<str>=[]
+    let csv=false
+    let device=std.i64.MAX
+    let count=0u64
+    let util:Vec<f64>=[]
+    let peak:Option<f64>=.None
+    let busy=0u64
+    let total:f64=0.0
+    for line in raw.split("\n") {
+        let s=line.trim()
+        if s.is_empty() {continue}
+        if s.starts_with("#") {
+            let header=std.text.split_whitespace(std.text.ascii_lower_str(s.replace("#"," ")))
+            if header.contains("sm") && (header.contains("gpu") || header.contains("idx")) {
+                columns=move header
+                csv=false
+            }
+            continue
+        }
+        if s.contains("utilization.gpu") || s.contains("memory.used") {
+            columns=[]
+            for c in s.split(",") {columns.push(std.text.ascii_lower_str(c.split("[")[0].trim()))}
+            csv=true
+            continue
+        }
+        let values=if csv {s.split(",")}else{std.text.split_whitespace(s)}
+        if values.len()!=columns.len() || columns.is_empty() {continue}
+        let id=0i64
+        let usage:Option<f64>=.None
+        let mem:Option<f64>=.None
+        for i in 0..columns.len() {
+            let name=columns[i]
+            if name=="index" || name=="gpu" || name=="idx" {id=std.num.parse_i64(values[i].trim()) ?? 0}
+            else if name=="utilization.gpu" || name=="sm" {usage=profile_number(values[i])}
+            else if name=="memory.used" || name=="fb" {mem=profile_number(values[i])}
+        }
+        if id>device || (usage.is_none() && mem.is_none()) {continue}
+        if id<device {device=id;count=0;util=Vec.new<f64>();peak=.None;busy=0;total=0.0}
+        count+=1
+        if usage is .Some(u) {
+            util.push(u)
+            total+=u
+            if u>=50.0 {busy+=1}
+        }
+        if mem is .Some(m) {peak=.Some(std.num.max(m,peak ?? m))}
+    }
+    put(mut result,"gpu_samples",count)
+    if !util.is_empty() {
+        num(mut result,"gpu_util_mean",total/util.len().to_f64(),1)
+        num(mut result,"gpu_util_p50",quantile(util,0.5),1)
+        num(mut result,"gpu_busy_frac",busy.to_f64()/util.len().to_f64(),3)
+    }
+    if peak is .Some(m) {if m>=0.0 && m<1e15 {put(mut result,"gpu_mem_peak_mib",m.to_i64())}}
+}
+
+priv fn profile_module_roots(app:str) -> Set<str> needs {std.sys.Fs} {
+    let roots:Set<str>=Set.new()
+    for name in ["sam2","sam3","web","model_worker.py","mask_model.py","students","field","app.py"] {
+        roots.insert(name.clone())
+    }
+    let paths:Vec<str>=[]
+    for base in ["web","src"] {
+        let dir=std.path.join(app,base)
+        for row in std.sys.Fs.list(dir) ?? [] {
+            if row.name.starts_with(".") || row.name.starts_with("_") {continue}
+            if row.kind==.Dir || row.name.ends_with(".py") {roots.insert(row.name.clone())}
+        }
+        paths.push(move dir)
+    }
+    let skip:Vec<str>=["static","uploads","replays","logs","node_modules","__pycache__"]
+    let i=0u64
+    while i<paths.len() {
+        let path=paths[i].clone()
+        i+=1
+        let package=std.sys.Fs.exists(std.path.join(path,"__init__.py")) ?? false
+        for row in std.sys.Fs.list(path) ?? [] {
+            if row.kind==.Dir {
+                if row.name.starts_with(".") || row.name.starts_with("_") || skip.contains(row.name) {continue}
+                paths.push(std.path.join(path,row.name))
+            }else if !package && row.name.ends_with(".py") {roots.insert(row.name.clone())}
+        }
+    }
+    roots
+}
+
+priv fn profile_project_file(file:str,roots:Set<str>) -> bool {
+    if file.is_empty() || file.starts_with("<") {return false}
+    let parts=file.replace("\\","/").split("/")
+    if !file.starts_with("/") {return roots.contains(parts[0])}
+    let dep:Option<str>=.None
+    for i in 0..parts.len() {
+        if parts[i]=="site-packages" || parts[i]=="dist-packages" {
+            dep=.Some(if i+1<parts.len() {parts[i+1].clone()}else{""})
+        }
+    }
+    if dep is .Some(module) {return module=="sam3" || module=="sam2"}
+    parts.contains("web") || parts.contains("src")
+}
+
+priv struct ProfileFrame {key:str,project:bool=false}
+
+priv fn profile_frame(raw:str,roots:Set<str>) -> ProfileFrame {
+    let name=raw.trim()
+    let fallback=ProfileFrame{key:name.clone()}
+    if !name.ends_with(")") {return fallback}
+    let cut=std.text.rfind(name," (") ?? return fallback
+    let func=name[0..cut].clone()
+    let file=name[cut+2..name.len()-1].clone()
+    if file.contains("(") || file.contains(")") {return fallback}
+    if (try std.text.rfind(file,":")) is .Ok(i) {
+        let number:Option<u64>=try std.num.parse_u64(file[i+1..file.len()])
+        if number.is_some() {file=file[0..i].clone()}
+    }
+    let key=if file.is_empty() {func.clone()}else{"$func ($file)"}
+    ProfileFrame{key:move key,project:profile_project_file(file,roots)}
+}
+
+@derive(std.Json)
+priv struct ProfileRank {
+    frame:str,samples:u64,share:f64,@std.Json(omit_empty) self_share:Option<f64>=.None
+}
+
+priv fn profile_increment(mut counts:Map<str,u64>,key:str,n:u64) {
+    let old=counts.get(key) ?? 0
+    counts.insert(key.clone(),old+n)
+}
+
+priv fn profile_top(counts:Map<str,u64>,total:u64,limit:u64) -> Vec<ProfileRank> {
+    let rows:Vec<ProfileRank>=[]
+    for key in counts.keys_view() {
+        let n=counts.get(key) ?? continue
+        let share=if total>0 {rounded(n.to_f64()/total.to_f64(),4)}else{0.0}
+        rows.push(ProfileRank{frame:key.clone(),samples:n,share:share})
+    }
+    rows.sort_by {a,b =>
+        if a.samples>b.samples {.Less}else if a.samples<b.samples {.Greater}
+        else if a.frame<b.frame {.Less}else if a.frame>b.frame {.Greater}else{.Equal}
+    }
+    if rows.len()>limit {rows.truncate(limit)}
+    rows
+}
+
+// Each collapsed line counts once per project function, even in recursive
+// stacks. Suppress forwarding frames if one child receives at least 98% of
+// their inclusive samples. Leaf attribution includes third-party frames.
+priv fn profile_pyspy(mut result:Map<str,std.json.Value>,raw:str,roots:Set<str>) -> u64 {
+    let total=0u64
+    let lines=0u64
+    let project=0u64
+    let incl:Map<str,u64>=Map.new()
+    let leaves:Map<str,u64>=Map.new()
+    let inner:Map<str,u64>=Map.new()
+    let edges:Map<str,Map<str,u64>>=Map.new()
+    for line in raw.split("\n") {
+        let split=std.text.rfind(line," ") ?? continue
+        let n=std.num.parse_u64(line[split+1..line.len()].trim()) ?? continue
+        if n==0 || n>std.u64.MAX-total {continue}
+        total+=n
+        lines+=1
+        let frames:Vec<ProfileFrame>=[]
+        for f in line[0..split].clone().split(";") {
+            if !f.trim().is_empty() {frames.push(profile_frame(f,roots))}
+        }
+        if frames.is_empty() {continue}
+        let seen:Set<str>=Set.new()
+        let last=""
+        for i in 0..frames.len() {
+            let row=frames[i]
+            if !row.project {continue}
+            last=row.key.clone()
+            if i==0 || !seen.insert(row.key.clone()) {continue}
+            profile_increment(mut incl,row.key,n)
+            for j in i+1..frames.len() {
+                let next=frames[j]
+                if next.project && next.key!=row.key {
+                    let children=edges.take_or(row.key,Map.new())
+                    profile_increment(mut children,next.key,n)
+                    edges.insert(row.key.clone(),move children)
+                    break
+                }
+            }
+        }
+        profile_increment(mut leaves,frames[frames.len()-1].key,n)
+        if !last.is_empty() {project+=n;profile_increment(mut inner,last,n)}
+    }
+    let hidden=0u64
+    for key in edges.keys_view() {
+        let children=edges.get_view(key) ?? continue
+        let count=incl.get(key) ?? continue
+        for next in children.keys_view() {
+            if (children.get(next) ?? 0).to_f64()>=0.98*count.to_f64() {
+                let _=incl.remove(key)
+                hidden+=1
+                break
+            }
+        }
+    }
+    let top=profile_top(incl,total,15)
+    for i in 0..top.len() {
+        let n=leaves.get(top[i].frame) ?? 0
+        top[i].self_share=.Some(rounded(n.to_f64()/total.to_f64(),4))
+    }
+    put(mut result,"pyspy_samples",total)
+    put(mut result,"pyspy_stacks",lines)
+    num(mut result,"project_share",project.to_f64()/std.num.max(total,1u64).to_f64(),4)
+    put(mut result,"gil_top",top)
+    put(mut result,"passthrough_hidden",hidden)
+    put(mut result,"self_top",profile_top(leaves,total,10))
+    put(mut result,"project_self_top",profile_top(inner,total,10))
+    total
+}

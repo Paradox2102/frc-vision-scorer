@@ -1,13 +1,12 @@
-"""deploy/runpod profiling: py-spy / nvidia-smi parsing + summaries, the
-JobProfiler lifecycle (fake py-spy / nvidia-smi, no GPU, no pod), the host
-fingerprint script, and the tune CLI glue (no network, no pods)."""
+"""RunPod offline profiling and tune driver tests.
+
+Native sampler and host fingerprint tests live in web/bench/pod_profile_tests.blood,
+web/launch/pod_hardware.blood and tests/test_native_pod_hardware.py.
+"""
 from __future__ import annotations
 
 import importlib.util
 import json
-import os
-import signal
-import socket
 import subprocess
 import sys
 import textwrap
@@ -18,7 +17,6 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 RUNPOD = REPO / "deploy" / "runpod"
-PY = sys.executable
 
 
 def _load(name):
@@ -31,7 +29,6 @@ def _load(name):
 
 
 prof = _load("profiling")
-hb = _load("host_bench")
 cli = _load("runpod_cli")
 
 ROOTS = {"app.py", "field", "students", "sam3", "sam2"}
@@ -194,231 +191,7 @@ def test_summarise_gpu_empty():
     assert prof.parse_gpu_samples("10, 2000\nno header\n") == []
 
 
-# ----------------------------------------------------------------- /proc helpers
-def test_listen_inodes():
-    text = textwrap.dedent("""\
-          sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
-           0: 00000000:1F44 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 4242 1 0
-           1: 0100007F:1F44 0100007F:9C40 01 00000000:00000000 00:00000000 00000000     0        0 5555 1 0
-           2: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 77 1 0
-    """)
-    assert prof.listen_inodes(text, 8004) == {"4242"}     # 0x1F44 = 8004, LISTEN only
-    assert prof.listen_inodes(text, 22) == {"77"}
-    assert prof.listen_inodes("header only\n", 8004) == set()
-
-
-def test_proc_cpu_ticks():
-    # comm with spaces and parens; utime..cstime = 100, 20, 3, 4
-    stat = "1234 (python web (app).py) S 1 1234 1234 0 -1 4194560 100 0 0 0 100 20 3 4 20 0 30 0"
-    assert prof.proc_cpu_ticks(stat) == 127
-    assert prof.proc_cpu_ticks("garbage") is None
-
-
-def test_find_server_pid_fake_proc(tmp_path):
-    proc = tmp_path / "proc"
-    (proc / "net").mkdir(parents=True)
-    (proc / "net" / "tcp").write_text(
-        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
-        "   0: 00000000:1F44 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 999 1 0\n")
-    for pid, cmd, link in (("50", "bash\0serve.sh", "socket:[1]"),
-                           ("300", "/w/.venv/bin/python\0web/app.py", "socket:[999]"),
-                           ("400", "/w/.venv/bin/python\0deploy/runpod/pod_job.py", "pipe:[3]")):
-        d = proc / pid
-        (d / "fd").mkdir(parents=True)
-        (d / "cmdline").write_text(cmd)
-        os.symlink(link, d / "fd" / "3")
-    assert prof.find_server_pid(8004, proc_root=proc) == (300, "port")
-    # nobody on the port -> pid file -> cmdline
-    (proc / "net" / "tcp").write_text("header\n")
-    pidf = tmp_path / "server.pid"
-    pidf.write_text("300\n")
-    assert prof.find_server_pid(8004, proc_root=proc, pidfile=pidf) == (300, "pidfile")
-    assert prof.find_server_pid(8004, proc_root=proc, pidfile=tmp_path / "nope") == (300, "cmdline")
-    (proc / "300" / "cmdline").write_text("other")
-    assert prof.find_server_pid(8004, proc_root=proc) == (None, "not found")
-
-
-def test_find_server_pid_real_socket():
-    """The real /proc path: a child process listening on a free port."""
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    child = subprocess.Popen([PY, "-c", f"import socket,time; s=socket.socket(); "
-                                        f"s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); "
-                                        f"s.bind(('127.0.0.1',{port})); s.listen(); print('up', flush=True); "
-                                        f"time.sleep(30)"], stdout=subprocess.PIPE)
-    try:
-        assert child.stdout.readline().strip() == b"up"
-        assert prof.find_server_pid(port, cmd_hint="socket") == (child.pid, "port")
-    finally:
-        child.kill()
-        child.wait()
-
-
-def test_kill_stale_signals_matching_processes():
-    tag = f"frc-stale-test-{os.getpid()}"
-    child = subprocess.Popen([PY, "-c", "import time; time.sleep(30)", tag])
-    try:
-        time.sleep(0.2)
-        hit = prof.kill_stale((tag,), sig=signal.SIGTERM)
-        assert hit == [child.pid]
-        assert child.wait(timeout=10) != 0
-    finally:
-        if child.poll() is None:
-            child.kill()
-
-
-# ----------------------------------------------------------------- JobProfiler (fakes)
-FAKE_PYSPY = textwrap.dedent("""\
-    #!{py}
-    import os, signal, sys, time
-    a = sys.argv
-    out = a[a.index("--output") + 1]
-    mode = os.environ.get("FAKE_PYSPY", "ok")
-    nb = "--nonblocking" in a
-    if mode == "fail" or (mode == "fail_blocking" and not nb):
-        print("Permission Denied: Try running again with elevated permissions")
-        sys.exit(1)
-    def flush(*_):
-        with open(out, "w") as f:
-            f.write("<module> (app.py:1);job (app.py:2);hot (field/occ.py:3) 30\\n")
-            f.write("<module> (app.py:1);job (app.py:2);fwd (torch/nn.py:3) 10\\n")
-        print("Wrote raw flamegraph data")
-        sys.exit(0)
-    signal.signal(signal.SIGINT, flush)
-    while True:
-        time.sleep(0.05)
-""")
-
-FAKE_SMI = textwrap.dedent("""\
-    #!{py}
-    import signal, sys, time
-    a = sys.argv
-    out = a[a.index("-f") + 1]
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    with open(out, "w") as f:
-        f.write("timestamp, index, utilization.gpu [%], memory.used [MiB]\\n")
-        i = 0
-        while True:
-            f.write(f"2026/11/13 10:00:0{{i % 10}}.000, 0, {{40 + 20 * (i % 2)}}, {{1000 + i}}\\n")
-            f.flush()
-            i += 1
-            time.sleep(0.05)
-""")
-
-
-@pytest.fixture
-def fakes(tmp_path):
-    ps = tmp_path / "py-spy"
-    ps.write_text(FAKE_PYSPY.format(py=PY))
-    ps.chmod(0o755)
-    smi = tmp_path / "nvidia-smi"
-    smi.write_text(FAKE_SMI.format(py=PY))
-    smi.chmod(0o755)
-    # a "server" listening on a free port
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    srv = subprocess.Popen([PY, "-c", f"import socket,time; s=socket.socket(); "
-                                      f"s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); "
-                                      f"s.bind(('127.0.0.1',{port})); s.listen(); print('up', flush=True); "
-                                      f"[sum(range(10000)) for _ in iter(int, 1)]"], stdout=subprocess.PIPE)
-    assert srv.stdout.readline().strip() == b"up"
-    yield {"pyspy": str(ps), "smi": str(smi), "port": port, "srv": srv, "dir": tmp_path / "jobs"}
-    srv.kill()
-    srv.wait()
-
-
-def _run_profiler(f, monkeypatch, mode):
-    monkeypatch.setenv("FAKE_PYSPY", mode)
-    p = prof.JobProfiler(f["dir"], "R9", f["port"], pyspy=f["pyspy"], nvidia_smi=f["smi"],
-                         startup_check_s=0.5, app_dir=REPO)
-    started = p.start()
-    time.sleep(0.6)
-    s = p.summary()
-    p.stop()                       # idempotent
-    return started, s
-
-
-def test_job_profiler_blocking_ok(fakes, monkeypatch):
-    started, s = _run_profiler(fakes, monkeypatch, "ok")
-    assert started["server_pid"] == fakes["srv"].pid and started["pyspy_pid"] and started["gpu_log_pid"]
-    assert s["server_pid_from"] == "port" and s["pyspy_mode"] == "blocking"
-    assert "pyspy_error" not in s and "gpu_error" not in s
-    assert s["pyspy_samples"] == 40
-    assert s["gil_top"][0]["frame"] == "job (app.py)" or s["gil_top"][0]["frame"] == "hot (field/occ.py)"
-    assert {r["frame"] for r in s["gil_top"]} >= {"hot (field/occ.py)"}
-    assert s["gpu_samples"] >= 2 and 40 <= s["gpu_util_mean"] <= 60
-    assert s["server_cpu_cores_mean"] > 0.2         # the fake server spins
-    assert s["profiled_s"] >= 0.5
-    assert sorted(s["files"]) == ["R9.gpu.csv", "R9.pyspy.txt"]
-    assert (fakes["dir"] / "R9.pyspy.txt").exists()
-
-
-def test_job_profiler_falls_back_to_nonblocking(fakes, monkeypatch):
-    _, s = _run_profiler(fakes, monkeypatch, "fail_blocking")
-    assert s["pyspy_mode"] == "nonblocking" and "pyspy_error" not in s
-    assert s["pyspy_samples"] == 40
-
-
-def test_job_profiler_ptrace_denied_is_recorded_not_raised(fakes, monkeypatch):
-    _, s = _run_profiler(fakes, monkeypatch, "fail")
-    assert "Permission Denied" in s["pyspy_error"]
-    assert "pyspy_samples" not in s
-    assert s["gpu_samples"] >= 1          # GPU half still works
-
-
-def test_job_profiler_without_tools(tmp_path):
-    p = prof.JobProfiler(tmp_path, "R0", 1, pyspy="", nvidia_smi="/nonexistent/nvidia-smi")
-    p.start()
-    s = p.summary()
-    assert s["pyspy_error"] and s["gpu_error"] and s["files"] == []
-
-
 # ----------------------------------------------------------------- host fingerprint
-def test_host_bench_parsers():
-    assert hb.parse_cgroup_v2_cpu_max("max 100000\n") is None
-    assert hb.parse_cgroup_v2_cpu_max("400000 100000\n") == 4.0
-    assert hb.parse_cgroup_v2_cpu_max("150000 100000") == 1.5
-    assert hb.parse_cgroup_v1_quota("-1\n", "100000\n") is None
-    assert hb.parse_cgroup_v1_quota("800000", "100000") == 8.0
-    assert hb.parse_meminfo_gb("MemTotal:       32000000 kB\nMemFree: 1 kB\n") == 30.5
-    ci = hb.parse_cpuinfo("processor\t: 0\nmodel name\t: AMD EPYC 9354 32-Core Processor\ncpu MHz\t\t: 3000.0\n"
-                          "processor\t: 1\nmodel name\t: AMD EPYC 9354 32-Core Processor\ncpu MHz\t\t: 1000.0\n")
-    assert ci == {"model": "AMD EPYC 9354 32-Core Processor", "mhz_now_mean": 2000}
-    ls = hb.parse_lscpu("Model name:            AMD EPYC 9354 32-Core Processor\nCPU max MHz:           3799.0703\n"
-                        "Socket(s):             2\nCore(s) per socket:    32\nThread(s) per core:    2\n")
-    assert ls == {"model": "AMD EPYC 9354 32-Core Processor", "mhz_max": 3799.0703, "sockets": 2,
-                  "cores_per_socket": 32, "threads_per_core": 2}
-
-
-def test_host_bench_runs_locally_json_shape():
-    r = subprocess.run([PY, str(RUNPOD / "host_bench.py"), "--seconds", "0.6", "--no-gpu", "--threads", "2"],
-                       capture_output=True, text=True, timeout=120)
-    assert r.returncode == 0, r.stderr[-500:]
-    lines = r.stdout.strip().splitlines()
-    assert len(lines) == 1
-    h = json.loads(lines[0])
-    assert h["gpu"] == {"skipped": True}
-    cpu = h["cpu"]
-    assert cpu["model"] and cpu["logical"] >= 1 and 1 <= cpu["affinity"] <= cpu["logical"]
-    assert "cgroup_cpu_quota" in cpu and cpu["cgroup"] in ("v1", "v2", "none")
-    assert h["ram_gb"] > 0
-    b = h["bench"]
-    assert b["py_mops"] > 0 and b["jpeg_bytes"] > 10_000
-    assert b["pil_ms_per_frame"] > 0 and b["load_ms_per_frame"] >= b["pil_ms_per_frame"] * 0.5
-    assert b["load_op"] in ("torchvision", "numpy", "pil")
-    assert b["load_threads"] == 2 and b["thread_speedup"] > 0
-    line = prof.format_host_line(h)
-    assert line.startswith("host: ") and cpu["model"] in line and "SAM3 frame load" in line
-
-
-def test_host_bench_jpeg_is_deterministic():
-    assert hb.make_jpeg() == hb.make_jpeg()
-
-
 def test_format_host_line_error_and_quota():
     assert "failed" in prof.format_host_line({"error": "boom"})
     line = prof.format_host_line({"cpu": {"model": "EPYC", "affinity": 16, "logical": 128,
@@ -521,17 +294,21 @@ def test_run_rung_remote_passes_no_profile(monkeypatch):
     st = {"pod_id": "p"}
     state = cli.run_rung_remote(st, rung, "/workspace/tune/v.mp4", poll_s=0, profile=False)
     assert state["status"] == "done" and state["profile"] == {"gpu_util_mean": 1}
-    launch = next(c for c in sent if "pod_job.py" in c)
+    launch = next(c for c in sent if "./parallax pod-job" in c)
     assert "--no-profile" in launch and "--label R1" in launch
     sent.clear()
     calls["cat"] = 0
     cli.run_rung_remote(st, rung, "/workspace/tune/v.mp4", poll_s=0)
-    launch = next(c for c in sent if "pod_job.py" in c)
+    launch = next(c for c in sent if "./parallax pod-job" in c)
     assert "--no-profile" not in launch
 
 
 def test_pod_job_has_profile_flags():
-    r = subprocess.run([PY, str(RUNPOD / "pod_job.py"), "--help"], capture_output=True, text=True, timeout=60)
+    from deploy.runpod.native_eval import launcher
+
+    r = subprocess.run(
+        [launcher(), "pod-job", "--help"], capture_output=True, text=True, timeout=10,
+    )
     assert r.returncode == 0 and "--no-profile" in r.stdout and "--pyspy-rate" in r.stdout
 
 

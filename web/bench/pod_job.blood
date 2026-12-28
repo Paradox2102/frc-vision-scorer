@@ -1,0 +1,132 @@
+namespace bench
+
+// One invocation owns one scorer connection, progress file and profiler.
+// The outer sweep can disconnect or reattach without claiming the job again.
+priv struct Endpoint {name:str,addresses:Vec<std.sys.SocketAddr>,port:u16,local:bool}
+priv struct PodJob {
+    target:Endpoint,key:str,event:str,video:str,options:Map<str,std.json.Value>,
+    path:str,dir:str,label:str,app_dir:str,rate:u64,profile:bool,busy:bool,loaded:bool,timeout:f64
+}
+
+priv fn pod_help() needs {std.sys.Stdio} {
+    emit("Usage: parallax pod-job --video PATH --match-key KEY --event EVENT --out FILE")
+    emit("       [--config-json JSON] [--label NAME] [--host 127.0.0.1:8004]")
+    emit("       [--app-dir DIR] [--final-timeout SECONDS] [--allow-busy] [--loaded-event]")
+    emit("       [--no-profile] [--pyspy-rate HZ]")
+    emit("Write status and timings atomically to FILE. DIR contains frc_scorer.db and web/replays.")
+    emit("Use --loaded-event to preserve a reviewed event and its calibration.")
+}
+
+priv fn local_target(port:u16) -> Endpoint {
+    Endpoint {name:"127.0.0.1",addresses:[std.sys.SocketAddr.localhost(port)],port:port,local:true}
+}
+
+priv fn target(raw:str) -> Endpoint needs {std.sys.Dns} fails {Error} {
+    let colon=raw.rfind(":") ?? fail err("Expected --host NAME:PORT.")
+    let host=raw[0..colon].clone()
+    let n=std.num.parse_u64(raw[(colon+1)..raw.len()]) ?? fail err("Invalid --host port.")
+    if n==0 || n>65535 {fail err("Invalid --host port.")}
+    let port=n.to_u16()
+    if host=="localhost" || host=="127.0.0.1" {return local_target(port)}
+    if (try std.sys.SocketAddr.parse(raw)) is .Ok(addr) {
+        return Endpoint {name:host.clone(),addresses:[addr],port:port,local:host=="[::1]"}
+    }
+    if host.is_empty() || !allowed(host,".-",253) {fail err("Invalid --host name.")}
+    let ips=std.sys.Dns.resolve(host) ?? fail err("Cannot resolve scorer host.")
+    let addrs=std.sys.SocketAddr.from_dns(ips,port) ?? fail err("No usable scorer address.")
+    if addrs.is_empty() {fail err("No usable scorer address.")}
+    Endpoint {name:host.clone(),addresses:addrs,port:port,local:false}
+}
+
+priv fn pod_job_options(args:Vec<str>) -> PodJob needs {std.sys.Dns,std.sys.Fs} fails {Error} {
+    let values="--video --match-key --event --out --config-json --host --app-dir --pyspy-rate --final-timeout --label".split(" ")
+    let switches:Vec<str>=["--loaded-event","--no-profile","--allow-busy"]
+    let i:u64=1
+    let seen:Vec<str>=[]
+    while i<args.len() {
+        let token=args[i]
+        let eq=token.find("=") ?? token.len()
+        let key=token[0..eq]
+        if seen.contains(key) {fail err("Duplicate pod-job option.")}
+        seen.push(key.clone())
+        i+=1
+        if switches.contains(token) {continue}
+        if !values.contains(key) {fail err("Unknown pod-job option.")}
+        if eq==token.len() {
+            if i>=args.len() || args[i].starts_with("--") {fail err("Missing value for $key.")}
+            i+=1
+        }
+    }
+    let key=required_arg(args,"--match-key")?
+    let event=required_arg(args,"--event")?
+    let path=required_arg(args,"--out")?
+    let parent=std.path.parent(path) ?? "."
+    let dir=if parent.is_empty() {"."} else {parent.clone()}
+    let name=arg(args,"--label") ?? ""
+    if name=="." || name==".." || name.contains("/") || name.contains("\\") {fail err("Use a label without path separators.")}
+    let video=required_arg(args,"--video")?
+    let config=std.json.decode<Map<str,std.json.Value>>(arg(args,"--config-json") ?? "{}") ?? fail err("--config-json must be an object.")
+    if !config.contains("auto_period_only") {put(mut config,"auto_period_only",false)}
+    let timeout=amount(args,"--final-timeout",900.0)?
+    if timeout<0.0 {fail err("Invalid --final-timeout.")}
+    let rate=std.num.parse_u64(arg(args,"--pyspy-rate") ?? "20") ?? fail err("Invalid --pyspy-rate.")
+    if rate==0 || rate>10000 {fail err("Invalid --pyspy-rate.")}
+    let app=std.sys.Fs.resolve(arg(args,"--app-dir") ?? ".") ?? fail err("Cannot find --app-dir.")
+    let endpoint=target(arg(args,"--host") ?? "127.0.0.1:8004")?
+    PodJob {target:endpoint,key:key,event:event,video:video,options:config,path:path,dir:dir,label:name,
+        app_dir:app,rate:rate,profile:!args.contains("--no-profile"),busy:args.contains("--allow-busy"),
+        loaded:args.contains("--loaded-event"),timeout:timeout}
+}
+
+priv fn pod_event(p:PodJob,signals:std.sys.SignalWatcher,mut job:Map<str,std.json.Value>) needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Signals} fails {Error} {
+    let active=request(signals,p.target.port,"/api/job/active",.None,p.target.name,"30")?
+    let current=text(child(active,"job_id"))
+    if !p.busy && !current.is_empty() {fail err("server busy with job $current")}
+    put(mut job,"status","loading_event")
+    record(p.path,job)?
+    let query:Map<str,std.json.Value>=Map.new()
+    put(mut query,"event_key",p.event)
+    let result=if p.loaded {request(signals,p.target.port,"/api/event/current",.None,p.target.name,"300")?}
+        else {request(signals,p.target.port,"/api/event/load",.Some(json(query)),p.target.name,"300")?}
+    if jstr(result,"event_key").is_empty() || (p.loaded && jstr(result,"event_key")!=p.event) {fail err("event load failed for ${p.event}")}
+}
+
+priv fn pod_launch(p:PodJob) -> u8
+    needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Net,std.sys.Signals,std.sys.Random,storage.SQLite} fails {Error} {
+    std.sys.Fs.make_dir_all(p.dir) ?? fail err("Cannot create job directory.")
+    let job:Map<str,std.json.Value>=Map.new()
+    put(mut job,"label",p.label)
+    put(mut job,"config",p.options)
+    put(mut job,"match_key",p.key)
+    put(mut job,"pid",std.sys.Process.pid())
+    put(mut job,"started_at",std.sys.Clock.wall().ns.to_f64()*1e-9)
+    put(mut job,"status","starting")
+    record(p.path,job)?
+    let signals=std.sys.Signals.open([.Int,.Term]) ?? fail err("Cannot open signal watcher.")
+    defer {signals.close() ?? ()}
+    if (try pod_event(p,signals,mut job)) is .Err(e) {
+        put(mut job,"status","error");put(mut job,"error",e.message)
+        record(p.path,job)?
+        return if e.message=="Interrupted." {143} else {2}
+    }
+    let profile_name=if p.label.is_empty() {std.path.file_name(p.path) ?? "job"} else {p.label.clone()}
+    if p.label.is_empty() && profile_name.ends_with(".json") {profile_name=profile_name[0..(profile_name.len()-5)].clone()}
+    let plan=TimedJob {key:p.key.clone(),path:p.path.clone(),target:p.target.clone(),video:p.video.clone(),options:p.options.clone(),
+        database:std.path.join(p.app_dir,"frc_scorer.db"),app:p.app_dir.clone(),timeout:p.timeout,
+        dir:p.dir.clone(),label:profile_name,profile:p.profile && p.target.local,rate:p.rate,pod:true}
+    let result=try timed_job(plan,signals,mut job)
+    if result is .Err(e) {
+        put(mut job,"status","error");put(mut job,"error",e.message)
+        record(p.path,job)?
+        if e.message=="Interrupted." {return 143}
+        return if job.contains("job_id") {1} else {2}
+    }
+    0
+}
+
+pub fn pod_job(args:Vec<str>) -> u8
+    needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Net,std.sys.Dns,std.sys.Signals,std.sys.Random,storage.SQLite} {
+    if args.len()<=1 || args.contains("--help") || args.contains("-h") {pod_help();return if args.len()<=1 {2} else {0}}
+    let plan=pod_job_options(args) catch {Error {message}=>{error_line(message);return 2}}
+    pod_launch(plan) catch {Error {message}=>{error_line(message);1}}
+}

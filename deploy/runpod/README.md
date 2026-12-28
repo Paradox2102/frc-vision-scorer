@@ -3,7 +3,7 @@
 One rented GPU for a whole competition weekend, processing each full match as
 its video appears. Goal: 6-8 min wall time per full match at the best quality
 that fits. Everything here is driven by `deploy/runpod/runpod_cli.py` (stdlib
-Python; run it from the main checkout):
+Python). Run the administration client from this checkout. Select the Blood revision explicitly with `--ref HEAD` for `up`, `push` and `swarm up`.
 
 ```bash
 alias rp='python3.12 deploy/runpod/runpod_cli.py'
@@ -53,9 +53,9 @@ The dry run reads `HF_TOKEN` and `TBA_API_KEY` from the local `.env` and
 prints masked values. Keep the output private.
 
 ```bash
-rp up --dry-run --no-vllm                # preview the request and bundle without renting
-rp up --gpu "NVIDIA H100 80GB HBM3" --gpu "NVIDIA H100 PCIe"    # interactive
-rp up --no-judge --no-vllm               # no local FRC Judge (bumper reads use cloud Jev); skip the vLLM reader (~7 min)
+rp up --ref HEAD --dry-run --no-vllm                # preview the request and bundle without renting
+rp up --ref HEAD --gpu "NVIDIA H100 80GB HBM3" --gpu "NVIDIA H100 PCIe"    # interactive
+rp up --ref HEAD --no-judge --no-vllm               # no local FRC Judge (bumper reads use cloud Jev); skip the vLLM reader (~7 min)
 ```
 
 `up`, `push` and `swarm up` ship `HEAD` from a detached checkout such as a
@@ -72,7 +72,8 @@ another commit. The CLI warns about uncommitted edits and ships committed code o
    reuses it (and offers to start it if it is stopped).
 2. **Wait for SSH** on the public IP/port.
 3. **Ship the bundle** (tar over ssh into `/workspace/frc`): `git archive` of
-   `web/ data/field/ pyproject.toml deploy/runpod/` from the selected ref, minus
+   the scorer and launcher sources, native adapters, assets, bootstrap scripts and
+   [model workers](../../web/host/model-files.txt) from the selected ref, minus
    uploads, replays, logs, the 35 MB field CAD file and docs screenshots. Also
    ships the weights below, the event state from `web/uploads` (calibrations,
    camera layouts, zones, season overrides, clock-scan cache), and a
@@ -88,11 +89,11 @@ another commit. The CLI warns about uncommitted edits and ships committed code o
    (non-default reader paths only). Never sent: `RUNPOD_API`, `CLOUDFLARE_*`,
    `ROBOFLOW_API`, `MANTA_API` (only local scripts read it).
 5. **Bootstrap** (`bootstrap.sh`, idempotent): apt ffmpeg/tesseract/libGL, uv
-   0.10.0 + deno 2.8.1 on the volume, `/workspace/frc/.venv` (Python 3.12,
+   0.10.0 and deno 2.8.1 on the volume, Blood 0.0.25 and the native build, `/workspace/frc/.venv` (Python 3.12,
    torch 2.10.0+cu128) from `requirements-runpod*.txt`, prefetch of SAM3
    (`facebook/sam3`, ~3.5 GB, gated) / DINOv3 / EasyOCR into
    `/workspace/cache`, an import smoke test (CUDA kernels for this GPU arch,
-   `import web.app`), `profile.env` from the VRAM tier, then the server
+   `import web.model_worker` and `./parallax --version`), `profile.env` from the VRAM tier, then the server
    (`serve.sh`, log `/workspace/logs/server.log`). It runs detached on the
    pod and `up` streams `/workspace/logs/bootstrap.log`, so a dropped ssh
    session does not kill a half-finished install. Re-running it is safe.
@@ -104,8 +105,8 @@ Weights manifest (from the main checkout, never LFS pointers):
 
 | file | size | read by |
 |---|---|---|
-| runs/train/hub_zone_yolo26s_2026cur_v2/weights/best.pt | 20 MB | app.py MODEL_PATH |
-| runs/train/frc_bumpers_equipment_hardneg/weights/best.pt | 52 MB | app.py BUMPER_MODEL_PATH |
+| runs/train/hub_zone_yolo26s_2026cur_v2/weights/best.pt | 20 MB | hub detector |
+| runs/train/frc_bumpers_equipment_hardneg/weights/best.pt | 52 MB | bumper detector |
 | runs/train/frc_bumpers_2026cur_v3/weights/best.pt | 52 MB | window-label student detector |
 | yolo26n.pt | 5.5 MB | person detector, bundled if cached |
 | data/teacher/models/s1_digits.pt | 48 MB | window_labels_reader=student_only |
@@ -155,7 +156,7 @@ and `Q` = the resident Qwen3.5-4B vLLM team reader instead of the local Gemma FR
 `/workspace/frc/.venv-vllm` (vLLM 0.25.1, ~9 GB) and prefetches every arm's
 reader weights via `setup_vllm.sh` — a soft step (`--no-vllm` skips; log in
 `/workspace/logs/vllm-setup.log`). Before a reader arm, `tune` starts vLLM
-through the app's own lifecycle (`vllm_ctl.py start <model>`: same served
+through the app's own lifecycle (`./parallax vllm start <model>`: same served
 model, GPU budget and serve args as a job) so the arm's wall excludes the
 ~106 s cold start and vLLM profiles memory on an idle card; it stops vLLM after
 the arm. A failed pre-start marks only that arm as an error. The Q row's
@@ -167,7 +168,7 @@ not a failure, if the HF token lacks access.
 Each rung is one **full-match** run of 2026cur qm8 (the cached local video,
 uploaded once to `/workspace/tune`; no YouTube), submitted with the rung's
 knobs as per-job `config_json`, so no restart is needed between rungs. The
-driver (`pod_job.py`) runs detached **on the pod**: a dropped ssh session or
+driver (`./parallax pod-job`) runs detached **on the pod**: a dropped ssh session or
 a closed laptop does not kill the run, and re-running `tune` re-attaches. Per
 rung it records:
 
@@ -463,12 +464,11 @@ three-process autonomous measurement predates this export optimization.
 
 #### Repeating the tracking benchmark
 
-`bench_views.py` uses the app's calibrated camera views, export, analysis
-prefetch and selective tracker. Each invocation starts fresh. It disables
-per-match recalibration and the gallery, then intentionally triggers the
-app's stop handler at the fusion boundary. The log says “Stopped by user”
-at that point. A successful command writes a report and exits with code
-zero. No labeled replay is produced. A missing view, failed selective pass,
+`./parallax native bench-views` runs calibrated camera export and selective
+tracking. Each invocation disables per-match recalibration, gallery lookup
+and analysis prefetch, then writes a report at the fusion boundary. Generate
+both reports on the same revision. Native digests include mask placement and
+use a different serialization from the original Python benchmark. No labeled replay is produced. A missing view, failed selective pass,
 serial fallback in process mode or output mismatch fails the comparison.
 
 Deploy a git ref containing the worker and benchmark scripts. The RunPod
@@ -490,8 +490,8 @@ rp ssh
 cd /workspace/frc
 source deploy/runpod/pod_env.sh
 video=data/videos/2026cur_qm8.mp4
-.venv/bin/python deploy/runpod/bench_views.py serial --video "$video" --fps 5 --out /tmp/serial.json
-.venv/bin/python deploy/runpod/bench_views.py procs --video "$video" --fps 5 --out /tmp/procs.json --compare /tmp/serial.json
+./parallax native bench-views serial --video "$video" --fps 5 --out /tmp/serial.json
+./parallax native bench-views procs --video "$video" --fps 5 --out /tmp/procs.json --compare /tmp/serial.json
 ```
 
 Use `--auto --fps 10` on both commands for the shorter autonomous comparison.
@@ -500,7 +500,7 @@ For another event, supply `--match-key` and the corresponding video on both.
 
 ### Host fingerprint and per-rung profiles
 
-Before the first rung, `tune` runs `deploy/runpod/host_bench.py` on the pod
+Before the first rung, `tune` runs `./parallax pod-hardware` on the pod
 (app venv, idle server, about 10 s, CPU only) and prints one line (numbers
 illustrative):
 
@@ -527,34 +527,32 @@ runs it at about 20 ms, with `py_mops` about 24. The result is stored under
 raw line is also kept at `/workspace/tune/host.json`.
 
 Every job, ladder rungs and arms alike, is **profiled by default**
-(`--no-profile` turns it off). `pod_job.py`, the detached driver on the pod,
-starts two processes right before it submits the job and stops them when the
-job's final result exists (or when it fails):
+(`--no-profile` turns it off). `./parallax pod-job`, the detached driver on the pod,
+samples the GPU from submission through final labels. The profiler checks
+the selected checkout, listening socket, process start time and parent
+process before attaching py-spy to a Python model worker. When a worker
+exits, the driver can switch to another worker and combine their samples.
+The native server runs outside the Python interpreter.
 
-* `py-spy record --gil --rate 20 --format raw`, attached to the server PID
-  (the process LISTENing on :8004, found through `/proc`, with serve.sh's
-  `server.pid` as a fallback). It is stopped with SIGINT, which makes py-spy
-  flush the file. If attaching fails (ptrace not allowed), the driver retries
-  with `--nonblocking`. If that fails too, the error is recorded and the rung
-  still runs. `--duration 7200` caps an orphaned py-spy, and a new job
-  SIGINTs any stale profiler for the same files.
-* `nvidia-smi --query-gpu=timestamp,index,utilization.gpu,memory.used -l 1`.
+* `py-spy record --gil --rate 20 --format raw` samples the current worker.
+  An early failure triggers a nonblocking retry. Profiling errors are recorded
+  separately from the job result.
+* `nvidia-smi --query-gpu=timestamp,index,utilization.gpu,memory.used -l 1`
+  records device activity.
 
-Because the profilers belong to the pod-side driver, they follow the job, not
-your ssh session: re-running `tune` re-attaches to the same driver and its
-profilers. The summary is written into the rung's row as `profile`, before
-the final status:
+An SSH disconnect leaves the detached job running. Repeating `tune` attaches
+to the same job. The driver writes the profile before final status.
 
 | key | meaning |
 |---|---|
 | `gpu_util_mean`, `gpu_util_p50` | GPU utilization over the job (1 Hz) |
 | `gpu_busy_frac` | fraction of samples at or above 50% |
 | `gpu_mem_peak_mib` | peak memory.used |
-| `pyspy_samples`, `gil_held_frac` | GIL-held samples (`--gil` drops the rest); their share of wall × rate |
-| `server_cpu_cores_mean` | server CPU time / wall (avg cores busy, incl. reaped children) |
-| `gil_top` | top 15 project/sam3 functions by **inclusive** share of GIL samples. Each function counts at most once per stack, line numbers are stripped, and pure pass-through wrappers are hidden. `self_share` is shown alongside. |
-| `self_top`, `project_self_top` | top 10 leaf frames (any code), and the innermost project frame of each stack |
-| `pyspy_error`, `gpu_error` | why a half of the profile is missing |
+| `pyspy_samples`, `gil_held_frac` | GIL-held samples and their share of sampling time in the observed worker |
+| `server_cpu_cores_mean` | CPU time divided by wall time, including reaped children |
+| `gil_top` | top 15 project and SAM 3 functions by inclusive share of samples |
+| `self_top`, `project_self_top` | top 10 leaf frames and innermost project frames |
+| `pyspy_error`, `gpu_error` | a profiler failure or missing metric |
 
 The table shows `gpu%` (util mean) per rung. For one rung's full breakdown:
 
@@ -570,22 +568,8 @@ stacks, about 2-3 MB), `<rung>.pyspy.log`, `<rung>.gpu.csv`, next to
 `tune/host.json` to `data/runpod_pull/<podId>/tune/` (videos excluded). A
 re-summarised report also works offline from those files.
 
-**Overhead.** In its default blocking mode, py-spy pauses the server for
-each sample while it walks every thread's stack. Measured locally (py-spy
-0.4.2, CPU-bound loop, 31 threads, 40-frame stack), the slowdown was:
-
-| mode | slowdown |
-|---|---|
-| 20 Hz | about 1.5-2% |
-| 100 Hz | about 8-10% |
-| `--nonblocking` | under 1% |
-
-Expect about 2% on a rung at 20 Hz, which is within run-to-run noise. Use
-`--no-profile` for a clean wall-time A/B. nvidia-smi at 1 Hz costs nothing
-measurable. py-spy needs ptrace on the server process. On Nov 12 it worked as
-root in the RunPod container, but `py-spy dump` once returned "Permission
-denied". If `pyspy_error` shows that, the GPU half of the profile is still
-recorded.
+Use `--no-profile` for wall-time comparisons. Sampling can pause a model
+worker. If ptrace is unavailable, the GPU samples can still be recorded.
 
 ### The quality ladder
 
@@ -608,7 +592,9 @@ agrees), `sam3_max_gpu_frames` (can only lower the tracked frame rate),
 `sam3_multiplex` and `sam3_compile` (A/B'd slower or no win).
 `selective_mask_prop` and the output-identical SAM3 speed levers stay ON.
 
-### VRAM tiers (`profiles.py`, from `nvidia-smi memory.total`)
+### VRAM tiers from `nvidia-smi memory.total`
+
+Bootstrap runs `./parallax pod-profile`. The local administration client uses `profiles.py` to plan experiments. The native deployment tests compare every rung across all four tiers.
 
 | tier | cards | R3 chunk cap |
 |---|---|---|
@@ -763,7 +749,7 @@ rp swarm terminate --name cur                                  # whatever is lef
   all of a dead pod's block. A failed match is retried once, on another pod
   if there is one. Per pod, the run uploads the video to
   `/workspace/batch/videos/` (skipped if the same size is already there),
-  launches `pod_job.py` detached exactly like `tune` (out
+  launches `./parallax pod-job` detached exactly like `tune` (out
   `/workspace/batch/jobs/<match_key>.a<attempt>.json`, one file per attempt,
   no profiler), and uploads the pod's next video while the job runs.
   Only one `swarm run` can drive a swarm at a time (`.swarm/<name>.run.lock`).
@@ -876,19 +862,14 @@ uploads are per match, so every config of one match shares one upload.
 
 * `--restart-each` (any dispatching command) restarts the member's app
   server before every job (`serve.sh restart`, which waits for :8004). The
-  app leaks about 0.7 GB of CUDA tensors per job, and after a few jobs
-  tracking changes, so without a restart job order confounds a config
-  comparison. It is on by default for sweeps on pods and off otherwise.
-* `--local` (on `run`, `sweep run` and `live`) dispatches to the local app
-  at `http://127.0.0.1:8004` instead of pods. `pod_job.py` runs here as a
-  subprocess (`--no-profile`, `--app-dir` = the main checkout, whose DB and
-  `web/replays` the main-server worktree symlinks), with the same busy
-  guard and launch-once guard. Results stay in the local DB, so nothing is
-  pulled or imported. A local `--restart-each` kills the pid in
-  `/tmp/frc-vision-dev.pid` and runs `setsid -f bash
-  .worktrees/main-server/web/start_all.sh`. It is off by default and the
-  run prints a warning that job order may confound configs. Use `--local`
-  to exercise any of this without renting.
+  previous Python implementation retained GPU memory between jobs. Sweeps
+  on pods keep this option on by default to isolate each configuration.
+* `--local` on `run`, `sweep run` and `live` submits to the local app at
+  `http://127.0.0.1:8004`. The Blood job driver uses the current checkout's
+  database and replays. Set `--local-url` and `--local-app-dir` together to
+  target another checkout. A local restart uses the selected checkout's
+  ownership check and is disabled by default. Jobs use the same busy and
+  launch-once checks as remote jobs. Results stay in the local database.
 
 ## Quality sweep: pick the max-quality config
 
@@ -934,7 +915,7 @@ rp swarm sweep score --name qsl && rp swarm sweep report --name qsl
   against `web/job_config.py`'s Knob registry (typos get a did-you-mean).
   Run the CLI with the main venv for value checks; other interpreters check
   names only. A config with `team_reader: vllm` gets its vLLM reader
-  pre-started on its pod before each job (`vllm_ctl.py start`), so the cold
+  pre-started on its pod before each job (`./parallax vllm start`), so the cold
   start stays out of the measured wall time. That needs `swarm up
   --with-vllm`.
 * **score**: each finished item is scored with `score_pulled.py` under the main

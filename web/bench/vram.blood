@@ -1,0 +1,54 @@
+namespace bench
+
+// Keep the whole-card sampler independent of WebSocket traffic. A single
+// nvidia-smi child samples the first GPU every two seconds, including time
+// spent uploading the video and waiting for final labels. It is optional.
+priv linear struct VramSampler {
+    child:Option<std.sys.IoChild>,buffer:std.bytes.Bytes=std.bytes.Bytes.new(),
+    peak:u64=0,count:u64=0
+}
+
+priv fn start_vram() -> VramSampler needs {std.sys.Process,std.sys.Env} {
+    let args:Vec<str>=["nvidia-smi","--query-gpu=memory.used","--format=csv,noheader,nounits","--id=0","--loop=2"]
+    let opts=std.sys.SpawnOptions.piped()
+    opts.stdin=.Null
+    opts.stderr=.Null
+    opts.own_group=true
+    let child=std.sys.spawn_io(profile_command(args),opts) ?? return VramSampler{child:.None}
+    VramSampler {child:.Some(move child)}
+}
+
+priv fn vram_stats(mut sampler:VramSampler,mut job:Map<str,std.json.Value>) needs {std.sys.Process} {
+    let tmp=sampler.child.take()
+    match move tmp {
+      .None=>()
+      .Some(child)=>{
+        // Drain complete lines only. Preserve a split numeric value until
+        // its trailing newline arrives on the next poll.
+        let _=child.read_stdout_within(mut sampler.buffer,1000000) ?? 0
+        loop {
+            let at=std.bytes.find_byte_opt(sampler.buffer.view_of(),10) ?? break
+            let token=std.text.from_utf8_slice(sampler.buffer.view_range(0,at)) ?? ""
+            let n=std.num.parse_f64(token.trim()) ?? -1.0
+            sampler.buffer.consume(at+1)
+            if n.is_finite() && n>=0.0 {
+                sampler.peak=std.num.max(sampler.peak,n.to_u64())
+                sampler.count+=1
+            }
+        }
+        let _=profile_reap(std.mem.replace(mut sampler.child,.Some(move child)),15,1000000)
+      }
+    }
+    if sampler.count>0 {
+        put(mut job,"peak_vram_mib",sampler.peak)
+        put(mut job,"vram_samples",sampler.count)
+    }
+}
+
+priv fn stop_vram(move sampler:VramSampler) needs {std.sys.Process} {
+    let VramSampler {child,..}=move sampler
+    match move child {
+        .Some(proc)=>std.sys.IoChild.abort(move proc)
+        .None=>()
+    }
+}

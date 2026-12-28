@@ -99,7 +99,7 @@ pub fn finish_benchmark(args:Vec<str>,plan:std.json.Value,result:std.json.Value)
 }
 
 pub fn run(args:Vec<str>,plan:std.json.Value,inputs:Map<str,str>) -> u8
-    needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,vision.Media,hud.Draw,storage.SQLite,std.sys.Net,std.sys.Random,std.tasks.Tasks,std.sys.Stdio} {
+    needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,vision.Media,hud.Draw,storage.SQLite,std.sys.Net,std.sys.Signals,std.sys.Random,std.tasks.Tasks,std.sys.Stdio} {
     if !args.is_empty() && args[0] == "dev" {
         match try developer(args,plan,inputs) {
             .Ok(_)=>return 0

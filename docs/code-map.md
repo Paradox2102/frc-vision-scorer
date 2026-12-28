@@ -16,6 +16,7 @@ Start with one row. Paths are relative to the checkout root. Use `.venv/bin/pyth
 | Digit and team identity | Bumper crops and roster → `web/field/window_student.py`, `window_labels.py` → final assignments | window_labels_reader, window_labels_fill | `tests/field/test_window_labels.py` | Curie QM8 and QM11 |
 | Event lineup | Verified rows → `web/field/event_anchors.py` → stored reference tiles for later matches | event_lineup | `tests/field/test_window_labels_event.py` | Curie QM8 then QM11 |
 | Replay and HUD | Draw list and final labels → `web/replay_recorder.py`, `web/hud_draw.py`, `web/hud_render.py` → replay data and HUD | hud_post_render, floor_fuel_track | `tests/test_hud_golden.py` | CASND QM14 |
+| [Robot orientation](curie-heading-2026-12-26.md#orientation-in-the-scorer) | Final labels, calibrated cameras and optional earlier-match models → `web/field/robot_orientation.py`, `web/hud_render.py` → #4 video and angle JSON | robot_orientation (off) | `tests/field/test_robot_orientation.py`, `tests/test_orientation_replay.py`, `tests/test_orientation_browser.py` | Curie SF13 |
 | Scouting output | Replays → `web/scouting/loader.py`, `metrics/`, `export.py` → [export schema](scouting-export/README.md) | match and metric selection | `tests/test_scouting_export_v3.py` | 2025 HOP QM2 |
 | Accuracy | Replay and hand tracks → `web/field/gt_scoring.py` → per-robot and aggregate metrics | score period, radius, alignment | `tests/test_gt_scoring.py` | all four labelled matches |
 

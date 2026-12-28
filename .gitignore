@@ -249,3 +249,6 @@ data/blender_assets/
 
 # Hugging Face publish staging (scripts/hf_publish.py)
 data/hf_publish/
+
+# Event-specific robot appearance packs derived from private reference crops
+data/orientation/

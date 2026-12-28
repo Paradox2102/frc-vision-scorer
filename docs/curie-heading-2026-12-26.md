@@ -2,9 +2,32 @@
 
 26 December 2026 · [Simulation study](robot-heading-2026-12-26.md) · [Reference labels](../scripts/heading/curie_views.csv)
 
-**Off by default.** Heading estimation and the #4 bumper overlay run only through the offline scripts in `scripts/heading/`. Normal scoring and replay generation are unchanged. See [Reproducing recovery](#reproducing-recovery) for the latest experiment.
+**Off by default.** The scorer can now [track orientation for a replay](#orientation-in-the-scorer). The results below describe the original offline studies. See [Reproducing recovery](#reproducing-recovery) for the full experimental pipeline.
 
 **Team-specific images helped resolve which side faces forward. The corners mostly filled gaps.** On the same four-way choice, transferring the simulation model directly got 21 of 64 reports right. Using images from five other Curie matches raised that to 51 of 68 with the main view alone. Adding both corner views raised it to 53 of 68. The small sample leaves the gain from the extra cameras uncertain.
+
+## Orientation in the scorer
+
+Select **Track robot orientation** before **Analyze Video**. For a headless job pass `--config-json '{"robot_orientation":true}'`. The server default is `ROBOT_ORIENTATION=0`. An enabled job records the HUD draw list even if `hud_post_render` is off. The extra work runs after final team labels and leaves scoring, live preview and raw robot positions unchanged.
+
+Open the replay and use **Bumper wireframes** to switch between the original HUD and style #4. **Video** downloads the selected version. The yellow edge marks the estimated intake. A white outline alone shows the square's angle modulo 90°. The renderer omits a robot when no camera supports an estimate. If the pass fails or no camera has a 3D pose, the standard replay stays available.
+
+**Orientation JSON** downloads the per-frame estimates. Each entry identifies the source frame, slot and team when known. Angles increase counterclockwise from field +X. `axis_deg` is in [0, 90) and `heading_deg` is in [0, 360) or null. The HUD render directory holds `hud.mp4`, `hud.orientation.mp4`, `orientation.json` and the coverage counts in `render.json`. Re-render after identity edits to update both videos and the estimates.
+
+The scorer samples at replay cadence, fits a nominal 0.86 m square to alliance fabric and combines calibrated main and corner views. It uses the motion-assisted decoder with source-frame timing and gates the yellow edge on sustained directional evidence. It can reacquire a visible bumper during a tracker coast. Fast turns between samples, a mistaken team label, occlusion and unusual chassis shapes can still cause errors. The offline experiments also used denser video samples, fitted dimensions and additional image matching.
+
+### Local reference packs
+
+No reference pack is needed for the white outline. A yellow edge requires a local team model. From a trusted training directory containing `views.npz` with source match suffixes and zero-based team indices plus the three `curie_fit` weights, supply the team numbers in training order. For the Curie [playoff split](#two-held-out-curie-matches), run once per pack from the checkout root.
+
+```sh
+for pack in first second; do
+    python -m scripts.heading.appearance ".parallax-dev/heading/holdout/$pack" \
+        2026cur 3197 5193 7028 166 5907 6369 254 6800 8613
+done
+```
+
+This copies the weights and source list into the ignored `data/orientation/` directory on this scorer. Selection uses the latest eligible pack. Every source must precede the target in the same event's match order because all team outputs share an encoder. The job needs a recognized match key. QM8 therefore gets only square angles with these playoff packs. Other hosts need their own local installation.
 
 ## What the arrows show
 

@@ -244,6 +244,7 @@ Status describes the control, independent of whether it starts enabled. Supporte
 | `frame_stream_interval_sec` | `FRAME_STREAM_INTERVAL_SEC` | float | `0.1` | ≥ 0.0, ≤ 5.0 | Supported | — |
 | `frame_stream_jpeg_quality` | `FRAME_STREAM_JPEG_QUALITY` | int | `70` | ≥ 1, ≤ 100 | Supported | — |
 | `field_wireframe_overlay` | `FIELD_WIREFRAME_OVERLAY` | bool | `false` | — | Supported | — |
+| `robot_orientation` | `ROBOT_ORIENTATION` | bool | `false` | — | Experimental | — |
 | `hud_post_render` | `HUD_POST_RENDER` | bool | `true` | — | Supported | — |
 | `floor_fuel_track` | `FLOOR_FUEL_TRACK` | bool | `true` | — | Supported | — |
 | `floor_fuel_yolo_rect` | `FLOOR_FUEL_YOLO_RECT` | bool | `false` | — | Experimental | — |

@@ -70,9 +70,9 @@ def positions(times, team, path, use_labels):
     return gaussian_filter1d(xy, 0.70, axis=0), dist <= 6
 
 
-def geometry(cal, xy, view, side=96):
+def geometry(cal, xy, view, side=96, *, panel=None):
     """Project a local 1.8 m camera-facing square without using a heading."""
-    x, y, w, h = PANELS[view]
+    x, y, w, h = PANELS[view] if panel is None else panel
     center = np.column_stack([xy, np.full(len(xy), 0.37)])
     ray = center - cal.camera_center
     ray /= np.linalg.norm(ray, axis=1, keepdims=True)

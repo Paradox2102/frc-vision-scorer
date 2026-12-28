@@ -261,13 +261,21 @@ class VisionScorer {
 
     // --- Settings (runtime knob overrides) ---
 
-    async loadSettings() {
+    syncOrientationDefault(enabled, reset = false) {
+        const toggle = document.getElementById('robotOrientation');
+        if (reset || toggle.checked === toggle.defaultChecked) toggle.checked = !!enabled;
+        toggle.defaultChecked = !!enabled;
+    }
+
+    async loadSettings(resetJobDefaults = false) {
         const list = document.getElementById('settingsList');
         list.innerHTML = '<p class="empty-state">Loading…</p>';
         try {
             const resp = await fetch('/api/settings');
             if (!resp.ok) { list.innerHTML = '<p class="empty-state">Failed to load settings</p>'; return; }
             const { knobs } = await resp.json();
+            const orientation = knobs.find(k => k.name === 'robot_orientation');
+            if (orientation) this.syncOrientationDefault(orientation.effective, resetJobDefaults);
             list.innerHTML = '';
             // Group by section, preserving first-appearance order from the registry.
             const sections = new Map();
@@ -412,6 +420,9 @@ class VisionScorer {
                 if (errEl) errEl.textContent = body.error || `HTTP ${resp.status}`;
                 return;
             }
+            if (name === 'robot_orientation') {
+                this.syncOrientationDefault(body.knob.effective, true);
+            }
             if (row) {
                 row.replaceWith(this.settingRow(body.knob));
                 // The fresh row ignores any active filter; re-apply it so the
@@ -429,7 +440,7 @@ class VisionScorer {
         try {
             await fetch('/api/settings/reset', { method: 'POST' });
         } finally {
-            this.loadSettings();
+            this.loadSettings(true);
         }
     }
 
@@ -1175,6 +1186,7 @@ class VisionScorer {
         try {
             const resp = await fetch('/api/tracker_models');
             const data = await resp.json();
+            this.syncOrientationDefault(data.robot_orientation);
             backendSelect.replaceChildren();
             for (const backend of data.backends || []) {
                 const opt = document.createElement('option');
@@ -1337,6 +1349,10 @@ class VisionScorer {
         if (document.getElementById('autoPeriodOnly')?.checked) {
             config.auto_period_only = true;
         }
+        const orientation = document.getElementById('robotOrientation');
+        if (orientation.checked || orientation.defaultChecked) {
+            config.robot_orientation = orientation.checked;
+        }
         if (document.getElementById('fieldWireframeOverlay')?.checked) {
             config.field_wireframe_overlay = true;
         }
@@ -1379,6 +1395,7 @@ class VisionScorer {
             }
 
             this.jobId = data.job_id;
+            orientation.checked = orientation.defaultChecked;
             this.refreshDiagnosticButtonVisibility();
 
             // Store the match video URL for calibration frame grab
@@ -2895,6 +2912,9 @@ class VisionScorer {
     // --- Match Replay Player ---
 
     async openReplay(id) {
+        this._replayOpenId = id;
+        this.replayVideo.pause();
+        document.getElementById('replayOrientationBar').hidden = true;
         // Switch to the replays view if invoked from elsewhere (e.g. results screen)
         this.switchToReplaysView();
         this.showReplayPlayerView();
@@ -2934,6 +2954,7 @@ class VisionScorer {
                 return;
             }
             const meta = await resp.json();
+            if (this._replayOpenId !== id) return;
             this.replayMeta = meta;
 
             const summary = meta.summary || {};
@@ -2965,9 +2986,7 @@ class VisionScorer {
             this.applyReplayRenderState(id, info);
 
             // Wire the export/download buttons (server sends Content-Disposition: attachment)
-            const dlVideo = document.getElementById('replayDownloadVideo');
             const dlData = document.getElementById('replayDownloadData');
-            if (dlVideo) dlVideo.href = `/api/replays/${id}/download/video`;
             if (dlData) dlData.href = `/api/replays/${id}/download/data`;
 
             // Render the full clickable scoring-event timeline up front
@@ -3131,14 +3150,43 @@ class VisionScorer {
 
     // --- HUD post-render state (render_status) ---
 
+    setReplayVariant(id, base, overlay, preserveTime) {
+        const video = this.replayVideo;
+        const src = base + (overlay ? '&orientation=true' : '');
+        const download = document.getElementById('replayDownloadVideo');
+        if (download?.hasAttribute('href')) {
+            download.href = `/api/replays/${id}/download/video` + (overlay ? '?orientation=true' : '');
+        }
+        if (video.getAttribute('src') === src) return;
+        if (preserveTime) {
+            const time = video.currentTime, rate = video.playbackRate, playing = !video.paused;
+            video.addEventListener('loadedmetadata', () => {
+                if (this._replayOpenId !== id || video.getAttribute('src') !== src) return;
+                video.currentTime = time;
+                video.playbackRate = rate;
+                if (playing) video.play().catch(() => {});
+            }, { once: true });
+        }
+        video.src = src;
+        video.load();
+    }
+
     applyReplayRenderState(id, info) {
         clearTimeout(this._replayRenderPoll);
         const st = info ? info.render_status : null;
+        const videoDownload = document.getElementById('replayDownloadVideo');
+        if (videoDownload) {
+            if (info?.render_stale) videoDownload.removeAttribute('href');
+            else videoDownload.href = `/api/replays/${id}/download/video`;
+            videoDownload.title = info?.render_stale ? 'Re-render before downloading' : '';
+        }
         this._replayRenderStatus = st;
         const box = document.getElementById('replayRenderState');
         const text = document.getElementById('replayRenderText');
         const retry = document.getElementById('replayRenderRetryBtn');
         const pending = st === 'queued' || st === 'rendering';
+        const orientationBar = document.getElementById('replayOrientationBar');
+        orientationBar.hidden = true;
         if (pending) {
             this.replayVideo.pause();
             this.replayVideo.removeAttribute('src');
@@ -3158,12 +3206,26 @@ class VisionScorer {
             // Cache-bust per render (a re-render replaces hud.mp4 under the
             // same URL); the same render keeps one URL so the browser caches it.
             const stats = info ? info.render_stats : null;
-            const v = (stats && stats.rendered_at) || st || 'live';
+            const v = ((stats && stats.rendered_at) || st || 'live') + '-' + (stats?.result?.revision ?? '');
             const src = `/api/replays/${id}/video?v=${encodeURIComponent(v)}`;
-            if (this.replayVideo.getAttribute('src') !== src) {
-                this.replayVideo.src = src;
-                this.replayVideo.load();
+            const orientation = !info?.render_stale && st !== 'render_failed' && stats?.orientation;
+            const available = orientation?.status === 'available';
+            if (orientation) {
+                orientationBar.hidden = false;
+                const toggle = document.getElementById('replayOrientation');
+                const data = document.getElementById('replayOrientationData');
+                toggle.checked = available;
+                toggle.disabled = !available;
+                toggle.onchange = () => this.setReplayVariant(id, src, toggle.checked, true);
+                data.hidden = !available;
+                if (available) data.href = `/api/replays/${id}/download/orientation`;
+                document.getElementById('replayOrientationNote').textContent = !available
+                    ? orientation.reason
+                    : orientation.directed
+                        ? 'Yellow marks the estimated intake. White alone shows only the bumper angle.'
+                        : 'Bumper angles only. No confident intake direction for this replay.';
             }
+            this.setReplayVariant(id, src, available, false);
         }
         this.renderReplayRenderStats(info ? info.render_stats : null);
     }

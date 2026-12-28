@@ -1,4 +1,1 @@
-"""Opt-in robot heading experiments for MantaSim and Curie recordings.
-
-Only explicit script runs generate heading estimates or overlay videos.
-"""
+"""Robot heading experiments and shared helpers for opt-in scorer replays."""

@@ -15,9 +15,8 @@ from .curie_refs import annotations
 def predict(data, model_dir, *, destination=None, roster=TEAM, heads=TEAM):
     import torch
 
-    from .curie_fit import create
+    from .appearance import load_models, predict_tiles
     from .predict import infer
-    from .train import ORDERS, inputs
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     torch.set_num_threads(4)
@@ -27,37 +26,10 @@ def predict(data, model_dir, *, destination=None, roster=TEAM, heads=TEAM):
         [cv2.resize(x, (64, 64), interpolation=cv2.INTER_AREA) for x in crops]
     )
     teams = np.array([heads.index(t) for t in roster])[np.nonzero(valid)[1]]
-    pred = []
-    with torch.inference_mode():
-        for seed in (1, 2, 3):
-            model = create(len(heads))
-            with np.load(model_dir / f"curie-{seed}.npz", allow_pickle=False) as state:
-                model.load_state_dict(
-                    {k: torch.from_numpy(state[k]) for k in state.files}
-                )
-            model.to(device).eval()
-
-            def forward(batch, model=model):
-                x = inputs(batch.to(device), False)
-                y = model(x).reshape(-1, len(heads), 7)
-                flip = model(x.flip(3)).reshape_as(y)
-                # The reflected camera angle is pi - theta.
-                flip *= x.new_tensor([-1, 1, 1, -1, 1, -1, 1])
-                out = 0.5 * (y + flip)
-                out[:, :, 6] = out[:, :, 6].sigmoid()
-                return out.cpu().numpy()
-
-            values = np.concatenate(
-                [forward(batch) for batch in torch.from_numpy(tiles).split(256)]
-            )
-            pred.append(values[np.arange(len(teams)), teams])
-    avg = np.mean(pred, 0)
+    models = load_models(model_dir, len(heads), device)
     moments = np.zeros((*valid.shape, 3), np.complex64)
-    moments[valid] = (avg[:, 0:6:2] + 1j * avg[:, 1:6:2]) * np.exp(
-        1j * bearing[valid, None] * ORDERS
-    )
     quality = np.zeros(valid.shape, np.float32)
-    quality[valid] = avg[:, 6]
+    moments[valid], quality[valid] = predict_tiles(models, tiles, teams, bearing[valid])
     if destination is not None:
         np.savez(destination, moments=moments, quality=quality)
         return

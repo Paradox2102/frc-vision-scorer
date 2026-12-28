@@ -1576,6 +1576,10 @@ KNOBS = [
     # real field. Off by default (it's a visual-check pass, not a scoring change).
     Knob("field_wireframe_overlay", "FIELD_WIREFRAME_OVERLAY", bool, False,
          section="Streaming & output"),
+    # Estimate bumper angles after final labelling and render a second HUD with
+    # #4 wireframes. Requires the post-render draw list even with HUD_POST_RENDER=0.
+    Knob("robot_orientation", "ROBOT_ORIENTATION", bool, False,
+         status="Experimental", section="Streaming & output"),
     # HUD video rendered after finalize (docs/code-map.md): the job records a draw list instead
     # of encoding hud.mp4 live, and a render subprocess burns the FINAL labels
     # into the video once the replay is saved. The live preview is unchanged.

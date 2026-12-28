@@ -14,7 +14,7 @@ replays recorded before the OpenCV 5.1 upgrade), one frame is emitted
 per ``meta.frames`` entry, and the result replaces ``hud.mp4`` atomically (a
 live-encoded original is kept once as ``hud.live.mp4``). Stats go to ``render.json`` next to the video.
 
-Import-light on purpose: never imports web.app (no torch, no models).
+Never imports web.app. Only opt-in robot orientation loads appearance models.
 """
 from __future__ import annotations
 
@@ -84,6 +84,9 @@ ROBOT_CENTRE_OFFSET_M = 0.475       # = window_crops.ROBOT_CENTRE_OFFSET_M
 TRAIL_LEN = 16
 LOCK_FILE = "render.lock"
 RENDER_VIDEO = "hud.render.mp4"
+ORIENTATION_VIDEO = "hud.orientation.mp4"
+ORIENTATION_TEMP = "hud.orientation.render.mp4"
+ORIENTATION_DATA = "orientation.json"
 RENDER_THUMB = "thumb.render.jpg"
 LIVE_VIDEO = "hud.live.mp4"
 STATS_FILE = "render.json"
@@ -648,6 +651,60 @@ def _video_frame_count(path: Path) -> int:
         cap.release()
 
 
+def _orientation_render(tracker, frames, ctx, width, fps, final, result):
+    """Burn #4 into a second video so the original and its review timeline survive."""
+    from scripts.heading.bumper_style import draw
+    from web.replay_recorder import ReplayRecorder
+
+    data, overlays = tracker.finish(frames)
+    if not any(overlays):
+        return {"status": "unavailable", "reason": "No reliable bumper angles in this replay."}
+    h = ctx.overhead_height
+    dash, _, viewports = hud_draw.camera_viewports(
+        width, h, (ctx.radar.w, ctx.radar.h), ctx.views, ctx.panel_max_width)
+    viewports["main"] = ctx.main_crop or (0, 0, width, h)
+    sizes = {v["name"]: v["crop"][2:] for v in ctx.views}
+    sizes["main"] = viewports["main"][2:]
+    temp = final.with_name(ORIENTATION_TEMP)
+    rec = ReplayRecorder(video_name=temp.name)
+    cap = cv2.VideoCapture(str(final))
+    try:
+        for layers in overlays:
+            ok, img = cap.read()
+            if not ok:
+                raise RenderError("could not decode the base HUD")
+            ratio = np.array([img.shape[1] / width, img.shape[0] / (h + dash)])
+            for name, ring, red, directed in sorted(layers, key=lambda item: item[1][1, :, 1].mean()):
+                if name not in viewports:
+                    continue
+                box = np.array(viewports[name]) * np.tile(ratio, 2)
+                pts = box[:2] + ring * (box[2:] / sizes[name])
+                x, y = np.maximum(box[:2], pts.min((0, 1)) - 6).round().astype(int)
+                x2, y2 = np.minimum(box[:2] + box[2:], pts.max((0, 1)) + 6).round().astype(int)
+                roi = img[y:y2, x:x2]
+                if roi.size:
+                    roi[:] = draw(roi, pts - [x, y], 3, red, directed=directed)
+            rec.open_lazy(img, fps, final.parent)
+            rec.add_frame(img, {})
+        if rec.close_video() not in (0, None) or _video_frame_count(temp) != len(frames):
+            raise RenderError("incomplete orientation video")
+        _write_json_atomic(final.with_name(ORIENTATION_DATA), {
+            "match_key": tracker.match, "result": result, "fps": fps,
+            "source_fps": tracker.fps, "references": tracker.sources,
+            "angles": "Degrees CCW from field +X. Axis modulo 90. Null heading means unknown intake.",
+            "frames": data,
+        })
+        os.replace(temp, final.with_name(ORIENTATION_VIDEO))
+    finally:
+        cap.release()
+        rec.close_video()
+        temp.unlink(missing_ok=True)
+    return {"status": "available", "references": tracker.sources,
+            "frames": sum(bool(layers) for layers in overlays),
+            "directed": sum(r["heading_deg"] is not None for d in data for r in d["robots"]),
+            "observations": sum(len(d["robots"]) for d in data)}
+
+
 def render_replay(replay_id: str, db_path=None) -> dict:
     """Render ``replay_id`` and replace its hud.mp4; returns the render stats
     (also written to render.json). Raises RenderError with the reason."""
@@ -764,6 +821,18 @@ def render_replay(replay_id: str, db_path=None) -> dict:
     rec = ReplayRecorder(video_name=RENDER_VIDEO)
     tmp_video = out_dir / RENDER_VIDEO
     thumb = None
+    orientation = tracker = None
+    if (static or {}).get("robot_orientation"):
+        orientation = {"status": "unavailable", "reason": "Orientation needs a calibrated camera and draw list."}
+        if not approx and static.get("orientation_cameras"):
+            try:
+                from web.field.robot_orientation import Tracker
+                candidate = Tracker(static, ctx, row.get("match_key"), src_fps, warnings)
+                if candidate.cameras:
+                    tracker = candidate
+            except Exception as exc:  # noqa: BLE001 - isolate optional tracking from the HUD
+                warnings.append(f"Orientation setup failed: {exc}")
+                orientation["reason"] = "Orientation setup failed. Standard replay available."
     try:
         cap.set(cv2.CAP_PROP_POS_FRAMES, first)
         fn = first
@@ -799,6 +868,13 @@ def render_replay(replay_id: str, db_path=None) -> dict:
                     if kind != fp_order[0]:     # sticky: try this fingerprint first
                         fp_order.reverse()
             rows_by_slot = {r.get("slot"): r for r in mf.get("robots") or []}
+            if tracker is not None:
+                try:
+                    tracker.observe(img, mf, idx, line, corr_by_label)
+                except Exception as exc:  # noqa: BLE001 - preserve the normal encoder
+                    warnings.append(f"Orientation tracking failed at frame {target}: {exc}")
+                    orientation["reason"] = "Orientation tracking failed. Standard replay available."
+                    tracker = None
             composed = draw_frame(img, line, rows_by_slot, corr_by_label, ctx,
                                   frame_num=target)
             if not rec.is_open:
@@ -839,6 +915,13 @@ def render_replay(replay_id: str, db_path=None) -> dict:
         cv2.imwrite(str(tmp_thumb), thumb, [cv2.IMWRITE_JPEG_QUALITY, 80])
         os.replace(tmp_thumb, out_dir / "thumb.jpg")
 
+    if tracker is not None:
+        try:
+            orientation = _orientation_render(tracker, frames, ctx, vw, fps, final, meta.get("result"))
+        except Exception as exc:  # noqa: BLE001 - keep the validated standard render
+            warnings.append(f"Orientation render failed: {exc}")
+            orientation["reason"] = "Orientation render failed. Standard replay available."
+
     decode_colour = (COLOUR_BT601 if colour_hits[COLOUR_BT601] > colour_hits[COLOUR_CURRENT]
                      else COLOUR_CURRENT)
     if decode_colour == COLOUR_BT601:
@@ -846,6 +929,7 @@ def render_replay(replay_id: str, db_path=None) -> dict:
     relabelled = hud_labels.relabel_counts(frames, corrections, hud_draw.slot_label)
     stats = {
         "replay_id": replay_id,
+        **({"orientation": orientation} if orientation else {}),
         "rendered_at": datetime.now().isoformat(timespec="seconds"),
         "seconds": round(time.perf_counter() - t0, 2),
         "frames": len(frames),
@@ -940,7 +1024,8 @@ def release_lock(lock: Optional[RenderLock]) -> None:
 
 def _remove_leftovers(out_dir: Path) -> None:
     """A killed render's temp files (only ever touched under the lock)."""
-    for name in (RENDER_VIDEO, RENDER_THUMB, STATS_FILE + ".tmp"):
+    for name in (RENDER_VIDEO, RENDER_THUMB, STATS_FILE + ".tmp",
+                 ORIENTATION_TEMP, ORIENTATION_DATA + ".tmp"):
         (out_dir / name).unlink(missing_ok=True)
 
 

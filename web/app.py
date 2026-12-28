@@ -10221,8 +10221,22 @@ class InferenceJob:
     def _new_replay_recorder(self) -> ReplayRecorder:
         """hud_post_render on: metadata-only recorder + draw list (the video is
         rendered after finalize). Off: today's live-encoding recorder."""
-        self._replay_draw_list = bool(getattr(self.config, "hud_post_render", False))
+        self._replay_draw_list = bool(getattr(self.config, "hud_post_render", False)
+                                      or getattr(self.config, "robot_orientation", False))
         return ReplayRecorder(record_video=not self._replay_draw_list)
+
+    def _orientation_cameras(self) -> list:
+        """Pin each steady view to the calibration used for its field positions."""
+        cameras = []
+        for view in self.views:
+            cal = getattr(view, "calibration", None)
+            if cal is not None:
+                cameras.append({"name": _cam_of(view), "calibration": cal.to_json(),
+                                "start": getattr(view, "active_from_frame", None),
+                                "end": getattr(view, "active_until_frame", None)})
+        if self.calib is not None and not any(c["name"] == "main" for c in cameras):
+            cameras.append({"name": "main", "calibration": self.calib.to_json()})
+        return cameras
 
     def _hud_static(self) -> dict:
         """What the HUD renderer needs that does not change per frame
@@ -10230,6 +10244,8 @@ class InferenceJob:
         cfg = getattr(self, "config", None)
         return {
             "flags": hud_draw.flags_to_dict(_live_hud_flags()),
+            **({"robot_orientation": True, "orientation_cameras": self._orientation_cameras()}
+               if getattr(cfg, "robot_orientation", False) else {}),
             "ocr_regions": {k: [int(v) for v in r] for k, r in (self.ocr_regions or {}).items()},
             "field_wireframe_overlay": bool(getattr(cfg, "field_wireframe_overlay", False)
                                             and self.calib is not None
@@ -18917,6 +18933,7 @@ async def tracker_models():
     return {
         "default": SAM2_MODEL_SIZE,
         "default_backend": TRACKING_BACKEND,
+        "robot_orientation": JobConfig().robot_orientation,
         "vllm_available": vllm_up or vllm_installed,
         "vllm_state": vllm_state,
         "backends": [
@@ -19263,12 +19280,24 @@ async def get_replay_thumb(replay_id: str):
     return FileResponse(row["thumb_path"], media_type="image/jpeg")
 
 
+def _orientation_artifact(row, filename: str) -> Path:
+    if not row or not row.get("video_path") or row.get("render_status") != "rendered":
+        raise HTTPException(status_code=404, detail="Orientation unavailable.")
+    path = Path(row["video_path"]).with_name(filename)
+    stats = hud_render.read_stats(path.parent) or {}
+    if (stats.get("replay_id") != row["id"] or not path.is_file()
+            or (stats.get("orientation") or {}).get("status") != "available"):
+        raise HTTPException(status_code=404, detail="Orientation unavailable.")
+    return path
+
+
 @app.get("/api/replays/{replay_id}/video")
-async def get_replay_video(replay_id: str, request: Request):
+async def get_replay_video(replay_id: str, request: Request, orientation: bool = False):
     row = await database.get_replay(replay_id)
     if not row or not Path(row["video_path"]).exists():
         return JSONResponse(status_code=404, content={"error": "not found"})
-    path = Path(row["video_path"])
+    path = (_orientation_artifact(row, hud_render.ORIENTATION_VIDEO)
+            if orientation else Path(row["video_path"]))
     file_size = path.stat().st_size
     range_header = request.headers.get("range")
 
@@ -19317,13 +19346,25 @@ def _safe_filename(label: str, ext: str) -> str:
 
 
 @app.get("/api/replays/{replay_id}/download/video")
-async def download_replay_video(replay_id: str):
+async def download_replay_video(replay_id: str, orientation: bool = False):
     """Serve the recorded mp4 as an attachment (forces a download with a clean name)."""
     row = await database.get_replay(replay_id)
     if not row or not Path(row["video_path"]).exists():
         return JSONResponse(status_code=404, content={"error": "not found"})
+    if orientation:
+        path = _orientation_artifact(row, hud_render.ORIENTATION_VIDEO)
+        return FileResponse(path, media_type="video/mp4",
+                            filename=_safe_filename(row["label"], "orientation.mp4"))
     return FileResponse(row["video_path"], media_type="video/mp4",
                         filename=_safe_filename(row["label"], "mp4"))
+
+
+@app.get("/api/replays/{replay_id}/download/orientation")
+async def download_replay_orientation(replay_id: str):
+    row = await database.get_replay(replay_id)
+    path = _orientation_artifact(row, hud_render.ORIENTATION_DATA)
+    return FileResponse(path, media_type="application/json",
+                        filename=_safe_filename(row["label"], "orientation.json"))
 
 
 @app.get("/api/replays/{replay_id}/download/data")
@@ -19359,6 +19400,12 @@ async def get_replay_endpoint(replay_id: str):
                 "match_number": match["match_number"],
                 "set_number": match["set_number"],
             })
+    stats = info["render_stats"] or {}
+    if (stats.get("orientation") or {}).get("status") == "available":
+        if (info["render_status"] != "rendered" or stats.get("replay_id") != replay_id
+                or not all(Path(row["video_path"]).with_name(name).is_file()
+                           for name in (hud_render.ORIENTATION_VIDEO, hud_render.ORIENTATION_DATA))):
+            stats["orientation"] = {"status": "unavailable", "reason": "Re-render to restore orientation."}
     meta["replay_info"] = info
     return JSONResponse(content=meta)
 

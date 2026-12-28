@@ -7,7 +7,7 @@
     <link rel="icon" href="/favicon.ico" sizes="32x32">
     <link rel="icon" href="/static/brand/favicon.svg" type="image/svg+xml">
     <link rel="apple-touch-icon" href="/static/brand/apple-touch-icon.png">
-    <link rel="stylesheet" href="/static/style.css?v=20261203a">
+    <link rel="stylesheet" href="/static/style.css?v=20261227a">
     <style>
         /* Auto-calibration status chip in the event banner (see app.js startCalibChip). */
         .calib-chip {
@@ -212,6 +212,13 @@
                                     clock) instead of the full match. Use this to compare against
                                     Manta human-scouted auto paths. Needs a clean clock lock on the
                                     auto countdown.
+                                </small>
+                            </div>
+                            <div class="input-group">
+                                <label><input type="checkbox" id="robotOrientation" autocomplete="off"> Track robot orientation</label>
+                                <small style="color:#889;display:block;margin-top:4px;">
+                                    Adds bumper wireframes to the replay. Requires calibrated cameras
+                                    and extra render time. Experimental.
                                 </small>
                             </div>
                             <div class="input-group debug-only">
@@ -475,6 +482,11 @@
                             <a class="btn-small debug-only" id="replayDownloadData" download>&#11015; Data (JSON)</a>
                         </span>
                     </div>
+                    <div id="replayOrientationBar" hidden>
+                        <label><input type="checkbox" id="replayOrientation"> Bumper wireframes</label>
+                        <span id="replayOrientationNote"></span>
+                        <a id="replayOrientationData" download>Orientation JSON</a>
+                    </div>
                     <div class="diagnostic-panel debug-only" id="replayDiagnosticPanel" style="display:none;">
                         <div class="diagnostic-toolbar">
                             <input type="text" id="replayDiagnosticFilter" placeholder="Filter…">
@@ -597,6 +609,6 @@
 
     </div>
 
-    <script src="/static/app.js?v=20260707b"></script>
+    <script src="/static/app.js?v=20261227a"></script>
 </body>
 </html>

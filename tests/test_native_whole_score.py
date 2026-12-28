@@ -92,6 +92,11 @@ def test_select_whole_match_and_compare(dev, tmp_path, machine):
 def test_reject_stale_or_missing_whole_paths(dev, tmp_path, machine):
     path, doc = saved_whole(tmp_path, "one", "aabb-1234")
     companion = path.with_name("whole_match.json")
+    original = json.loads(path.read_text())
+    original["summary"]["degradation_warnings"] = [{"component": "detector"}]
+    write_json(path, original)
+    result = json.loads(dev("evaluate", "--replay", "aabb", "--whole-match", "--json"))
+    assert any("Degraded detector" in row for row in result["warnings"])
     args = ("evaluate", "whole-meta", str(path), "aabb-1234", MATCH)
     for key, bad in {
         "match_key": "2026abc_qm4",

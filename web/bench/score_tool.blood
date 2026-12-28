@@ -63,6 +63,7 @@ priv fn evaluation_db(args:Vec<str>) -> str needs {std.sys.Env} {
 // replay selection in the scorer and keep per-replay errors in batch output.
 priv fn score_tool(args:Vec<str>,pulled:bool) -> std.json.Value
     needs {std.sys.Fs,std.sys.Env,storage.SQLite,vision.Media} fails {Error} {
+    let selection=replay_source(args)?
     let db=evaluation_db(args)
     let rows:Vec<Map<str,std.json.Value>>=[]
     if arg(args,"--match-key") is .Some(key) {
@@ -81,7 +82,7 @@ priv fn score_tool(args:Vec<str>,pulled:bool) -> std.json.Value
     }
     let results:Vec<std.json.Value>=[]
     for row in rows {
-        match try score_row(args,pulled,db,row) {
+        match try score_row(args,pulled,db,row,selection) {
             .Ok(result)=>results.push(result)
             .Err(e)=>{
                 if rows.len()==1 {fail e}
@@ -99,7 +100,7 @@ priv fn score_tool(args:Vec<str>,pulled:bool) -> std.json.Value
     value
 }
 
-priv fn score_row(args:Vec<str>,pulled:bool,db:str,entry:Map<str,std.json.Value>) -> std.json.Value
+priv fn score_row(args:Vec<str>,pulled:bool,db:str,entry:Map<str,std.json.Value>,selection:ReplaySource) -> std.json.Value
     needs {std.sys.Fs,storage.SQLite,vision.Media} fails {Error} {
     let root = arg(args,"--root") ?? "."
     let gt = arg(args,"--gt-dir") ?? std.path.join(root,LABELS)
@@ -125,8 +126,8 @@ priv fn score_row(args:Vec<str>,pulled:bool,db:str,entry:Map<str,std.json.Value>
         force:args.contains("--force"),roster:roster(db,key)}
     let options = ScoringOptions {config:config,shift:amount(args,"--score-shift",if pulled {0.475} else {0.0})?,
         meta_path:if pulled {.None} else {meta_path.clone()},uploads:std.path.join(root,"web/uploads"),
-        whole:args.contains("--whole-match"),measured:args.contains("--measured-only")}
-    if options.whole {meta=whole_document(path,meta,id,key,options.measured)?}
+        source:selection}
+    if !(selection is .Final) {meta=whole_document(path,meta,id,key,selection is .Measured)?}
     if pulled {options.shift=std.num.max(0.0,options.shift-applied_push(meta))}
     let message="no ground truth for $key in $gt"
     if !pulled {

@@ -73,8 +73,8 @@ priv fn saved(name:str) -> std.json.Value needs {std.sys.Fs} fails {Error} {
     result.insert("match_roster",child(child(summary,"whole_match"),"roster"))
     let timings = if jbool(summary,"timings") {child(summary,"timings")} else {child(job,"timings")}
     let tracking = std.json.Value.Null
-    for name in ["sam_views_wall","detector_views_wall","detector_tracking","sam3_tracking"] {
-        if jbool(timings,name) {tracking = child(timings,name);break}
+    for metric in ["sam_views_wall","detector_views_wall","detector_tracking","sam3_tracking"] {
+        if jbool(timings,metric) {tracking = child(timings,metric);break}
     }
     result.insert("tracking_s",tracking)
     result.insert("whole_match_s",child(timings,"whole_match"))
@@ -83,8 +83,8 @@ priv fn saved(name:str) -> std.json.Value needs {std.sys.Fs} fails {Error} {
     json(result)
 }
 
-priv fn evaluate(id:str,issues:bool,whole:bool,measured:bool) -> std.json.Value needs {std.sys.Fs,std.sys.Env,storage.SQLite,vision.Media} fails {Error} {
-    let result = score_replay(id,Evaluation {},LABELS,0.0,.None,issues,whole,measured)?
+priv fn evaluate(id:str,issues:bool,source:ReplaySource) -> std.json.Value needs {std.sys.Fs,std.sys.Env,storage.SQLite,vision.Media} fails {Error} {
+    let result = score_replay(id,Evaluation {},LABELS,0.0,.None,issues,source)?
     if jint(child(result,"headline"),"n_processed") == 0 {fail err("No processed hand-labelled samples to score.")}
     result
 }
@@ -114,8 +114,8 @@ priv fn comparable(a:std.json.Value,b:std.json.Value) -> Map<str,std.json.Value>
     out
 }
 
-priv fn measures(row:std.json.Value,whole:bool,measured:bool) -> std.json.Value needs {std.sys.Fs,std.sys.Env,storage.SQLite,vision.Media} fails {Error} {
-    let result = evaluate(jstr(row,"job_id"),false,whole,measured)?
+priv fn measures(row:std.json.Value,source:ReplaySource) -> std.json.Value needs {std.sys.Fs,std.sys.Env,storage.SQLite,vision.Media} fails {Error} {
+    let result = evaluate(jstr(row,"job_id"),false,source)?
     let h = child(result,"headline")
     let out:Map<str,std.json.Value> = Map.new()
     out.insert("time_s",child(row,"wall_final_s"))
@@ -127,11 +127,12 @@ priv fn measures(row:std.json.Value,whole:bool,measured:bool) -> std.json.Value 
     json(out)
 }
 
-priv fn comparison(a:std.json.Value,b:std.json.Value,whole:bool,measured:bool) -> std.json.Value needs {std.sys.Fs,std.sys.Env,storage.SQLite,vision.Media} fails {Error} {
+priv fn comparison(a:std.json.Value,b:std.json.Value,source:ReplaySource) -> std.json.Value needs {std.sys.Fs,std.sys.Env,storage.SQLite,vision.Media} fails {Error} {
     let changed = comparable(a,b)?
+    let whole = !(source is .Final)
     if whole {compare_paths(a,b)?}
-    let x = measures(a,whole,measured)?
-    let y = measures(b,whole,measured)?
+    let x = measures(a,source)?
+    let y = measures(b,source)?
     if whole && jint(x,"visible_samples")!=jint(y,"visible_samples") {
         fail err("Whole-match runs cover different numbers of hand labels.")
     }
@@ -147,7 +148,7 @@ priv fn comparison(a:std.json.Value,b:std.json.Value,whole:bool,measured:bool) -
     put(mut result,"delta",delta)
     put(mut result,"changed",changed)
     put(mut result,"whole_match",whole)
-    put(mut result,"measured_only",measured)
+    put(mut result,"measured_only",source is .Measured)
     json(result)
 }
 

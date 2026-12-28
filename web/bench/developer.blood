@@ -155,14 +155,12 @@ priv fn developer(args:Vec<str>,plan:std.json.Value,inputs:Map<str,str>)
         else {run_job(args,positional[0],plan)?}
         return
     }
-    let whole = args.contains("--whole-match")
-    let measured = args.contains("--measured-only")
-    check_measured(whole,measured)?
-    if whole && !args.contains("--json") {
-        emit(if measured {"Whole-match paths (measured only)"} else {"Whole-match paths (including estimates)"})
+    let source = replay_source(args)?
+    if !(source is .Final) && !args.contains("--json") {
+        emit(if source is .Measured {"Whole-match paths (measured only)"} else {"Whole-match paths (including estimates)"})
     }
     if task == "compare" && positional.len() == 2 {
-        let result = comparison(saved(positional[0])?,saved(positional[1])?,whole,measured)?
+        let result = comparison(saved(positional[0])?,saved(positional[1])?,source)?
         if args.contains("--json") {emit(events.pretty(result))} else {print_comparison(result)}
         return
     }
@@ -172,7 +170,7 @@ priv fn developer(args:Vec<str>,plan:std.json.Value,inputs:Map<str,str>)
         let recent = args.contains("--latest")
         if flag(recent)+flag(replay.is_some())+flag(named.is_some()) != 1.0 {fail err("Choose --latest, --name or --replay.")}
         let id = if replay is .Some(prefix) {prefix.clone()} else {jstr(saved(named ?? latest()?)?,"job_id")}
-        let result = evaluate(id,replay.is_some(),whole,measured)?
+        let result = evaluate(id,replay.is_some(),source)?
         if args.contains("--json") {emit(events.pretty(result))} else {print_robots(result)}
         return
     }

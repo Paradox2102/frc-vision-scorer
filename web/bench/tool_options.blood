@@ -29,7 +29,6 @@ priv fn evaluation_options(args:Vec<str>) fails {Error} {
     if action=="score" || action=="pulled" {
         names.push("--gt-dir --gt-docs --period --match-radius --eval-step --lag-ms --score-shift --json")
         flags="--details --force --whole-match --measured-only"
-        check_measured(args.contains("--whole-match"),args.contains("--measured-only"))?
         if action=="pulled" {names.push(" --event --match");flags.push(" --no-manta")}
         else {names.push(" --match-key --all-replays")}
     } else if action=="audit-sample" {

@@ -13,8 +13,16 @@ priv fn whole_available(path:str,summary:std.json.Value) -> bool needs {std.sys.
     jstr(child(summary,"whole_match"),"status") == "complete" && file_info(whole_path(path)).is_some()
 }
 
-priv fn check_measured(whole:bool,measured:bool) fails {Error} {
-    if measured && !whole {fail err("Use --measured-only with --whole-match.")}
+@derive(Copy)
+pub enum ReplaySource { Final, Whole, Measured }
+
+priv fn replay_source(args:Vec<str>) -> ReplaySource fails {Error} {
+    if args.contains("--measured-only") {
+        if !args.contains("--whole-match") {fail err("Use --measured-only with --whole-match.")}
+        return .Measured
+    }
+    if args.contains("--whole-match") {return .Whole}
+    .Final
 }
 
 // The two frame arrays have to describe exactly the same source timeline.
@@ -48,7 +56,7 @@ priv fn replace_list(doc:std.json.Value,key:str,move list:std.json.Value) -> std
             if keys.get(i) != key {out.push(keys.get(i).clone(),values.get(i).clone())}
         }
     }
-    out.push(key.clone(),list)
+    out.push(key,list)
     std.json.ObjectBuilder.finish(move out)
 }
 

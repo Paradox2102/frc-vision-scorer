@@ -31,10 +31,10 @@ priv fn overlay_field(row:std.json.Value,key:str,move value:std.json.Value) -> s
     let out=std.json.object()
     if row is .Object{keys,values} {
         for i in 0..keys.len() {
-            if keys.get(i)!=key {out.push(keys.get(i).clone(),values.get(i).clone())}
+            if keys.get(i)!=key {out.push(keys.get(i),values.get(i))}
         }
     }
-    out.push(key.clone(),value)
+    out.push(key,value)
     std.json.ObjectBuilder.finish(move out)
 }
 

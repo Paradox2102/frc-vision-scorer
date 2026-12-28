@@ -64,3 +64,25 @@ priv fn publish_overlay(dir:str) needs {std.sys.Fs} fails {RenderError} {
             fail problem("Cannot publish ${final[i]}")
     }
 }
+
+test "an interrupted overlay restores previous artifacts and removes newly created ones" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir=tmp.join("replay")?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/hud.mp4","original")?
+        std.sys.write_text("$dir/thumb.jpg","thumbnail")?
+        std.sys.write_text("$dir/hud.render.mp4","replacement")?
+        std.sys.write_text("$dir/thumb.render.jpg","new preview")?
+        std.sys.write_text("$dir/render.json.tmp","new stats")?
+        publish_overlay(dir)?
+        assert std.sys.Fs.read_text("$dir/hud.mp4")?=="replacement"
+        // Recovery after publication, before recording success in SQLite.
+        finish_overlay(dir,false)
+        assert std.sys.Fs.read_text("$dir/hud.mp4")?=="original"
+        assert std.sys.Fs.read_text("$dir/thumb.jpg")?=="thumbnail"
+        assert !std.sys.Fs.exists("$dir/render.json")?
+        assert std.sys.Fs.list(dir)?.len()==2
+    }
+}

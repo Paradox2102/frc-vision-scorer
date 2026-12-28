@@ -127,11 +127,14 @@ pub fn run_with_status(replay_id:str,db_path:str,deadline_s:Option<f64>,sam3_ove
     defer release_lock(move lock)
     remove_leftovers(dir)
     defer remove_leftovers(dir)
+    // Discard only leftovers from a completed transaction here. Interrupted
+    // transactions are restored by the server's startup sweep.
+    if sam3_overlay {finish_overlay(dir,true)}
     storage.set_render_status(db,replay_id,"rendering",.None,Map.new()) ?? return failure(replay_id,"cannot record render start",1)
-    let clock = Deadline {start:std.sys.Clock.now(),seconds:deadline_s}
+    let limit:Option<f64> = if sam3_overlay && deadline_s.is_none() {.Some(render_timeout_s(row))}else{deadline_s}
+    let clock = Deadline {start:std.sys.Clock.now(),seconds:limit}
     let stats = render_replay(db,row,replay_id,dir,clock,sam3_overlay) catch { RenderError {message} => return record_failure(db,replay_id,message) }
     if sam3_overlay {
-        finish_overlay(dir,true)
         publish_overlay(dir) catch {RenderError{message}=>{
             finish_overlay(dir,false)
             return record_failure(db,replay_id,message)

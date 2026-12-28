@@ -1,6 +1,6 @@
 # Parallax
 
-> **Blood experiment** · This branch requires Blood 0.0.25 and Clang on Linux x86-64. See the [build instructions and full-match comparison](docs/blood-pipeline.md) before using the launcher. The [Python dependency audit](docs/blood-migration.md) covers the later migration and its local regression tests.
+> **Native Blood branch** · The scorer, launcher and local judge run in Anomaly Blood. Install [Blood 0.0.25 and the native libraries](docs/blood-native.md) before running `./parallax`. Python is required for the models. The historical hardware results below describe earlier revisions.
 
 **Open-source vision scouting for FRC, built by Team 2102.** Pick an event on The Blue Alliance. Parallax follows all six robots in the broadcast, reads their bumper numbers and turns their paths into annotated replays, heatmaps and scouting data.
 
@@ -112,7 +112,7 @@ Processing matches requires a GPU and [model weights](docs/installation.md#model
 
 ### Get the code
 
-Install Git, Git LFS and [the tools for your system](docs/installation.md#native-installs). For Docker, follow the [Docker prerequisites](deploy/docker/README.md#first-run). Install `uv` for the launcher.
+Install Git, Git LFS and [the tools for your system](docs/installation.md#native-installs). For Docker, follow the [Docker prerequisites](deploy/docker/README.md#first-run). Install [the native build tools](docs/blood-native.md#build) and `uv` for the model environments. Check that you are on `codex/parallax-blood` when testing this branch. The public clone command below selects the repository default.
 
 ```bash
 git lfs install
@@ -196,11 +196,11 @@ We keep Parallax free to use, with no usage telemetry or team-only features. Our
 
 ### Project structure
 
-The [code map](docs/code-map.md) follows one job from `launcher/` through `web/app.py`, `web/field/` and `web/scouting/`. It also points to the training, replay and evaluation scripts and their tests.
+The [code map](docs/code-map.md) follows one job from `web/launch/` through `web/host/`, `web/inference/` and `web/insights/`. It also points to the training, replay and evaluation scripts and their tests.
 
 ## Release numbering
 
-Parallax uses `YEAR.MAJOR.MINOR.PATCH` starting with **2026.1.0.0**. The first release of a new year starts at `YEAR.1.0.0`. Within the year, increment the major number for breaking changes, minor for compatible features and patch for fixes. Reset subsequent fields to zero. The [project version](pyproject.toml) feeds the CLI, launcher and FastAPI metadata.
+Parallax uses `YEAR.MAJOR.MINOR.PATCH` starting with **2026.1.0.0**. The first release of a new year starts at `YEAR.1.0.0`. Within the year, increment the major number for breaking changes, minor for compatible features and patch for fixes. Reset subsequent fields to zero. The [project version](pyproject.toml) feeds the CLI and launcher.
 
 ## Acknowledgements
 

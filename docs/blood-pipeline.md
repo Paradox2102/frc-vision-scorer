@@ -1,5 +1,7 @@
 # Blood in the Parallax scoring pipeline
 
+> **Historical experiment.** These measurements and commands describe the revisions named here. For the native server, current model boundary and verification, see the [Blood runtime guide](blood-native.md).
+
 28 December 2026 · Branch `codex/parallax-blood` · [Aggregate measurements](../benchmarks/languages/curie-qm8.json) · [Original language study](language-study-2026-12-28.md)
 
 **Keep this branch experimental.** The integrated scorer completed an entire match. It saved 11.4 seconds in one 14-minute run. That difference is small enough for run order, GPU workload or model responses to account for it. The replay had the same score at every frame and different robot labels on 185 frames.

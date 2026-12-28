@@ -1,6 +1,6 @@
 # What the regression tests cover
 
-[CPU regressions](../.github/workflows/ci.yml) runs on pull requests, pushes to main, manual dispatch and release builds. GitHub runs a Python 3.12 suite on an ordinary Linux runner. It skips LFS downloads and installs a small [test environment](../tests/requirements-ci.txt) without PyTorch. Tests use generated frames, small field fixtures, temporary Git repositories and simulated service responses.
+[CPU regressions](../.github/workflows/ci.yml) runs on pull requests, pushes to main, manual dispatch and release builds. GitHub compiles the Blood workspace and runs Blood and Python 3.12 tests on Linux. It skips LFS downloads and installs a small [test environment](../tests/requirements-ci.txt) without PyTorch. Tests use generated frames, small field fixtures, temporary Git repositories and simulated service responses.
 
 | Check | Example regression it catches |
 |---|---|
@@ -14,7 +14,7 @@
 | [Scouting import examples](scouting-export/README.md) | Missing teams, distance counted across tracking gaps or outdated example output |
 | Release and community data | A malformed version, invalid timing, unexpected report field, or stale comparison table |
 
-On the Blood branch, [build all three native libraries](blood-pipeline.md#build-and-test) first. Run the same tests from the repository root. Use a Python 3.12 virtual environment with Git, Git LFS, Node and Docker Compose available.
+Follow the [native build guide](blood-native.md#build) first. `tests/cpu.sh` builds the executables and the legacy comparison libraries as needed. Run the same tests from the repository root. Use a Python 3.12 virtual environment with Git, Git LFS, Node and Docker Compose available.
 
 ```bash
 uv venv --python 3.12 .venv-ci
@@ -22,7 +22,7 @@ uv pip install --python .venv-ci/bin/python -r tests/requirements-ci.txt
 source .venv-ci/bin/activate
 python -m playwright install --only-shell chromium
 bash tests/cpu.sh
-python -m benchmarks --check
+./parallax benchmarks --check
 python -m scripts.contributor_docs --check
 node --check launcher/launcher.js
 node --test tests/scouting_examples.test.mjs
@@ -34,7 +34,15 @@ PARALLAX_GPU_ACCESS=rocm-kfd docker compose config --quiet
 
 The [browser test](../tests/test_launcher_browser.py) starts a loopback launcher with temporary preferences, an example GPU and simulated GitHub responses. It checks the displayed timings against recorded reports and exercises the installation dialog. [Git update tests](../tests/test_launcher_releases.py) use temporary local repositories to verify fast-forwards and rejected updates. CI checks Compose configuration for each GPU access method. It never rents hardware or measures GPU speed.
 
-The [test selection](../tests/cpu.sh) excludes one constructor integration test that imports the full ML server. Use the full development environment for `.venv/bin/python -m pytest`. Stop the local vLLM reader first because a lifecycle test can stop it. The SAM 2 streaming precomputation test has a known failure in the full suite.
+## Current tests and the Python reference
+
+Run `(cd web && blood check && blood test && blood lint)` for the native packages. The `tests/test_native_*.py` tests launch compiled binaries in private temporary directories with generated media, model fixtures and loopback servers. Run `bash tests/cpu.sh` for those tests and the separate regression suite. The historical suite alone cannot validate a change to the native application.
+
+`tests/with-reference.sh` extracts the Python application, launcher and benchmark code at `24efc1efbc08eb3929cd4118ae0ad53027cf16dd` into an ignored directory. Use a checkout with that commit in history. It runs only for explicit comparisons and older research scripts that import retired APIs. For example, run `bash tests/with-reference.sh python -m pytest -q tests/test_gt_scoring.py`. A shallow clone or an archive without Git history cannot run the reference suite.
+
+The optional full Python reference needs the model packages and [additional historical dependencies](../tests/requirements-reference.txt), including FastAPI. Keep those in a separate reference environment. For instance, run `bash tests/with-reference.sh /path/to/reference/bin/python -m pytest -q tests/test_gdrive_upload.py` to check the old uploader against its fake Drive transport. The native application and the CPU allowlist do not need that environment.
+
+The [test selection](../tests/cpu.sh) excludes one constructor integration test that imports the full ML server. Use the full development environment and the reference runner for additional historical tests. Stop the local vLLM reader first because a lifecycle test can stop it. The SAM 2 streaming precomputation test has a known failure in the full suite.
 
 ## Launcher checks on Windows
 

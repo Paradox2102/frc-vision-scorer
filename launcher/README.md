@@ -4,7 +4,7 @@ The desktop window, local browser and CLI share one profile resolver and one set
 
 ## First run
 
-1. [Clone with Git LFS](../README.md#get-the-code) and install `uv`. The launcher uses an existing Python 3.11+ with `python-dotenv` when available. Otherwise `uv` supplies a small Python 3.12 environment.
+1. [Clone with Git LFS](../README.md#get-the-code) and [build the native launcher](../docs/blood-native.md#build). Install `uv` to create Python environments for the models.
 2. From the checkout, run `./parallax`. On a desktop this opens the launcher window. [Over SSH or on headless Linux](#ssh-and-headless-machines) it prints a private browser link and port forwarding instructions.
 3. Check **Hardware profile** and choose a separate [**Launch method**](#native-or-docker). Save your preferences to share them with the CLI.
 4. Under **Credentials**, add a [TBA read key](https://www.thebluealliance.com/account) and [Hugging Face token](https://huggingface.co/settings/tokens). Request [SAM 3 access](https://huggingface.co/facebook/sam3). Local judging also needs [Gemma access](https://huggingface.co/google/gemma-4-E4B-it). Existing keys in `.env` work. Press **Save**.
@@ -32,13 +32,13 @@ Open the **complete private URL** from the launcher in your computer's browser. 
 
 ### Desktop shortcuts
 
-Run `./parallax install-desktop` to add **Parallax Launcher** to the Linux app menu or your home folder’s Applications directory on macOS. Linux uses GTK 3 and WebKitGTK 4.1 through the system Python. On Ubuntu the optional packages are `python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1`. On macOS the launcher can use a dedicated Chrome window. If a desktop window is unavailable it falls back to your browser.
+Run `./parallax install-desktop` to add **Parallax Launcher** to the Linux app menu or your home folder’s Applications directory on macOS. The Linux desktop window loads GTK 3 and WebKitGTK 4.1 through the native bridge. Install the optional `libwebkit2gtk-4.1-0` package on Ubuntu. On macOS the launcher can use a dedicated Chrome window. If a desktop window is unavailable it falls back to your browser.
 
 ### Native or Docker
 
 The hardware profile controls GPU settings, reader behavior and concurrency. Changing profiles leaves the launch method alone. Existing settings without a runtime use **Native**, including on DGX Spark. If you previously used the Spark container, choose **Docker** and save once.
 
-- **Native** uses Python environments in the checkout. Install the [system tools](../docs/installation.md#native-installs) first. **Install** fetches missing Git LFS weights, creates missing environments and resumes interrupted installs. Use **Repair dependencies** under **Hardware & dependencies** to update existing environments.
+- **Native** runs the Blood scorer directly. The models use separate Python environments. Install the [system tools](../docs/installation.md#native-installs) first. **Install** fetches missing Git LFS weights, creates missing environments and resumes interrupted installs. Use **Repair dependencies** under **Hardware & dependencies** to update existing environments.
 - **Docker** builds or pulls the matching image for [NVIDIA x86-64 or ARM64](../deploy/docker/README.md#gpu-access) or [AMD ROCm x86-64](../deploy/docker/README.md#amd-rocm) on Linux. It uses the host GPU driver and mounts the checkout including `.env`. Use Native on Apple Silicon.
 
 **DGX Spark** uses the CUDA backend with shared memory. For a native install, use a CUDA 13 compatible driver, the Linux system tools and `build-essential cmake python3-dev`. Run `./parallax install --runtime native` to use [CUDA 13.0 PyTorch wheels](https://build.nvidia.com/spark/llama-factory/instructions) in the tracking and local Gemma environments. For Docker, choose **Build image** instead. The native [GB10 preset benchmark](../benchmarks/RESULTS.md) passed. Both paths still need a full match on GB10.

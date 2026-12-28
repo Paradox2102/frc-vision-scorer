@@ -1,5 +1,7 @@
 # Compare a native implementation with Parallax
 
+> **Historical experiment.** These measurements and commands describe the revisions named here. For the native server, current model boundary and verification, see the [Blood runtime guide](../../docs/blood-native.md).
+
 This branch runs the [integrated Blood scorer](../../docs/blood-pipeline.md). These separate comparison drivers import reference functions from Git revision `fb85ce493`. Run them from a checkout containing that revision on Linux x86-64 in the [CPU test environment](../../docs/testing.md). The Rust prototype lives in its own worktree.
 
 ## Build the library on your branch

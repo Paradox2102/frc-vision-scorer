@@ -4,7 +4,7 @@
 
 ## First match
 
-Use a checkout with the [models installed](installation.md) and a TBA key. Run commands from the repo root on the scorer host. Docker users run the client on the host too. It uses the mounted checkout and the loopback port. With no native environment, `uv` supplies the [client packages](../launcher/requirements-dev.txt). Have curl, FFmpeg and Deno on the host. For a remote GPU use the [SSH forwards](../launcher/README.md#ssh-and-headless-machines).
+Use a checkout with the [models installed](installation.md) and a TBA key. Run commands from the repo root on the scorer host. Docker users run the client on the host too. It uses the mounted checkout and the loopback port. The [native launcher](blood-native.md) includes the development client. Have curl, FFmpeg and Deno on the host. For a remote GPU use the [SSH forwards](../launcher/README.md#ssh-and-headless-machines).
 
 In one terminal, verify the selected runtime and prepare the source video before loading the event.
 

@@ -1,5 +1,7 @@
 # Installing Parallax
 
+On this branch, install [the Blood compiler and native development libraries](blood-native.md#build) first, including on a host running the desktop launcher for Docker. Historical hardware figures below come from earlier builds.
+
 Use this guide on the computer that will process video. For a rental managed from your laptop, follow the [cloud guide](scouting.md#running-in-the-cloud) instead.
 
 1. Check the [compatibility chart](../README.md#compatibility-chart) and [storage requirements](../README.md#minimum-specs).
@@ -128,14 +130,13 @@ to the paid service if the local model fails. Restart after changing `.env`.
 ### Native installs
 
 Install the tools for your OS. Launcher users can then return to [CLI setup](#cli-setup) or [Desktop launcher](#desktop-launcher). For a manual installation run **one** GPU recipe and
-[finish the installation](#finish-the-native-install). The root `pyproject.toml`
-covers the launcher. Use the hardware recipe for the inference environment.
+[finish the installation](#finish-the-native-install). The Blood launcher resolves the model environment at startup. Use the hardware recipe for the inference environment.
 The [pinned SAM revisions](../deploy/runpod/requirements-runpod-git.txt) are shared across recipes.
 
 **Ubuntu or Debian** (NVIDIA or AMD)
 
 ```bash
-sudo apt install ffmpeg tesseract-ocr tesseract-ocr-eng libgl1 libglib2.0-0 curl unzip
+sudo apt install clang libsqlite3-dev zlib1g-dev libopencv-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libapriltag3 ffmpeg tesseract-ocr tesseract-ocr-eng libgl1 libglib2.0-0 curl unzip
 curl -LsSf https://astral.sh/uv/install.sh | sh
 curl -fsSL https://deno.land/install.sh | sh
 export PATH="$HOME/.local/bin:$HOME/.deno/bin:$PATH"
@@ -199,7 +200,7 @@ Continue to [finish the native install](#finish-the-native-install).
 
 Three things in the app make RDNA3 cards fast enough, all automatic on ROCm:
 
-- `PYTORCH_MIOPEN_SUGGEST_NHWC=0` (top of `web/app.py`). SAM 3's features reach
+- `PYTORCH_MIOPEN_SUGGEST_NHWC=0` (`web/host/resources.blood`). SAM 3's features reach
   its convolutions in channels-last layout, and MIOpen has only its slow
   reference kernels for bf16 channels-last on RDNA3: a 3x3 conv at 288x288 took
   641 ms instead of 3.9 ms.
@@ -259,7 +260,7 @@ SAM2_BUILD_CUDA=0 uv pip install --python .venv/bin/python --no-deps --no-build-
 
 Expect `cuda` for NVIDIA **or ROCm**, and `mps` for Apple Silicon. If you see
 `cpu`, check the driver and the selected PyTorch wheels before starting a match.
-On NVIDIA you can also run `.venv/bin/python -m deploy.docker.check` to load
+On NVIDIA you can also run `./parallax doctor --models` to load
 the models and check inference. Continue to [Start and stop](scouting.md#start-and-stop).
 
 ## Model Weights

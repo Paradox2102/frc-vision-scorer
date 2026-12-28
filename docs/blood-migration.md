@@ -1,5 +1,7 @@
 # How much of Parallax depends on Python?
 
+> **Historical experiment.** These measurements and commands describe the revisions named here. For the native server, current model boundary and verification, see the [Blood runtime guide](blood-native.md).
+
 28 December 2026 UTC · `codex/parallax-blood` · Code at `c707b48b7` · [Earlier GPU experiment](blood-pipeline.md)
 
 **The current model bindings need a Python host. The number of lines that must stay there is unknown.** At `e12f6525c`, only 444 of the 92,370 Python lines under `web/` imported or directly used symbols from the selected model and inference support libraries. The imports and enclosing functions covered 6,735 lines (7.3%) across 25 files. Removing every other line would break the application.

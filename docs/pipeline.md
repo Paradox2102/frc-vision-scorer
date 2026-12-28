@@ -105,9 +105,9 @@ stuck on the bump. Everything exports as JSON.
 [Run the reference matches](development.md) · [Find the implementation](code-map.md) · [Review earlier experiments](experiments.md)
 
 Changes are judged against **hand-tracked ground truth**, not the pipeline's
-own opinion. The annotator (`scripts/gt_annotator_server.py`) lets you follow
+own opinion. The annotator (`./parallax native annotate`) lets you follow
 one robot at quarter speed with the mouse; a scorer
-(`scripts/score_ground_truth.py`) compares every pipeline run to the hand
+(`./parallax evaluate score`) compares every pipeline run to the hand
 tracks every 0.25 s. Identical runs differ by a few points, so every change
 runs twice on all 4 ground-truth matches and only becomes a default if it
 beats that noise and no match gets worse.

@@ -5,7 +5,8 @@ description = "Automated FRC vision scouting from broadcast match video: field-c
 readme = "README.md"
 license = { text = "AGPL-3.0-only" }
 requires-python = ">=3.12"
-# The launcher runs before the hardware-specific ML environment exists.
+# This project file provides version metadata and the offline Python tools.
+# The Blood launcher builds and runs independently of Python.
 # ./parallax install selects native or container recipes from deploy/.
 # SAM package revisions live in deploy/runpod/requirements-runpod-git.txt.
 dependencies = ["python-dotenv==1.2.2"]

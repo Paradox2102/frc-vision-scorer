@@ -17,14 +17,14 @@ FRC_HOST=127.0.0.1 web/start_all.sh
 
 Open [localhost:8004](http://localhost:8004). Use `web/stop_all.sh` to stop
 the app and its local readers. For foreground logs use
-`FRC_HOST=127.0.0.1 .venv/bin/python web/app.py` instead of the start script.
+`FRC_HOST=127.0.0.1 ./parallax native` instead of the start script.
 For Docker, use the launcher with `--runtime docker` or the [Compose commands](../deploy/docker/README.md).
 
 | What | Where |
 |---|---|
-| App log (background launcher) | `/tmp/frc-vision-dev.log` |
-| Local Gemma log | `/tmp/frc-judge.log` |
-| App PID | `/tmp/frc-vision-dev.pid` |
+| App log (background launcher) | `.parallax-dev/blood/run/server.log` |
+| Local Gemma log | `.parallax-dev/blood/run/frc-judge-8105.log` |
+| App PID | `.parallax-dev/blood/run/server.pid` |
 | Database | `frc_scorer.db` (SQLite, project root) |
 | Port | 8004 (`FRC_PORT` to change) |
 
@@ -77,19 +77,17 @@ time. Run one app per job, sharing a lock file:
 
 ```bash
 export SAM_PHASE_LOCK_FILE=/tmp/frc-sam-phase.lock
-FRC_HOST=127.0.0.1 FRC_PORT=8004 .venv/bin/python web/app.py > /tmp/frc-8004.log 2>&1 &
-FRC_HOST=127.0.0.1 FRC_PORT=8005 .venv/bin/python web/app.py > /tmp/frc-8005.log 2>&1 &
+FRC_HOST=127.0.0.1 FRC_PORT=8004 ./parallax native > /tmp/frc-8004.log 2>&1 &
+FRC_HOST=127.0.0.1 FRC_PORT=8005 ./parallax native > /tmp/frc-8005.log 2>&1 &
 ```
 
-and send matches to both ports. `MAX_CONCURRENT_JOBS=2` in a single app also
-staggers, but two jobs in one Python process slow each other down (the
-earlier job's analysis took up to 4.8x longer per stage in testing).
+Send matches to both ports. A single Blood server also supports staggering with `MAX_CONCURRENT_JOBS=2`.
 
-On an RX 7900 XTX, two matches finished in 34 minutes instead of about 47
+On an earlier Python build with an RX 7900 XTX, two matches finished in 34 minutes instead of about 47
 one after the other, with identical scores; peak VRAM was 16.9 GB. The bumper
 reader has to stay available during tracking: a local FRC Judge or vLLM that
 is stopped for tracking (the default on 24 GB cards) does not work with
-staggering, and the app warns about it at startup. Use a hosted reader, or a
+staggering. Use a hosted reader, or a
 GPU with room to keep the reader loaded (`JUDGE_PHASE_EXCLUSIVE=0`).
 
 | Variable | What it does |
@@ -106,18 +104,17 @@ On a many-core GPU host, enable **sam3_view_processes** under Tracking backend
 in Settings, or launch the server with the following command.
 
 ```bash
-FRC_HOST=127.0.0.1 SAM3_VIEW_PROCESSES=1 .venv/bin/python web/app.py
+FRC_HOST=127.0.0.1 SAM3_VIEW_PROCESSES=1 ./parallax native
 ```
 
-This runs up to three cameras from the same match in separate Python
-processes. Each gets its own detector, appearance model and SAM 3 predictor.
+Blood can schedule up to three cameras from the same match, using an isolated
+model process per camera. Each gets its own detector, appearance model and SAM 3 predictor.
 The extra model copies use more RAM and VRAM. The app checks available
 memory and the container's CPU quota, then reduces concurrency if necessary.
 Use `SAM3_PARALLEL_MAX=2` to cap it at two views. The default stays serial.
 
 The mode uses selective SAM 3 tracking on CUDA. It keeps the configured
-tracking rate and corner stride. In Colab, launch the server as a Python
-script so spawned workers can import the project. See the
+tracking rate and corner stride. See the
 [RunPod measurements and benchmark commands](../deploy/runpod/README.md#parallel-camera-tracking).
 
 ### Parallel floor tracking and HUD drawing
@@ -136,7 +133,7 @@ can enable it automatically even on a 24 GB NVIDIA system. See the [paired trial
 To enable both from the command line, run
 
 ```bash
-FRC_HOST=127.0.0.1 SAM3_VIEW_PROCESSES=1 PARALLEL_ANALYSIS=1 .venv/bin/python web/app.py
+FRC_HOST=127.0.0.1 SAM3_VIEW_PROCESSES=1 PARALLEL_ANALYSIS=1 ./parallax native
 ```
 
 ## Running in the Cloud
@@ -253,6 +250,6 @@ per-job override. See the [generated reference](settings.md) for defaults, limit
 | `SAM3_TRACK_FPS` | Tracking frame rate; the main speed-vs-quality trade-off. |
 | `ROBOT_EMBEDDER` | `s4` (our embedder, default) or `dinov3`. |
 | `AUTO_CALIB_ON_LOAD` | `1` (default) calibrates automatically when an event loads. |
-| `FRC_HOST` | Running `web/app.py` directly listens on all interfaces by default. Set `127.0.0.1` for local use. The remote `serve.sh` defaults to loopback. Docker publishes the port only on host loopback. |
+| `FRC_HOST` | The native scorer listens on `127.0.0.1` by default. The remote `serve.sh` defaults to loopback. Docker publishes the port only on host loopback. |
 | `FRC_PORT` | Web server port (default 8004). |
 | `ANNOUNCER` | `1` by default. Set `0` to skip local audio transcription and notes. |

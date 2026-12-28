@@ -1,8 +1,8 @@
 # Web Application
 
-FastAPI app that serves the UI, manages match-processing jobs, and runs the
-vision pipeline. See the top-level [README](../README.md) for setup, usage,
-and architecture.
+The [Blood workspace](workspace.blood) builds the HTTP scorer, local judge and
+launcher. See the [runtime guide](../docs/blood-native.md) for prerequisites,
+the Python model boundary and verification.
 
 ## Run the scorer
 
@@ -13,10 +13,12 @@ The launcher manages the runtime. Stop it with Ctrl+C before switching launch me
 
 ## Layout
 
-- `app.py` serves the API and coordinates InferenceJob. Use the [code map](../docs/code-map.md) to jump to one stage.
-- `field/` handles calibration, SAM 3, multi-camera fusion, tracker slots and final labels.
-- `judge_lifecycle.py` manages the default NVIDIA Gemma judge. The Jev client speaks to that local endpoint or an explicitly selected hosted reader. PARSeq handles post-match digits. vLLM is optional.
-- `job_config.py` defines [job settings](../docs/settings.md). `database.py` stores events, jobs and replay metadata.
+- `host/` serves the API, schedules work and writes replays. Follow one job in the [code map](../docs/code-map.md).
+- `vision/`, `inference/` and `identity/` handle calibration, masks, fusion, tracking and labels.
+- `judge/` serves local Gemma and Whisper. `scoring/`, `hud/` and `insights/` compute game results, draw replays and produce exports.
+- `domain/` defines [job settings](../docs/settings.md). `storage/` owns SQLite and `events/` handles event and upload services.
+- `./parallax native boxes` serves box annotation and crop pruning on loopback port 8765.
+
 - `static/` holds the browser UI. `uploads/`, `logs/` and `replays/` hold local runtime artifacts.
 
 ## Ground-truth annotator
@@ -24,7 +26,7 @@ The launcher manages the runtime. Stop it with Ctrl+C before switching launch me
 Hand-annotated robot tracks for scoring the pipeline against absolute truth
 (not against its own detections). One pass through the match video per robot.
 
-    .venv/bin/python scripts/gt_annotator_server.py     # http://localhost:8766
+    ./parallax native annotate     # http://localhost:8766
     #   --port N   --gt-dir DIR (default data/eval/ground_truth)   --db PATH
 
 Pick a match (only matches with a replay whose source video still exists are
@@ -66,7 +68,7 @@ after an edit (every 5 s while recording, and on release); a localStorage
 backup is offered on reload if the server copy is older.
 
 Files: `data/eval/ground_truth/<match_key>/<team>.json` (format in
-`web/field/ground_truth.py`; the previous version is kept as `.json.bak`).
+`web/host/annotate_store.blood`; the previous version is kept as `.json.bak`).
 `field_xy` is recomputed server-side on every save with the calibration epoch
 the pipeline uses for that match, recorded under `calibration`. Each keyframe
 carries `src` (`follow`/`click`) and follow samples carry the playback `rate`

@@ -5,6 +5,8 @@ priv fn evaluation_help() needs {std.sys.Stdio} {
     emit("  score (--replay ID | --replay-json FILE | --match-key KEY [--all-replays N])")
     emit("        [--period full|auto] [--match-radius M] [--eval-step S] [--lag-ms MS]")
     emit("        [--score-shift M] [--gt-dir DIR] [--details] [--force] [--json FILE]")
+    emit("        [--whole-match [--measured-only]]")
+    emit("  whole-meta META_PATH REPLAY_ID MATCH_KEY [--measured-only]")
     emit("  pulled --replay-json FILE --meta FILE --video FILE [--root DIR]")
     emit("         [--event KEY] [--match N] [--no-manta] [--score-shift M]")
     emit("  audit-sample --replay ID [--out DIR] [--n N] [--seed N]")
@@ -26,7 +28,8 @@ priv fn evaluation_options(args:Vec<str>) fails {Error} {
     let i:u64=2
     if action=="score" || action=="pulled" {
         names.push("--gt-dir --gt-docs --period --match-radius --eval-step --lag-ms --score-shift --json")
-        flags="--details --force"
+        flags="--details --force --whole-match --measured-only"
+        check_measured(args.contains("--whole-match"),args.contains("--measured-only"))?
         if action=="pulled" {names.push(" --event --match");flags.push(" --no-manta")}
         else {names.push(" --match-key --all-replays")}
     } else if action=="audit-sample" {

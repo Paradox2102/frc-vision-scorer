@@ -80,7 +80,8 @@ priv fn replay_issues(summary:std.json.Value) -> Vec<str> {
     let warnings = child(summary,"degradation_warnings")
     for i in 0..warnings.len() {
         let component = jstr(warnings.at(i) ?? continue,"component")
-        if component == "sam2" || component == "sam3" || component == "window_labels" {
+        if component == "sam2" || component == "sam3" || component == "detector" ||
+           component == "whole_match" || component == "window_labels" {
             out.push("Degraded $component. Check the replay summary.")
         }
     }
@@ -124,8 +125,10 @@ priv fn shift_frames(meta:std.json.Value,key:str,offset:f64,uploads:str = "web/u
 }
 
 pub fn score_replay(prefix:str,options:Evaluation = Evaluation {},gt_dir:str = "data/eval/ground_truth",
-                    score_shift_m:f64 = 0.0,meta_path:Option<str> = .None,issues:bool = false) -> std.json.Value
+                    score_shift_m:f64 = 0.0,meta_path:Option<str> = .None,issues:bool = false,
+                    whole_match:bool = false,measured_only:bool = false) -> std.json.Value
     needs {std.sys.Fs,std.sys.Env,storage.SQLite,vision.Media} fails {Error} {
+    check_measured(whole_match,measured_only)?
     let row = lookup(prefix)?
     let id = text(row.get("id") ?? .Null)
     let key = text(row.get("match_key") ?? .Null)
@@ -136,14 +139,16 @@ pub fn score_replay(prefix:str,options:Evaluation = Evaluation {},gt_dir:str = "
                relocated(text(row.get("meta_path") ?? .Null)) ?? fail err("meta.json missing for replay $id")
     let meta = read_json(path)
     if !meta.is_object() {fail err("meta.json missing for replay $id")}
-    score_document(row,meta,docs,ScoringOptions {config:options.clone(),shift:score_shift_m,meta_path:meta_path.clone(),issues:issues})?
+    if whole_match {meta=whole_document(path,meta,id,key,measured_only)?}
+    score_document(row,meta,docs,ScoringOptions {config:options.clone(),shift:score_shift_m,meta_path:meta_path.clone(),issues:issues,
+        whole:whole_match,measured:measured_only})?
 }
 
 // A pulled replay is evaluated directly from its row and metadata. It never
 // needs a synthetic SQLite database, file copies or a live scorer process.
 priv struct ScoringOptions {
     config:Evaluation = Evaluation {},shift:f64 = 0.0,meta_path:Option<str> = .None,
-    issues:bool = false,uploads:str = "web/uploads"
+    issues:bool = false,uploads:str = "web/uploads",whole:bool = false,measured:bool = false
 }
 priv fn score_document(row:Map<str,std.json.Value>,meta:std.json.Value,docs:Vec<std.json.Value>,options:ScoringOptions) -> std.json.Value
     needs {std.sys.Fs,vision.Media} fails {Error} {
@@ -171,6 +176,10 @@ priv fn score_document(row:Map<str,std.json.Value>,meta:std.json.Value,docs:Vec<
     let params = map_of(child(result,"params"))
     put(mut params,"score_shift_m",options.shift)
     put(mut params,"meta",options.meta_path)
+    if options.whole {
+        put(mut params,"whole_match",true)
+        put(mut params,"measured_only",options.measured)
+    }
     put(mut output,"params",params)
     let warnings = std.json.decode<Vec<str>>(child(result,"warnings").encode()) ?? []
     if config.fingerprint.is_empty() {warnings.push("replay source video not found; no fingerprint check")}

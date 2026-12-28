@@ -17,6 +17,10 @@ priv fn list_label_keys(dir:str) -> Vec<str> needs {std.sys.Fs} {
 
 priv fn tool(args:Vec<str>) -> std.json.Value needs {std.sys.Env,std.sys.Process,std.sys.Fs,storage.SQLite,vision.Media,hud.Draw,std.sys.Clock,std.tasks.Tasks} fails {Error} {
     evaluation_options(args)?
+    if (args.len()==5 || args.len()==6 && args[5]=="--measured-only") && args[1]=="whole-meta" {
+        if args[3].is_empty() || args[4].is_empty() {fail err("Missing replay ID or match key.")}
+        return whole_document(args[2],read_json(args[2]),args[3],args[4],args.len()==6)?
+    }
     if args.len()>=2 && args[1]=="audit-sample" {return audit_sample(args)?}
     if args.len()==6 && args[1]=="audit-inputs" {
         if !match_key(args[2]) {fail err("Invalid match key.")}

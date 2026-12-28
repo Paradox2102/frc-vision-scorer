@@ -18,7 +18,8 @@ priv fn verify(job:std.json.Value,record:std.json.Value) -> std.json.Value needs
     }
     let replay = child(job,"replay")
     if jstr(replay,"status") != "complete" || jstr(replay,"match_key") != key {fail err("Replay incomplete. Check the job log.")}
-    let summary = child(read_json("web/replays/$id/meta.json"),"summary")
+    let path = "web/replays/$id/meta.json"
+    let summary = child(read_json(path),"summary")
     if !summary.is_object() {fail err("Missing replay summary for $id.")}
     let issues = replay_issues(summary)
     if !issues.is_empty() {fail err(std.text.join(issues," "))}
@@ -32,6 +33,12 @@ priv fn verify(job:std.json.Value,record:std.json.Value) -> std.json.Value needs
     if !actual.is_empty() && actual != expected {fail err("Expected $expected, got $actual. Check the job log for tracker fallback.")}
     if expected == "sam3" && !jbool(timing,"sam3_tracking") && !jbool(timing,"sam_views_wall") {
         fail err("Missing SAM 3 timing. Check for Kalman fallback in the job log.")
+    }
+    if expected == "detector" && (actual!=expected || !jbool(timing,"detector_tracking")) {
+        fail err("Missing detector tracking or timing.")
+    }
+    if jbool(settings,"whole_match") && !whole_available(path,summary) {
+        fail err("Missing whole-match result. Check the replay summary.")
     }
     summary
 }
@@ -63,19 +70,30 @@ priv fn saved(name:str) -> std.json.Value needs {std.sys.Fs} fails {Error} {
     let replay = child(job,"replay")
     let roster:Vec<std.json.Value> = [child(replay,"red_teams"),child(replay,"blue_teams")]
     put(mut result,"roster",roster)
+    result.insert("match_roster",child(child(summary,"whole_match"),"roster"))
+    let timings = if jbool(summary,"timings") {child(summary,"timings")} else {child(job,"timings")}
+    let tracking = std.json.Value.Null
+    for name in ["sam_views_wall","detector_views_wall","detector_tracking","sam3_tracking"] {
+        if jbool(timings,name) {tracking = child(timings,name);break}
+    }
+    result.insert("tracking_s",tracking)
+    result.insert("whole_match_s",child(timings,"whole_match"))
+    result.insert("corner_versions",camera_fields(summary,"corner_calibration","version_id"))
+    result.insert("orientation",camera_fields(summary,"camera_orientation","status"))
     json(result)
 }
 
-priv fn evaluate(id:str,issues:bool) -> std.json.Value needs {std.sys.Fs,std.sys.Env,storage.SQLite,vision.Media} fails {Error} {
-    let result = score_replay(id,Evaluation {},LABELS,0.0,.None,issues)?
+priv fn evaluate(id:str,issues:bool,whole:bool,measured:bool) -> std.json.Value needs {std.sys.Fs,std.sys.Env,storage.SQLite,vision.Media} fails {Error} {
+    let result = score_replay(id,Evaluation {},LABELS,0.0,.None,issues,whole,measured)?
     if jint(child(result,"headline"),"n_processed") == 0 {fail err("No processed hand-labelled samples to score.")}
     result
 }
 
 priv fn comparable(a:std.json.Value,b:std.json.Value) -> Map<str,std.json.Value> fails {Error} {
     if jstr(a,"job_id") == jstr(b,"job_id") {fail err("Choose two different runs.")}
-    for key in ["match","fingerprint","roster","calibration"] {
-        if child(a,key) != child(b,key) {fail err("Cannot compare runs with different $key.")}
+    let roster = if jbool(a,"match_roster") && jbool(b,"match_roster") {"match_roster"} else {"roster"}
+    for key in ["match","fingerprint",roster,"calibration"] {
+        if !same_record(child(a,key),child(b,key)) {fail err("Cannot compare runs with different $key.")}
     }
     let left = child(a,"settings")
     let right = child(b,"settings")
@@ -96,11 +114,12 @@ priv fn comparable(a:std.json.Value,b:std.json.Value) -> Map<str,std.json.Value>
     out
 }
 
-priv fn measures(row:std.json.Value) -> std.json.Value needs {std.sys.Fs,std.sys.Env,storage.SQLite,vision.Media} fails {Error} {
-    let result = evaluate(jstr(row,"job_id"),false)?
+priv fn measures(row:std.json.Value,whole:bool,measured:bool) -> std.json.Value needs {std.sys.Fs,std.sys.Env,storage.SQLite,vision.Media} fails {Error} {
+    let result = evaluate(jstr(row,"job_id"),false,whole,measured)?
     let h = child(result,"headline")
     let out:Map<str,std.json.Value> = Map.new()
     out.insert("time_s",child(row,"wall_final_s"))
+    for k in ["tracking_s","whole_match_s"] {out.insert(k.clone(),child(row,k))}
     out.insert("visible_samples",child(h,"n_processed"))
     for k in ["coverage","label_correct","label_wrong"] {out.insert(k.clone(),child(h,k))}
     out.insert("error_m",child(child(h,"err"),"mean"))
@@ -108,10 +127,14 @@ priv fn measures(row:std.json.Value) -> std.json.Value needs {std.sys.Fs,std.sys
     json(out)
 }
 
-priv fn comparison(a:std.json.Value,b:std.json.Value) -> std.json.Value needs {std.sys.Fs,std.sys.Env,storage.SQLite,vision.Media} fails {Error} {
+priv fn comparison(a:std.json.Value,b:std.json.Value,whole:bool,measured:bool) -> std.json.Value needs {std.sys.Fs,std.sys.Env,storage.SQLite,vision.Media} fails {Error} {
     let changed = comparable(a,b)?
-    let x = measures(a)?
-    let y = measures(b)?
+    if whole {compare_paths(a,b)?}
+    let x = measures(a,whole,measured)?
+    let y = measures(b,whole,measured)?
+    if whole && jint(x,"visible_samples")!=jint(y,"visible_samples") {
+        fail err("Whole-match runs cover different numbers of hand labels.")
+    }
     let delta:Map<str,std.json.Value> = Map.new()
     for k in map_of(x).keys() {
         if child(x,k).is_null() || child(y,k).is_null() {delta.insert(k.clone(),.Null)}
@@ -123,6 +146,8 @@ priv fn comparison(a:std.json.Value,b:std.json.Value) -> std.json.Value needs {s
     result.insert("candidate",y)
     put(mut result,"delta",delta)
     put(mut result,"changed",changed)
+    put(mut result,"whole_match",whole)
+    put(mut result,"measured_only",measured)
     json(result)
 }
 

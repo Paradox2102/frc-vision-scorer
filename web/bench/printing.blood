@@ -61,7 +61,7 @@ priv fn print_comparison(v:std.json.Value) needs {std.sys.Stdio} {
     let changed = child(v,"changed")
     if changed.len() > 0 {emit("Changed settings  ${changed.encode()}")} else {emit("Changed settings  none (repeat or code change)")}
     emit("Metric                 Baseline    Candidate        Delta")
-    for key in ["time_s","visible_samples","coverage","label_correct","label_wrong","error_m","misid_s"] {
+    for key in ["time_s","tracking_s","whole_match_s","visible_samples","coverage","label_correct","label_wrong","error_m","misid_s"] {
         let line = key.clone()
         line.push(std.text.repeat(" ",18-key.len()))
         for side in ["baseline","candidate","delta"] {

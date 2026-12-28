@@ -124,7 +124,9 @@ priv fn score_row(args:Vec<str>,pulled:bool,db:str,entry:Map<str,std.json.Value>
         match_radius_m:amount(args,"--match-radius",1.0)?,details:args.contains("--details"),
         force:args.contains("--force"),roster:roster(db,key)}
     let options = ScoringOptions {config:config,shift:amount(args,"--score-shift",if pulled {0.475} else {0.0})?,
-        meta_path:if pulled {.None} else {meta_path.clone()},uploads:std.path.join(root,"web/uploads")}
+        meta_path:if pulled {.None} else {meta_path.clone()},uploads:std.path.join(root,"web/uploads"),
+        whole:args.contains("--whole-match"),measured:args.contains("--measured-only")}
+    if options.whole {meta=whole_document(path,meta,id,key,options.measured)?}
     if pulled {options.shift=std.num.max(0.0,options.shift-applied_push(meta))}
     let message="no ground truth for $key in $gt"
     if !pulled {

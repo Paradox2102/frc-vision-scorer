@@ -120,8 +120,8 @@ priv fn usage() needs {std.sys.Stdio} {
     emit("Usage: parallax dev list")
     emit("       parallax dev prepare MATCH [--video PATH]")
     emit("       parallax dev run MATCH [--name NAME] [--config-json JSON] [--port PORT] [--dry-run]")
-    emit("       parallax dev evaluate (--latest | --name NAME | --replay ID) [--json]")
-    emit("       parallax dev compare BASELINE CANDIDATE [--json]")
+    emit("       parallax dev evaluate (--latest | --name NAME | --replay ID) [--whole-match [--measured-only]] [--json]")
+    emit("       parallax dev compare BASELINE CANDIDATE [--whole-match [--measured-only]] [--json]")
 }
 
 priv fn developer(args:Vec<str>,plan:std.json.Value,inputs:Map<str,str>)
@@ -135,7 +135,7 @@ priv fn developer(args:Vec<str>,plan:std.json.Value,inputs:Map<str,str>)
         if !token.starts_with("-") {positional.push(token.clone());i += 1;continue}
         let option = token.split("=")
         let key = option[0]
-        let flag = ((task == "evaluate" || task == "compare") && key == "--json") || (task == "evaluate" && key == "--latest") ||
+        let flag = ((task == "evaluate" || task == "compare") && (key == "--json" || key == "--whole-match" || key == "--measured-only")) || (task == "evaluate" && key == "--latest") ||
                    (task == "run" && key == "--dry-run")
         if flag && key == token {i += 1;continue}
         let valid = (task == "prepare" && key == "--video") ||
@@ -155,8 +155,14 @@ priv fn developer(args:Vec<str>,plan:std.json.Value,inputs:Map<str,str>)
         else {run_job(args,positional[0],plan)?}
         return
     }
+    let whole = args.contains("--whole-match")
+    let measured = args.contains("--measured-only")
+    check_measured(whole,measured)?
+    if whole && !args.contains("--json") {
+        emit(if measured {"Whole-match paths (measured only)"} else {"Whole-match paths (including estimates)"})
+    }
     if task == "compare" && positional.len() == 2 {
-        let result = comparison(saved(positional[0])?,saved(positional[1])?)?
+        let result = comparison(saved(positional[0])?,saved(positional[1])?,whole,measured)?
         if args.contains("--json") {emit(events.pretty(result))} else {print_comparison(result)}
         return
     }
@@ -166,7 +172,7 @@ priv fn developer(args:Vec<str>,plan:std.json.Value,inputs:Map<str,str>)
         let recent = args.contains("--latest")
         if flag(recent)+flag(replay.is_some())+flag(named.is_some()) != 1.0 {fail err("Choose --latest, --name or --replay.")}
         let id = if replay is .Some(prefix) {prefix.clone()} else {jstr(saved(named ?? latest()?)?,"job_id")}
-        let result = evaluate(id,replay.is_some())?
+        let result = evaluate(id,replay.is_some(),whole,measured)?
         if args.contains("--json") {emit(events.pretty(result))} else {print_robots(result)}
         return
     }

@@ -1,0 +1,104 @@
+namespace bench
+
+priv const WHOLE_FILE:str = "whole_match.json"
+priv const NO_PATHS:str = "No complete whole-match paths for this replay."
+priv const STALE_PATHS:str = "Whole-match paths do not match the original replay."
+
+priv fn whole_path(path:str) -> str {
+    let parent = std.path.parent(path) ?? "."
+    if parent.is_empty() {WHOLE_FILE} else {std.path.join(parent,WHOLE_FILE)}
+}
+
+priv fn whole_available(path:str,summary:std.json.Value) -> bool needs {std.sys.Fs} {
+    jstr(child(summary,"whole_match"),"status") == "complete" && file_info(whole_path(path)).is_some()
+}
+
+priv fn check_measured(whole:bool,measured:bool) fails {Error} {
+    if measured && !whole {fail err("Use --measured-only with --whole-match.")}
+}
+
+// The two frame arrays have to describe exactly the same source timeline.
+// Empty robot lists matter. Do not remove a frame when all robots are estimated.
+priv fn source_grid(meta:std.json.Value) -> Vec<u64> fails {Error} {
+    let frames = meta.get_view("frames") ?? fail err(STALE_PATHS)
+    if !frames.is_array() {fail err(STALE_PATHS)}
+    let grid:Vec<u64> = []
+    for i in 0..frames.len() {
+        let frame = frames.at_view(i) ?? fail err(STALE_PATHS)
+        let number = child(frame,"frame_num").as_u64() ?? fail err(STALE_PATHS)
+        grid.push(number)
+    }
+    grid
+}
+
+priv fn verify_paths(original:std.json.Value,paths:std.json.Value,id:str,key:str) fails {Error} {
+    let ref = child(original,"summary")
+    let summary = child(paths,"summary")
+    if jstr(summary,"replay_id")!=id || jstr(summary,"match_key")!=key {fail err(STALE_PATHS)}
+    for item in ["whole_match","processing_ranges","periods","fps"] {
+        if !same_record(child(ref,item),child(summary,item)) {fail err(STALE_PATHS)}
+    }
+    if source_grid(original)? != source_grid(paths)? {fail err(STALE_PATHS)}
+}
+
+priv fn replace_list(doc:std.json.Value,key:str,move list:std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if doc is .Object {keys,values} {
+        for i in 0..keys.len() {
+            if keys.get(i) != key {out.push(keys.get(i).clone(),values.get(i).clone())}
+        }
+    }
+    out.push(key.clone(),list)
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn measured_paths(paths:std.json.Value) -> std.json.Value fails {Error} {
+    let frames = paths.get_view("frames") ?? fail err(STALE_PATHS)
+    let result = std.buf.new<std.json.Value>()
+    for i in 0..frames.len() {
+        let frame = frames.at_view(i) ?? fail err(STALE_PATHS)
+        let robots = frame.get_view("robots") ?? fail err(STALE_PATHS)
+        if !robots.is_array() {fail err(STALE_PATHS)}
+        let visible = std.buf.new<std.json.Value>()
+        for j in 0..robots.len() {
+            let robot = robots.at_view(j) ?? fail err(STALE_PATHS)
+            let state = jstr(robot,"state")
+            if state.is_empty() {fail err(STALE_PATHS)}
+            if state == "visible" {visible.push(robot.to_owned())}
+        }
+        result.push(replace_list(frame,"robots",.List(move visible)))
+    }
+    replace_list(paths,"frames",.List(move result))
+}
+
+priv fn whole_document(path:str,meta:std.json.Value,id:str,key:str,measured:bool)
+        -> std.json.Value needs {std.sys.Fs} fails {Error} {
+    if !whole_available(path,child(meta,"summary")) {fail err(NO_PATHS)}
+    let paths = read_json(whole_path(path))
+    verify_paths(meta,paths,id,key)?
+    if measured {return measured_paths(paths)?}
+    paths
+}
+
+priv fn camera_fields(summary:std.json.Value,section:str,key:str) -> std.json.Value {
+    let out = std.json.object()
+    if child(summary,section) is .Object {keys,values} {
+        for i in 0..keys.len() {
+            if values.get(i).is_object() {out.push(keys.get(i).clone(),child(values.get(i),key))}
+        }
+    }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn compare_paths(a:std.json.Value,b:std.json.Value) needs {std.sys.Fs} fails {Error} {
+    for name in ["corner_versions","orientation"] {
+        if !same_record(child(a,name),child(b,name)) {fail err("Whole-match runs have different $name.")}
+    }
+    let left = read_json("web/replays/${jstr(a,"job_id")}/$WHOLE_FILE")
+    let right = read_json("web/replays/${jstr(b,"job_id")}/$WHOLE_FILE")
+    if !left.is_object() || !right.is_object() {fail err(NO_PATHS)}
+    if !same_record(child(child(left,"summary"),"processing_ranges"),child(child(right,"summary"),"processing_ranges")) ||
+       source_grid(left)? != source_grid(right)? {
+        fail err("Whole-match paths cover different source frames.")
+    }
+}

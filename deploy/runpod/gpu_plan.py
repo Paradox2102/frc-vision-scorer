@@ -125,7 +125,23 @@ def timings(args):
             if score and job["replay"] not in scored:
                 scored.add(job["replay"])
                 scores.append((key, score))
-        samples[key].append(seconds)
+        # A recovered replay can still be scored even if reconciliation took hours.
+        deadline = job.get("deadline")
+        if deadline is None and "minutes" in job:
+            minutes = job["minutes"]
+            if type(minutes) not in (int, float) or not math.isfinite(minutes):
+                continue
+            deadline = job["rental_start"] + minutes * 60
+        if deadline is not None and (
+            type(deadline) not in (int, float)
+            or not math.isfinite(deadline)
+            or job["released"] > deadline
+        ):
+            continue
+        if not (
+            job.get("failed_at") or job.get("cleanup_failed") or job.get("key_pending")
+        ):
+            samples[key].append(seconds)
     result = {
         key: (statistics.median(values), len(values)) for key, values in samples.items()
     }

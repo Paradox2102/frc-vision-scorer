@@ -10,6 +10,43 @@ Check each account with `./parallax dev gpu inference --provider jarvis`
 or `./parallax dev gpu inference --provider lambda`. These checks read live
 rates and capacity without creating an instance.
 
+## Independent Jarvis timeout
+
+Automatic Jarvis rentals require an always-on Linux SSH host independent of
+the scorer, with a synchronized clock, Python 3.10+, systemd user services,
+and a noninteractive `jl` login for the same account. Configure the guard
+account with user lingering enabled so services survive logout. Ensure
+`python3` and `jl` are on its noninteractive SSH PATH and the user service
+can read the login. Verify the SSH host key independently before use.
+Set `PARALLAX_JARVIS_GUARD_HOST` in the scorer process environment to that
+trusted SSH alias and restart the scorer when idle. No checkout, agent
+forwarding or copied scorer credentials are needed on the guard.
+
+Check the guard without creating a rental, from the scorer environment.
+
+```bash
+ssh -oBatchMode=yes -oStrictHostKeyChecking=yes -oForwardAgent=no "$PARALLAX_JARVIS_GUARD_HOST" '
+  set -eu
+  test "$(loginctl show-user "$(id -u)" -p Linger --value)" = yes
+  python3 --version
+  systemd-run --user --quiet --collect --wait --pipe "$(command -v jl)" list --json >/dev/null
+'
+```
+
+Before sending a create request, the provider checks that the independent
+account sees the unique temporary key and no matching rental. It requires
+acknowledgement of an active, transient service for the original job deadline.
+A missing guard, failed SSH check, clock mismatch or failed launch blocks
+provisioning. The scorer still releases promptly on completion or cancellation.
+At timeout the guard checks the exact job name, retries destruction, confirms
+absence and removes the matching provider key. It runs even after SSH disconnects.
+The scorer can reconcile local files on return via the job's cleanup action.
+
+This covers rentals created by the Parallax Jarvis provider. Existing machines
+and manual CLI rentals are outside its scope. The guard must stay up through
+cleanup. Rebooting it loses transient services. Jarvis outages and destruction
+latency can delay release and billing can continue beyond the deadline.
+
 ## Compare providers before renting
 
 Run from the configured scorer checkout. These commands check inventory
@@ -82,6 +119,9 @@ the current checkout and other worktrees registered with the same local Git
 repository. It deduplicates job IDs and reports the sample count in
 `history_samples`. History stays local. Removing a worktree removes its
 cloud job snapshots from consideration. A separate clone has its own history.
+A recovered replay can still contribute verified accuracy. Jobs with recorded
+failures, pending key cleanup or release past the deadline contribute no rental
+timing, even when the replay eventually imports successfully.
 
 - Inference and evaluation use standard, single-match rentals with default
   options. Use `--match KEY` to restrict estimates to one recording. The

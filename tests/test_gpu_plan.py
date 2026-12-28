@@ -413,3 +413,27 @@ def test_incompatible_accuracy_and_limits(inventory, tmp_path, monkeypatch):
         plan("training", "--mode", "production")
     with pytest.raises(ValueError):
         plan("inference", "--max-wrong", "nan")
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        {"failed_at": "Tracking robots and analyzing commentary"},
+        {"cleanup_failed": True},
+        {"deadline": 3700},
+        {"minutes": 60},
+        {"key_pending": True},
+    ],
+)
+def test_recovered_replay_only_contributes_accuracy(
+    inventory, tmp_path, monkeypatch, failure
+):
+    monkeypatch.setattr(gpu.gpu_accuracy, "ROOT", tmp_path)
+    offer = inventory[0][0]
+    labelled_run(tmp_path, "recovered", offer, 44536, correct=True)
+    path = tmp_path / ".parallax-dev/cloud/recovered/job.json"
+    path.write_text(json.dumps(json.loads(path.read_text()) | failure))
+    save_job(tmp_path, "normal", offer, 600, deadline=700)
+    row = plan("evaluation", "--provider", "jarvis")["recommendation"]
+    assert row["history_samples"] == 1 and row["seconds"] == 600
+    assert row["accuracy"]["runs"] == 1 and row["accuracy"]["label_correct"] == 1

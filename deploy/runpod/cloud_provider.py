@@ -3,7 +3,7 @@
 import subprocess
 import time
 
-from . import lambda_cloud
+from . import jarvis_guard, lambda_cloud
 from .jarvis import endpoint, jl, offers, remote_cmd
 
 
@@ -15,6 +15,7 @@ def quote(offer):
 class Dedicated:
     def __init__(self, job, directory):
         self.name = job["id"]
+        self.deadline = job.get("deadline")
         self.offer = job["offer"]
         self.directory = directory
         self.key = directory / "identity"
@@ -98,12 +99,18 @@ class Jarvis(Dedicated):
         return sorted(choices, key=lambda x: (x["rate"], x["gpu"] != "L4"))
 
     def create(self, update):
+        host_alias = jarvis_guard.guard_host()
         self.generate_key(update)
         jl("ssh-key", "add", self.key.with_suffix(".pub"), "--name", self.name)
         o = self.offer
         if quote(o) not in [quote(rate) for rate in self.rates()]:
             raise ValueError("Offer expired")
-        update(stage="Provisioning GPU", rental_start=time.time())
+        jarvis_guard.arm(host_alias, self.name, self.deadline)
+        update(
+            stage="Provisioning GPU",
+            rental_start=time.time(),
+            guard_deadline=self.deadline,
+        )
         # Never retry a create, even if the response is lost. Cleanup looks up
         # the unique job name independently of whether we received a machine id.
         instance = jl(
@@ -167,6 +174,7 @@ class Jarvis(Dedicated):
                     empty = 0
                 time.sleep(5)
             else:
+                update(cleanup_failed=True)
                 raise RuntimeError("Rental cleanup needs attention")
         if job.get("key_pending"):
             for k in jl("ssh-key", "list"):

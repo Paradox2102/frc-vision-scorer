@@ -18,6 +18,7 @@ start and echoed in the `complete` payload.
 """
 from __future__ import annotations
 
+from web import native
 import os
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -48,6 +49,8 @@ def scale_frames(n_ref: int, fps: float, ref_fps: float = FRAME_KNOB_REF_FPS,
     ``n_ref >= min_value`` (integer * 5.0 / 5.0 is exact in float). Python's
     ``round`` is round-half-to-even, matching view_stride.scale_frame_knob.
     """
+    if native.enabled:
+        return int(native.call("scale", [0, int(n_ref), float(fps), float(ref_fps), int(min_value)])[0])
     n_ref = int(n_ref)
     if n_ref <= 0:
         return n_ref
@@ -64,6 +67,8 @@ def scale_decay(factor: float, fps: float, ref_fps: float = FRAME_KNOB_REF_FPS) 
     ``v *= d``): ``d ** (ref_fps / fps)``, so ``fps / ref_fps`` updates
     multiply to the same per-second retention. 0 (stop at once), 1 (no
     decay) and out-of-range values are returned unchanged."""
+    if native.enabled:
+        return native.call("scale", [1, float(factor), float(fps), float(ref_fps), 0])[0]
     factor = float(factor)
     if float(fps) == float(ref_fps) or not 0.0 < factor < 1.0:
         return factor
@@ -76,6 +81,8 @@ def scale_alpha(alpha: float, fps: float, ref_fps: float = FRAME_KNOB_REF_FPS) -
     the OLD state's per-second retention is unchanged. 0 / 1 and
     out-of-range values are returned unchanged. (For an EMA written as the
     retention of the OLD state, use :func:`scale_decay` on that weight.)"""
+    if native.enabled:
+        return native.call("scale", [2, float(alpha), float(fps), float(ref_fps), 0])[0]
     alpha = float(alpha)
     if float(fps) == float(ref_fps) or not 0.0 < alpha < 1.0:
         return alpha
@@ -86,6 +93,8 @@ def scale_step(step: float, fps: float, ref_fps: float = FRAME_KNOB_REF_FPS) -> 
     """A linear increment applied once per update (confidence ramp, gate
     widening per missed update): ``step * ref_fps / fps``, the same total
     per second."""
+    if native.enabled:
+        return native.call("scale", [3, float(step), float(fps), float(ref_fps), 0])[0]
     step = float(step)
     if float(fps) == float(ref_fps):
         return step
@@ -97,6 +106,8 @@ def scale_accel_noise(q: float, fps: float, ref_fps: float = FRAME_KNOB_REF_FPS)
     acceleration CV Kalman model (``Q = G q G^T``, ``G = [dt^2/2, dt]``): the
     velocity variance it injects per SECOND is ``q * dt``, so keeping it fixed
     as dt shrinks needs ``q * fps / ref_fps``."""
+    if native.enabled:
+        return native.call("scale", [4, float(q), float(fps), float(ref_fps), 0])[0]
     q = float(q)
     if float(fps) == float(ref_fps):
         return q

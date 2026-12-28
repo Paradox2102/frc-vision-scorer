@@ -45,6 +45,7 @@ their own reads and stitches the rest along feasible links instead.
 """
 from __future__ import annotations
 
+from web import native
 import itertools
 import json
 from dataclasses import dataclass, field
@@ -169,6 +170,11 @@ def _best_alliance_assignment(
     tied at 3.5 but R1 can only take 6800) is not a tie of the joint
     optimum, so it is resolved, not contested.
     """
+    if native.enabled:
+        values = [min_score, SCORE_EPS, *(slot_scores[s][t] for s in slots for t in roster)]
+        indices = native.call("alliance", values, 3)
+        return ({s: roster[int(t) - 1] for s, t in zip(slots, indices) if t > 0},
+                {s for s, t in zip(slots, indices) if t < 0})
     max_k = min(len(slots), len(roster))
     best_total: float | None = None
     best_count = -1

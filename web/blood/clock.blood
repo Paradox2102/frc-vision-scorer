@@ -1,0 +1,128 @@
+namespace scorer
+
+// Readings have explicit validity. A held start is not a countdown. A missing
+// sample can bridge the hold, but the longer time budget starts at the first tick.
+@export("px_clock")
+pub fn clock(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() < 4 || (p.len()-4)%3 != 0 || out.len() != 6 { return 0 }
+    let target = p[0]
+    let fps = p[2]
+    let n = (p.len()-4)/3
+    let needed = std.num.max(8.0,(target*0.6).floor())
+    out[0] = 0.0
+    for k in 0..n {
+        let a = 4+3*k
+        if p[a] <= p[1] || p[a+1] == 0.0 || p[a+2] < target-10.0 || p[a+2] > target+5.0 { continue }
+        let first = p[a]
+        let back = a
+        while back > 4 && p[back-3] > p[1] {
+            back -= 3
+            if p[back+1] != 0.0 { first = p[back] }
+            else if back == 4 || p[back-2] == 0.0 { break }
+        }
+        let previous = p[a]
+        let last = p[a+2]
+        let start = previous
+        let seconds = last
+        let ticks: f64 = 0.0
+        let bad: u64 = 0
+        let found = false
+        for j in (k+1)..n {
+            let b = 4+3*j
+            let dt = p[b]-previous
+            let value = p[b+2]
+            if p[b+1] == 0.0 || value > last+2.0 || (fps > 0.0 && value < last-(dt/fps+2.0)) {
+                bad += 1
+                if bad > 1 && (fps <= 0.0 || ticks == 0.0 || dt > p[3]*fps) { break }
+                continue
+            }
+            bad = 0
+            if value < last {
+                if ticks == 0.0 { start = previous; seconds = last }
+                ticks += last-value
+            }
+            previous = p[b]
+            last = std.num.min(last,value)
+            if value <= 2.0 {
+                if ticks < needed { break }
+                found = true
+                if value == 0.0 { break }
+            }
+        }
+        if found {
+            out[0] = 1.0
+            out[1] = start
+            out[2] = previous
+            out[3] = seconds
+            out[4] = last
+            out[5] = first
+            break
+        }
+    }
+    1
+}
+
+@export("px_ranges")
+pub fn ranges(p: [f64], mut out: [f64]) -> u32 {
+    if p.len()%2 != 0 || out.len() != p.len()+1 { return 0 }
+    let count: u64 = 0
+    for i in 0..(p.len()/2) {
+        if count > 0 && p[2*i] <= out[count]+1.0 {
+            out[count] = std.num.max(out[count],p[2*i+1])
+        } else {
+            out[count+1] = p[2*i]
+            out[count+2] = p[2*i+1]
+            count += 2
+        }
+    }
+    out[0] = count.to_f64()
+    1
+}
+
+// Frame windows for SAM. Decimation is phase-aligned to the shared prompt.
+// A re-tiled camera uses its closest remaining frame to seed propagation.
+@export("px_view")
+pub fn view(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() < 8 || out.len()+5 != p.len() { return 0 }
+    let stride = p[1].to_u64()
+    let prompt = p[0].to_u64()
+    if stride == 0 || prompt >= p.len()-7 { return 0 }
+    let closest = p.len().to_f64()
+    let count: u64 = 0
+    for i in 0..(p.len()-7) {
+        let f = p[7+i]
+        if i.to_f64() >= p[2] && i%stride != prompt%stride { continue }
+        if p[3] != 0.0 && f < p[4] { continue }
+        if p[5] != 0.0 && f >= p[6] && (p[3] != 0.0 || i != prompt) { continue }
+        let distance = (i.to_f64()-p[0]).abs()
+        if distance < closest { out[1] = count.to_f64(); closest = distance }
+        out[2+count] = f
+        count += 1
+    }
+    out[0] = count.to_f64()
+    1
+}
+
+test "a moved camera starts after the shared prompt" {
+    let out = Vec.filled<f64>(7,0.0)
+    assert view([0.0,2.0,0.0,1.0,15.0,0.0,0.0,10.0,12.0,14.0,16.0,18.0],mut out) == 1
+    assert out[0] == 1.0 && out[1] == 0.0 && out[2] == 18.0
+}
+
+@export("px_indicator")
+pub fn indicator(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() < 2 || (p.len()-2)%3 != 0 || out.len() != 1 { return 0 }
+    out[0] = -1.0
+    let n = (p.len()-2)/3
+    if p[1] < 1.0 || p[1]*2.0 > n.to_f64() { return 1 }
+    let width = p[1].to_u64()
+    let lit: u64 = 0
+    for i in 0..n {
+        let left = p[3+i*3] >= p[0]
+        let right = p[4+i*3] >= p[0]
+        if i < width && (left || right) { return 1 }
+        if left && right { lit += 1 } else { lit = 0 }
+        if lit == width { out[0] = (i+1-width).to_f64(); break }
+    }
+    1
+}

@@ -12,6 +12,7 @@ the exported path rewrite (apply_smoothed_paths), gated on the rts_smooth
 knob."""
 from __future__ import annotations
 
+from web import native
 import numpy as np
 
 Q_ACCEL = 2.0   # matches _KF q
@@ -44,6 +45,21 @@ def rts_smooth_segment(records, q=Q_ACCEL, r=R_MEAS):
         # but an all-coast segment has nothing to smooth against.
         return []
     last = measured[-1]
+    if native.enabled:
+        values = [q, r]
+        for i, rec in enumerate(records[:last+1]):
+            scale = rec.get("r_scale")
+            z = rec["z"]
+            values.extend([rec["dt"] if i else 0, z is not None, *(z if z is not None else (0, 0)),
+                           1 if scale is None else scale])
+        result = native.call("smooth", values, 4 * (last + 1))
+        return [{
+            "frame_num": rec["frame_num"],
+            "pos": tuple(result[4*i:4*i+2]),
+            "vel": tuple(result[4*i+2:4*i+4]),
+            "measured": rec["z"] is not None,
+            "corner_only": bool(rec.get("corner_only", False)),
+        } for i, rec in enumerate(records[:last+1])]
     z0 = records[0]["z"]
     x = np.array([z0[0], z0[1], 0.0, 0.0], float)
     P = np.diag([r, r, 4.0, 4.0])          # mirrors _KF.__init__

@@ -29,6 +29,7 @@ Tiered attribution cascade for every actual-score increment:
 """
 from __future__ import annotations
 
+from web import native
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 from typing import Any, Mapping, Optional, Sequence
@@ -98,6 +99,23 @@ def _summarize_ball_window(
     t1: float,
     alliance: str,
 ) -> dict:
+    if native.enabled:
+        robots = {}
+        values = [t0, t1, len(events)]
+        for ev in events:
+            robot = ev["robot"]
+            rid = robots.setdefault(str(robot), len(robots)) if robot is not None else -1
+            values.extend([ev["t_launch"], ev["hub_bound"] and ev["alliance"] == alliance,
+                           rid, ev["ambiguous"], ev["mult"]])
+        for ts, samples in air_samples or ():
+            values.extend([ts, int(samples.get(alliance, 0))])
+        total, unattr, frac, mean, peak, *counts = native.call("counts", values, 5 + len(robots)*2)
+        return {
+            "clean_by_r": {r: counts[i*2+1] for r, i in robots.items() if counts[i*2+1]},
+            "all_by_r": {r: counts[i*2] for r, i in robots.items() if counts[i*2]},
+            "total_hub_balls": total, "unattr_hub_balls": unattr, "ambiguity_frac": frac,
+            "mean_balls_in_air": mean, "peak_balls_in_air": int(peak),
+        }
     clean_by_r: dict[str, float] = defaultdict(float)
     all_by_r: dict[str, float] = defaultdict(float)
     ambig = 0.0
@@ -207,6 +225,17 @@ def _choose_multi_robot_weights(
     cfg: AttributionConfig,
 ) -> tuple[dict[str, float], str]:
     """Compute normalized attribution weights across 2+ simultaneous shooters."""
+    if native.enabled:
+        xp, available = match13.xp_ratios(active_robots, match13_xp,
+            period="auto" if period == "auto" else "teleop", min_xp=cfg.match13_min_xp)
+        values = [cfg.min_direct_balls, win_balls["ambiguity_frac"], cfg.max_ambiguity_frac,
+                  period == "auto", available]
+        for r in active_robots:
+            values.extend([win_balls["clean_by_r"].get(r, 0), active_s.get(r, 0.1),
+                           solo_rates.get(r, -1), xp.get(r, 0)])
+        tier, *weights = native.call("credit", values, len(active_robots) + 1)
+        names = ("fire_rate_direct", "fire_rate_solo_cal", "match13_xp", "duration_fallback")
+        return dict(zip(active_robots, weights)), names[int(tier)]
     clean_by_r = win_balls["clean_by_r"]
     total_clean = sum(float(clean_by_r.get(r, 0.0)) for r in active_robots)
     ambig_frac = float(win_balls["ambiguity_frac"])

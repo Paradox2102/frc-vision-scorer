@@ -14,12 +14,12 @@ out="$PWD/.parallax-dev/languages"
 mkdir -p "$out"
 lib="$out/blood.so"
 (
-  cd benchmarks/languages/blood
+  cd web/blood
   blood test
   blood check
   blood lint
-  blood show bumper.decide --callers
-  blood build bumper --emit cdylib --emit-header "$out/blood.h" -o "$lib"
+  blood show scorer.decide --callers
+  blood build scorer --emit cdylib --emit-header "$out/blood.h" -o "$lib"
 )
 ```
 

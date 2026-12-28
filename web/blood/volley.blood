@@ -1,0 +1,180 @@
+namespace scorer
+
+// Input rows, sorted by time, for one robot:
+// time, shooting, score, detection lag, x, y, red, target x, target y.
+// A summary is stored on the first row of each accepted run. Position
+// samples stay aligned with source rows and are marked by their own flag.
+@export("px_volleys")
+pub fn volleys(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() < 4 || (p.len()-4)%9 != 0 { return 0 }
+    let n = (p.len()-4)/9
+    if out.len() != n*14 { return 0 }
+    for i in 0..n { out[i*14] = 0.0; out[i*14+10] = 0.0 }
+    let lags = Vec.filled<f64>(n,0.0)
+    let start: u64 = 0
+    while start < n {
+        let a = 4+9*start
+        let red = p[a+6] != 0.0
+        let end = start
+        let score: f64 = 0.0
+        let x: f64 = 0.0
+        let y: f64 = 0.0
+        let distance: f64 = 0.0
+        while end < n {
+            let b = 4+9*end
+            if p[a+1] != p[b+1] || (end > start && p[b]-p[b-9] > p[1]) { break }
+            let dx = p[b+4]-p[a+7]
+            let dy = p[b+5]-p[a+8]
+            distance += (dx*dx+dy*dy).sqrt()
+            score += p[b+2]
+            x += p[b+4]
+            y += p[b+5]
+            let j = end-start
+            while j > 0 && lags[j-1] > p[b+3] { lags[j] = lags[j-1]; j -= 1 }
+            lags[j] = p[b+3]
+            end += 1
+        }
+        if end == start { return 0 }
+        let last = p[4+(end-1)*9]
+        let duration = last-p[a]
+        if duration >= p[0] {
+            let size = end-start
+            let count = size.to_f64()
+            let lag = (lags[(size-1)/2]+lags[size/2])*0.5
+            let first = std.num.max(0.0,p[a]-lag)
+            let base = start*14
+            let mx = x/count
+            let my = y/count
+            out[base] = end.to_f64()
+            out[base+1] = first
+            out[base+2] = std.num.max(first+duration,last-lag)
+            out[base+3] = duration
+            out[base+4] = score/count
+            out[base+5] = mx
+            out[base+6] = my
+            out[base+7] = if red { p[2]-mx } else { mx }
+            out[base+8] = if red { p[3]-my } else { my }
+            out[base+9] = distance/count
+            let prev: f64 = -1000000000.0
+            for j in start..end {
+                let b = 4+9*j
+                let time = std.num.max(0.0,p[b]-lag)
+                if j > start && time-prev < 0.45 { continue }
+                out[j*14+10] = 1.0
+                out[j*14+11] = time
+                out[j*14+12] = if red { p[2]-p[b+4] } else { p[b+4] }
+                out[j*14+13] = if red { p[3]-p[b+5] } else { p[b+5] }
+                prev = time
+            }
+        }
+        start = end
+    }
+    1
+}
+
+// Hub-bound events use multiplicity for merged blobs. Ambiguous sightings
+// contribute to totals but cannot be used as clean shooter evidence.
+@export("px_counts")
+pub fn counts(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() < 3 || out.len() < 5 || (out.len()-5)%2 != 0 { return 0 }
+    let n = p[2].to_u64()
+    let start = 3+5*n
+    if start > p.len() || (p.len()-start)%2 != 0 { return 0 }
+    for i in 0..out.len() { out[i] = 0.0 }
+    for i in 0..n {
+        let a = 3+5*i
+        if p[a] < p[0] || p[a] > p[1] || p[a+1] == 0.0 { continue }
+        let weight = p[a+4]
+        out[0] += weight
+        if p[a+2] < 0.0 { out[1] += weight; continue }
+        let index = 5+p[a+2].to_u64()*2
+        if index+1 >= out.len() { return 0 }
+        out[index] += weight
+        if p[a+3] != 0.0 { out[2] += weight }
+        else { out[index+1] += weight }
+    }
+    out[2] = if out[0] > 0.0 { (out[1]+out[2])/out[0] } else { 1.0 }
+    let seen: f64 = 0.0
+    for j in 0..((p.len()-start)/2) {
+        let a = start+2*j
+        if p[a] >= p[0] && p[a] <= p[1] {
+            out[3] += p[a+1]
+            if seen == 0.0 || p[a+1] > out[4] { out[4] = p[a+1] }
+            seen += 1.0
+        }
+    }
+    if seen > 0.0 { out[3] = out[3]/seen }
+    1
+}
+
+// Resolve a frame of LaunchNet or classical evidence. A corner view may
+// rescue a robot occluded on the main camera. Suppress a defender's pass
+// signal near an opposing shooter inside the opponent's zone.
+// Header: time, window, use_net, length, zone, shoot/pass threshold, distance.
+// Per robot: pose, blue, shooting, net probability (-1 if absent), corner-only,
+// classical shoot/pass, net lag, hub x/y, history count and [t,s,p] history.
+@export("px_launch")
+pub fn launch(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() < 8 || out.len()%8 != 0 { return 0 }
+    let n = out.len()/8
+    let offsets = Vec.filled<u64>(n,0)
+    let ptr: u64 = 8
+    for i in 0..n {
+        if ptr+12 > p.len() { return 0 }
+        let a = ptr
+        offsets[i] = a
+        let b = i*8
+        let shooting = p[a+3] != 0.0
+        let length = p[a+11].to_u64()
+        if length > (p.len()-a-12)/3 { return 0 }
+        ptr += 12+length*3
+        let s = p[a+6]
+        let pass = p[a+7]
+        if p[2] != 0.0 || p[a+4] >= 0.0 {
+            s = std.num.min(1.0,s*0.55)
+            pass = std.num.min(1.0,pass*0.55)
+            if p[a+4] >= 0.0 {
+                if p[a+5] == 0.0 { s = 0.0; pass = 0.0 }
+                if shooting { s = std.num.max(s,p[a+4]) }
+                else { pass = std.num.max(pass,p[a+4]) }
+            }
+        }
+        out[b] = s
+        out[b+1] = pass
+        let skip: u64 = 0
+        while skip < length && p[0]-p[a+12+3*skip] > p[1] { skip += 1 }
+        out[b+2] = skip.to_f64()
+        let lag = p[a+8]
+        if skip < length { lag += 0.5*(p[0]-p[a+12+3*skip]) }
+        let sum_s: f64 = 0.0
+        let sum_p: f64 = 0.0
+        for j in skip..length {
+            sum_s += p[a+13+3*j]
+            sum_p += p[a+14+3*j]
+        }
+        out[b+3] = (sum_s+s)/(length-skip+1).to_f64()
+        out[b+4] = (sum_p+pass)/(length-skip+1).to_f64()
+        out[b+5] = lag
+        let dx = p[a]-p[a+9]
+        let dy = p[a+1]-p[a+10]
+        out[b+6] = (dx*dx+dy*dy).sqrt()
+    }
+    if ptr != p.len() { return 0 }
+    for i in 0..n {
+        let a = offsets[i]
+        let b = i*8
+        let ax = if p[a+2] != 0.0 { p[a] } else { p[3]-p[a] }
+        if p[a+3] == 0.0 && ax > p[3]-p[4]-0.8 && out[b+4] > 0.0 {
+            for j in 0..n {
+                let c = offsets[j]
+                if p[c+2] == p[a+2] || out[j*8+3] < p[5]*0.65 { continue }
+                let dx = p[c]-p[a]
+                let dy = p[c+1]-p[a+1]
+                if (dx*dx+dy*dy).sqrt() <= p[7] { out[b+4] *= 0.20; break }
+            }
+        }
+        out[b+7] = if out[b+3] >= p[5] && out[b+3] >= out[b+4] { 1.0 }
+                   else if out[b+4] >= p[6] { 2.0 } else { 0.0 }
+    }
+    1
+}

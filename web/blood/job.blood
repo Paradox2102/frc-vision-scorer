@@ -1,0 +1,68 @@
+namespace scorer
+
+// Job actions from the API: 0 poll, 1 pause, 2 resume, 3 stop. The calling
+// thread owns the websocket, the semaphore, and the pause/stop fields.
+// Reply: 0 run, 1 pause, 2 finish early, 3 wait, 4 abandon, 5 reject command.
+@export("px_job")
+pub fn job(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() != 6 || out.len() != 3 { return 0 }
+    let command = p[0].to_u64()
+    let terminal = p[1] == 1.0
+    let stopped = p[2] == 1.0
+    let paused = p[3] == 1.0
+    let acquired = p[4] == 1.0
+    let connected = p[5] == 1.0
+    if command > 3 { return 0 }
+    if !terminal {
+        if command == 1 { paused = true }
+        if command == 2 || command == 3 { paused = false }
+        if command == 3 { stopped = true }
+    }
+    out[0] = if terminal { 5.0 }
+             else if stopped { 2.0 }
+             else if !acquired && !connected { 4.0 }
+             else if !acquired { 3.0 }
+             else if paused { 1.0 }
+             else { 0.0 }
+    out[1] = if stopped { 1.0 } else { 0.0 }
+    out[2] = if paused { 1.0 } else { 0.0 }
+    1
+}
+
+@export("px_retention")
+pub fn retention(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() != out.len()+1 { return 0 }
+    let remaining = std.num.max(0.0,p[0])
+    for j in 0..out.len() {
+        let i = out.len()-1-j
+        out[i] = 0.0
+        if p[i+1] == 0.0 { continue }
+        if remaining == 0.0 { out[i] = 1.0 }
+        else { remaining -= 1.0 }
+    }
+    1
+}
+
+// Inputs include active source ranges, the matched auto start (when found),
+// and local reader availability. A fallback timeline uses the early OCR seed.
+@export("px_prepare")
+pub fn prepare(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() < 9 || (p.len()-9)%2 != 0 || out.len() != 5 { return 0 }
+    let count: f64 = 0.0
+    for i in 0..((p.len()-9)/2) { count += p[10+2*i]-p[9+2*i]+1.0 }
+    let prompt = if p[1] != 0.0 && p[3] == 0.0 { p[2] } else { p[4] }
+    out[0] = count
+    out[1] = prompt
+    out[2] = if count > 1.0 && prompt < p[0] { 1.0 } else { 0.0 }
+    out[3] = p[5]
+    out[4] = if p[6] != 0.0 && (p[7] != 0.0 || p[8] != 0.0) { 1.0 } else { 0.0 }
+    1
+}
+
+test "a stop releases a paused job and a closed client cannot wait" {
+    let r = Vec.filled<f64>(3,0.0)
+    assert job([3.0,0.0,0.0,1.0,1.0,1.0],mut r) == 1
+    assert r[0] == 2.0 && r[1] == 1.0 && r[2] == 0.0
+    assert job([0.0,0.0,0.0,1.0,0.0,0.0],mut r) == 1
+    assert r[0] == 4.0
+}

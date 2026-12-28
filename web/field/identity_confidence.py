@@ -1,3 +1,4 @@
+from web import native
 import os
 from dataclasses import dataclass, field
 from typing import Optional, List
@@ -83,6 +84,16 @@ def calculate_confidence_update(
     if config is None:
         config = ConfidenceConfig()
         
+    if native.enabled:
+        value, *flags = native.call("confidence", [
+            state.confidence, signals.is_confirmed, signals.is_observed, signals.relink_margin,
+            signals.has_vlm_read, signals.vlm_agrees, signals.vlm_contradicts, signals.roster_uniqueness_ok,
+            config.confirmed_floor, config.confident_margin, config.observation_rise, config.low_margin_drop,
+            config.decay_rate, config.vlm_reinforce, config.vlm_contradict, config.roster_conflict_drop,
+        ], 8)
+        names = ("confirmed_status_floor", "confident_observation", "low_margin_drop",
+                 "occlusion_decay", "vlm_agreement", "vlm_contradiction", "roster_conflict")
+        return ConfidenceUpdate(value, [reason for reason, flag in zip(names, flags) if flag])
     conf = state.confidence
     reasons = []
     
@@ -125,6 +136,8 @@ def calculate_confidence_update(
 def read_backoff_sec(config: "ConfidenceConfig", fail_count: int, capped: bool = True) -> float:
     """Retry delay after `fail_count` consecutive failed reads: base * 1.5^n,
     clamped to config.backoff_max_sec when `capped` (the read clock fix)."""
+    if native.enabled:
+        return native.call("read_time", [1, capped, config.backoff_base_sec, fail_count, config.backoff_max_sec])[0]
     delay = config.backoff_base_sec * (1.5 ** fail_count)
     return min(delay, config.backoff_max_sec) if capped else delay
 
@@ -143,6 +156,8 @@ def read_clock_sec(source_frame, processed_frame_num, fps, fixed: bool = True) -
     stamps, retries and audits never came due. Kept only for A/B
     (VLM_READ_CLOCK_FIX=0).
     """
+    if native.enabled:
+        return native.call("read_time", [0, fixed, source_frame, processed_frame_num, fps or 10])[0]
     return (source_frame if fixed else processed_frame_num) / (fps or 10.0)
 
 
@@ -162,6 +177,10 @@ def decide_vlm_read(
     if config is None:
         config = ConfidenceConfig()
 
+    if native.enabled:
+        return ReadDecision(*native.read(current_match_time, last_vlm_time, last_success_time,
+            backoff_until, confidence, config, is_confirmed, needs_immediate_read,
+            last_read_failed, moved_since_read, unconfirmed_count))
     if needs_immediate_read:
         return ReadDecision(due=True, reason="immediate_read_requested", priority=10.0, is_audit=False)
 
@@ -290,6 +309,11 @@ def census_read_decision(
     Priority: CENSUS_BASE_PRIORITY + CENSUS_STARVE_SPAN / (1 + margin) + a
     capped overdue term — the weakest-evidence slot reads first whenever the
     pass budget (VLM_TOP_K, single-flight) is contested; always < 10."""
+    if native.enabled:
+        priority = native.call("census", [current_match_time, last_attempt_time, backoff_until,
+                               interval_sec, evidence_margin or 0, honor_backoff])[0]
+        reason = TRIGGER_CENSUS if priority > 0 else ("backed_off" if priority < 0 else "census_not_due")
+        return ReadDecision(priority > 0, reason, max(priority, 0.0), False)
     if honor_backoff and current_match_time < backoff_until:
         return ReadDecision(due=False, reason="backed_off", priority=0.0, is_audit=False)
     elapsed = current_match_time - last_attempt_time
@@ -374,6 +398,14 @@ def dedupe_batch_team_reads(reads):
     "2992?" label. The strongest read (conf x weight, first on ties) keeps
     the vote; ``None`` teams are never blocked (they cast no vote anyway).
     """
+    if native.enabled:
+        teams, values = {}, []
+        for team, conf, weight in reads:
+            if team is None:
+                values.extend([-1, 0, 0])
+            else:
+                values.extend([teams.setdefault(team, len(teams)), float(conf), float(weight)])
+        return list(map(bool, native.call("claims", values, len(reads))))
     best_idx = {}
     for i, (team, conf, weight) in enumerate(reads):
         if team is None:
@@ -395,6 +427,11 @@ def tentative_claim_winners(vote_maps):
     slots both showed "2992?"); the HUD consults this map so only the
     strongest claimant renders the label.
     """
+    if native.enabled:
+        claims = [(rid, team, total) for rid in sorted(vote_maps)
+                  for team, total in (vote_maps[rid] or {}).items()]
+        keep = dedupe_batch_team_reads([(team, total, 1) for rid, team, total in claims])
+        return {team: rid for (rid, team, total), ok in zip(claims, keep) if ok}
     winners = {}
     for rid in sorted(vote_maps):
         for team, total in (vote_maps[rid] or {}).items():
@@ -413,6 +450,9 @@ def vote_ray_cross_m(cam_center_xy, cam_det_pos, fused_pos):
     A bumper crop is misattributed when the slot position it votes into does
     not sit near the ray its own camera saw it on. Returns None when the
     camera and detection coincide (no defined ray)."""
+    if native.enabled:
+        d = native.call("cross", [*cam_center_xy[:2], *cam_det_pos[:2], *fused_pos[:2]])[0]
+        return d if d >= 0 else None
     cx, cy = float(cam_center_xy[0]), float(cam_center_xy[1])
     dx, dy = float(cam_det_pos[0]) - cx, float(cam_det_pos[1]) - cy
     n = (dx * dx + dy * dy) ** 0.5

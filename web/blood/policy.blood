@@ -1,4 +1,4 @@
-namespace bumper
+namespace scorer
 
 @repr(C)
 pub struct Query {

@@ -12,6 +12,7 @@ at most one slot per frame.
 Everything above ``run_window_labels`` is pure (no I/O). Event-store access happens in the callers (web/app.py, scripts/relabel_replay.py)."""
 from __future__ import annotations
 
+from web import native
 import math
 import random
 import statistics
@@ -138,6 +139,17 @@ def build_windows(frames: list, fps: float) -> list:
     out: list = []
     for slot in sorted(tracks):
         seq = tracks[slot]
+        if native.enabled:
+            values = [period, GAP_FRAME_PERIODS, JUMP_SPEED_M_S, MAX_WINDOW_S]
+            values.extend(x for row in seq for x in row[1:])
+            parts = iter(map(int, native.call("windows", values, 3 * len(seq))))
+            for run_id, start, end in zip(parts, parts, parts):
+                if run_id < 0:
+                    break
+                idx = [row[0] for row in seq[start:end]]
+                out.append(Window(len(out), slot, run_id, idx,
+                                  [idx[j] for j in _even_picks(len(idx), SAMPLES_PER_WINDOW)]))
+            continue
         runs = [[seq[0]]]
         for a, b in zip(seq, seq[1:]):
             dt = b[1] - a[1]
@@ -165,6 +177,17 @@ def digit_decision(calls: list, roster: list) -> Optional[tuple]:
     {} for a failed request). Returns (team, p) when the best team reaches
     DIGIT_MIN_P, no other team reaches DIGIT_CONFLICT_P and the team is the
     top option in at least DIGIT_MIN_TOP_CALLS calls; else None."""
+    if native.enabled:
+        teams = sorted({str(t) for t in roster})
+        if not teams:
+            return None
+        index = {team: i for i, team in enumerate(teams)}
+        values = [len(teams), DIGIT_MIN_P, DIGIT_CONFLICT_P, DIGIT_MIN_TOP_CALLS]
+        for p in calls:
+            if p:
+                values.extend([index.get(max(p, key=p.get), -1), *(p.get(t, 0.0) for t in teams)])
+        winner, prob = native.call("digits", values, 2)
+        return None if winner < 0 else (teams[int(winner)], prob)
     roster = [str(t) for t in roster]
     best = {t: 0.0 for t in roster}
     tops = {t: 0 for t in roster}
@@ -399,6 +422,17 @@ def assemble_labels(windows: list, evidence: dict) -> tuple:
             continue
         for i in w.idx:
             lab[(i, w.slot)] = (ev[0], ev[1], float(ev[2]), len(w.idx))
+    if native.enabled and lab:
+        groups, values = {}, []
+        for (i, slot), e in lab.items():
+            sid = slot_label_to_id(slot)
+            values.extend([groups.setdefault((i, e[0]), len(groups)), *e[1:],
+                           -99 if sid is None else -sid])
+        keep = native.call("unique", values, len(lab))
+        for key, winner in zip(lab, keep):
+            if not winner:
+                lab[key] = None
+        return lab, keep.count(0)
     by: dict = {}
     for (i, slot), e in lab.items():
         by.setdefault((i, e[0]), []).append(slot)
@@ -533,6 +567,19 @@ def fill_runs(frames: list, windows: list, lab: dict, fps: float, point: Optiona
                 st = _sample_team(probs, roster)
                 if st and i not in way:
                     way[i] = (st[0], st[1], False)
+        if native.enabled:
+            teams, values = {}, []
+            for i in seq:
+                code = teams.setdefault(way[i][0], len(teams) + 1) if i in way else 0
+                values.extend([code, hazard(i, ci, slot)])
+            for k, origin in enumerate(native.call("extend", values, len(seq))):
+                i = seq[k]
+                if origin and (i, slot) not in lab:
+                    anchor = int(origin) - 1
+                    team, prob, _ = way[seq[anchor]]
+                    w = win_of[i]
+                    cand[(i, slot)] = (team, abs(anchor - k), prob, len(w.idx), w.wid)
+            continue
         pts = [(k, way[i]) for k, i in enumerate(seq) if i in way]
 
         def put(k, team, d, p, slot=slot, seq=seq, win_of=win_of):
@@ -566,6 +613,19 @@ def fill_runs(frames: list, windows: list, lab: dict, fps: float, point: Optiona
     for (i, slot), e in lab.items():
         if e:
             held.setdefault((i, e[0]), set()).add(slot)
+    if native.enabled:
+        groups, values = {}, []
+        ordered = sorted(cand.items())
+        for (i, slot), (team, d, *_) in ordered:
+            key = (i, team)
+            values.extend([groups.setdefault(key, len(groups)), d, bool(held.get(key, set()) - {slot})])
+        filled_windows = set()
+        keep = native.call("nearest", values, len(ordered))
+        for winner, (key, (team, _, p, wlen, wid)) in zip(keep, ordered):
+            if winner:
+                lab[key] = (team, RANK_FILL, float(p), wlen)
+                filled_windows.add(wid)
+        return {"fill_frames": keep.count(1), "fill_windows": len(filled_windows), "fill_chains_bridged": bridged}
     rivals: dict = {}                                # (frame, team) -> [(slot, dist)]
     for (i, slot), c in cand.items():
         rivals.setdefault((i, c[0]), []).append((slot, c[1]))

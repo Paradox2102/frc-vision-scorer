@@ -14,6 +14,7 @@ analysis loop (source frame -> local index) all agree on the mapping.
 """
 from __future__ import annotations
 
+from web import native
 from typing import Dict, List, NamedTuple, Optional, Sequence
 
 
@@ -68,6 +69,14 @@ def build_view_frame_plan(
         raise ValueError(
             f"prompt_local_idx {prompt_local_idx} outside kept-frame list "
             f"of length {len(all_frames)}")
+    if native.enabled:
+        count, prompt, *values = native.call("view", [
+            prompt_local_idx, stride, dense_frames, start_frame is not None, start_frame or 0,
+            end_frame is not None, end_frame or 0, *all_frames], len(all_frames) + 2)
+        if count == 0:
+            raise ValueError(f"view window [{start_frame}, {end_frame}) keeps no frame")
+        source = list(map(int, values[:int(count)]))
+        return ViewFramePlan(source, {sf: i for i, sf in enumerate(source)}, int(prompt))
     phase = prompt_local_idx % stride
     if start_frame is None:
         # Historical rule (byte-identical): the prompt survives an end_frame.

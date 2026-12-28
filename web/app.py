@@ -85,6 +85,7 @@ import supervision as sv
 # do under pytest (which runs from the root). Harmless when already present.
 import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from web import native
 from web.embedder import (
     ACTIVE_MODEL as EMBED_ACTIVE_MODEL, DINOV3_THRESHOLDS, RobotEmbedder, _apply_mask,
     cosine_similarity, embedder_model_name, make_robot_embedder, resolve_embedder_backend,
@@ -727,6 +728,13 @@ def _find_clock_period(
     the match fell back to full-video processing. With ``fps`` the walk also
     survives a RUN of bad samples spanning up to MATCH_CLOCK_BAD_GAP_SECONDS
     since the last good read. None = legacy behaviour (one bad sample)."""
+    if native.enabled:
+        values = [target_start, after_frame, fps or 0, MATCH_CLOCK_BAD_GAP_SECONDS]
+        for frame, value in samples:
+            values.extend([frame, value is not None, value or 0])
+        found, *bounds = native.call("clock", values, 6)
+        keys = ("start_frame", "end_frame", "start_seconds", "end_seconds", "clock_first_frame")
+        return dict(zip(keys, map(int, bounds))) if found else None
     candidates = [
         i for i, (frame, value) in enumerate(samples)
         if frame > after_frame
@@ -813,6 +821,10 @@ def _find_clock_period(
 
 
 def _merge_frame_ranges(ranges: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    if native.enabled:
+        values = [v for pair in sorted(ranges) for v in pair]
+        size, *bounds = map(int, native.call("ranges", values, len(values) + 1))
+        return list(zip(bounds[:size:2], bounds[1:size:2]))
     merged: List[List[int]] = []
     for start, end in sorted(ranges):
         if not merged or start > merged[-1][1] + 1:
@@ -839,6 +851,12 @@ def _pad_clock_period(
     ``floor_frame`` the padded start never goes earlier than it.
     """
     item = dict(period, label=label)
+    if native.enabled:
+        bounds = native.call("period", [period["start_frame"], period["end_frame"],
+            period["end_seconds"], fps, total_frames, lead_frames, tail_frames, floor_frame or 0], 3)
+        item["end_frame"], item["processing_start_frame"], item["processing_end_frame"] = map(int, bounds)
+        item["end_seconds"] = min(0, period["end_seconds"])
+        return item
     if item["end_seconds"] > 0:
         item["end_frame"] = min(
             total_frames - 1,
@@ -1053,6 +1071,9 @@ def find_indicator_onset(
     entries where both are off: an indicator already lit at the window start
     gives no onset (the true start may lie before the window), so None.
     """
+    if native.enabled:
+        idx = int(native.call("indicator", [threshold, min_run, *(v for row in fractions for v in row)])[0])
+        return int(fractions[idx][0]) if idx >= 0 else None
     def lit(entry):
         return entry[1] >= threshold and entry[2] >= threshold
 
@@ -1648,6 +1669,13 @@ JOB_RETENTION = int(os.environ.get("JOB_RETENTION", "4") or "4")
 def _prune_finished_jobs() -> None:
     """Drop all but the newest JOB_RETENTION finished jobs (insertion order).
     Jobs that are still initializing/queued/processing are never pruned."""
+    if native.enabled:
+        finished = [job.status in ("completed", "error") for job in jobs.values()]
+        discard = native.call("retention", [JOB_RETENTION, *finished], len(jobs))
+        for job_id, prune in zip(list(jobs), discard):
+            if prune:
+                jobs.pop(job_id, None)
+        return
     finished = [job_id for job_id, job in jobs.items()
                 if job.status in ("completed", "error")]
     for job_id in finished[:max(0, len(finished) - JOB_RETENTION)]:
@@ -1660,6 +1688,7 @@ async def _run_job_serialized(job: "InferenceJob") -> None:
     While queued, the client gets a heartbeat every poll; a stop request or a
     dead websocket abandons the run before it starts. With multiple waiters,
     ordering is best-effort (each poll rejoins the semaphore queue)."""
+    native.begin()
     waited = False
     while True:
         try:
@@ -1667,7 +1696,7 @@ async def _run_job_serialized(job: "InferenceJob") -> None:
             break
         except asyncio.TimeoutError:
             waited = True
-            if job._stopped:
+            if native.job_action(job, acquired=False) == 2:
                 job.status = "error"
                 job.error = "stopped while queued"
                 await job._send_ws({"type": "error", "error": job.error})
@@ -1677,13 +1706,13 @@ async def _run_job_serialized(job: "InferenceJob") -> None:
                 "type": "status", "status": "queued",
                 "message": "Waiting for a free job slot…",
             })
-            if not sent and job.websocket is None:
+            if native.job_action(job, acquired=False, connected=sent or job.websocket is not None) == 4:
                 job.status = "error"
                 job.error = "client disconnected while queued"
                 print(f"  [queue] job {job.job_id} abandoned: client disconnected")
                 return
     try:
-        if job._stopped:
+        if native.job_action(job) == 2:
             job.status = "error"
             job.error = "stopped while queued"
             await job._send_ws({"type": "error", "error": job.error})
@@ -7520,6 +7549,64 @@ class InferenceJob:
                 hub.alliance = "blue"
             # Otherwise keep existing assignment
 
+    def _track_balls(self, detections, frame_num):
+        """Marshal detector and replay records. Blood owns track association and goal decisions."""
+        boxes = detections.xyxy[detections.class_id == 0]
+        centers = [(float((x1 + x2) / 2), float((y1 + y2) / 2)) for x1, y1, x2, y2 in boxes]
+        tracks = self.ball_trajectories
+        n = len(tracks)
+        values = [self.BALL_LINK_DISTANCE, self.BALL_MAX_MISSING, n]
+        for t in tracks:
+            values.extend([*t.positions[-1][1:3], t.frames_missing, t.alive, len(t.positions)])
+        values.extend(v for xy in centers for v in xy)
+        result = native.call("balls", values, 3 * n + len(centers))
+        for i, t in enumerate(tracks):
+            match, missed, alive = result[3*i:3*i+3]
+            t.frames_missing, t.alive = int(missed), bool(alive)
+            if match:
+                t.positions.append((frame_num, *centers[int(match) - 1]))
+        if not centers:
+            return
+        for create, (x, y) in zip(result[3*n:], centers):
+            if create:
+                tracks.append(BallTrajectory(ball_id=self.next_ball_id, positions=[(frame_num, x, y)]))
+                self.next_ball_id += 1
+
+        if not hasattr(self, "_score_location_cooldown"):
+            self._score_location_cooldown = []
+        eligible = [t for t in tracks if not t.scored and len(t.positions) >= 2]
+        hubs = self.hubs
+        mid = ((min(h.x for h in hubs) + max(h.x for h in hubs)) / 2.0
+               if len(hubs) >= 2 else self.video_width / 2.0)
+        cooldown = 10
+        values = [mid, 8, 3, cooldown, 25, 2, 15, len(hubs), len(self._score_location_cooldown)]
+        sides = {}
+        for h in hubs:
+            values.extend([h.x, h.x1, h.y1, h.x2, h.y2, sides.setdefault(h.alliance, len(sides))])
+        for frame, x, y, alliance in self._score_location_cooldown:
+            values.extend([frame, x, y, sides.get(alliance, -1)])
+        for t in eligible:
+            values.extend([*t.positions[0], *t.positions[-1]])
+        decisions = native.call("goals", values, len(eligible))
+        for t, winner in zip(eligible, decisions):
+            if not winner:
+                continue
+            t.scored, t.alive = True, False
+            if winner < 0:
+                continue
+            side = hubs[int(winner) - 1].alliance
+            t.scored_alliance = side
+            t.shooter_robot_id = self._find_shooter_from_trajectory(t, side)
+            frame, x, y = t.positions[-1]
+            self._ball_score_cooldown[side] = frame
+            self._score_location_cooldown.append((frame, x, y, side))
+            self._score_location_cooldown = [
+                row for row in self._score_location_cooldown if frame - row[0] < cooldown * 2
+            ]
+            self.scored_balls.append(t)
+        if len(tracks) > 200:
+            self.ball_trajectories = [t for t in tracks if t.alive] + [t for t in tracks if not t.alive][-100:]
+
     def update_ball_trajectories(self, detections: sv.Detections, frame_num: int) -> None:
         """Track ball positions across frames using nearest-neighbor linking.
         
@@ -7528,6 +7615,8 @@ class InferenceJob:
         Trajectories that haven't been seen for BALL_MAX_MISSING frames are marked dead.
         """
         # Fuel detections intentionally come from the existing 3-class model.
+        if native.enabled:
+            return self._track_balls(detections, frame_num)
         ball_mask = detections.class_id == 0
         if not np.any(ball_mask):
             # No balls detected — increment missing counter on all active trajectories
@@ -7715,6 +7804,17 @@ class InferenceJob:
         2. Find the robot closest to that origin point AT THAT TIME
         3. Prefer robots of the same alliance as the hub
         """
+        if native.enabled:
+            if not traj.positions:
+                return None
+            robots = list(self.robot_tracks.values())
+            values = [*traj.positions[0], *traj.positions[min(1, len(traj.positions)-1)][1:]]
+            for robot in robots:
+                history = robot.positions_history or ()
+                values.extend([robot.alliance == hub_alliance, *robot.last_position, len(history)])
+                values.extend(v for row in history for v in row)
+            idx = int(native.call("origin", values)[0])
+            return robots[idx].robot_id if idx >= 0 else None
         if len(traj.positions) < 1:
             return None
         
@@ -8971,19 +9071,28 @@ class InferenceJob:
             self._mirror_event_to_replay()
             return
         
-        # Filter to robots on their alliance side
-        valid_robots = [r for r in alliance_robots 
-                       if self._is_robot_on_alliance_side(r.last_position[0], alliance)]
-        if not valid_robots:
-            valid_robots = alliance_robots
-        
-        # Pick closest to hub as fallback
-        best_robot = min(valid_robots, 
-                        key=lambda r: np.sqrt((r.last_position[0] - hub.x)**2 + 
-                                             (r.last_position[1] - hub.y)**2))
-        dist_to_hub = np.sqrt((best_robot.last_position[0] - hub.x)**2 + 
-                              (best_robot.last_position[1] - hub.y)**2)
-        
+        if native.enabled:
+            candidates = []
+            for robot in all_robots:
+                x, y = robot.last_position
+                candidates.extend([robot.alliance == alliance, self._is_robot_on_alliance_side(x, alliance),
+                                   x - hub.x, y - hub.y])
+            index, dist_to_hub = native.call("shooter", candidates, 2)
+            best_robot = all_robots[int(index)]
+        else:
+            # Filter to robots on their alliance side
+            valid_robots = [r for r in alliance_robots
+                           if self._is_robot_on_alliance_side(r.last_position[0], alliance)]
+            if not valid_robots:
+                valid_robots = alliance_robots
+
+            # Pick closest to hub as fallback
+            best_robot = min(valid_robots,
+                            key=lambda r: np.sqrt((r.last_position[0] - hub.x)**2 +
+                                                 (r.last_position[1] - hub.y)**2))
+            dist_to_hub = np.sqrt((best_robot.last_position[0] - hub.x)**2 +
+                                  (best_robot.last_position[1] - hub.y)**2)
+
         # Defer score attribution if identity is ambiguous
         ident = self.identity_registry.identities.get(best_robot.robot_id)
         if ident and ident.is_ambiguous:
@@ -9016,6 +9125,11 @@ class InferenceJob:
         if not alliance_robots:
             return
         
+        if native.enabled:
+            scores = native.call("correct", [target_total, *(r.scores for r in alliance_robots)], len(alliance_robots))
+            for robot, points in zip(alliance_robots, scores):
+                robot.scores = int(points)
+            return
         current_total = sum(r.scores for r in alliance_robots)
         if current_total <= target_total:
             return
@@ -11400,19 +11514,30 @@ class InferenceJob:
             self._replay = self._new_replay_recorder()
             self.robot_embedder = None
             
-            active_frame_count = sum(
-                end - start + 1 for start, end in self.processing_ranges
-            )
+            from web import judge_lifecycle
             auto_period = next(
                 (p for p in self.match_periods if p["label"] == "auto"), None
             )
-            prompt_source_frame = (
-                auto_period["start_frame"]
-                if auto_period is not None and not self.timer_gate_fallback
-                else EARLY_OCR_FRAME
-            )
+            if native.enabled:
+                plan = native.call("prepare", [
+                    self.total_frames, auto_period is not None,
+                    auto_period["start_frame"] if auto_period else 0,
+                    self.timer_gate_fallback, EARLY_OCR_FRAME, self._needs_vllm_ready(),
+                    judge_lifecycle.is_local_jev_url(), self.team_reader == "jev",
+                    self.config.window_labels, *(v for pair in self.processing_ranges for v in pair)
+                ], 5)
+                active_frame_count, prompt_source_frame, track, start_vllm, start_judge = map(int, plan)
+            else:
+                active_frame_count = sum(end - start + 1 for start, end in self.processing_ranges)
+                prompt_source_frame = (auto_period["start_frame"]
+                                       if auto_period is not None and not self.timer_gate_fallback
+                                       else EARLY_OCR_FRAME)
+                track = active_frame_count > 1 and prompt_source_frame < self.total_frames
+                start_vllm = self._needs_vllm_ready()
+                start_judge = (judge_lifecycle.is_local_jev_url()
+                               and (self.team_reader == "jev" or self.config.window_labels))
 
-            if active_frame_count <= 1 or prompt_source_frame >= self.total_frames:
+            if not track:
                 print(
                     f"  [{self.tracker_tag}] Active video is too short ({active_frame_count} frames) "
                     f"for prompt frame {prompt_source_frame}. Disabling {self.tracker_tag}."
@@ -11648,11 +11773,7 @@ class InferenceJob:
 
             if self.use_mask_tracker:
                 print(f"  [{self.tracker_tag}] Running pre-computation pass over {len(self.views)} views...")
-                all_frames = [
-                    frame
-                    for start, end in self.processing_ranges
-                    for frame in range(start, end + 1, self.frame_skip)
-                ]
+                all_frames = native.schedule(self.processing_ranges, self.frame_skip)
                 self.tracker_source_to_local = {
                     source_frame: local_idx
                     for local_idx, source_frame in enumerate(all_frames)
@@ -12656,7 +12777,7 @@ class InferenceJob:
             # server back now. On failure the read path falls back to the
             # in-process Qwen reader — degraded speed, not a dead job.
             self._raise_if_stopped()  # phase boundary: before vLLM startup
-            if self._needs_vllm_ready():
+            if start_vllm:
                 from web import vllm_lifecycle
                 # Tracking leaves the CUDA caching allocator holding a large
                 # RESERVED pool (observed 14.5GiB cached over ~4GiB live);
@@ -12700,9 +12821,7 @@ class InferenceJob:
                         "reads fall back to the slower in-process model.",
                     )
 
-            from web import judge_lifecycle
-            if (judge_lifecycle.is_local_jev_url()
-                    and (self.team_reader == "jev" or getattr(self.config, "window_labels", False))):
+            if start_judge:
                 self._raise_if_stopped()
                 try:
                     import gc
@@ -12905,11 +13024,12 @@ class InferenceJob:
             # Joint identity assignment cadence: IDENTITY_INTERVAL processed
             # frames (3 s) at the 5 fps reference -> the tracking fps.
             _identity_interval = max(1, self._scale_frames(IDENTITY_INTERVAL))
-            analysis_frame_set = {
-                frame
-                for start, end in self.processing_ranges
-                for frame in range(start, end + 1, self.frame_skip)
-            }
+            analysis_frame_set = set(native.schedule(self.processing_ranges, self.frame_skip))
+            frame_plan = None
+            if native.enabled:
+                frame_plan = native.call("frames", [
+                    first_processing_frame, self.frame_skip, OCR_FRAME_INTERVAL, *sorted(analysis_frame_set)
+                ], 3 * (last_processing_frame - first_processing_frame + 1))
             # Record auto paths from the true start (scoreboard indicator or
             # clock-lag estimate), not the late clock start_frame, so the
             # starting positions and first motion are kept.
@@ -12942,8 +13062,18 @@ class InferenceJob:
                 if frame_num > last_processing_frame:
                     break
                 
-                if frame_num not in analysis_frame_set:
-                    if (frame_num + 1) in analysis_frame_set or (frame_num + 2) in analysis_frame_set:
+                if frame_plan is not None:
+                    offset = 3 * (frame_num - first_processing_frame)
+                    action, retain, run_ocr = frame_plan[offset:offset + 3]
+                else:
+                    action = 2 if frame_num not in analysis_frame_set else 3
+                    if (action == 3 and previous_processed_source_frame is not None
+                            and frame_num - previous_processed_source_frame > self.frame_skip * 2):
+                        action = 4
+                    retain = (frame_num + 1) in analysis_frame_set or (frame_num + 2) in analysis_frame_set
+                    run_ocr = processed_frame_num >= 10 and processed_frame_num % OCR_FRAME_INTERVAL == 0
+                if action == 2:
+                    if retain:
                         _prev2_raw_frame, _prev2_raw_fn = _prev_raw_frame, _prev_raw_fn
                         _prev_raw_frame = frame
                         _prev_raw_fn = frame_num
@@ -12962,10 +13092,7 @@ class InferenceJob:
                 if _pf is not None:
                     _pf.note_loop_frame(frame_num)
 
-                if (
-                    previous_processed_source_frame is not None
-                    and frame_num - previous_processed_source_frame > self.frame_skip * 2
-                ):
+                if action == 4:
                     self.ball_trajectories.clear()
                     self.recent_ball_detections.clear()
                     self._ball_score_cooldown.clear()
@@ -13584,7 +13711,7 @@ class InferenceJob:
                 # a single valid OCR read (close to previous read) becomes the score.
                 # Trajectories are used only for per-robot attribution.
                 with self._stage("loop.ocr"):
-                    if processed_frame_num >= 10 and processed_frame_num % OCR_FRAME_INTERVAL == 0:
+                    if run_ocr:
                         if processed_frame_num <= 20:
                             print(f"  [DEBUG] OCR regions: {self.ocr_regions}")
                             print(f"  [DEBUG] overhead_frame shape: {overhead_frame.shape}")
@@ -13625,7 +13752,7 @@ class InferenceJob:
                     )
                 if getattr(self, "_floor_fuel_err_pending", None):
                     await self._flush_floor_fuel_warnings()
-                if (frame_num + 1) in analysis_frame_set or (frame_num + 2) in analysis_frame_set:
+                if retain:
                     _prev2_raw_frame, _prev2_raw_fn = _prev_raw_frame, _prev_raw_fn
                     _prev_raw_frame = frame.copy()
                     _prev_raw_fn = frame_num
@@ -13702,14 +13829,15 @@ class InferenceJob:
                 self._current_frame = frame_num
                 previous_processed_source_frame = frame_num
 
-                if self._stopped:
+                action = native.job_action(self)
+                if action == 2:
                     break
 
-                if self._paused:
+                if action == 1:
                     self._pause_frame = self._current_frame
                     loop = asyncio.get_running_loop()
                     last_status_sent = 0.0
-                    while self._paused and not self._stopped:
+                    while native.job_action(self) == 1:
                         now = loop.time()
                         if self.websocket and (now - last_status_sent >= 1.0):
                             self._enqueue_ws("status", {
@@ -13720,7 +13848,7 @@ class InferenceJob:
                             last_status_sent = now
                         await asyncio.sleep(0.1)
 
-                    if self._stopped:
+                    if native.job_action(self) == 2:
                         break
                 
                 frame_num += 1
@@ -14004,66 +14132,74 @@ class InferenceJob:
                     self.identity_diagnostics.gauge(
                         "deferred_attributions", len(self.deferred_attributions)
                     )
-                    if BACKWARD_CONFIRM_ENABLED:
-                        try:
-                            self._reresolve_replay_frames()
-                            # Re-resolution may have dropped phantom/alien path
-                            # segments; refresh the snapshot built before it ran.
-                            summary["autonomous_paths"] = dict(self.autonomous_paths)
-                            # Whole-match per-slot labels (global resolve) replace
-                            # the every-track-ever team lists (qm11: 575 entries).
-                            _fsm = getattr(self, "_final_slot_meta", None)
-                            if _fsm:
-                                blue_teams = [_fsm.get(s, {}).get("team_number") for s in range(3)]
-                                red_teams = [_fsm.get(s, {}).get("team_number") for s in range(3, 6)]
-                                # Per-slot label + how strongly the evidence
-                                # backs it (share of the slot's team score)
-                                # and the runner-up, for the review list.
-                                _sls = getattr(self, "_slot_label_scores", None) or {}
-                                summary["slot_labels"] = [
-                                    {"slot": s, "slot_label": self._slot_label(s),
-                                     "team_number": _fsm.get(s, {}).get("team_number"),
-                                     **_label_share(_sls.get(s),
-                                                    _fsm.get(s, {}).get("team_number"))}
-                                    for s in range(6)]
-                        except Exception as e:
-                            print(f"[backward-confirm] re-resolution skipped: {e}")
-                    # window_labels knob: its own guard, so a failure here is
-                    # never reported as (or undoes) the re-resolve above.
-                    try:
-                        await self._apply_window_labels(rec, summary, timings)
-                    except Exception as e:
-                        print(f"[window-labels] skipped: {e}")
-                    # label_fill knob: the last naming pass, on the final
-                    # labels (before fuel attribution reads them). Own guard.
-                    try:
-                        self._apply_label_fill(rec, summary)
-                    except Exception as e:
-                        print(f"[label-fill] skipped: {e}")
-                    # announcer knob: after window labels (which has usually
-                    # started the local judge already); never raises, a failure
-                    # is a degradation warning that rides with the replay.
-                    try:
-                        await self._apply_announcer(status, summary, timings)
-                    except Exception as e:
-                        print(f"[announcer] skipped: {e}")
-                    if TRACKER_TRACE and getattr(self, "_tracker_trace", None):
-                        try:
-                            Path("/tmp/frc-tracker-trace.json").write_text(
-                                json.dumps(self._tracker_trace))
-                            print(f"[tracker-trace] wrote {len(self._tracker_trace)} "
-                                  "frames -> /tmp/frc-tracker-trace.json")
-                        except Exception as e:
-                            print(f"[tracker-trace] write failed: {e}")
-                    self._save_floor_fuel(REPLAYS_DIR / self.job_id, summary,
-                                          replay_frames=rec.frames)
-                    # output_center_push_m: LAST position edit before meta.json,
-                    # after identity, window labels and fuel attribution (those
-                    # join replay rows with raw live positions).
-                    try:
-                        self._apply_output_center_push(rec, summary)
-                    except Exception as e:
-                        print(f"[output-push] skipped: {e}")
+                    for step in native.finalization(BACKWARD_CONFIRM_ENABLED,
+                                                    TRACKER_TRACE and getattr(self, "_tracker_trace", None)):
+                        if step == 1:
+                            try:
+                                self._reresolve_replay_frames()
+                                # Re-resolution may have dropped phantom/alien path
+                                # segments; refresh the snapshot built before it ran.
+                                summary["autonomous_paths"] = dict(self.autonomous_paths)
+                                # Whole-match per-slot labels (global resolve) replace
+                                # the every-track-ever team lists (qm11: 575 entries).
+                                _fsm = getattr(self, "_final_slot_meta", None)
+                                if _fsm:
+                                    blue_teams = [_fsm.get(s, {}).get("team_number") for s in range(3)]
+                                    red_teams = [_fsm.get(s, {}).get("team_number") for s in range(3, 6)]
+                                    # Per-slot label + how strongly the evidence
+                                    # backs it (share of the slot's team score)
+                                    # and the runner-up, for the review list.
+                                    _sls = getattr(self, "_slot_label_scores", None) or {}
+                                    summary["slot_labels"] = [
+                                        {"slot": s, "slot_label": self._slot_label(s),
+                                         "team_number": _fsm.get(s, {}).get("team_number"),
+                                         **_label_share(_sls.get(s),
+                                                        _fsm.get(s, {}).get("team_number"))}
+                                        for s in range(6)]
+                            except Exception as e:
+                                print(f"[backward-confirm] re-resolution skipped: {e}")
+                        elif step == 2:
+                            # window_labels knob: its own guard, so a failure here is
+                            # never reported as (or undoes) the re-resolve above.
+                            try:
+                                await self._apply_window_labels(rec, summary, timings)
+                            except Exception as e:
+                                print(f"[window-labels] skipped: {e}")
+                        elif step == 3:
+                            # label_fill knob: the last naming pass, on the final
+                            # labels (before fuel attribution reads them). Own guard.
+                            try:
+                                self._apply_label_fill(rec, summary)
+                            except Exception as e:
+                                print(f"[label-fill] skipped: {e}")
+                        elif step == 4:
+                            # announcer knob: after window labels (which has usually
+                            # started the local judge already); never raises, a failure
+                            # is a degradation warning that rides with the replay.
+                            try:
+                                await self._apply_announcer(status, summary, timings)
+                            except Exception as e:
+                                print(f"[announcer] skipped: {e}")
+                        elif step == 5:
+                            try:
+                                Path("/tmp/frc-tracker-trace.json").write_text(
+                                    json.dumps(self._tracker_trace))
+                                print(f"[tracker-trace] wrote {len(self._tracker_trace)} "
+                                      "frames -> /tmp/frc-tracker-trace.json")
+                            except Exception as e:
+                                print(f"[tracker-trace] write failed: {e}")
+                        elif step == 6:
+                            self._save_floor_fuel(REPLAYS_DIR / self.job_id, summary,
+                                                  replay_frames=rec.frames)
+                        elif step == 7:
+                            # output_center_push_m: LAST position edit before meta.json,
+                            # after identity, window labels and fuel attribution (those
+                            # join replay rows with raw live positions).
+                            try:
+                                self._apply_output_center_push(rec, summary)
+                            except Exception as e:
+                                print(f"[output-push] skipped: {e}")
+                    summary["engine"] = native.report()
                     # Every degradation warning rides with the replay, the
                     # post-job ones included (window labels runs after the
                     # "complete" message went out), so a batch or a later
@@ -19172,42 +19308,36 @@ async def infer(
 
 
 
-@app.post("/api/job/{job_id}/pause")
-async def pause_job(job_id: str):
-    """Pause an active inference job."""
+def _control_job(job_id: str, command: int):
     job = jobs.get(job_id)
     if not job:
         return JSONResponse(status_code=404, content={"error": "Job not found"})
-    if job.status in {"completed", "error"}:
+    if native.job_action(job, command) == 5:
         return JSONResponse(status_code=400, content={"error": f"Job already {job.status}"})
-    job._paused = True
-    job._pause_frame = job._current_frame
-    return {"status": "paused", "job_id": job_id, "frame_num": job._pause_frame}
+    if command == 1:
+        job._pause_frame = job._current_frame
+        return {"status": "paused", "job_id": job_id, "frame_num": job._pause_frame}
+    if command == 2:
+        return {"status": "running", "job_id": job_id}
+    return {"status": "stopping", "job_id": job_id, "frame_num": job._current_frame}
+
+
+@app.post("/api/job/{job_id}/pause")
+async def pause_job(job_id: str):
+    """Pause an active inference job."""
+    return _control_job(job_id, 1)
 
 
 @app.post("/api/job/{job_id}/resume")
 async def resume_job(job_id: str):
     """Resume a paused inference job."""
-    job = jobs.get(job_id)
-    if not job:
-        return JSONResponse(status_code=404, content={"error": "Job not found"})
-    if job.status in {"completed", "error"}:
-        return JSONResponse(status_code=400, content={"error": f"Job already {job.status}"})
-    job._paused = False
-    return {"status": "running", "job_id": job_id}
+    return _control_job(job_id, 2)
 
 
 @app.post("/api/job/{job_id}/stop")
 async def stop_job(job_id: str):
     """Stop an active inference job and finalize with current results."""
-    job = jobs.get(job_id)
-    if not job:
-        return JSONResponse(status_code=404, content={"error": "Job not found"})
-    if job.status in {"completed", "error"}:
-        return JSONResponse(status_code=400, content={"error": f"Job already {job.status}"})
-    job._stopped = True
-    job._paused = False
-    return {"status": "stopping", "job_id": job_id, "frame_num": job._current_frame}
+    return _control_job(job_id, 3)
 
 
 @app.post("/api/job/{job_id}/retry")

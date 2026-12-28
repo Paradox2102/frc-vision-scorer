@@ -1,0 +1,100 @@
+namespace scorer
+
+// OCR is authoritative. Isolated misreads cannot pull a confirmed score down
+// by a large step. A genuine high-rate volley can re-sync after a plausible run.
+@export("px_score")
+pub fn score(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() != 11 || out.len() != 1 { return 0 }
+    let delta = p[0] - p[1]
+    let jump = p[2]
+    let dt = p[3]
+    if delta.abs() <= jump { out[0] = 1.0; return 1 }
+    let reach = jump + p[4]*std.num.min(dt, p[5]) + p[6]*std.num.max(0.0,dt-p[5])
+    if delta < 0.0 || (dt >= 0.0 && delta > reach) { out[0] = 0.0; return 1 }
+    let step = p[0] - p[7]
+    let reset = p[8] > 0.0 && (step < 0.0 || step > p[9])
+    let length = if reset { 1.0 } else { p[8]+1.0 }
+    out[0] = if length >= p[10] { 4.0 } else if reset { 3.0 } else { 2.0 }
+    1
+}
+
+// One row per shooter: clean balls, duration, calibrated rate (negative if
+// absent), external expected-points weight. Prefer direct evidence unless
+// a fast stream appears to have merged. Return the tier and normalized shares.
+@export("px_credit")
+pub fn credit(p: [f64], mut out: [f64]) -> u32 {
+    if out.len() < 2 || p.len() != 5 + 4*(out.len()-1) { return 0 }
+    let n = out.len()-1
+    let clean = 0.0
+    let count: u64 = 0
+    let expected = 0.0
+    let complete = true
+    let rapid = false
+    for i in 0..n {
+        let a = 5+4*i
+        clean += p[a]
+        if p[a] > 0.0 { count += 1 }
+        if p[a+2] < 0.0 { complete = false }
+        if p[a+2] >= 8.5 { rapid = true }
+        expected += p[a+2] * std.num.max(0.2,p[a+1])
+    }
+    let merged = complete && rapid && expected > 0.0 && clean < 0.45 * expected
+    let max_ambiguity = if p[3] == 1.0 { std.num.min(0.38,p[2]) } else { p[2] }
+    let direct = !merged && clean >= p[0] && p[1] <= max_ambiguity && count >= 2
+    for tier in 0..4u64 {
+        if (tier == 0 && !direct) || (tier == 1 && !complete) || (tier == 2 && p[4] == 0.0) { continue }
+        let sum = 0.0
+        for i in 0..n {
+            let a = 5+4*i
+            let duration = std.num.max(p[a+1], 0.2)
+            let rate = p[a+2]
+            let weight = std.num.max(0.1, p[a+1])
+            if tier == 0 {
+                if rate >= 0.0 {
+                    let floor = if rate >= 8.5 { 0.65 } else { 0.35 }
+                    let projected = floor * (rate * duration)
+                    weight = if p[a] > 0.0 { std.num.max(p[a],projected) } else { projected }
+                } else {
+                    weight = if p[a] > 0.0 { p[a] } else { 0.35 }
+                }
+            } else if tier == 1 {
+                weight = rate * duration
+            } else if tier == 2 {
+                weight = p[a+3] * duration
+            }
+            out[i+1] = weight
+            sum += weight
+        }
+        if sum > 0.0 {
+            out[0] = tier.to_f64()
+            for i in 1..out.len() { out[i] = out[i] / sum }
+            return 1
+        }
+    }
+    0
+}
+
+// First choice is the most recent eligible trajectory. Otherwise restrict
+// candidates to the alliance and then its half of the field when possible.
+@export("px_shooter")
+pub fn shooter(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() < 4 || p.len()%4 != 0 || out.len() != 2 { return 0 }
+    let best_rank = -1.0
+    for i in 0..(p.len()/4) {
+        let a = i*4
+        let rank = p[a]*2.0 + p[a+1]
+        let dist = (p[a+2]*p[a+2] + p[a+3]*p[a+3]).sqrt()
+        if rank > best_rank || (rank == best_rank && dist < out[1]) {
+            best_rank = rank
+            out[0] = i.to_f64()
+            out[1] = dist
+        }
+    }
+    1
+}
+
+test "a scoreboard reset cannot erase a high score" {
+    let out = Vec.filled<f64>(1,0.0)
+    assert score([8.0,435.0,15.0,1.0,40.0,3.0,12.0,0.0,0.0,60.0,3.0],mut out) == 1
+    assert out[0] == 0.0
+}

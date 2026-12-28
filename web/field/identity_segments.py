@@ -81,6 +81,7 @@ time-ordered per slot, plus ``source`` (read | stitched | none), ``support``
 """
 from __future__ import annotations
 
+from web import native
 import bisect
 import heapq
 import math
@@ -363,26 +364,35 @@ def _link_alliance(segs: list[_Seg], p: SegmentParams) -> list[tuple[int, int, f
     n = len(segs)
     if n < 2:
         return []
-    max_gap = p.link_max_gap_s * p.fps
-    cost = np.full((n, n), _BIG)
-    for i, a in enumerate(segs):
-        ea = a.pos[a.end]
-        for j, b in enumerate(segs):
-            if i == j:
-                continue
-            gap = b.start - a.end
-            if gap <= 0 or gap > max_gap:
-                continue
-            if a.label and b.label and a.label != b.label:
-                continue
-            gap_s = gap / p.fps
-            d = math.dist(ea, b.pos[b.start])
-            if d > p.max_speed_mps * gap_s + p.link_slack_m:
-                continue
-            c = d + gap_s
-            if a.label and a.label == b.label:
-                c -= p.same_label_bonus
-            cost[i, j] = c
+    if native.enabled:
+        teams = {}
+        values = [p.fps, p.link_max_gap_s, p.max_speed_mps, p.link_slack_m,
+                  p.same_label_bonus, _BIG]
+        for seg in segs:
+            team = teams.setdefault(seg.label, len(teams) + 1) if seg.label else 0
+            values.extend([seg.start, seg.end, *seg.pos[seg.start], *seg.pos[seg.end], team])
+        cost = np.array(native.call("links", values, n * n)).reshape(n, n)
+    else:
+        max_gap = p.link_max_gap_s * p.fps
+        cost = np.full((n, n), _BIG)
+        for i, a in enumerate(segs):
+            ea = a.pos[a.end]
+            for j, b in enumerate(segs):
+                if i == j:
+                    continue
+                gap = b.start - a.end
+                if gap <= 0 or gap > max_gap:
+                    continue
+                if a.label and b.label and a.label != b.label:
+                    continue
+                gap_s = gap / p.fps
+                d = math.dist(ea, b.pos[b.start])
+                if d > p.max_speed_mps * gap_s + p.link_slack_m:
+                    continue
+                c = d + gap_s
+                if a.label and a.label == b.label:
+                    c -= p.same_label_bonus
+                cost[i, j] = c
     rows, cols = linear_sum_assignment(cost)
     return [(segs[i].idx, segs[j].idx, float(cost[i, j]))
             for i, j in zip(rows, cols) if cost[i, j] < _BIG / 2]

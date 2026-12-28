@@ -37,6 +37,7 @@ Everything here is pure (no I/O). Callers: web/app.py
 """
 from __future__ import annotations
 
+from web import native
 import bisect
 import math
 from collections import Counter, defaultdict
@@ -70,6 +71,7 @@ def build_runs(frames: list) -> dict:
     run_of: dict = {}
     last: dict = {}                               # slot key -> (t, xy, run id)
     n_runs = 0
+    slots, values = {}, [GAP_S, TELEPORT_MIN_M, TELEPORT_M_S]
     for fi, f in enumerate(frames):
         if f.get("t") is None:
             continue
@@ -82,6 +84,10 @@ def build_runs(frames: list) -> dict:
             base = str(r.get("slot") or "?")
             seen[base] += 1
             key = base if seen[base] == 1 else f"{base}#{seen[base]}"
+            if native.enabled:
+                values.extend([slots.setdefault(key, len(slots)), t, *pos[:2]])
+                run_of[(fi, ri)] = None
+                continue
             prev = last.get(key)
             new = prev is None or t - prev[0] > GAP_S
             if not new:
@@ -94,6 +100,9 @@ def build_runs(frames: list) -> dict:
                 rid = prev[2]
             run_of[(fi, ri)] = rid
             last[key] = (t, tuple(pos[:2]), rid)
+    if native.enabled:
+        ids = native.call("runs", values, len(run_of))
+        return dict(zip(run_of, map(int, ids)))
     return run_of
 
 
@@ -105,6 +114,25 @@ def _fill(row: dict, team: str) -> None:
 def fill_bracketed(frames: list, run_of: dict) -> tuple:
     """Bracketed mode, in place. Returns (fills, stats): fills are
     (frame index, robot index, team) in the order written."""
+    if native.enabled:
+        teams, keys, rows = {}, {}, []
+        for fi, frame in enumerate(frames):
+            for ri, robot in enumerate(frame.get("robots") or []):
+                team = team_or_none(robot.get("team_number"))
+                tid = teams.setdefault(team, len(teams) + 1) if team else 0
+                key = (fi, robot.get("alliance"))
+                rows.append((run_of.get((fi, ri), -1) + 1, fi, ri, keys.setdefault(key, len(keys)), tid))
+        rows.sort()
+        values = [v for run, fi, ri, key, tid in rows for v in (run, key, tid)]
+        result = native.call("bracket", values, len(rows) + 2)
+        names = list(teams)
+        fills = []
+        for (_, fi, ri, _, orig), tid in zip(rows, result):
+            if tid and not orig:
+                team = names[int(tid) - 1]
+                _fill(frames[fi]["robots"][ri], team)
+                fills.append((fi, ri, team))
+        return fills, {"stretches": int(result[-2]), "blocked_by_alliance": int(result[-1])}
     seq: dict = defaultdict(list)                 # run id -> [(fi, ri)] in time order
     for (fi, ri), rid in sorted(run_of.items()):
         seq[rid].append((fi, ri))

@@ -35,6 +35,7 @@ known, contradicting bumper colors never merge. Corner cameras are
 identity/bearing evidence first and geometry second — a merged cluster's
 position always comes from main when main saw the robot."""
 from __future__ import annotations
+from web import native
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 import numpy as np
@@ -170,6 +171,21 @@ def fuse_detections(
         for (det, crop) in dets:
             items.append((cam, det, crop, w * float(det.score or 1.0)))
 
+    if native.enabled and items:
+        cams, colors = {}, {}
+        values = [radius_m, same_camera_ios, ray_cross_m, ray_along_frac, ray_along_max_m, ray_near_slack_m]
+        for cam, det, _, _ in items:
+            center = (camera_centers or {}).get(cam)
+            color = colors.setdefault(det.color, len(colors) + 1) if det.color and det.color != "unknown" else 0
+            values.extend([cams.setdefault(cam, len(cams)), *det.pos, color,
+                           *(det.box if det.box is not None else (0, 0, 0, 0)),
+                           *(center[:2] if center is not None else (0, 0)), center is not None])
+        n = len(items)
+        keys = [divmod(int(x), n) for x in native.call("cluster", values, n)]
+        grouped = {}
+        for j in sorted(range(n), key=lambda j: keys[j][1]):
+            grouped.setdefault(keys[j][0], []).append(items[j])
+        return [_merge(c, is_hub_occluded=is_hub_occluded) for c in grouped.values()]
     used = [False] * len(items)
     clusters = []
     for i in range(len(items)):

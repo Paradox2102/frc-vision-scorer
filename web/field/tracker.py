@@ -5,6 +5,7 @@ Per frame, per alliance, assign that color's <=3 detections to its 3 slots by
 minimum-cost matching, brute-forced over small permutation sets. Update matched, coast
 unmatched. Occluded slots coast far longer and cannot be re-seeded. Alliance sticky."""
 from __future__ import annotations
+from web import native
 from collections import deque
 from dataclasses import dataclass
 from itertools import permutations
@@ -96,12 +97,20 @@ class _KF:
         self.q, self.r = q, r
 
     def predict(self, dt):
+        if native.enabled:
+            state = np.array(native.call("kalman", [*self.x, *self.P.ravel(), 0, dt, 0, self.q], 20))
+            self.x, self.P = state[:4], state[4:].reshape(4, 4)
+            return
         F = np.eye(4); F[0, 2] = dt; F[1, 3] = dt
         self.x = F @ self.x
         G = np.array([[0.5*dt*dt, 0], [0, 0.5*dt*dt], [dt, 0], [0, dt]])
         self.P = F @ self.P @ F.T + G @ (self.q * np.eye(2)) @ G.T
 
     def update(self, z, r_scale: float = 1.0):
+        if native.enabled:
+            state = np.array(native.call("kalman", [*self.x, *self.P.ravel(), 1, *z, self.r * r_scale], 20))
+            self.x, self.P = state[:4], state[4:].reshape(4, 4)
+            return
         H = np.zeros((2, 4)); H[0, 0] = H[1, 1] = 1.0
         S = H @ self.P @ H.T + (self.r * r_scale) * np.eye(2)
         Kg = self.P @ H.T @ np.linalg.inv(S)
@@ -1269,6 +1278,12 @@ class FieldTracker:
         For a 3×3 matrix this evaluates P(3,3)×P(3,3) = 36 candidate pairings.
         Returns (track_rows, det_cols) for the best finite-cost pairs found.
         """
+        if native.enabled:
+            n, m = cost.shape
+            k = min(n, m)
+            indices = list(map(int, native.call("assign",
+                [n, m, self.assign_partial_fix, _GATED_OUT_COST, *cost.ravel()], 2 * k)))
+            return indices[:k], indices[k:]
         n, m = cost.shape
         if self.assign_partial_fix:
             # Gated-out pairs (inf) become a large finite cost so partial

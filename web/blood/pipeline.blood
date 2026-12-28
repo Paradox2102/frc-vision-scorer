@@ -1,0 +1,97 @@
+namespace scorer
+
+// Frame numbers are always source frame indices. A new period resets the stride.
+@export("px_schedule")
+pub fn schedule(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() < 3 || p.len() % 2 != 1 || p[0] < 1.0 { return 0 }
+    let n: u64 = 0
+    for i in 0..(p.len() / 2) {
+        let frame = p[2*i + 1]
+        while frame <= p[2*i + 2] {
+            if n >= out.len() { return 0 }
+            out[n] = frame
+            n += 1
+            frame += p[0]
+        }
+    }
+    if n == out.len() { 1 } else { 0 }
+}
+
+// Rescale the reference frame count, retention, EMA, linear step and CV noise.
+@export("px_scale")
+pub fn scale(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() != 5 || out.len() != 1 { return 0 }
+    let mode = p[0].to_u64()
+    let value = p[1]
+    let fps = p[2]
+    let base = p[3]
+    out[0] = value
+    if mode == 0 {
+        if value > 0.0 { out[0] = std.num.max(p[4], (value * fps / base).round_ties_even()) }
+    } else if fps != base {
+        if mode == 3 { out[0] = value * base / fps }
+        if mode == 4 { out[0] = value * fps / base }
+        if value > 0.0 && value < 1.0 {
+            if mode == 1 { out[0] = value.pow(base / fps) }
+            if mode == 2 { out[0] = 1.0 - (1.0 - value).pow(base / fps) }
+        }
+    }
+    1
+}
+
+@export("px_period")
+pub fn period(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() != 8 || out.len() != 3 { return 0 }
+    let last = p[4] - 1.0
+    let end = p[1]
+    if p[2] > 0.0 { end = std.num.min(last, end + (p[2] * p[3]).round_ties_even()) }
+    out[0] = end
+    out[1] = std.num.max(std.num.max(0.0, p[0] - p[5]), p[7])
+    out[2] = std.num.min(last, end + p[6])
+    1
+}
+
+// The event loop performs I/O. This immutable plan orders all final replay edits.
+// Identity must precede attribution. Moving field coordinates invalidates raw joins.
+@export("px_finalize")
+pub fn finalize(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() != 2 || out.len() != 7 { return 0 }
+    out[0] = if p[0] == 1.0 { 1.0 } else { 0.0 }
+    out[1] = 2.0
+    out[2] = 3.0
+    out[3] = 4.0
+    out[4] = if p[1] == 1.0 { 5.0 } else { 0.0 }
+    out[5] = 6.0
+    out[6] = 7.0
+    1
+}
+
+// actions: 2 high-rate only, 3 analyze, 4 analyze after gap.
+@export("px_frames")
+pub fn frames(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() < 3 || out.len() % 3 != 0 { return 0 }
+    let count = out.len()/3
+    let prev = p[0]
+    for j in 0..count {
+        out[j*3] = 2.0
+        out[j*3+1] = 0.0
+        out[j*3+2] = 0.0
+    }
+    for i in 3..p.len() {
+        if p[i] < p[0] || p[i] - p[0] >= count.to_f64() { return 0 }
+        let j = (p[i] - p[0]).to_u64()
+        out[j*3] = if i > 3 && p[i] - prev > p[1]*2.0 { 4.0 } else { 3.0 }
+        for d in 1..=2u64 {
+            if j >= d { out[(j-d)*3+1] = 1.0 }
+        }
+        if i >= 13 && p[2] >= 1.0 && (i-3) % p[2].to_u64() == 0 { out[j*3+2] = 1.0 }
+        prev = p[i]
+    }
+    1
+}
+
+test "camera stride restarts after the broadcast cut" {
+    let grid = Vec.filled<f64>(4, 0.0)
+    assert schedule([3.0, 1.0, 5.0, 30.0, 33.0], mut grid) == 1
+    assert grid[1] == 4.0 && grid[2] == 30.0
+}

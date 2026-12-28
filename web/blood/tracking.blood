@@ -1,0 +1,293 @@
+namespace scorer
+
+// State [x,y,vx,vy], row-major 4x4 covariance, dt or measurement, noise.
+// Use a separate result buffer so failed updates never partially mutate a track.
+@export("px_kalman")
+pub fn kalman(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() != 24 || out.len() != 20 { return 0 }
+    for i in 0..4u64 { out[i] = p[i] }
+    if p[20] == 0.0 {
+        let dt = p[21]
+        let half = 0.5*dt*dt
+        out[0] += dt*p[2]
+        out[1] += dt*p[3]
+        for i in 0..4u64 {
+            for j in 0..4u64 {
+                let a = 4+4*i+j
+                let v = p[a]
+                if i < 2 { v += dt*p[a+8] }
+                if j < 2 {
+                    let b = p[a+2]
+                    if i < 2 { b += dt*p[a+10] }
+                    v += dt*b
+                }
+                if i%2 == j%2 {
+                    let left = if i < 2 { half } else { dt }
+                    let right = if j < 2 { half } else { dt }
+                    v += left*p[23]*right
+                }
+                out[a] = v
+            }
+        }
+    } else {
+        let a = p[4]+p[23]
+        let b = p[5]
+        let c = p[8]
+        let d = p[9]+p[23]
+        let det = a*d-b*c
+        if det == 0.0 { return 0 }
+        for i in 0..4u64 {
+            let k = 4+4*i
+            let gx = (p[k]*d-p[k+1]*c)/det
+            let gy = (p[k+1]*a-p[k]*b)/det
+            out[i] = p[i]+gx*(p[21]-p[0])+gy*(p[22]-p[1])
+            for j in 0..4u64 { out[k+j] = p[k+j]-gx*p[4+j]-gy*p[8+j] }
+        }
+    }
+    1
+}
+
+// Enumerate the same ordered permutations as the reference matching rule.
+// The first minimum wins, including when every complete pairing is gated.
+priv fn next_order(mut a: Vec<u64>, limit: u64) -> bool {
+    let k = a.len()
+    while k > 0 {
+        k -= 1
+        let candidate = a[k]+1
+        while candidate < limit {
+            let taken = false
+            for j in 0..k { if a[j] == candidate { taken = true } }
+            if !taken {
+                a[k] = candidate
+                for i in (k+1)..a.len() {
+                    for v in 0..limit {
+                        let used = false
+                        for j in 0..i { if a[j] == v { used = true } }
+                        if !used { a[i] = v; break }
+                    }
+                }
+                return true
+            }
+            candidate += 1
+        }
+    }
+    false
+}
+
+@export("px_assign")
+pub fn assign(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() < 4 { return 0 }
+    let n = p[0].to_u64()
+    let m = p[1].to_u64()
+    let k = std.num.min(n,m)
+    if n*m+4 != p.len() || out.len() != 2*k { return 0 }
+    let rows = Vec.filled<u64>(k,0)
+    let cols = Vec.filled<u64>(k,0)
+    for i in 0..k { rows[i] = i }
+    let first = true
+    let best: f64 = 0.0
+    let more_rows = true
+    while more_rows {
+        for i in 0..k { cols[i] = i }
+        let more_cols = true
+        while more_cols {
+            let sum: f64 = 0.0
+            for i in 0..k {
+                let v = p[4+rows[i]*m+cols[i]]
+                sum += if !v.is_finite() && p[2] != 0.0 { p[3] } else { v }
+            }
+            if first || sum < best {
+                first = false
+                best = sum
+                for i in 0..k {
+                    out[i] = rows[i].to_f64()
+                    out[k+i] = cols[i].to_f64()
+                }
+            }
+            more_cols = next_order(mut cols,m)
+        }
+        more_rows = next_order(mut rows,n)
+    }
+    1
+}
+
+// Flattened detection: camera, x, y, color, box (4), camera center (2), has center.
+priv fn overlap(p: [f64], a: u64, b: u64) -> f64 {
+    let small = std.num.min(std.num.max(0.0,p[a+2]-p[a])*std.num.max(0.0,p[a+3]-p[a+1]),
+                            std.num.max(0.0,p[b+2]-p[b])*std.num.max(0.0,p[b+3]-p[b+1]))
+    if small <= 0.0 { return 0.0 }
+    let w = std.num.min(p[a+2],p[b+2])-std.num.max(p[a],p[b])
+    let h = std.num.min(p[a+3],p[b+3])-std.num.max(p[a+1],p[b+1])
+    std.num.max(0.0,w)*std.num.max(0.0,h)/small
+}
+
+priv fn ray(p: [f64], a: u64, b: u64) -> f64 {
+    if p[a+10] == 0.0 { return -1.0 }
+    let dx = p[a+1]-p[a+8]
+    let dy = p[a+2]-p[a+9]
+    let r = (dx*dx+dy*dy).sqrt()
+    if r < 0.000001 { return -1.0 }
+    let ux = dx/r
+    let uy = dy/r
+    let x = p[b+1]-p[a+8]
+    let y = p[b+2]-p[a+9]
+    let along = r-(x*ux+y*uy)
+    let cross = (x*uy-y*ux).abs()
+    let limit = std.num.min(p[4],p[3]*r)
+    if cross > p[2] || along > limit || along < -p[5] || limit <= 0.0 || p[2] <= 0.0 { return -1.0 }
+    (cross/p[2])*(cross/p[2])+(along/limit)*(along/limit)
+}
+
+priv fn shared_view(p: [f64], groups: Vec<u64>, a: u64, b: u64) -> bool {
+    for i in 0..groups.len() {
+        if groups[i] != a { continue }
+        for j in 0..groups.len() {
+            if groups[j] == b && p[6+11*i] == p[6+11*j] { return true }
+        }
+    }
+    false
+}
+
+// Greedy radius clusters are anchored to the first measurement. In the
+// second pass only merge clusters with mutually exclusive camera sets.
+@export("px_cluster")
+pub fn cluster(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() != 6+11*out.len() { return 0 }
+    let n = out.len()
+    let groups = Vec.filled<u64>(n,n)
+    let centers = false
+    for i in 0..n {
+        let a = 6+11*i
+        if p[a+10] != 0.0 { centers = true }
+        if groups[i] != n { continue }
+        groups[i] = i
+        for j in (i+1)..n {
+            if groups[j] != n { continue }
+            let b = 6+11*j
+            let dx = p[a+1]-p[b+1]
+            let dy = p[a+2]-p[b+2]
+            if (dx*dx+dy*dy).sqrt() > p[0] { continue }
+            if p[a] == p[b] && overlap(p,a+4,b+4) < p[1] { continue }
+            groups[j] = i
+        }
+    }
+    // Preserve the initial cluster order for deterministic evidence payloads.
+    for i in 0..n { out[i] = groups[i].to_f64() }
+    if centers {
+        let joining = true
+        while joining {
+            joining = false
+            let best: f64 = -1.0
+            let left = n
+            let right = n
+            for i in 0..n {
+                for j in 0..n {
+                    if out[i] >= out[j] || groups[i] == groups[j] { continue }
+                    let a = 6+11*i
+                    let b = 6+11*j
+                    if p[a+3] != 0.0 && p[b+3] != 0.0 && p[a+3] != p[b+3] { continue }
+                    let score = ray(p,a,b)
+                    let rev = ray(p,b,a)
+                    if rev >= 0.0 && (score < 0.0 || rev < score) { score = rev }
+                    if score < 0.0 || (best >= 0.0 && score > best) { continue }
+                    if best == score && (out[i] > out[left] || (out[i] == out[left] && out[j] >= out[right])) { continue }
+                    if shared_view(p,groups,groups[i],groups[j]) { continue }
+                    best = score
+                    left = i
+                    right = j
+                    joining = true
+                }
+            }
+            if joining {
+                let before = groups[right]
+                let after = groups[left]
+                for i in 0..n { if groups[i] == before { groups[i] = after } }
+            }
+        }
+    }
+    for i in 0..n { out[i] += (groups[i]*n).to_f64() }
+    1
+}
+
+test "one observed robot chooses the second of three slots" {
+    let out = Vec.filled<f64>(2,0.0)
+    assert assign([3.0,1.0,1.0,1000000.0,4.0,0.5,1.0],mut out) == 1
+    assert out[0] == 1.0 && out[1] == 0.0
+}
+
+// The two axes are independent under the constant velocity model. Each
+// record contains dt, has_measurement, x, y, R scale. Keep the 2x2 predicted
+// and filtered covariances for the Rauch-Tung-Striebel backwards pass.
+@export("px_smooth")
+pub fn smooth(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() < 7 || (p.len()-2)%5 != 0 { return 0 }
+    let n = (p.len()-2)/5
+    if out.len() != 4*n { return 0 }
+    let history = Vec.filled<f64>(6*n,0.0)
+    let a = p[1]
+    let b: f64 = 0.0
+    let d: f64 = 4.0
+    out[0] = p[4]
+    out[1] = p[5]
+    out[2] = 0.0
+    out[3] = 0.0
+    for i in 1..n {
+        let z = 2+i*5
+        let dt = std.num.max(p[z],0.001)
+        let h = dt*dt*0.5
+        let pa = a + dt*(b+b+dt*d) + h*h*p[0]
+        let pb = b + dt*d + h*dt*p[0]
+        let pd = d + dt*dt*p[0]
+        let base = (i-1)*6
+        history[base] = a
+        history[base+1] = b
+        history[base+2] = d
+        history[base+3] = pa
+        history[base+4] = pb
+        history[base+5] = pd
+        let seen = p[z+1] != 0.0
+        let s = pa+p[1]*p[z+4]
+        if seen && s == 0.0 { return 0 }
+        let k = if seen { pa/s } else { 0.0 }
+        let l = if seen { pb/s } else { 0.0 }
+        for axis in 0..2u64 {
+            let j = 4*i+axis
+            let xp = out[j-4]+dt*out[j-2]
+            let residual = p[z+2+axis]-xp
+            out[j] = xp+k*residual
+            out[j+2] = out[j-2]+l*residual
+        }
+        a = (1.0-k)*pa
+        b = (1.0-k)*pb
+        d = pd-l*pb
+    }
+    for step in 1..n {
+        let i = n-step
+        let dt = std.num.max(p[2+i*5],0.001)
+        let base = (i-1)*6
+        a = history[base]
+        b = history[base+1]
+        d = history[base+2]
+        let pa = history[base+3]
+        let pb = history[base+4]
+        let pd = history[base+5]
+        let det = pa*pd-pb*pb
+        if det == 0.0 { return 0 }
+        for axis in 0..2u64 {
+            let j = (i-1)*4+axis
+            let ex = out[j+4]-(out[j]+dt*out[j+2])
+            let ev = out[j+6]-out[j+2]
+            let u = (pd*ex-pb*ev)/det
+            let v = (pa*ev-pb*ex)/det
+            out[j] += (a+b*dt)*u+b*v
+            out[j+2] += (b+d*dt)*u+d*v
+        }
+    }
+    1
+}
+
+test "smoothing recovers motion across an occlusion" {
+    let out = Vec.filled<f64>(12,0.0)
+    assert smooth([0.1,0.05,0.0,1.0,1.0,3.0,1.0,1.0,0.0,0.0,0.0,1.0,1.0,1.0,3.0,3.0,1.0],mut out) == 1
+    assert out[4] > 1.9 && out[4] < 2.1 && out[5] == 3.0
+}

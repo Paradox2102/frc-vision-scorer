@@ -46,6 +46,7 @@ and so is an alliance without positions at all -- lambda alone then governs.
 """
 from __future__ import annotations
 
+from web import native
 import bisect
 import itertools
 import math
@@ -187,6 +188,12 @@ def _viterbi(n: int, states: list[tuple], emis: list[list[float]],
             sw[i], sw[j] = sw[j], sw[i]
             row.append((index[tuple(sw)], (i, j)))
         neigh.append(row)
+    if native.enabled:
+        values = [len(states), len(masks_by_pos), lam, SCORE_EPS]
+        values.extend(s for row in neigh for s, _ in row)
+        values.extend(mask[k] for k in range(n) for mask in masks_by_pos.values())
+        values.extend(v for row in emis for v in row)
+        return list(map(int, native.call("viterbi", values, n)))
     best = [(emis[0][s], 0) for s in range(len(states))]
     back: list[list[int]] = []
     for k in range(1, n):

@@ -1,0 +1,259 @@
+namespace scorer
+
+// Each alliance has three camera slots. Zero denotes an unassigned slot.
+// A tied optimum supplies a name only where all optimal solutions agree.
+@export("px_alliance")
+pub fn alliance(p: [f64], mut out: [f64]) -> u32 {
+    if out.len() != 3 || p.len() < 2 || (p.len()-2)%3 != 0 { return 0 }
+    let n = (p.len()-2)/3
+    let eps = p[1]
+    let best = 0.0
+    let count: u64 = 0
+    for k in 0..=3u64 {
+        for mask in 0..8u64 {
+            if mask%2 + (mask/2)%2 + mask/4 != k { continue }
+            let end: u64 = 1
+            for _ in 0..k { end *= n }
+            for code in 0..end {
+                let picks = Vec.filled<u64>(3,0)
+                let rest = code
+                let total = 0.0
+                let valid = true
+                for z in 0..3u64 {
+                    let i = 2-z
+                    if (mask/(1u64 << i))%2 == 0 { continue }
+                    let t = rest%n
+                    rest = rest/n
+                    let score = p[2+i*n+t]
+                    if score < p[0]-eps { valid = false; break }
+                    for j in (i+1)..3u64 { if picks[j] == t+1 { valid = false } }
+                    picks[i] = t+1
+                }
+                if !valid { continue }
+                for i in 0..3u64 {
+                    if picks[i] != 0 { total += p[2+i*n+picks[i]-1] }
+                }
+                let tie = (total-best).abs() <= eps
+                if total > best+eps || (tie && k > count) || k == 0 {
+                    best = total
+                    count = k
+                    for i in 0..3u64 { out[i] = picks[i].to_f64() }
+                } else if tie && k == count {
+                    for i in 0..3u64 {
+                        if out[i] != picks[i].to_f64() { out[i] = -1.0 }
+                    }
+                }
+            }
+        }
+    }
+    1
+}
+
+// Supply the dense assignment costs to the external linear assignment solver.
+// Segments can only link forward in time and within the physical speed bound.
+@export("px_links")
+pub fn links(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() < 6 || (p.len()-6)%7 != 0 { return 0 }
+    let n = (p.len()-6)/7
+    if out.len() != n*n { return 0 }
+    for i in 0..n {
+        let a = 6+i*7
+        for j in 0..n {
+            let b = 6+j*7
+            out[i*n+j] = p[5]
+            let delta = p[b]-p[a+1]
+            if i == j || delta <= 0.0 || delta > p[0]*p[1] { continue }
+            let named = p[a+6] > 0.0 && p[b+6] > 0.0
+            if named && p[a+6] != p[b+6] { continue }
+            let dt = delta/p[0]
+            let dx = p[b+2]-p[a+4]
+            let dy = p[b+3]-p[a+5]
+            let d = (dx*dx+dy*dy).sqrt()
+            if d > p[2]*dt+p[3] { continue }
+            out[i*n+j] = d+dt
+            if named { out[i*n+j] -= p[4] }
+        }
+    }
+    1
+}
+
+// Rows are (slot, seconds, x, y). The caller dense-encodes slots, including
+// multiple robots carrying one slot in a frame. Run ids follow discovery order.
+@export("px_runs")
+pub fn runs(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() != 3+4*out.len() { return 0 }
+    let last = Vec.filled<u64>(out.len(),0)
+    let next: u64 = 0
+    for i in 0..out.len() {
+        let a = 3+4*i
+        let slot = p[a].to_u64()
+        if slot >= last.len() { return 0 }
+        let fresh = true
+        if last[slot] > 0 {
+            let prev = last[slot]-1
+            let b = 3+4*prev
+            let dt = p[a+1]-p[b+1]
+            let dx = p[a+2]-p[b+2]
+            let dy = p[a+3]-p[b+3]
+            let d = (dx*dx+dy*dy).sqrt()
+            fresh = dt > p[0] || (d > p[1] && d/std.num.max(dt,0.000001) > p[2])
+            if !fresh { out[i] = out[prev] }
+        }
+        if fresh { out[i] = next.to_f64(); next += 1 }
+        last[slot] = i+1
+    }
+    1
+}
+
+// Rows grouped by run, then frame. Occupancy keys represent (frame, alliance).
+// Include known non-track labels as run zero, so they can block a duplicate.
+@export("px_bracket")
+pub fn bracket(p: [f64], mut out: [f64]) -> u32 {
+    if p.len()%3 != 0 || out.len() != p.len()/3+2 { return 0 }
+    let n = p.len()/3
+    let head = Vec.filled<u64>(n,0)
+    let prev = Vec.filled<u64>(n,0)
+    for i in 0..n {
+        let key = p[3*i+1].to_u64()
+        if key >= n { return 0 }
+        out[i] = p[3*i+2]
+        if out[i] != 0.0 { prev[i] = head[key]; head[key] = i+1 }
+    }
+    out[n] = 0.0
+    out[n+1] = 0.0
+    let i: u64 = 0
+    while i < n {
+        let run = p[3*i]
+        if run == 0.0 || out[i] != 0.0 { i += 1; continue }
+        let start = i
+        while i < n && p[3*i] == run && out[i] == 0.0 { i += 1 }
+        if start == 0 || i == n || p[3*(start-1)] != run || p[3*i] != run { continue }
+        let team = out[start-1]
+        if team != out[i] { continue }
+        out[n] += 1.0
+        for j in start..i {
+            let key = p[3*j+1].to_u64()
+            let cursor = head[key]
+            while cursor != 0 && out[cursor-1] != team { cursor = prev[cursor-1] }
+            if cursor != 0 { out[n+1] += 1.0; continue }
+            out[j] = team
+            prev[j] = head[key]
+            head[key] = j+1
+        }
+    }
+    1
+}
+
+test "an unresolved alliance tie leaves both slots contested" {
+    let out = Vec.filled<f64>(3,0.0)
+    assert alliance([0.5,0.000000001,1.0,1.0,0.0],mut out) == 1
+    assert out[0] == -1.0 && out[1] == -1.0 && out[2] == 0.0
+}
+
+// For every frame, emit a one-based index of the waypoint whose label
+// extends to that frame. A disagreeing waypoint blocks both directions.
+// Hazards only stop extrapolation outside the first and last waypoints.
+@export("px_extend")
+pub fn extend(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() != 2*out.len() { return 0 }
+    let n = out.len()
+    let last = n
+    for i in 0..n {
+        out[i] = 0.0
+        if p[i*2] == 0.0 { continue }
+        if last == n {
+            out[i] = (i+1).to_f64()
+            for d in 1..=i {
+                if p[2*(i-d)+1] != 0.0 { break }
+                out[i-d] = (i+1).to_f64()
+            }
+        } else if p[last*2] == p[i*2] {
+            for j in last..=i {
+                out[j] = if j-last <= i-j { (last+1).to_f64() } else { (i+1).to_f64() }
+            }
+        }
+        last = i
+    }
+    if last < n {
+        out[last] = (last+1).to_f64()
+        for i in (last+1)..n {
+            if p[2*i+1] != 0.0 { break }
+            out[i] = (last+1).to_f64()
+        }
+    }
+    1
+}
+
+// Unique nearest winner for each (frame, team). Endorsements already
+// held on another slot cannot be displaced. Tied challengers both lose.
+@export("px_nearest")
+pub fn nearest(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() != 3*out.len() { return 0 }
+    let n = out.len()
+    let best = Vec.filled<u64>(n,n)
+    for i in 0..n {
+        out[i] = 0.0
+        let key = p[3*i].to_u64()
+        if key >= n { return 0 }
+        let prev = best[key]
+        if prev != n && p[3*prev+1] < p[3*i+1] { continue }
+        if prev != n { out[prev] = 0.0 }
+        if prev == n || p[3*prev+1] > p[3*i+1] {
+            best[key] = i
+            if p[3*i+2] == 0.0 { out[i] = 1.0 }
+        }
+    }
+    1
+}
+
+// Viterbi over slot permutations. Prefer a stationary assignment on exact
+// ties. A crossed path can exchange two names only at an open swap gate.
+@export("px_viterbi")
+pub fn viterbi(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() < 4 || out.len() == 0 { return 0 }
+    let n = out.len()
+    let states = p[0].to_u64()
+    let pairs = p[1].to_u64()
+    let gates = 4+states*pairs
+    let emis = gates+n*pairs
+    if states == 0 || p.len() != emis+states*n { return 0 }
+    let best = Vec.filled<f64>(n*states,0.0)
+    let swaps = Vec.filled<u64>(n*states,0)
+    let prev = Vec.filled<u64>(n*states,0)
+    for j in 0..states { best[j] = p[emis+j] }
+    for i in 1..n {
+        for j in 0..states {
+            let at = i*states+j
+            let winner = at-states
+            let value = best[winner]
+            let count = swaps[winner]
+            for k in 0..pairs {
+                if p[gates+i*pairs+k] == 0.0 { continue }
+                let neighbor = p[4+j*pairs+k].to_u64()
+                if neighbor >= states { return 0 }
+                let ix = (i-1)*states+neighbor
+                let score = best[ix]-p[2]
+                if score > value+p[3] || ((score-value).abs() <= p[3] && swaps[ix]+1 < count) {
+                    winner = ix
+                    value = score
+                    count = swaps[ix]+1
+                }
+            }
+            prev[at] = winner
+            best[at] = value+p[emis+at]
+            swaps[at] = count
+        }
+    }
+    let k = (n-1)*states
+    for j in ((n-1)*states+1)..(n*states) {
+        if best[j] > best[k]+p[3] || ((best[j]-best[k]).abs() <= p[3] && swaps[j] < swaps[k]) { k = j }
+    }
+    for i in 0..n { out[n-1-i] = (k%states).to_f64(); k = prev[k] }
+    1
+}
+
+test "an edge extends only until the next track boundary" {
+    let out = Vec.filled<f64>(4,0.0)
+    assert extend([1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0],mut out) == 1
+    assert out[0] == 1.0 && out[1] == 1.0 && out[2] == 0.0 && out[3] == 0.0
+}

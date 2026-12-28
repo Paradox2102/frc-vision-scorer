@@ -1,4 +1,4 @@
-namespace bumper
+namespace scorer
 
 // One pass of whole_match.best_paths. Each window holds (lo, end) and
 // costs for [lo, start) x [start, end). Parent indices are one-based.

@@ -39,6 +39,7 @@ windows at 2026cur are ~8 points/s, e.g. sf4m1 red 207 in shift 2).
 """
 from __future__ import annotations
 
+from web import native
 from typing import List, Optional
 
 SCORE_OCR_MAX_JUMP = 20
@@ -79,6 +80,21 @@ class ScoreOcrFilter:
         if value is None:
             return None
         ref = 0 if self.last is None else self.last
+        if native.enabled:
+            dt = -1 if t is None or self.last_t is None else max(0.0, t - self.last_t)
+            action = native.call("score", [value, ref, self.max_jump, dt, self.burst_rate,
+                self.burst_s, self.sustained_rate, self._pending[-1] if self._pending else 0,
+                len(self._pending), self.run_max_step, self.confirm_reads])[0]
+            if action in (1, 4):
+                self._adopt(value, t)
+                self.resyncs += int(action == 4)
+                return value
+            if action == 3:
+                self._pending.clear()
+            if action in (2, 3):
+                self._pending.append(value)
+            self.rejected += 1
+            return None
         if abs(value - ref) <= self.max_jump:
             self._adopt(value, t)
             return value

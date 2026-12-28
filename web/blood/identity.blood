@@ -1,0 +1,180 @@
+namespace scorer
+
+// Combine positive, negative and missing evidence, preserving the audit trail.
+// Output after confidence is a reason bitmap in the order used in replay logs.
+@export("px_confidence")
+pub fn confidence(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() != 16 || out.len() != 8 { return 0 }
+    let value = p[0]
+    let confirmed = p[1] != 0.0
+    for i in 1..8u64 { out[i] = 0.0 }
+    if confirmed { value = std.num.max(value,p[8]); out[1] = 1.0 }
+    if p[2] == 0.0 {
+        value -= p[12]
+        out[4] = 1.0
+    } else if p[3] >= p[9] {
+        value += p[10]
+        out[2] = 1.0
+    } else {
+        value -= p[11]
+        out[3] = 1.0
+    }
+    if p[4] != 0.0 {
+        if p[5] != 0.0 { value += p[13]; out[5] = 1.0 }
+        else if p[6] != 0.0 { value -= p[14]; out[6] = 1.0 }
+    }
+    if p[7] == 0.0 { value -= p[15]; out[7] = 1.0 }
+    value = std.num.clamp(value,0.0,1.0)
+    if confirmed && p[6] == 0.0 { value = std.num.max(value,p[8]) }
+    out[0] = value
+    1
+}
+
+@export("px_census")
+pub fn census(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() != 6 || out.len() != 1 { return 0 }
+    let late = p[0] - p[1] - p[3]
+    if p[5] != 0.0 && p[0] < p[2] { out[0] = -1.0 }
+    else if late < 0.0 { out[0] = 0.0 }
+    else { out[0] = 6.0 + 2.0 / (1.0 + std.num.max(0.0,p[4])) + std.num.min(1.0,0.1*late) }
+    1
+}
+
+// A track breaks after a long gap or an impossible jump. A one-sample run
+// deliberately gets no window. Keep the first samples when splitting unevenly.
+@export("px_windows")
+pub fn windows(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() < 7 || (p.len()-4)%3 != 0 || out.len()%3 != 0 { return 0 }
+    let n = (p.len()-4)/3
+    let start: u64 = 0
+    let run: u64 = 0
+    let written: u64 = 0
+    for i in 1..=n {
+        if i < n {
+            let j = 4+3*i
+            let dt = p[j]-p[j-3]
+            let dx = p[j+1]-p[j-2]
+            let dy = p[j+2]-p[j-1]
+            if dt <= p[1]*p[0] && (dt <= 0.0 || (dx*dx+dy*dy).sqrt()/dt <= p[2]) { continue }
+        }
+        let size = i-start
+        if size >= 2 {
+            let duration = p[4+3*(i-1)]-p[4+3*start]+p[0]
+            let groups = std.num.min(size/2,std.num.max(1.0,(duration/p[3]-0.000001).ceil()).to_u64())
+            for k in 0..groups {
+                let extra: u64 = if k < size%groups { 1 } else { 0 }
+                let end = start + size/groups + extra
+                if written+3 > out.len() { return 0 }
+                out[written] = run.to_f64()
+                out[written+1] = start.to_f64()
+                out[written+2] = end.to_f64()
+                written += 3
+                start = end
+            }
+        }
+        start = i
+        run += 1
+    }
+    if written < out.len() { out[written] = -1.0 }
+    1
+}
+
+// Columns are sorted by team number. A call includes the winner over the
+// entire vocabulary, which may be an out-of-roster token (-1).
+@export("px_digits")
+pub fn digits(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() < 4 || out.len() != 2 { return 0 }
+    let n = p[0].to_u64()
+    if n == 0 || n > 1024 || (p.len()-4)%(n+1) != 0 { return 0 }
+    let first: f64 = -1.0
+    let second: f64 = -1.0
+    let wins: f64 = 0.0
+    let winner: f64 = -1.0
+    for k in 0..n {
+        let best = 0.0
+        let count: f64 = 0.0
+        for j in 0..((p.len()-4)/(n+1)) {
+            let a = 4+j*(n+1)
+            best = std.num.max(best,p[a+1+k])
+            if p[a] == k.to_f64() { count += 1.0 }
+        }
+        if best > first { second = first; first = best; wins = count; winner = k.to_f64() }
+        else { second = std.num.max(second,best) }
+    }
+    out[0] = if first >= p[1] && second < p[2] && wins >= p[3] { winner } else { -1.0 }
+    out[1] = first
+    1
+}
+
+// Each row holds group, rank, probability, window length and negative slot ID.
+// Group is a dense (frame, team) index supplied by the replay adapter.
+@export("px_unique")
+pub fn unique(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() != out.len()*5 { return 0 }
+    let winners = Vec.filled<u64>(out.len(),0)
+    for i in 0..out.len() {
+        let group = p[i*5].to_u64()
+        if group >= out.len() { return 0 }
+        let previous = winners[group]
+        let replace = previous == 0
+        if previous != 0 {
+            for k in 1..5u64 {
+                let diff = p[i*5+k] - p[(previous-1)*5+k]
+                if diff != 0.0 { replace = diff > 0.0; break }
+            }
+        }
+        if replace { winners[group] = i+1 }
+        out[i] = 0.0
+    }
+    for w in winners { if w > 0 { out[w-1] = 1.0 } }
+    1
+}
+
+test "two plausible names leave a window anonymous" {
+    let answer = Vec.filled<f64>(2,0.0)
+    assert digits([2.0,0.5,0.4,2.0,0.0,0.9,0.1,0.0,0.5,0.4],mut answer) == 1
+    assert answer[0] == -1.0
+}
+
+// Same-frame duplicates and tentative HUD claims both prefer the first
+// equally strong read. A negative key represents an unnamed read.
+@export("px_claims")
+pub fn claims(p: [f64], mut out: [f64]) -> u32 {
+    let n = out.len()
+    if p.len() != 3*n { return 0 }
+    let best = Vec.filled<u64>(n,n)
+    for i in 0..n {
+        out[i] = 0.0
+        if p[3*i] < 0.0 { out[i] = 1.0; continue }
+        let key = p[3*i].to_u64()
+        if key >= n { return 0 }
+        let prev = best[key]
+        if prev == n || p[3*i+1]*p[3*i+2] > p[3*prev+1]*p[3*prev+2] { best[key] = i }
+    }
+    for w in best { if w < n { out[w] = 1.0 } }
+    1
+}
+
+@export("px_read_time")
+pub fn read_time(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() != 5 || out.len() != 1 { return 0 }
+    if p[0] == 0.0 {
+        let frame = if p[1] > 0.0 { p[2] } else { p[3] }
+        out[0] = frame / p[4]
+    } else {
+        let growth: f64 = 1.5
+        let delay = p[2]*growth.pow(p[3])
+        out[0] = if p[1] > 0.0 { std.num.min(delay,p[4]) } else { delay }
+    }
+    1
+}
+
+@export("px_cross")
+pub fn cross(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() != 6 || out.len() != 1 { return 0 }
+    let dx = p[2]-p[0]
+    let dy = p[3]-p[1]
+    let d = (dx*dx+dy*dy).sqrt()
+    out[0] = if d < 0.000001 { -1.0 } else { ((p[4]-p[0])*(dy/d)-(p[5]-p[1])*(dx/d)).abs() }
+    1
+}

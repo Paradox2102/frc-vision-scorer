@@ -1,5 +1,6 @@
 """Offline team paths over pre-assignment detections. No access to evaluation labels."""
 
+from web import native
 import itertools
 from collections import Counter
 from dataclasses import dataclass, field
@@ -192,6 +193,8 @@ def graph(times, xy, offsets):
 
 def best_paths(links, scores):
     """Exact per-team max-sum DP. A restart has a fixed cost and no motion edge."""
+    if native.enabled and links and scores.shape[1] == 6:
+        return native.paths(links, scores, RESTART)
     total = np.empty_like(scores)
     parent = np.empty(scores.shape, dtype=int)
     best = np.zeros(scores.shape[1])

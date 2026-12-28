@@ -26,6 +26,7 @@ How it beats unoriented moving-yellow blob counting:
 """
 from __future__ import annotations
 
+from web import native
 import math
 import time
 from collections import deque
@@ -988,6 +989,38 @@ class FuelLaunchDetector:
         s_thr = self.cfg.net_shoot_thresh if use_net_scoring else self.cfg.shoot_thresh
         p_thr = self.cfg.net_pass_thresh if use_net_scoring else self.cfg.pass_thresh
 
+        if native.enabled:
+            values = [t_s, win, use_net_scoring, self.L, self.alliance_zone_x, s_thr, p_thr,
+                      self.cfg.defender_suppress_dist_m]
+            targets = {}
+            for rk, (rx, ry, alliance) in robot_meta.items():
+                kind, targets[rk] = self._robot_target_3d(alliance, rx, ry)
+                hist = self._history.setdefault(rk, deque())
+                hub = self.hub_targets.get(alliance, (4.625, self.W * 0.5, 1.85))
+                values.extend([rx, ry, alliance == "blue", kind == "shooting", net_probs.get(rk, -1),
+                               str(rk) in corner_real_keys and str(rk) not in main_real_keys,
+                               per_robot_shoot.get(rk, 0), per_robot_pass.get(rk, 0),
+                               net_lags.get(rk, 0), *hub[:2], len(hist)])
+                values.extend(v for row in hist for v in row)
+            rows = native.call("launch", values, 8 * len(robot_meta))
+            states = {}
+            for i, (rk, (rx, ry, alliance)) in enumerate(robot_meta.items()):
+                shoot, passing, skip, mean_s, mean_p, lag, dist, action = rows[8*i:8*i+8]
+                hist = self._history[rk]
+                hist.append((float(t_s), shoot, passing))
+                for _ in range(int(skip)):
+                    hist.popleft()
+                states[rk] = {
+                    "robot": rk, "alliance": alliance, "x": round(rx, 2), "y": round(ry, 2),
+                    "shoot_score": round(mean_s, 3), "pass_score": round(mean_p, 3),
+                    "action": ("idle", "shooting", "passing")[int(action)],
+                    "target": [round(v, 2) for v in targets[rk][:2]],
+                    "t_lag_s": round(lag, 3), "has_box": bool(str(rk) in real_box_keys),
+                    "dist_hub_m": round(dist, 2),
+                }
+            self._last_states = states
+            perf_tick(self.perf, "launch.smooth", _t)
+            return states
         raw_scores: dict[str, tuple[float, float, str, tuple[float, float, float], float]] = {}
         for rk, (rx, ry, alliance) in robot_meta.items():
             kind, tgt3 = self._robot_target_3d(alliance, rx, ry)
@@ -1094,6 +1127,40 @@ def extract_volleys(timeline: Sequence[tuple[float, dict[str, dict]]],
             if st.get("action") in ("shooting", "passing"):
                 by_robot.setdefault(rk, []).append((float(t_s), st))
 
+    if native.enabled:
+        out = []
+        for robot, pts in sorted(by_robot.items()):
+            pts.sort(key=lambda pair: pair[0])
+            rows = [min_volley_s, merge_gap_s, L, W]
+            for t, st in pts:
+                shooting = st["action"] == "shooting"
+                score = st["shoot_score" if shooting else "pass_score"]
+                lag = (st.get("t_lag_s") or 0) if compensate_lag else 0
+                tgt = st.get("target") or [4.62, W * 0.5]
+                rows.extend([t, shooting, score, lag, st["x"], st["y"],
+                             str(st["alliance"]).lower() == "red", *tgt[:2]])
+            result = native.call("volleys", rows, len(pts) * 14)
+            for i, (_, st) in enumerate(pts):
+                end, first, last, dur, score, x, y, ax, ay, dist = result[14*i:14*i+10]
+                if not end:
+                    continue
+                positions = []
+                for j in range(i, int(end)):
+                    sample, t, rx, ry = result[14*j+10:14*j+14]
+                    row = pts[j][1]
+                    if sample:
+                        positions.append([round(float(v), 2) for v in (t, row["x"], row["y"], rx, ry)])
+                tail = pts[int(end)-1][1]
+                out.append({
+                    "robot": robot, "alliance": st["alliance"], "action": st["action"],
+                    "t_start": round(first, 2), "t_end": round(last, 2), "duration_s": round(dur, 2),
+                    "mean_score": round(score, 3), "mean_pos": [round(x, 2), round(y, 2)],
+                    "mean_pos_alliance": [round(ax, 2), round(ay, 2)],
+                    "start_pos": [round(float(st[k]), 2) for k in ("x", "y")],
+                    "end_pos": [round(float(tail[k]), 2) for k in ("x", "y")],
+                    "mean_dist_to_target_m": round(dist, 2), "positions": positions, "target": st["target"],
+                })
+        return sorted(out, key=lambda x: (x["t_start"], x["robot"]))
     volleys = []
     for rk, pts in sorted(by_robot.items()):
         pts.sort(key=lambda p: p[0])

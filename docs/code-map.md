@@ -14,6 +14,7 @@ The [workspace](../web/workspace.blood) contains the scorer, launcher and local 
 | Calibration, camera motion and season geometry | [vision](../web/vision/README.md), `host/calibrate*.blood`, `host/viewplan.blood` | `tests/test_native_calibration.py`, CASND QM14, HOP 2025 QM2 |
 | Detection, masks and camera workers | `host/tracking.blood`, `host/prefetch.blood`, `inference/sequence.blood`, `inference/selective*.blood` | `tests/test_native_views.py`, Curie QM11 |
 | Fusion, coasting and robot continuity | `inference/fusion.blood`, `inference/tracker.blood`, `inference/registry.blood` | Curie QM8 and HOP QM45 |
+| [Whole-match scoring](whole-match-jobs.md) | `host/whole_*.blood`, `identity/whole_*.blood`, `blood/paths.blood` | Compare saved paths, score credit and exports with the same source frame grid |
 | Readers, identity and post-match lineup | [identity](../web/identity/README.md), [judge](../web/judge/README.md), `host/reader_*.blood`, `host/resolve.blood`, `host/announcer.blood` | Curie QM8 followed by QM11, inspect reader results and changes in identity |
 | Season rules, match clock and point attribution | [scoring](../web/scoring/README.md), `host/scan.blood`, `host/process.blood` | Scoreboard and autonomous boundary on each replay |
 | SQLite, replay data and rendering | [storage](../web/storage/README.md), `host/results.blood`, `host/replays.blood`, [HUD](../web/hud/README.md) | End-to-end calibrated job, byte ranges, label edits and re-render |
@@ -24,9 +25,9 @@ The [workspace](../web/workspace.blood) contains the scorer, launcher and local 
 
 1. The launcher resolves the hardware profile and model locations. The scorer takes settings from the request, runtime overrides, environment and defaults in that order. A job keeps its snapshot across subsequent changes to `/api/settings`.
 2. Event loading supplies rosters and camera context. Calibration review selects versions by match order. [Field coordinates](../data/field/FIELD_REFERENCE.md) are metres from the blue end.
-3. `POST /api/infer` accepts the video. Connect to `/ws/infer/<id>` and send the identification message. Follow `run_video` in [process.blood](../web/host/process.blood) through clock scanning, view selection, SAM tracking, analysis, identity resolution and persistence. The job count and the number of simultaneous camera workers are independent controls.
+3. `POST /api/infer` accepts the video. Connect to `/ws/infer/<id>` and send the identification message. Follow `run_video` in [process.blood](../web/host/process.blood) through clock scanning, view selection, detector tracking, analysis, identity resolution and persistence. The job count and the number of simultaneous camera workers are independent controls.
 4. A fused detection can have observations from several cameras. A slot can change occupants. A team number may remain unknown. The replay stores both projection and identity evidence. Review possible errors against the source video.
-5. Wait for the replay row, `web/replays/<id>/meta.json` and the window-label result when enabled. Rendering can finish later. Inspect `degradation_warnings`, `window_labels`, reader results and diagnostics. Successful WebSocket delivery alone does not establish that all model stages succeeded.
+5. The final pass uses the full recording to solve six team paths. Check `summary.whole_match.status` and `summary.path_source`. Wait for the replay row, `web/replays/<id>/meta.json` and the window-label result when enabled. Rendering can finish later. Inspect `degradation_warnings`, `window_labels`, reader results and diagnostics. Successful WebSocket delivery alone does not establish that all model stages succeeded.
 
 ## Research and training
 

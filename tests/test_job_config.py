@@ -13,7 +13,8 @@ def test_defaults_without_env(monkeypatch):
     for knob in KNOBS:
         monkeypatch.delenv(knob.env, raising=False)
     cfg = JobConfig()
-    assert cfg.tracking_backend == "sam3"
+    assert cfg.tracking_backend == "detector"
+    assert cfg.whole_match is True
     assert cfg.sam2_model_size == "small"
     assert cfg.sam3_track_fps == 10.0      # 5 -> 10 Nov 17 2026
     assert cfg.sam3_export_scale == 0.5

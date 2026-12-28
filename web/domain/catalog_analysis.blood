@@ -92,6 +92,10 @@ pub fn register_analysis(mut entries: Vec<Setting>) {
         name: "camera_segments_transfer", env: "CAMERA_SEGMENTS_TRANSFER", kind: "bool", initial: "True",
         section: "Fusion & field position", status: "Experimental"
     })
+    entries.push(Setting {
+        name: "whole_match", env: "WHOLE_MATCH", kind: "bool", initial: "True",
+        section: "Identity & votes"
+    })
     // Record immutable evidence for offline evaluation only. No extra inference.
     entries.push(Setting {
         name: "hindsight_capture", env: "HINDSIGHT_CAPTURE", kind: "bool", initial: "False",

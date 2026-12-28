@@ -135,13 +135,19 @@ def replay_from_meta(meta: dict, *, src_fps=None, fingerprint=None):
     return SimpleNamespace(**row)
 
 
-def load_replay(row: dict, score_shift_m: float = 0.0, meta_path=None):
+def load_replay(row: dict, score_shift_m: float = 0.0, meta_path=None, *, whole_match=False, measured_only=False):
     path = Path(meta_path) if meta_path else REPLAYS_DIR / row["id"] / "meta.json"
     if not meta_path and not path.exists():
         path = _resolve(row.get("meta_path"))
     if path is None or not path.exists():
         raise FileNotFoundError(f"meta.json missing for replay {row['id']}")
-    meta = json.loads(path.read_text())
+    if measured_only and not whole_match:
+        raise ValueError("Use --measured-only with --whole-match.")
+    if whole_match:
+        meta = evaluate("whole-meta", path.resolve(), row["id"], row.get("match_key") or "",
+                        *(["--measured-only"] if measured_only else []))
+    else:
+        meta = json.loads(path.read_text())
     key = row.get("match_key") or ""
     if score_shift_m:
         meta = _shift_meta(meta, key.split("_")[0], key, score_shift_m)
@@ -156,7 +162,8 @@ def score_replay(replay_id: str, *, period: str = "full", match_radius_m: float 
                  gt_dir: Path = GT_DIR, force: bool = False, eval_step_s: float = 0.25,
                  lag_ms: float = 0.0, details: bool = False,
                  gt_docs: Optional[list] = None, score_shift_m: float = 0.0,
-                 meta_path: Optional[str] = None) -> dict:
+                 meta_path: Optional[str] = None, whole_match: bool = False,
+                 measured_only: bool = False) -> dict:
     """Score one replay against its match's GT. Never raises for expected
     failures (no GT, alignment, missing files): returns ``{"error": ...}``."""
     try:
@@ -184,6 +191,10 @@ def score_replay(replay_id: str, *, period: str = "full", match_radius_m: float 
                 args.extend(["--gt-docs", docs_path])
             if meta_path:
                 args.extend(["--meta", Path(meta_path).resolve()])
+            if whole_match:
+                args.append("--whole-match")
+            if measured_only:
+                args.append("--measured-only")
             if force:
                 args.append("--force")
             if details:
@@ -277,6 +288,8 @@ def main() -> None:
     ap.add_argument("--meta", default=None, metavar="FILE",
                     help="with --replay: score this meta.json (e.g. an offline relabel) "
                          "instead of the replay's own")
+    ap.add_argument("--whole-match", action="store_true")
+    ap.add_argument("--measured-only", action="store_true")
     ap.add_argument("--json", help="write full results JSON here")
     ap.add_argument("--details", action="store_true", help="include per-sample records in --json")
     ap.add_argument("--force", action="store_true",
@@ -287,7 +300,8 @@ def main() -> None:
 
     kw = dict(period=a.period, match_radius_m=a.match_radius, gt_dir=Path(a.gt_dir),
               force=a.force, eval_step_s=a.eval_step, lag_ms=a.lag_ms, details=a.details,
-              score_shift_m=a.score_shift, meta_path=a.meta)
+              score_shift_m=a.score_shift, meta_path=a.meta,
+              whole_match=a.whole_match, measured_only=a.measured_only)
     if a.replay:
         ids = [a.replay]
     else:

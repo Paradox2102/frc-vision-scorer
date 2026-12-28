@@ -3,8 +3,8 @@ namespace domain
 pub fn register_tracking(mut entries: Vec<Setting>) {
     // --- tracking backend ---
     entries.push(Setting {
-        name: "tracking_backend", env: "TRACKING_BACKEND", kind: "str", initial: "sam3",
-        section: "Tracking backend", choices: ["sam2", "sam3"]
+        name: "tracking_backend", env: "TRACKING_BACKEND", kind: "str", initial: "detector",
+        section: "Tracking backend", choices: ["sam2", "sam3", "detector"]
     })
     entries.push(Setting {
         name: "sam2_model_size", env: "SAM2_MODEL_SIZE", kind: "str", initial: "small",

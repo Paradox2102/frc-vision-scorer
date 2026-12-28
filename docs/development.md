@@ -41,6 +41,8 @@ The [hand labels](../data/eval/ground_truth/) are included. Videos are local. Pr
 
 ## Accuracy
 
+[Whole-match paths](whole-match-jobs.md) drive scoring and exports by default. Compare the detector with SAM 3 on the same footage or render masks on a saved replay.
+
 For a configuration experiment, choose one variable. For example, on a Balanced baseline this changes the tracking rate from 10 to 5 fps.
 
 ```bash
@@ -68,7 +70,7 @@ Named runs reject incomplete replays, tracker fallback and failed final reads. F
 | Cannot load the event or recording | Check the TBA read key, event key, Deno and FFmpeg. Try a local MP4. The event still supplies the roster. |
 | Calibration never finishes | Check `/api/calibration/auto/status?event=2026cur`, then review the solve at `/calibrate`. Verify the camera crop and field season before adjusting tracking. |
 | Reversed numbers or corners that changed ends | Check [camera orientation](#camera-orientation) and the per-match calibration previews. |
-| Job completed unusually fast | Look for Kalman fallback, selective fallback or propagation errors in `web/logs/`. Check `summary.tracking_backend_used` and `summary.timings` in `web/replays/<id>/meta.json`. Confirm base SAM 3 access in the actual runtime. |
+| Job completed unusually fast | Look for Kalman fallback, selective fallback or propagation errors in `web/logs/`. Check `summary.tracking_backend_used` and `summary.timings` in `web/replays/<id>/meta.json`. The default detector run has `detector_tracking` timing and no SAM propagation. Verify `summary.path_source` is `whole_match`. |
 | Missing or stale team numbers | Check the roster and `summary.window_labels` for `aborted`, `request_errors` and `lineup_failed`. PARSeq reads digits locally. Lineup matching uses the configured judge. Check the [first-match guide](scouting.md#check-the-first-match). |
 | No score | Verify the match has hand labels, a complete replay in `frc_scorer.db`, the matching source video and a usable time alignment. QM11 has no hand labels. |
 | Job is slower than the benchmark | The [preset test](../benchmarks/README.md) covers a single synthetic view. Compare `wall_final_s` across real jobs. Check actual camera workers, CPU budget and reader scheduling. |

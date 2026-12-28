@@ -1338,7 +1338,7 @@ body[data-mode="debug"] .mode-toggle-btn[data-mode="debug"] {
     flex: 1; display: flex; align-items: center; justify-content: center; gap: 10px;
     min-height: 240px; color: var(--text-secondary); font-size: 0.95rem;
 }
-.replay-render-bar { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
+.replay-render-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
 .replay-render-stats { margin-top: 8px; font-size: 0.8rem; color: var(--text-secondary); }
 .replay-render-stats .warn { color: var(--orange); }
 
@@ -1367,6 +1367,7 @@ body[data-mode="debug"] .mode-toggle-btn[data-mode="debug"] {
 .replay-player-label { font-weight: 600; font-size: 1rem; }
 .replay-player-id { font-size: 0.7rem; color: var(--text-secondary); font-family: monospace; opacity: 0.7; }
 .replay-export-group { margin-left: auto; display: flex; gap: 0.5rem; }
+#replayPathBar:not([hidden]),
 #replayOrientationBar:not([hidden]) {
     display: flex;
     align-items: center;
@@ -1376,8 +1377,8 @@ body[data-mode="debug"] .mode-toggle-btn[data-mode="debug"] {
     font-size: 0.85rem;
 }
 #replayOrientationBar label { cursor: pointer; }
-#replayOrientationNote { color: var(--text-secondary); }
-#replayOrientationData { margin-left: auto; color: var(--text-primary); }
+#replayPathStatus, #replayOrientationNote { color: var(--text-secondary); }
+#replayDownloadPaths, #replayOrientationData { margin-left: auto; color: var(--text-primary); }
 a.btn-small { text-decoration: none; cursor: pointer; display: inline-flex; align-items: center; }
 
 /* Keep the video fixed as the SCORING EVENTS list grows. By default the grid

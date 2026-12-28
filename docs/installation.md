@@ -36,7 +36,8 @@ Open [localhost:8004](http://localhost:8004) and [check the first match](../READ
 | Stage | Default | Where it comes from |
 |---|---|---|
 | Event schedule, rosters and video links | The Blue Alliance | A TBA read key and network access |
-| Detection and identity tracking | det_v5 detectors, S4 robot embedder, SAM 3 | Git LFS for our models, a separate gated Hugging Face download for SAM 3 |
+| Detection and identity tracking | det_v5 detectors, S4 robot embedder, S1 digits | Git LFS |
+| Optional masks | SAM 3 | Gated Hugging Face download or local checkpoint |
 | Live bumper reads and lineup matching | Local Gemma 4 E4B FRC Judge on NVIDIA | Gemma base model from Hugging Face and our v3 adapter from Git LFS |
 | Post-match digit reads | PARSeq (S1) and the bumper detector | Git LFS, including when you choose hosted Jev |
 | Announcer notes, when audio and a roster are available | Whisper and the local Gemma judge | Additional model download. Set `ANNOUNCER=0` to skip. Hosted Jev skips this stage. |
@@ -102,7 +103,7 @@ in the launcher or run `./parallax benchmark --apply` to save the result.
 The launcher saves keys under **Credentials**. If you use manual setup or direct Compose, edit `.env` in the repository root instead. Keep both private.
 
 1. Set `TBA_API_KEY` to a [TBA read key](https://www.thebluealliance.com/account).
-2. Request access to [facebook/sam3](https://huggingface.co/facebook/sam3).
+2. For optional replay masks or SAM tracking, request access to [facebook/sam3](https://huggingface.co/facebook/sam3).
    Once approved, set `HF_TOKEN` to a [read token](https://huggingface.co/settings/tokens)
    from that account. If you already have `sam3.pt`, you can set
    `SAM3_CHECKPOINT` to its readable path instead.
@@ -111,7 +112,7 @@ The launcher saves keys under **Credentials**. If you use manual setup or direct
 **Local Gemma on NVIDIA.** Request [Gemma 4 E4B access](https://huggingface.co/google/gemma-4-E4B-it) with the same account. Leave both `JEV_URL` and `JEV_TYPESAFE_API_TOKEN`
 commented out. The app starts the judge on demand at
 `http://127.0.0.1:8105/v1/systemone`. Leave `JUDGE_PHASE_EXCLUSIVE=1`
-on 24 GB GPUs so SAM 3 and Gemma take turns using the GPU.
+on 24 GB GPUs so tracking, Gemma and optional SAM 3 overlays can share the GPU.
 
 **Hosted TypeSafe Jev.** Use this option for the Mac setup and for judge
 calls on AMD. It is also available on NVIDIA. Uncomment both lines in

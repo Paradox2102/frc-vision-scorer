@@ -69,12 +69,13 @@ pub fn launch_plan(hw:Hardware,cfg:Config,inputs:Map<str,str>) -> Plan {
     }
     if !(plan.credentials.get("TBA_API_KEY") ?? false) {plan.notes.push("Add a TBA read key before scouting an event.")}
     if !(plan.credentials.get("HF_TOKEN") ?? false) && (inputs.get("SAM3_CHECKPOINT") ?? "").is_empty() {
-        plan.notes.push("SAM 3 needs an approved Hugging Face token or cached weights.")
+        plan.notes.push("Optional SAM 3 overlays need an approved Hugging Face token or cached weights.")
     }
     let env:Map<str,str>=Map.new()
     env.insert("FRC_HOST","127.0.0.1")
     env.insert("FRC_PORT","${cfg.port}")
-    env.insert("TRACKING_BACKEND","sam3")
+    env.insert("TRACKING_BACKEND","detector")
+    env.insert("WHOLE_MATCH","1")
     env.insert("SAM3_TRACK_FPS",if cfg.mode=="speed" {"5"}else if cfg.mode=="detail" {"15"}else{"10"})
     env.insert("SAM3_CHUNK_FRAMES","${cfg.chunk}")
     env.insert("CORNER_TRACK_STRIDE","2")

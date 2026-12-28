@@ -1,6 +1,6 @@
 # Running Parallax in Blood
 
-This guide covers the `codex/parallax-blood` worktree. The earlier [cloud comparison](blood-pipeline.md) measured a Python application using shared libraries. This branch starts three native programs. The [code map](code-map.md) follows a job from the launcher to the export.
+This guide covers the `codex/parallax-blood` worktree. The earlier [cloud comparison](blood-pipeline.md) measured a Python application using shared libraries. This branch starts three native programs. The [full-match comparison](blood-validation.md) covers detector performance, tracking accuracy and the differences in team credit. The [code map](code-map.md) follows a job from the launcher to the export.
 
 | Executable under `.parallax-dev/blood/` | Blood entry point | Responsibilities |
 |---|---|---|

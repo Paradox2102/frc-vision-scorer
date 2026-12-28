@@ -68,6 +68,7 @@ def test_creation_requires_guard(monkeypatch, tmp_path, answer):
             raise TimeoutError("lost response")
 
     monkeypatch.setattr(cloud_provider, "jl", fake)
+    monkeypatch.delenv("PARALLAX_JARVIS_GUARD_ARN", raising=False)
     monkeypatch.delenv("PARALLAX_JARVIS_GUARD_HOST", raising=False)
     if answer:
         monkeypatch.setenv("PARALLAX_JARVIS_GUARD_HOST", "otherhost")

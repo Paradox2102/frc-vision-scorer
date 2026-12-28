@@ -12,7 +12,16 @@ rates and capacity without creating an instance.
 
 ## Independent Jarvis timeout
 
-Automatic Jarvis rentals require an always-on Linux SSH host independent of
+For automatic rentals choose the [serverless AWS guard](../jarvis_timeout/README.md)
+or the SSH guard below. Both must confirm the original job deadline before
+provisioning. The scorer keeps its normal early cleanup path for both.
+Set `PARALLAX_JARVIS_GUARD_ARN` to use AWS Step Functions and Lambda without
+maintaining a second host. This setting takes precedence over SSH. Failed
+arming blocks rental, with no automatic fallback to another backend.
+
+### Optional SSH guard
+
+The SSH option requires an always-on Linux host independent of
 the scorer, with a synchronized clock, Python 3.10+, systemd user services,
 and a noninteractive `jl` login for the same account. Configure the guard
 account with user lingering enabled so services survive logout. Ensure

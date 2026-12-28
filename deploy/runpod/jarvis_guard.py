@@ -13,9 +13,16 @@ from pathlib import Path
 
 
 def guard_host():
+    from . import jarvis_aws
+
+    arn = jarvis_aws.configured()
+    if arn:
+        return arn
     host = os.environ.get("PARALLAX_JARVIS_GUARD_HOST", "")
     if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.@-]*", host):
-        raise RuntimeError("Configure PARALLAX_JARVIS_GUARD_HOST before renting")
+        raise RuntimeError(
+            "Configure PARALLAX_JARVIS_GUARD_ARN or PARALLAX_JARVIS_GUARD_HOST before renting"
+        )
     return host
 
 
@@ -26,6 +33,10 @@ def arm(host, name, deadline):
         and 60 < deadline - time.time() <= 7200
     ):
         raise ValueError("Invalid Jarvis rental name or deadline")
+    if host.startswith("arn:"):
+        from . import jarvis_aws
+
+        return jarvis_aws.arm(host, name, deadline)
     before = time.time()
     boot = Path("/proc/sys/kernel/random/boot_id")
     source = Path(__file__).read_text()

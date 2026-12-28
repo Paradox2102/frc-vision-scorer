@@ -1,0 +1,70 @@
+namespace bumper
+
+// One pass of whole_match.best_paths. Each window holds (lo, end) and
+// costs for [lo, start) x [start, end). Parent indices are one-based.
+// Zero means no predecessor. Strict comparisons keep the first tied path.
+@export("best_paths")
+pub fn best_paths(
+    windows: [u64], costs: [f64], scores: [f64], restart: f64,
+    mut chosen: [u8], mut total: [f64]
+) -> u32 {
+    let teams: u64 = 6
+    if scores.len() % teams != 0 || windows.len() % 2 != 0 ||
+        chosen.len() != scores.len() || total.len() != scores.len() {
+        return 0
+    }
+    let parents = Vec.filled<u64>(scores.len(), 0)
+    let best = Vec.filled<f64>(teams, 0.0)
+    let ends = Vec.filled<u64>(teams, 0)
+    let a: u64 = 0
+    let offset: u64 = 0
+    for w in 0..(windows.len() / 2) {
+        let lo = windows[2 * w]
+        let b = windows[2 * w + 1]
+        if lo > a || b <= a || b > scores.len() / teams { return 0 }
+        let width = b - a
+        if a - lo > (costs.len() - offset) / width { return 0 }
+        for j in a..b {
+            for k in 0..teams {
+                let ix = j * teams + k
+                chosen[ix] = 0
+                total[ix] = best[k] - restart
+                parents[ix] = ends[k]
+            }
+            for i in lo..a {
+                let cost = costs[offset + (i - lo) * width + (j - a)]
+                for k in 0..teams {
+                    let ix = j * teams + k
+                    let score = total[i * teams + k] - cost
+                    if score > total[ix] {
+                        total[ix] = score
+                        parents[ix] = i + 1
+                    }
+                }
+            }
+        }
+        // Only publish the new best after scoring this entire frame.
+        for j in a..b {
+            for k in 0..teams {
+                let ix = j * teams + k
+                total[ix] += scores[ix]
+                if total[ix] > best[k] {
+                    best[k] = total[ix]
+                    ends[k] = j + 1
+                }
+            }
+        }
+        offset += (a - lo) * width
+        a = b
+    }
+    if a != scores.len() / teams || offset != costs.len() { return 0 }
+    for k in 0..teams {
+        let cursor = ends[k]
+        while cursor != 0 {
+            let ix = (cursor - 1) * teams + k
+            chosen[ix] = 1
+            cursor = parents[ix]
+        }
+    }
+    1
+}

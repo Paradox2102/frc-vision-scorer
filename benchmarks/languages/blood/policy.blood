@@ -1,0 +1,69 @@
+namespace bumper
+
+@repr(C)
+pub struct Query {
+    now: f64, last: f64, success: f64, until: f64, confidence: f64,
+    audit: f64, wait: f64, fast: f64, medium: f64, slow: f64,
+    confirmed: u32, immediate: u32, failed: u32, moved: u32, gate: u32, count: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Decision {
+    priority: f64, reason: u32, due: u32, audit: u32
+}
+
+// These codes cross the Python boundary in compare.py.
+priv const IMMEDIATE: u32 = 1
+priv const BACKED_OFF: u32 = 2
+priv const NO_NEW_VIEW: u32 = 3
+priv const AUDIT_DUE: u32 = 4
+priv const AUDIT_NOT_DUE: u32 = 5
+priv const RETRY: u32 = 6
+priv const NOT_DUE: u32 = 7
+
+priv fn decide(q: Query) -> Decision {
+    if q.immediate == 1 { return Decision { priority: 10.0, reason: IMMEDIATE, due: 1, audit: 0 } }
+    if q.now < q.until { return Decision { priority: 0.0, reason: BACKED_OFF, due: 0, audit: q.confirmed } }
+    let elapsed = q.now - q.last
+    if q.gate == 1 && q.confirmed == 0 && q.failed == 1 && q.moved == 0 && elapsed < q.wait {
+        return Decision { priority: 0.0, reason: NO_NEW_VIEW, due: 0, audit: 0 }
+    }
+    if q.confirmed == 1 {
+        let age = q.now - q.success
+        if age >= q.audit {
+            return Decision { priority: 1.0 + (age - q.audit) * 0.01, reason: AUDIT_DUE, due: 1, audit: 1 }
+        }
+        return Decision { priority: 0.0, reason: AUDIT_NOT_DUE, due: 0, audit: 1 }
+    }
+    let interval = q.slow
+    let base: f64 = 3.0
+    if q.count >= 4 || q.confidence < 0.4 {
+        interval = q.fast
+        base = 5.0
+    } else if q.count >= 2 || q.confidence < 0.7 {
+        interval = q.medium
+        base = 4.0
+    }
+    if elapsed >= interval {
+        return Decision { priority: base + (elapsed - interval) * 0.1, reason: RETRY, due: 1, audit: 0 }
+    }
+    Decision { priority: 0.0, reason: NOT_DUE, due: 0, audit: 0 }
+}
+
+@export("read_decision")
+pub fn read_decision(q: Query) -> Decision { decide(q) }
+
+test "audit at exactly the deadline" {
+    let q = Query { now: 31.0, last: 15.0, success: 1.0, until: 0.0, confidence: 0.9,
+        audit: 30.0, wait: 8.0, fast: 0.75, medium: 1.25, slow: 2.0,
+        confirmed: 1, immediate: 0, failed: 1, moved: 0, gate: 1, count: 2 }
+    assert decide(q).reason == AUDIT_DUE
+}
+
+test "an immediate request wins over backoff and a stale view" {
+    let q = Query { now: 10.0, last: 9.0, success: 0.0, until: 12.0, confidence: 0.2,
+        audit: 30.0, wait: 8.0, fast: 0.75, medium: 1.25, slow: 2.0,
+        confirmed: 0, immediate: 1, failed: 1, moved: 0, gate: 1, count: 4 }
+    assert decide(q).reason == IMMEDIATE
+}

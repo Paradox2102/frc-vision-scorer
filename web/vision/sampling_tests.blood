@@ -1,0 +1,66 @@
+namespace vision
+
+priv fn stack_test() -> bool fails { Error } {
+    let frames:Vec<Frame> = []
+    for j in 0..33u64 {
+        let frame = Frame.black(17,2)?
+        for i in 0..frame.bgr.len() { frame.bgr[i] = ((19*i*j + 53*j)%256).to_u8() }
+        frames.push(move frame)
+        let image = median_of_frames(frames)?
+        for i in 0..image.bgr.len() {
+            let values:Vec<u8> = []
+            for f in frames { values.push(f.bgr[i]) }
+            values.sort()
+            assert image.bgr[i] == values[frames.len()/2]
+        }
+    }
+    let hits:Vec<Detection> = []
+    for x in [12.0f64,14.0,10.0,10.0,70.0] {
+        hits.push(Detection{id:1,corners:[xy(x,0.0),xy(x,4.0),xy(8.0,4.0),xy(8.0,0.0)]})
+    }
+    hits.push(Detection{id:2,corners:[xy(1.0,2.0),xy(1.0,4.0),xy(3.0,4.0),xy(3.0,2.0)]})
+    let agg = aggregate_tag_corners(hits,5.0)?
+    assert agg.corners[0].corners[0].x == 11.0 && agg.diagnostics[0].inliers == 4
+    assert (agg.diagnostics[0].std_px-0.414578098795).abs() < 1e-9
+    let low = low_support_tags(agg.diagnostics,5,0.05)
+    low.len() == 1 && low[0] == 2
+}
+
+test "temporal upper median, median absolute deviation filtering and low support exclusions" {
+    assert stack_test() ?? false
+}
+
+priv fn sample_test() -> bool needs { Media, std.sys.Env,std.sys.Fs,std.sys.Process }
+        fails { Error,std.sys.IoError } {
+    let cfg = AutoConfig { t_lo:0.0,t_hi:1.0,stride_sec:0.1,median_frames:7,validate_samples:4 }
+    let info = VideoInfo { width:200,height:200,frames:4,fps:10.0 }
+    let indices = sample_indices(info,cfg,true)?
+    assert indices.len() == 4 && indices[0] == 0 && indices[3] == 3
+    if !has_apriltag() { return true }
+    let temp = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let path = temp.join("detections.mp4")?
+    let grid = ["00000000","00001100","00100110","01001010","01110010","01110000","01001110","00000000"]
+    let raw = marker(grid,15)?
+    let blank = Frame.black(200,200)?
+    let writer = Writer.open(path,200,200,10.0)?
+    for i in 0..9u64 {
+        if i%3 == 0 { writer.write(blank) ?? { Writer.abort(move writer); fail .Write } }
+        else { writer.write(raw) ?? { Writer.abort(move writer); fail .Write } }
+    }
+    Writer.close(move writer)?
+    let tags:Map<u32,Tag> = Map.new()
+    tags.insert(3,Tag {position:xyz(4.0,2.0,1.5),rotation:Quaternion{w:1.0,x:0.0,y:0.0,z:0.0}})
+    let fm = FieldModel {length_m:16.0,width_m:8.0,season:"test",source_frame:"blue-corner",
+                         tag_size_m:0.1651,tag_family:"tag36h11",tags:move tags}
+    let prep = prepare_inputs(path,Rect{x:0,y:0,width:200,height:200},fm,cfg)?
+    assert prep.info.frames == 9 && prep.best_n == 1 && prep.best_t == .Some(0.1)
+    assert prep.aggregate.corners.len() == 1 && prep.aggregate.diagnostics[0].seen == 6
+    assert prep.stack.len() == 7 && prep.median_decodes.len() == 1
+    assert prep.validation.len() == 4 && prep.validation[0].len() == 0 && prep.validation[1].len() == 1
+    prep.corners(fm,[3]).is_empty()
+}
+
+test "native footage sampling decodes across occlusions, median image and validation windows" {
+    provide { std.sys.Host,Media } { assert sample_test() ?? false }
+}

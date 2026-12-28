@@ -121,16 +121,30 @@ pub fn Lens.pixel(lens:Lens, p:XY) -> XY {
 // Invert OpenCV's default undistortPoints iteration, including its negative
 // radial-scale fallback, dedicated theta model and finite field-of-view.
 pub fn Lens.normal(lens: Lens, uv:XY) -> XY {
-    let p = xy((uv.x-lens.k.a.z)/lens.k.a.x,(uv.y-lens.k.b.z)/lens.k.b.y)
+    invert_distortion(lens,uv,if lens.fisheye { 10 } else { 5 },if lens.fisheye { 1e-8 } else { 0.0 })
+}
+
+// Higher precision for provenance, where a sub-pixel round trip is required.
+pub fn Lens.normal_precise(lens:Lens,uv:XY) -> XY {
+    invert_distortion(lens,uv,200,1e-10)
+}
+
+// Detector pixels with the intrinsic matrix removed, before optical correction.
+pub fn Lens.sensor_point(lens:Lens,uv:XY) -> XY {
+    xy((uv.x-lens.k.a.z)/lens.k.a.x,(uv.y-lens.k.b.z)/lens.k.b.y)
+}
+
+priv fn invert_distortion(lens:Lens,uv:XY,steps:u64,eps:f64) -> XY {
+    let p = lens.sensor_point(uv)
     if lens.fisheye {
         let theta_d = std.num.min(HALF_PI,p.x.hypot(p.y))
-        if theta_d <= 1e-8 { return xy(0.0,0.0) }
+        if theta_d <= eps { return xy(0.0,0.0) }
         let theta = theta_d
-        for _ in 0..10u64 {
+        for _ in 0..steps {
             let step = (fisheye_theta(lens,theta)-theta_d)/gain(lens,theta)
             theta -= step
             if theta < 0.0 { break }
-            if step.abs() < 1e-8 {
+            if step.abs() < eps {
                 let scale = theta.tan()/theta_d
                 return xy(p.x*scale,p.y*scale)
             }
@@ -140,12 +154,13 @@ pub fn Lens.normal(lens: Lens, uv:XY) -> XY {
     let base = if lens.count == 14 { lens.untilt.transform(p) } else { p }
     let q = base
     let d = lens.d
-    for _ in 0..5u64 {
+    for _ in 0..steps {
         let u = q.x*q.x + q.y*q.y
         let inverse = poly(u,d[5],d[6],d[7])/poly(u,d[0],d[1],d[4])
         if inverse < 0.0 { return p }
         let offset = tangential(lens,q,u)
         q = xy((base.x-offset.x)*inverse,(base.y-offset.y)*inverse)
+        if eps > 0.0 && lens.pixel(lens.distort(q)).distance(uv) < eps { break }
     }
     q
 }

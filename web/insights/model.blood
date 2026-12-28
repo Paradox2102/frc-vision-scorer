@@ -28,7 +28,7 @@ priv struct Period {
     start:i64, end:i64, first:f64, last:f64, true_start:Option<i64>
 }
 
-priv fn Period.fps(p:Period) -> f64 {
+priv fn period_fps(p:Period) -> f64 {
     (p.end.to_f64()-p.start.to_f64())/(p.first-p.last)
 }
 
@@ -42,8 +42,8 @@ priv struct Instant {
 }
 
 priv fn clock_fps(c:Clock) -> f64 {
-    if c.teleop is .Some(p) { return p.fps() }
-    if c.auto is .Some(p) { return p.fps() }
+    if c.teleop is .Some(p) { return period_fps(p) }
+    if c.auto is .Some(p) { return period_fps(p) }
     0.0
 }
 
@@ -54,8 +54,8 @@ priv fn clock_at(c:Clock, frame:i64) -> Option<Instant> {
         // One second compensates for the countdown's first tick on video.
         // A detected true start already includes that bias.
         let elapsed = if p.true_start is .Some(f) {
-            (frame.to_f64()-f.to_f64())/p.fps()
-        } else { (frame.to_f64()-p.start.to_f64())/p.fps()+1.0 }
+            (frame.to_f64()-f.to_f64())/period_fps(p)
+        } else { (frame.to_f64()-p.start.to_f64())/period_fps(p)+1.0 }
         if elapsed >= 0.0 && elapsed <= p.first-p.last {
             let remain = std.num.max(p.last,p.first-elapsed)
             return .Some(Instant { frame:frame, t:offset+(p.first-remain),remaining:remain,teleop:teleop })

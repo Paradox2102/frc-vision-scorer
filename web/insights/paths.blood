@@ -1,0 +1,248 @@
+namespace insights
+
+priv struct Segments {
+    ranges:Vec<Vec<u64>> = [], jumps:u64 = 0
+}
+
+priv fn split_path(samples:Vec<Sample>) -> Segments {
+    let segments = Segments {}
+    let start:u64 = 0
+    for i in 1..(samples.len()+1) {
+        if i < samples.len() {
+            let dt = samples[i].time.t-samples[i-1].time.t
+            if dt <= 1.0 {
+                let distance = (samples[i].x-samples[i-1].x).hypot(samples[i].y-samples[i-1].y)
+                if distance <= 7.0*std.num.max(dt,1e-6) {continue}
+                segments.jumps += 1
+            }
+        }
+        segments.ranges.push([start,i-1])
+        start = i
+    }
+    segments
+}
+
+priv fn confidence(mut row:Map<str,std.json.Value>,key:str,values:Vec<Option<f64>>) {
+    let observed:Vec<f64> = []
+    let minimum = std.f64.NAN
+    for v in values {
+        if v is .Some(conf) {
+            observed.push(conf)
+            if !minimum.is_finite() || conf < minimum {minimum = conf}
+        }
+    }
+    num(mut row,"${key}_mean",accurate_mean(observed),4)
+    num(mut row,"${key}_min",minimum,4)
+    put(mut row,"n_with_$key",observed.len())
+}
+
+priv fn weight(points:Vec<Sample>,i:u64,dt:f64) -> f64 {
+    if i+1 < points.len() {std.num.min(dt,points[i+1].time.t-points[i].time.t)} else {dt}
+}
+
+priv fn round_option(v:Option<f64>) -> Option<f64> {
+    if v is .Some(value) {.Some(rounded(value,4))} else {.None}
+}
+
+priv fn camera_columns(mut row:Map<str,std.json.Value>,points:Vec<Sample>,cameras:Draw,legend:Vec<str>,dt:f64) {
+    if !cameras.present {
+        row.insert("cams",.Null)
+        row.insert("camera_s",.Null)
+        return
+    }
+    let masks:Vec<Option<u64>> = []
+    let seconds = Vec.filled<f64>(legend.len()+1,0.0)
+    for i in 0..points.len() {
+        let s = points[i]
+        let mask = draw_mask(cameras,legend,s.time.frame,s.slot)
+        masks.push(mask)
+        if mask is .Some(bits) {
+            let w = weight(points,i,dt)
+            if bits == 0 {seconds[legend.len()] += w}
+            for j in 0..std.num.min(64,legend.len()) {
+                if (bits >> j) & 1 != 0 {seconds[j] += w}
+            }
+        }
+    }
+    let totals:Map<str,std.json.Value> = Map.new()
+    for j in 0..legend.len() {num(mut totals,legend[j],seconds[j],1)}
+    num(mut totals,"none",seconds[legend.len()],1)
+    put(mut row,"cams",masks)
+    put(mut row,"camera_s",totals)
+}
+
+priv fn columns(points:Vec<Sample>,cameras:Draw,legend:Vec<str>,dt:f64) -> Map<str,std.json.Value> {
+    let row:Map<str,std.json.Value> = Map.new()
+    let t:Vec<f64> = []
+    let x:Vec<f64> = []
+    let y:Vec<f64> = []
+    let frame:Vec<i64> = []
+    let detections:Vec<Option<f64>> = []
+    let tracker:Vec<Option<f64>> = []
+    for s in points {
+        t.push(rounded(s.time.t,2))
+        x.push(rounded(s.x,2))
+        y.push(rounded(s.y,2))
+        frame.push(s.time.frame)
+        detections.push(round_option(s.det))
+        tracker.push(round_option(s.tracker))
+    }
+    put(mut row,"t",t)
+    put(mut row,"x",x)
+    put(mut row,"y",y)
+    put(mut row,"frame",frame)
+    put(mut row,"det_conf",detections)
+    put(mut row,"tracker_prob",tracker)
+    let conf:Map<str,std.json.Value> = Map.new()
+    confidence(mut conf,"det_conf",detections)
+    confidence(mut conf,"tracker_prob",tracker)
+    put(mut row,"conf",conf)
+    camera_columns(mut row,points,cameras,legend,dt)
+    put(mut row,"n_points",points.len())
+    if points.len() > 0 {
+        num(mut row,"first_t",points[0].time.t,2)
+        num(mut row,"last_t",points[points.len()-1].time.t,2)
+    } else {
+        row.insert("first_t",.Null)
+        row.insert("last_t",.Null)
+    }
+    row
+}
+
+priv fn robot_path(t:Team,cameras:Draw,legend:Vec<str>,dt:f64) -> Map<str,std.json.Value> {
+    let use_path = t.auto_source.clone().unwrap_or("") == "autonomous_paths" && t.path.len() > 0
+    let auto:f64 = 0.0
+    let tele:f64 = 0.0
+    let confirmed:f64 = 0.0
+    let pts:Vec<Sample> = []
+    if use_path {
+        let times:Vec<f64> = []
+        for s in t.path {
+            let time = rounded(s.time.t,3)
+            if !times.contains(time) {times.push(time)}
+            pts.push(s.clone())
+        }
+        times.sort_by(compare_float)
+        for i in 1..times.len() {auto += std.num.min(times[i]-times[i-1],dt)}
+        auto += dt
+    }
+    for s in t.samples {
+        if s.confirmed {confirmed += 1.0}
+        if s.time.teleop {tele += dt}
+        else if use_path {continue}
+        else {auto += dt}
+        pts.push(s.clone())
+    }
+    pts.sort_by {a,b =>
+        if a.time.t != b.time.t {return compare_float(a.time.t,b.time.t)}
+        compare_float(a.time.frame.to_f64(),b.time.frame.to_f64())
+    }
+    let points:Vec<Sample> = []
+    for s in pts {
+        if points.len() > 0 && points[points.len()-1].time.frame == s.time.frame {continue}
+        points.push(s.clone())
+    }
+    let row = columns(points,cameras,legend,dt)
+    let seen:Map<str,std.json.Value> = Map.new()
+    num(mut seen,"auto",auto,1)
+    num(mut seen,"teleop",tele,1)
+    put(mut row,"seen_s",seen)
+    put(mut row,"auto_source",t.auto_source)
+    put(mut row,"auto_label_share",t.share)
+    num(mut row,"confirmed_share",ratio(confirmed,t.samples.len().to_f64()),3)
+    let pieces = split_path(points)
+    put(mut row,"segments",pieces.ranges)
+    put(mut row,"n_jumps",pieces.jumps)
+    row
+}
+
+priv fn robot_rows(md:Match,cams:Draw,legend:Vec<str>,single:Option<i64>) -> Vec<Map<str,std.json.Value>> {
+    let out:Vec<Map<str,std.json.Value>> = []
+    let ordered:Vec<i64> = []
+    for red in [true,false] {
+        for entry in lineup_roster(md.replay.lineup,red) {
+            if entry is .Some(id) {if !ordered.contains(id) {ordered.push(id)}}
+        }
+    }
+    for t in md.teams {if !ordered.contains(t.id) {ordered.push(t.id)}}
+    let identities = collapse(md.replay.identity_segments)
+    for id in ordered {
+        if single is .Some(target) {if target != id {continue}}
+        for team in md.teams {
+            if team.id != id {continue}
+            let row:Map<str,std.json.Value> = Map.new()
+            put(mut row,"team_number",id)
+            put(mut row,"alliance",side(team.red))
+            put(mut row,"alliance_position",team.station)
+            put(mut row,"path",robot_path(team,cams,legend,md.dt))
+            identity(mut row,id,md,identities)
+            out.push(move row)
+        }
+    }
+    out
+}
+
+priv fn match_seconds(c:Clock,frame:i64) -> f64 {
+    if clock_at(c,frame) is .Some(time) {time.t} else {std.f64.NAN}
+}
+
+priv fn unidentified_piece(md:Match,piece:Vec<Sample>,n:u64,cameras:Draw,legend:Vec<str>) -> Map<str,std.json.Value> {
+    let row = columns(piece,cameras,legend,md.dt)
+    let first = piece[0]
+    let last = piece[piece.len()-1]
+    let slot = first.slot
+    let duration:f64 = 0.0
+    let frames:Set<i64> = Set.new()
+    for i in 0..piece.len() {
+        duration += weight(piece,i,md.dt)
+        let _ = frames.insert(piece[i].time.frame)
+    }
+    let before:Option<i64> = .None
+    let after:Option<i64> = .None
+    let a:i64 = -1
+    let b:i64 = 9223372036854775807
+    let elsewhere:Map<i64,u64> = Map.new()
+    for lab in md.labels {
+        if lab.slot == slot {
+            if lab.frame < first.time.frame && lab.frame >= a {a = lab.frame;before = .Some(lab.id)}
+            if lab.frame > last.time.frame && lab.frame < b {b = lab.frame;after = .Some(lab.id)}
+        } else if frames.contains(lab.frame) {
+            let count = elsewhere.get(lab.id) ?? 0
+            elsewhere.insert(lab.id,count+1)
+        }
+    }
+    let candidates:Vec<i64> = []
+    for entry in lineup_roster(md.replay.lineup,first.red) {
+        let .Some(id) = entry else {continue}
+        if 2*(elsewhere.get(id) ?? 0) < piece.len() {candidates.push(id)}
+    }
+    put(mut row,"track_id","$slot#$n")
+    put(mut row,"slot",slot)
+    put(mut row,"alliance",side(first.red))
+    num(mut row,"duration_s",duration,2)
+    put(mut row,"team_before",before)
+    put(mut row,"team_after",after)
+    num(mut row,"gap_before_s",if before.is_some() {first.time.t-match_seconds(md.clock,a)} else {std.f64.NAN},2)
+    num(mut row,"gap_after_s",if after.is_some() {match_seconds(md.clock,b)-last.time.t} else {std.f64.NAN},2)
+    put(mut row,"candidates",candidates)
+    row
+}
+
+priv fn unidentified(md:Match,cameras:Draw,legend:Vec<str>) -> Vec<Map<str,std.json.Value>> {
+    let slots:Map<str,Vec<Sample>> = Map.new()
+    for pt in md.unknown {slots.push_entry(pt.slot.clone(),pt.clone())}
+    let names = slots.keys()
+    names.sort()
+    let out:Vec<Map<str,std.json.Value>> = []
+    for slot in names {
+        let .Some(points) = slots.get_view(slot) else {continue}
+        let segments = split_path(points)
+        for i in 0..segments.ranges.len() {
+            let range = segments.ranges[i]
+            let pts:Vec<Sample> = []
+            for j in range[0]..(range[1]+1) {pts.push(points[j].clone())}
+            out.push(unidentified_piece(md,pts,i+1,cameras,legend))
+        }
+    }
+    out
+}

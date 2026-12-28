@@ -1,0 +1,170 @@
+namespace vision
+
+@derive(std.Json)
+pub struct AutoConfig {
+    t_lo:f64 = 18.0
+    t_hi:f64 = 1e9
+    stride_sec:f64 = 1.0
+    mad_px:f64 = 5.0
+    min_tags:u64 = 3
+    check_min_tags:u64 = 2
+    verify_min_tags:u64 = 2
+    validate_samples:u64 = 12
+    drift_max_m:f64 = 0.5
+    max_center_shift_m:f64 = 1.0
+    median_frames:u64 = 31
+    locate_init_model:str = "pp_k1"
+    min_full_solve_spread_m:f64 = 2.0
+}
+
+pub fn AutoConfig.verify_floor(cfg:AutoConfig) -> u64 {
+    std.num.max(2u64,std.num.min(cfg.min_tags,cfg.verify_min_tags))
+}
+
+pub struct Prep {
+    crop:Rect
+    info:VideoInfo
+    best_frame:Option<Frame>
+    best_t:Option<f64>
+    best_n:u64
+    aggregate:Aggregate
+    median:Option<Frame>
+    stack:Vec<Frame>
+    median_decodes:Vec<Detection>
+    validation:Vec<Vec<Correspondence>>
+}
+
+priv fn clamp_frame(seconds:f64,fps:f64,n:u64) -> u64 {
+    let f = seconds*fps
+    if f <= 0.0 { return 0 }
+    if !f.is_finite() || f >= n.to_f64() { return n }
+    f.to_u64()
+}
+
+pub fn sample_indices(info:VideoInfo,cfg:AutoConfig,median:bool) -> Vec<u64> fails { Error } {
+    let count = if median { cfg.median_frames } else { std.num.max(1u64,cfg.validate_samples) }
+    if count > 1_000_000 { fail .InvalidCalibration }
+    if count == 0 || info.frames == 0 { return [] }
+    let rate = if info.fps > 0.0 { info.fps } else { 30.0 }
+    let lo = clamp_frame(cfg.t_lo,rate,info.frames)
+    let hi = clamp_frame(cfg.t_hi,rate,info.frames-1)
+    if hi <= lo { lo = 0; hi = info.frames-1 }
+    let indices:Vec<u64> = []
+    let denom = std.num.max(1u64,count-1).to_f64()
+    for i in 0..count {
+        let x = lo.to_f64() + (hi-lo).to_f64()*i.to_f64()/denom
+        let index = if median { x.round_ties_even().to_u64() } else { x.to_u64() }
+        if !median || indices.is_empty() || indices[indices.len()-1] != index { indices.push(index) }
+    }
+    indices
+}
+
+pub fn Frame.median_decodes(image:Frame,family:str) -> Vec<Detection> needs { Media } fails { Error } {
+    let out = image.detect_tags(family)?
+    let seen:Set<u32> = Set.new()
+    for hit in out { seen.insert(hit.id) }
+    for scale in [2u32,3] {
+        let scaled = render(image,image.width*scale,image.height*scale,2)?
+        let hits = scaled.detect_tags(family)?
+        for hit in hits {
+            if !seen.insert(hit.id) { continue }
+            let corners:Vec<XY> = []
+            for p in hit.corners { corners.push(xy(p.x/scale.to_f64(),p.y/scale.to_f64())) }
+            out.push(Detection{id:hit.id,hamming:hit.hamming,margin:hit.margin,corners:move corners})
+        }
+    }
+    out
+}
+
+pub fn prepare_inputs(path:str,crop:Rect,field:FieldModel,cfg:AutoConfig) -> Prep
+        needs { Media } fails { Error } {
+    if !has_apriltag() { fail .MissingDetector }
+    let reader = Reader.open(path)?
+    defer Reader.close(move reader)
+    let info = reader.info
+    if info.frames == 0 { fail .Decode }
+    if info.fps <= 0.0 { info.fps = 30.0 }
+    let indices = sample_indices(info,cfg,true)?
+    let checks = sample_indices(info,cfg,false)?
+    let stride = std.num.max(1u64,clamp_frame(cfg.stride_sec,info.fps,info.frames))
+    // Decode each required frame once. Validation reuses raw detections,
+    // so candidate solves can be checked without reopening the source.
+    let requests:Vec<u64> = []
+    let requested:Set<u64> = Set.new()
+    let check_counts:Map<u64,u64> = Map.new()
+    let median_indices:Set<u64> = Set.new()
+    for index in indices {
+        median_indices.insert(index)
+        if requested.insert(index) { requests.push(index) }
+    }
+    for index in checks {
+        let n = check_counts.get(index) ?? 0
+        check_counts.insert(index,n+1)
+        if requested.insert(index) { requests.push(index) }
+    }
+    let i:u64 = 0
+    while i < info.frames {
+        let t = i.to_f64()/info.fps
+        if t >= cfg.t_lo && t <= cfg.t_hi && requested.insert(i) { requests.push(i) }
+        i += stride
+    }
+    requests.sort()
+    let stack:Vec<Frame> = []
+    let all:Vec<Detection> = []
+    let validation:Vec<Vec<Correspondence>> = []
+    let best:Option<Frame> = .None
+    let best_t:Option<f64> = .None
+    let best_n:u64 = 0
+    for index in requests {
+        let frame = reader.at(index) ?? continue
+        let sub = frame.crop(crop)?
+        let t = index.to_f64()/info.fps
+        let sample = index%stride == 0 && t >= cfg.t_lo && t <= cfg.t_hi
+        let count = check_counts.get(index) ?? 0
+        if sample || count > 0 {
+            let hits = sub.detect_tags(field.tag_family)?
+            if count > 0 {
+                let corr = field.correspondences(hits)?
+                for _ in 0..count { validation.push(corr.clone()) }
+            }
+            if sample {
+                let known:u64 = 0
+                for hit in hits {
+                    if field.tags.contains(hit.id) { known += 1 }
+                    all.push(hit.clone())
+                }
+                if best.is_none() || known > best_n {
+                    best = .Some(sub.clone())
+                    best_n = known
+                    best_t = .Some(t)
+                }
+            }
+        }
+        if median_indices.contains(index) { stack.push(move sub) }
+    }
+    if best.is_none() && stack.is_empty() && validation.is_empty() { fail .Decode }
+    let median:Option<Frame> = .None
+    let decoded:Vec<Detection> = []
+    if !stack.is_empty() {
+        let image = median_of_frames(stack)?
+        let hits = image.median_decodes(field.tag_family)?
+        for hit in hits { if field.tags.contains(hit.id) { decoded.push(hit.clone()) } }
+        median = .Some(move image)
+    }
+    Prep { crop:crop,info:info,best_frame:move best,best_t:best_t,best_n:best_n,
+           aggregate:aggregate_tag_corners(all,cfg.mad_px)?,median:move median,stack:move stack,
+           median_decodes:move decoded,validation:move validation }
+}
+
+pub fn Prep.corners(prep:Prep,field:FieldModel,exclude:[u32]) -> Vec<Detection> {
+    let hits:Vec<Detection> = []
+    let seen:Set<u32> = Set.new()
+    for id in exclude { seen.insert(id) }
+    for d in prep.aggregate.corners {
+        if field.tags.contains(d.id) && seen.insert(d.id) { hits.push(d.clone()) }
+    }
+    for d in prep.median_decodes {
+        if field.tags.contains(d.id) && seen.insert(d.id) { hits.push(d.clone()) }
+    }
+    hits
+}

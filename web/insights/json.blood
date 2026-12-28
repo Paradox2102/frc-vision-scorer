@@ -16,6 +16,7 @@ priv fn num(mut row: Map<str,std.json.Value>, key: str, x: f64, decimals: u64) {
 }
 
 priv fn rounded(x: f64, decimals: u64) -> f64 {
+    if !x.is_finite() {return x}
     std.num.parse_f64(std.text.fmt_f64_fixed_ties_even(x,decimals)) ?? x
 }
 
@@ -80,3 +81,54 @@ priv fn jint(row:std.json.Value,key:str) -> i64 {
 }
 
 priv fn flag(v:bool) -> f64 { if v {1.0} else {0.0} }
+
+priv fn value_number(x:std.json.Value) -> f64 {
+    if x.as_f64() is .Some(v) {return v}
+    if x.as_str() is .Some(s) {return std.num.parse_f64(s.trim()) ?? std.f64.NAN}
+    std.f64.NAN
+}
+
+priv fn index_number(x:std.json.Value,i:u64) -> f64 {
+    let .Some(v) = x.at_view(i) else {return std.f64.NAN}
+    value_number(v)
+}
+
+priv fn jbool(row:std.json.Value,key:str) -> bool {
+    let .Some(value) = row.get_view(key) else {return false}
+    if value.as_bool() is .Some(v) {return v}
+    if value.as_f64() is .Some(v) {return v != 0.0}
+    if value.as_str() is .Some(v) {return !v.is_empty()}
+    value.len() > 0
+}
+
+priv fn otherwise(x:f64,fallback:f64) -> f64 {if x.is_finite() {x} else {fallback}}
+priv fn fixed(x:f64,n:u64) -> str {std.text.fmt_f64_fixed_ties_even(x,n)}
+
+priv fn numbers(xs:std.json.Value) -> Vec<f64> {
+    let values:Vec<f64> = []
+    for i in 0..xs.len() {
+        let v = index_number(xs,i)
+        if v.is_finite() {values.push(v)}
+    }
+    values
+}
+
+priv fn median(xs:Vec<f64>) -> f64 {quantile(xs,0.5)}
+
+// Compensate for accumulated rounding, including sums just either side
+// of a decimal tie when summarizing confidence values.
+priv fn accurate_sum(values:Vec<f64>) -> f64 {
+    let high:f64 = 0.0
+    let low:f64 = 0.0
+    for x in values {
+        let next = high+x
+        if high.abs() >= x.abs() {low += (high-next)+x}
+        else {low += (x-next)+high}
+        high = next
+    }
+    high+low
+}
+
+priv fn accurate_mean(values:Vec<f64>) -> f64 {
+    ratio(accurate_sum(values),values.len().to_f64())
+}

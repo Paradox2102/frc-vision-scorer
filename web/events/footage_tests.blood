@@ -1,0 +1,49 @@
+namespace events
+
+test "calibration chooser separates local footage from uploads and respects match order and default priority" {
+    provide { std.sys.MemFs,storage.SQLite } {
+        for path in [DOWNLOAD_DIR,"data/videos","data/prior_years/2024cur",UPLOAD_DIR] { std.sys.Fs.make_dir_all(path)? }
+        let upload = "web/uploads/video_a01234567890abcdef01234567890abc.mp4"
+        for file in ["data/test_footage/evt_qm10.mp4","data/test_footage/evt_qm2.mp4","data/videos/evt_qm2.mp4",
+                     "data/test_footage/sim render.webm","data/videos/old.mkv","data/videos/notes.txt",
+                     "data/prior_years/2024cur/2024cur_sf1m2.mp4","data/prior_years/2024cur/ignore.mp4",
+                     "web/uploads/video_short.mp4",upload.clone()] {
+            std.sys.Fs.write(file,[5,6])?
+        }
+        let entry = Map.new<str,std.json.Value>()
+        entry.insert("match_key",.Str("evt_qm1"))
+        entry.insert("label",.Str("Qual 1 rerun"))
+        entry.insert("source_video_path",.Str(upload.clone()))
+        let rows = list_calib_videos("evt",[move entry])
+        assert rows.len() == 7
+        assert rows[0].path == upload && rows[0].label == .Some("Qual 1 rerun")
+        assert rows[1].path == "data/test_footage/evt_qm2.mp4" && rows[1].match_default
+        assert rows[2].path == "data/videos/evt_qm2.mp4" && !rows[2].match_default
+        assert rows[3].match_key == .Some("evt_qm10")
+        assert local_video_for("2024cur_sf1m2").is_some()
+        assert !valid_match_key("../../evt_qm1")
+        for path in ["web/uploads/video_short.mp4","web/uploads/other.mp4","data/videos/../../bad.mp4",
+                     "data/videos/notes.txt","https://example.invalid/a.mp4"] {
+            assert (try resolve_calib_video_path(path)).is_err()
+        }
+        let db = storage.open(":memory:")?
+        defer storage.close(move db)
+        assert calibration_videos(db,"").get("videos")?.len() == 7
+    }
+}
+
+test "calibration uploads confine filenames, reject unknown extensions and refuse overwrites" {
+    assert sanitize_calib_video_name("../../evil name!.MP4","")? == "evil_name.mp4"
+    assert sanitize_calib_video_name("C:\\path\\clip.WEBM","e_qm2")? == "e_qm2.webm"
+    assert sanitize_calib_video_name("#!.mov","")? == "video.mov"
+    assert (try sanitize_calib_video_name("invalid.txt","")).is_err()
+    assert (try sanitize_calib_video_name("valid.mkv","e_qm7/../../x")).is_err()
+    provide { std.sys.MemFs,vision.Media } {
+        std.sys.Fs.make_dir_all(DOWNLOAD_DIR)?
+        std.sys.Fs.write("data/test_footage/mine.mp4",[1])?
+        let failure = (try store_calibration_video("mine.mp4","",false,[2])).err() ?? upload_error()
+        assert failure.status == 409 && failure.path == "data/test_footage/mine.mp4"
+        assert (try store_calibration_video("other.mp4","",true,[])).is_err()
+        assert std.sys.Fs.list(DOWNLOAD_DIR)?.len() == 1
+    }
+}

@@ -1,0 +1,104 @@
+namespace events
+
+pub fn push_json_files(directory:str, envelopes:Vec<std.json.Value>) -> std.json.Value
+    needs { std.sys.Fs } fails { Error } {
+    let paths:Vec<str> = []
+    for env in envelopes {
+        let key = label(env,"event_key")?
+        let metric = label(env,"metric")?
+        if !valid_key(key) || !storage.check_name(metric) { fail problem("Invalid export path") }
+        let dir = std.path.join(directory,key)
+        std.sys.Fs.make_dir_all(dir) ?? fail problem("Unable to create export directory")
+        let path = std.path.join(dir,"$metric.json")
+        std.sys.Fs.write_atomic(path,env.encode()) ?? fail problem("Unable to write export file")
+        paths.push(move path)
+    }
+    let result = std.json.object()
+    result.push("sink",.Str("json_file"))
+    result.push("written",list_of(paths))
+    std.json.ObjectBuilder.finish(move result)
+}
+
+pub const MAX_ENVELOPES:u64 = 100
+pub const MAX_BYTES:u64 = 20971520
+priv const BEGIN_BATCH:str = r#"{"envelopes":["#
+priv const END_BATCH:str = "]}"
+
+pub struct Sent { metric:std.json.Value, teams:u64 }
+pub struct Batch { body:str, sent:Vec<Sent> }
+
+priv fn start_batch() -> Batch { Batch {body:BEGIN_BATCH,sent:[]} }
+
+priv fn flush(mut batches:Vec<Batch>, mut batch:Batch) {
+    if batch.sent.is_empty() { return }
+    batch.body.push(END_BATCH)
+    batches.push(std.mem.replace(mut batch,start_batch()))
+}
+
+// RoboRecon replaces a team's complete record on each upsert. Split only at
+// team boundaries and send an oversized single team alone for an explicit
+// server rejection. Count actual UTF-8 wire bytes including JSON punctuation.
+priv fn add_piece(mut batches:Vec<Batch>, mut batch:Batch, body:str, metric:std.json.Value, count:u64,
+                  limit:u64, cap:u64) {
+    if !batch.sent.is_empty() && (batch.sent.len() >= limit || batch.body.len()+1+body.len()+END_BATCH.len() > cap) {
+        flush(mut batches,mut batch)
+    }
+    if !batch.sent.is_empty() { batch.body.push(",") }
+    batch.body.push(body)
+    batch.sent.push(Sent {metric:metric.clone(),teams:count})
+}
+
+priv fn split_envelope(mut batches:Vec<Batch>, mut batch:Batch, env:std.json.Value, limit:u64, cap:u64) {
+    let metric = env.get("metric") ?? .Null
+    let prefix = "{"
+    if env is .Object {keys,values} {
+        for i in 0..keys.len() {
+            if keys.get(i) == "teams" { continue }
+            prefix.push(std.json.encode(keys.get(i)))
+            prefix.push(":")
+            prefix.push(values.get(i).encode())
+            prefix.push(",")
+        }
+    }
+    prefix.push(r#""teams":{"#)
+    let text = prefix.clone()
+    let count:u64 = 0
+    if env.get_view("teams") is .Some(teams) {
+        if teams is .Object {keys,values} {
+            for i in 0..keys.len() {
+                let k = std.json.encode(keys.get(i))
+                let v = values.get(i).encode()
+                let needed = BEGIN_BATCH.len()+text.len()+1+k.len()+1+v.len()+2+END_BATCH.len()
+                if count > 0 && needed > cap {
+                    text.push("}}")
+                    add_piece(mut batches,mut batch,text,metric,count,limit,cap)
+                    count = 0
+                    text = prefix.clone()
+                }
+                if count > 0 { text.push(",") }
+                text.push(k)
+                text.push(":")
+                text.push(v)
+                count += 1
+            }
+        }
+    }
+    text.push("}}")
+    add_piece(mut batches,mut batch,text,metric,count,limit,cap)
+}
+
+pub fn batches(envelopes:Vec<std.json.Value>, limit:u64, cap:u64) -> Vec<Batch> {
+    let output:Vec<Batch> = []
+    let current = start_batch()
+    for env in envelopes {
+        let text = env.encode()
+        if text.len()+BEGIN_BATCH.len()+END_BATCH.len() > cap {
+            split_envelope(mut output,mut current,env,limit,cap)
+        } else {
+            let count = if env.get_view("teams") is .Some(teams) { teams.len() } else { 0u64 }
+            add_piece(mut output,mut current,text,env.get("metric") ?? .Null,count,limit,cap)
+        }
+    }
+    flush(mut output,mut current)
+    output
+}

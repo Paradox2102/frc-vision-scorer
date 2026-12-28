@@ -1,0 +1,238 @@
+namespace vision
+
+pub fn Frame.gray(frame:Frame) -> Vec<u8> needs { Media } fails { Error } {
+    if !frame.valid() { fail .InvalidImage }
+    let plane = Vec.filled<u8>(frame.bgr.len()/3,0)
+    if Media.gray(frame.bgr,frame.width,frame.height,mut plane) == 0 { fail .InvalidImage }
+    plane
+}
+
+priv fn mean_xy(points:[XY]) -> XY {
+    let total = xy(0.0,0.0)
+    for point in points { total.x += point.x; total.y += point.y }
+    xy(total.x/points.len().to_f64(),total.y/points.len().to_f64())
+}
+
+priv fn radial(center:XY,point:XY,factor:f64) -> XY {
+    xy(center.x+(point.x-center.x)*factor,center.y+(point.y-center.y)*factor)
+}
+
+priv fn poly_points(pc:[XY],center:XY,origin:XY,scale:f64,margin:f64) -> Vec<i32> {
+    let points:Vec<i32> = []
+    for p in pc {
+        let q = radial(center,p,margin)
+        points.push(((q.x-origin.x)*scale).round_ties_even().to_i32())
+        points.push(((q.y-origin.y)*scale).round_ties_even().to_i32())
+    }
+    points
+}
+
+priv struct Template { gray:Vec<u8>,mask:Vec<u8>,width:u32,height:u32,origin:XY }
+
+priv fn tag_template(corners:[XY],scale:u32) -> Template needs { Media } fails { Error } {
+    if corners.len() != 4 || scale == 0 || scale > 16 { fail .Dimensions }
+    let center = mean_xy(corners)
+    let lo = xy(std.f64.INFINITY,std.f64.INFINITY)
+    let hi = xy(-std.f64.INFINITY,-std.f64.INFINITY)
+    for p in corners {
+        let q = radial(center,p,1.4)
+        if !(q.x.abs() <= 65536.0 && q.y.abs() <= 65536.0) { fail .Dimensions }
+        lo.x = std.num.min(lo.x,q.x.floor()-2.0)
+        lo.y = std.num.min(lo.y,q.y.floor()-2.0)
+        hi.x = std.num.max(hi.x,q.x.ceil()+2.0)
+        hi.y = std.num.max(hi.y,q.y.ceil()+2.0)
+    }
+    let w = (hi.x-lo.x).to_u32()*scale+1
+    let h = (hi.y-lo.y).to_u32()*scale+1
+    if w > 4096 || h > 4096 { fail .Dimensions }
+    let gray = Vec.filled<u8>(w.to_u64()*h.to_u64(),0)
+    let mask = Vec.filled<u8>(gray.len(),0)
+    let outer = poly_points(corners,center,lo,scale.to_f64(),1.4)
+    let tag = poly_points(corners,center,lo,scale.to_f64(),1.0)
+    let inner = poly_points(corners,center,lo,scale.to_f64(),0.75)
+    if Media.convex(mut gray,w,h,outer,230) == 0 || Media.convex(mut mask,w,h,outer,255) == 0 ||
+       Media.convex(mut gray,w,h,tag,30) == 0 || Media.convex(mut gray,w,h,inner,110) == 0 ||
+       Media.blur(mut gray,w,h,scale.to_f64()*0.8) == 0 { fail .InvalidImage }
+    Template {gray:move gray,mask:move mask,width:w,height:h,origin:lo}
+}
+
+@derive(Copy)
+priv struct Bounds { x0:i32, y0:i32, x1:i32, y1:i32 }
+
+priv fn padded(mut dst:Vec<u8>,src:[u8],sw:u32,sh:u32,x:i32,y:i32,w:u32,h:u32,channels:u64) -> Bounds {
+    let bounds = Bounds{x0:std.num.max(0,-x),y0:std.num.max(0,-y),
+                        x1:std.num.min(w.to_i32(),sw.to_i32()-x),y1:std.num.min(h.to_i32(),sh.to_i32()-y)}
+    if bounds.x1 > bounds.x0 && bounds.y1 > bounds.y0 {
+        let len = (bounds.x1-bounds.x0).to_u64()*channels
+        for j in bounds.y0.to_u64()..bounds.y1.to_u64() {
+            let a = (j*w.to_u64()+bounds.x0.to_u64())*channels
+            let b = ((j.to_i32()+y).to_u64()*sw.to_u64()+(bounds.x0+x).to_u64())*channels
+            dst.copy_from_slice(a,src,b,len)
+        }
+    }
+    bounds
+}
+
+priv fn tag_ncc(gray:[u8],sw:u32,sh:u32,pc:[XY],half:u32,scale:u32) -> Vec<f32> needs { Media } fails { Error } {
+    let pattern = tag_template(pc,scale)?
+    let w = (pattern.width+scale-1)/scale+2*half+2
+    let h = (pattern.height+scale-1)/scale+2*half+2
+    let x = pattern.origin.x.to_i32()-half.to_i32()
+    let y = pattern.origin.y.to_i32()-half.to_i32()
+    let roi = Vec.filled<u8>(w.to_u64()*h.to_u64(),128)
+    let bounds = padded(mut roi,gray,sw,sh,x,y,w,h,1)
+    let n = 2*half*scale+1
+    let out = Vec.filled<f32>(n.to_u64()*n.to_u64(),-1.0)
+    if bounds.x1 <= bounds.x0 || bounds.y1 <= bounds.y0 { return out }
+    if Media.correlate(roi,w,h,pattern.gray,pattern.width,pattern.height,pattern.mask,scale,mut out,n) == 0 {
+        fail .InvalidImage
+    }
+    let left = bounds.x0.to_u64()*scale.to_u64()
+    let top = bounds.y0.to_u64()*scale.to_u64()
+    let right = bounds.x1.to_u64()*scale.to_u64()
+    let bottom = bounds.y1.to_u64()*scale.to_u64()
+    for j in 0..n.to_u64() {
+        for i in 0..n.to_u64() {
+            let idx = j*n.to_u64()+i
+            if !out[idx].is_finite() || out[idx] > 0.999 || i < left || j < top ||
+               i+pattern.width.to_u64() > right || j+pattern.height.to_u64() > bottom { out[idx] = -1.0 }
+        }
+    }
+    out
+}
+
+pub fn Frame.judge_crop(frame:Frame,center:XY,size_px:f64,out_px:u32) -> Vec<u8> needs { Media } fails { Error } {
+    if !frame.valid() || !(size_px <= 8192.0 && center.x.abs() < 1e8 && center.y.abs() < 1e8) { fail .Dimensions }
+    let half = std.num.max(8.0,(size_px*0.5).round_ties_even()).to_u32()
+    let x = center.x.round_ties_even().to_i32()-half.to_i32()
+    let y = center.y.round_ties_even().to_i32()-half.to_i32()
+    let dst = Frame.black(2*half,2*half)?
+    std.slice.fill(mut dst.bgr,128)
+    let _ = padded(mut dst.bgr,frame.bgr,frame.width,frame.height,x,y,dst.width,dst.height,3)
+    render(dst,out_px,out_px,2)?.jpeg(92)?
+}
+
+priv fn normalized_patch(image:Frame,rect:Rect) -> Option<Vec<f64>> needs { Media } {
+    let patch = image.crop(rect) ?? return .None
+    let gray = patch.gray() ?? return .None
+    let sum:f64 = 0.0
+    for b in gray { sum += b.to_f64() }
+    let mean = sum/gray.len().to_f64()
+    let norm:f64 = 0.0
+    let values:Vec<f64> = []
+    for b in gray {
+        let value = b.to_f64()-mean
+        norm += value*value
+        values.push(value)
+    }
+    if norm < 1e-12 { return .None }
+    let mag = norm.sqrt()
+    for i in 0..values.len() { values[i] /= mag }
+    .Some(move values)
+}
+
+pub fn Frame.patch_stability(image:Frame,stack:[Frame],center:XY,size_px:f64,pct:f64) -> Option<f64> needs { Media } {
+    if stack.len() < 5 || !(pct >= 0.0 && pct <= 100.0 && size_px < 65536.0) { return .None }
+    let half = std.num.max(6.0,(size_px/2.0).round_ties_even()).to_u32()
+    let .Some(rect) = crop_box(image,center,half) else { return .None }
+    if rect.width < 4 || rect.height < 4 { return .None }
+    let .Some(reference) = normalized_patch(image,rect) else { return .None }
+    let scores:Vec<f64> = []
+    for f in stack {
+        if f.width != image.width || f.height != image.height { continue }
+        let .Some(patch) = normalized_patch(f,rect) else { continue }
+        let dot:f64 = 0.0
+        for i in 0..patch.len() { dot += patch[i]*reference[i] }
+        scores.push(dot)
+    }
+    if scores.len() < 5 { return .None }
+    scores.sort_by { a,b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let i = (scores.len()-1).to_f64()*pct/100.0
+    .Some(scores[i.floor().to_u64()]*(1.0-(i-i.floor()))+scores[i.ceil().to_u64()]*(i-i.floor()))
+}
+
+@derive(std.Json)
+pub struct Peak { ncc:f64, shifts:Vec<XY> }
+
+@derive(std.Json)
+pub struct GroupMatch { peaks:Vec<Peak>, second:Option<f64> }
+
+@derive(Copy)
+priv struct Disk { x:f64,y:f64,r:f64 }
+
+priv fn best_in_plane(values:[f32],n:u64,area:Option<Disk>) -> u64 {
+    let best:u64 = 0
+    let score:f32 = -1.0
+    for i in 0..values.len() {
+        if values[i] <= score { continue }
+        if area is .Some(disk) {
+            let dx = (i%n).to_f64()-disk.x
+            let dy = (i/n).to_f64()-disk.y
+            if dx*dx+dy*dy > disk.r*disk.r { continue }
+        }
+        score = values[i]
+        best = i
+    }
+    best
+}
+
+priv fn shift(index:u64,n:u64,scale:f64,half:f64) -> XY {
+    xy((index%n).to_f64()/scale-half,(index/n).to_f64()/scale-half)
+}
+
+pub fn Frame.match_group(image:Frame,pcs:[Vec<XY>],window:f64,scale:u32,side:f64,tol:f64,
+                          anchor_shift:Option<XY>,max_peaks:u64) -> GroupMatch needs { Media } fails { Error } {
+    if pcs.len() < 1 || pcs.len() > 2 || max_peaks == 0 || max_peaks > 32 ||
+       !(window >= 0.0 && window <= 1000.0 && tol.abs() <= 4096.0 && side.abs() <= 65536.0) ||
+       scale == 0 || scale > 16 { fail .Dimensions }
+    let half = window.round_ties_even().to_u32()
+    let n = 2*half*scale+1
+    if n > 4096 { fail .Dimensions }
+    let gray = image.gray()?
+    let scores = tag_ncc(gray,image.width,image.height,pcs[0],half,scale)?
+    let s = scale.to_f64()
+    let h = half.to_f64()
+    let rad = std.num.max(1.0,(tol*s).round_ties_even())
+    let sup = std.num.max(2.0,(0.8*side*s).round_ties_even())
+    let second:Vec<f32> = []
+    let area:Option<Disk> = .None
+    if anchor_shift is .Some(a) {
+        area = .Some(Disk{x:((a.x+h)*s).round_ties_even(),y:((a.y+h)*s).round_ties_even(),r:rad})
+    } else if pcs.len() == 2 {
+        second = tag_ncc(gray,image.width,image.height,pcs[1],half,scale)?
+        let nearby = Vec.filled<f32>(second.len(),0.0)
+        if Media.dilate(second,n,rad.to_u32(),mut nearby) == 0 { fail .InvalidImage }
+        for i in 0..scores.len() { scores[i] = 0.5*(scores[i]+nearby[i]) }
+    }
+    let out = GroupMatch {peaks:[],second:.None}
+    let width = n.to_u64()
+    for k in 0..max_peaks {
+        let idx = best_in_plane(scores,width,area)
+        let score = scores[idx].to_f64()
+        if k > 0 && score <= -1.0 { break }
+        let x = (idx%width).to_f64()
+        let y = (idx/width).to_f64()
+        let shifts:Vec<XY> = [shift(idx,width,s,h)]
+        if anchor_shift is .Some(a) {
+            shifts.push(a)
+            if area is .Some(disk) {
+                if (x-disk.x).hypot(y-disk.y) > rad { score = -1.0 }
+            }
+        } else if !second.is_empty() {
+            let other = best_in_plane(second,width,.Some(Disk{x:x,y:y,r:rad}))
+            shifts.push(shift(other,width,s,h))
+        }
+        out.peaks.push(Peak{ncc:score,shifts:move shifts})
+        for i in 0..scores.len() {
+            let dx = (i%width).to_f64()-x
+            let dy = (i/width).to_f64()-y
+            if dx*dx+dy*dy <= sup*sup { scores[i] = -1.0 }
+        }
+        if k == 0 {
+            let next = scores[best_in_plane(scores,width,.None)]
+            if next > -1.0 { out.second = .Some(next.to_f64()) }
+        }
+        if anchor_shift.is_some() { break }
+    }
+    out
+}

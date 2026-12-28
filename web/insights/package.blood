@@ -4,6 +4,7 @@ Package {
     entry: "insights.main"
     deps: [
         Dep { name: "scouting", allow_ffi: true },
+        Dep { name: "vision", allow_ffi: true },
         Dep { name: "domain", allow_ffi: true }
     ]
 }

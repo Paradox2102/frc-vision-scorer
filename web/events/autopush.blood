@@ -1,0 +1,82 @@
+namespace events
+
+pub struct PushQueue {
+    priv pending:Map<str,Vec<str>> = Map.new(),
+    priv running:Set<str> = Set.new(),
+    priv last:Map<str,std.json.Value> = Map.new()
+}
+pub struct PushJob { event_key:str, metrics:Vec<str> }
+pub struct PushConfig { enabled:bool, configured:bool, metrics:Vec<str> }
+
+pub fn push_queue() -> PushQueue { PushQueue {} }
+
+pub fn push_config() -> PushConfig needs { std.sys.Env, std.sys.Fs } {
+    let ready = !base_url().is_empty() && !configured("ROBORECON_TOKEN").is_empty()
+    let flag = std.text.lower(configured("ROBORECON_AUTO_PUSH"))
+    let selected = flag == "1" || flag == "on" || flag == "yes" || flag == "true"
+    let metrics:Vec<str> = []
+    for name in configured("ROBORECON_AUTO_PUSH_METRICS").split(",") {
+        if !name.trim().is_empty() { metrics.push(name.trim()) }
+    }
+    if metrics.is_empty() { metrics.push("auto_paths") }
+    PushConfig {enabled:ready && selected && std.sys.Env.var("PYTEST_CURRENT_TEST").is_none(),
+                configured:ready,metrics:move metrics}
+}
+
+// The host owns the queues. Hold the session lock only for the transitions
+// below. Metric calculation, network calls and video uploads run outside it.
+pub fn schedule_push(mut queue:PushQueue, event_key:str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if !valid_key(event_key) { return false }
+    let cfg = push_config()
+    if !cfg.enabled { return false }
+    queue.pending.insert(event_key.clone(),move cfg.metrics)
+    true
+}
+
+pub fn take_push(mut queue:PushQueue) -> Option<PushJob> {
+    let key = ""
+    for candidate in queue.pending.keys_view() {
+        if !queue.running.contains(candidate) {
+            key = candidate.clone()
+            break
+        }
+    }
+    if key.is_empty() { return .None }
+    let metrics = queue.pending.shift_remove(key) ?? return .None
+    let _ = queue.running.insert(key.clone())
+    .Some(PushJob {event_key:move key,metrics:move metrics})
+}
+
+pub fn finish_push(mut queue:PushQueue, job:PushJob, result:std.json.Value) {
+    let _ = queue.running.remove(job.event_key)
+    queue.last.insert(job.event_key.clone(),result.clone())
+}
+
+priv fn auto_status(queue:PushQueue) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let cfg = push_config()
+    let state = Map.new<str,std.json.Value>()
+    for key in queue.running.items_view() { state.insert(key.clone(),.Str("running")) }
+    for key in queue.pending.keys_view() { state.insert(key.clone(),.Str("pending")) }
+    let result = std.json.object()
+    result.push("enabled",.Bool(cfg.enabled))
+    result.push("configured",.Bool(cfg.configured))
+    result.push("metrics",list_of(cfg.metrics))
+    result.push("in_flight",as_object(state))
+    result.push("last",as_object(queue.last))
+    std.json.ObjectBuilder.finish(move result)
+}
+
+priv fn failed_status(message:str) -> std.json.Value {
+    let body = std.json.object()
+    body.push("ok",.Bool(false))
+    body.push("error",.Str(message.clone()))
+    std.json.ObjectBuilder.finish(move body)
+}
+
+pub fn roborecon_status(queue:PushQueue) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let conn = check_roborecon() catch { Error {message} => failed_status(message) }
+    let out = std.json.object()
+    out.push("connection",conn)
+    out.push("auto_push",auto_status(queue))
+    std.json.ObjectBuilder.finish(move out)
+}

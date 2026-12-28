@@ -458,3 +458,136 @@ def test_native_replay_reports(native_server, tmp_path):
     assert movement["sources"] == metrics["sources"]
     assert movement["metric"] == "movement"
     assert movement["schema"] == "frc-vision-scorer.scouting"
+
+
+def test_native_job_submit_controls_retry(native_server, tmp_path):
+    client, _ = native_server
+    load_fixture(client, tmp_path)
+    url = "/api/infer"
+    active = "/api/job/active"
+    assert client.get(active).json() == {"job_id": None}
+    for form in (
+        {"match_key": "../other"},
+        {"config_json": "invalid"},
+        {"config_json": "[]"},
+        {"config_json": '{"sam3_track_fps":-1}'},
+        {"config_json": '{"fake":1}'},
+    ):
+        response = client.post(url, data=form, files={"video_file": ("m.mp4", b"bad")})
+        assert response.status_code == 400 and response.json()["error"]
+    assert not list((tmp_path / "web/uploads").glob("*"))
+    assert client.post(url, data={"config_json": "{}"}).status_code == 400
+    media = bytes(range(256)) * 8201
+    form = {
+        "match_key": "2026sim_qm8",
+        "sam3_max_gpu_frames": "-1",
+        "config_json": '{"sam2_max_gpu_frames":128}',
+    }
+    response = client.post(url, data=form, files={"video_file": ("clip.mp4", media)})
+    assert response.status_code == 200, response.text
+    job = response.json()["job_id"]
+    info = client.get(active).json()
+    assert info["status"] == "initializing" and info["match_key"] == "2026sim_qm8"
+    assert info["job_id"] == job and info["jev_usd"] == 0
+    folder = tmp_path / "web/uploads"
+    files = list(folder.glob("video_*.mp4"))
+    assert len(files) == 1 and files[0].read_bytes() == media
+    another = client.post(url, files={"video_file": ("x.mp4", media)}).json()["job_id"]
+    assert another != job
+    assert list(folder.iterdir()) == files
+    commands = f"/api/job/{job}"
+    assert client.post(commands + "/pause").json() == {
+        "job_id": job,
+        "status": "paused",
+        "frame_num": 0,
+    }
+    assert client.post(commands + "/resume").json() == {
+        "job_id": job,
+        "status": "running",
+    }
+    assert client.post(commands + "/stop").json()["status"] == "stopping"
+    assert client.post("/api/job/missing/pause").status_code == 404
+    new_id = client.post(commands + "/retry").json()["job_id"]
+    assert new_id not in [another, job]
+    assert client.get(active).json()["job_id"] == new_id
+    files[0].unlink()
+    assert client.post(commands + "/retry").status_code == 400
+
+
+def test_native_live_socket(native_server):
+    from websockets.sync.client import connect
+
+    client, _ = native_server
+    host = str(client.base_url).replace("http:", "ws:").rstrip("/")
+    url = host + "/ws/infer/"
+    assert client.get("/ws/infer/x").status_code == 400
+    with connect(url + "missing", open_timeout=3, close_timeout=1, proxy=None) as ws:
+        assert json.loads(ws.recv(timeout=2)) == {
+            "type": "error",
+            "error": "Job not found",
+        }
+    job = client.post("/api/infer", files={"video_file": ("x.mp4", b"video")}).json()[
+        "job_id"
+    ]
+    with connect(url + job, open_timeout=3, close_timeout=1, proxy=None) as ws:
+        assert ws.ping().wait(timeout=2)
+        with connect(url + job, open_timeout=3, close_timeout=1, proxy=None) as again:
+            message = json.loads(again.recv(timeout=2))
+            assert "Re-attached" in message["message"]
+            assert client.get("/api/job/active").json()["job_id"] == job
+            assert client.post(f"/api/job/{job}/stop").is_success
+
+
+def test_native_calibration_footage(native_server, tmp_path):
+    client, _ = native_server
+    api = "/api/calibration/videos"
+    url = api + "/upload"
+    assert client.get(api).json()["videos"] == []
+    assert client.post(url, files={"file": ("a.mp4", b"x")}).status_code == 403
+    assert client.post("/api/grab-frame", json={}).status_code == 400
+    headers = {"X-FRC-Calibrate": "1"}
+    assert (
+        client.post(url, headers=headers, files={"file": ("a.mp4", b"x")}).status_code
+        == 400
+    )
+    clip = tmp_path / "sample.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:size=128x96:rate=5:duration=1",
+            "-c:v",
+            "mpeg4",
+            str(clip),
+        ],
+        check=True,
+    )
+    files = {"file": (clip.name, clip.read_bytes())}
+    data = {"match_key": "2026sim_qm8"}
+    saved = client.post(url, data=data, headers=headers, files=files)
+    assert saved.status_code == 200, saved.text
+    record = saved.json()
+    assert record["fps"] == 5 and record["duration_s"] == 1
+    assert record["path"] == "data/test_footage/2026sim_qm8.mp4"
+    assert (tmp_path / record["path"]).read_bytes() == clip.read_bytes()
+    assert client.post(url, data=data, headers=headers, files=files).status_code == 409
+    data["force"] = "true"
+    assert client.post(url, data=data, headers=headers, files=files).is_success
+    listing = client.get(api + "?event=2026sim").json()
+    assert listing["videos"][0]["event_match"] and listing["videos"][0]["match_default"]
+    assert listing["videos"][0]["path"] == record["path"]
+
+
+def test_native_publication_validation_offline(native_server):
+    client, _ = native_server
+    assert client.get("/api/gdrive/status").status_code == 200
+    assert (
+        client.get("/api/scouting/roborecon/status").json()["connection"]["ok"] is False
+    )
+    response = client.post("/api/scouting/2026sim/push-roborecon?metrics=unknown")
+    assert response.status_code == 400
+    assert "unknown" in response.json()["detail"]

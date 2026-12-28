@@ -1,36 +1,41 @@
 namespace scorer
 
-// Job actions from the API: 0 poll, 1 pause, 2 resume, 3 stop. The calling
-// thread owns the websocket, the semaphore, and the pause/stop fields.
+// Shared transition used by the native queue and the legacy ABI.
+@derive(Copy)
+pub struct JobState { terminal:bool, stopped:bool, paused:bool }
+
+pub fn JobState.apply(mut s:JobState, command:u32, acquired:bool, connected:bool) -> u32 {
+    if s.terminal { return 5 }
+    if command == 1 { s.paused = true }
+    if command == 2 || command == 3 { s.paused = false }
+    if command == 3 { s.stopped = true }
+    if s.stopped { return 2 }
+    if !acquired && !connected { return 4 }
+    if !acquired { return 3 }
+    if s.paused { return 1 }
+    0
+}
+
+// Commands: 0 poll, 1 pause, 2 resume, 3 stop.
 // Reply: 0 run, 1 pause, 2 finish early, 3 wait, 4 abandon, 5 reject command.
 @export("px_job")
 pub fn job(p: [f64], mut out: [f64]) -> u32 {
     if p.len() != 6 || out.len() != 3 { return 0 }
     let command = p[0].to_u64()
-    let terminal = p[1] == 1.0
-    let stopped = p[2] == 1.0
-    let paused = p[3] == 1.0
-    let acquired = p[4] == 1.0
-    let connected = p[5] == 1.0
     if command > 3 { return 0 }
-    if !terminal {
-        if command == 1 { paused = true }
-        if command == 2 || command == 3 { paused = false }
-        if command == 3 { stopped = true }
-    }
-    out[0] = if terminal { 5.0 }
-             else if stopped { 2.0 }
-             else if !acquired && !connected { 4.0 }
-             else if !acquired { 3.0 }
-             else if paused { 1.0 }
-             else { 0.0 }
-    out[1] = if stopped { 1.0 } else { 0.0 }
-    out[2] = if paused { 1.0 } else { 0.0 }
+    let state = JobState {terminal:p[1]==1.0,stopped:p[2]==1.0,paused:p[3]==1.0}
+    out[0] = state.apply(command.to_u32(),p[4]==1.0,p[5]==1.0).to_f64()
+    out[1] = if state.stopped { 1.0 } else { 0.0 }
+    out[2] = if state.paused { 1.0 } else { 0.0 }
     1
 }
 
 @export("px_retention")
 pub fn retention(p: [f64], mut out: [f64]) -> u32 {
+    prune_jobs(p,mut out)
+}
+
+pub fn prune_jobs(p:[f64],mut out:[f64]) -> u32 {
     if p.len() != out.len()+1 { return 0 }
     let remaining = std.num.max(0.0,p[0])
     for j in 0..out.len() {

@@ -22,6 +22,9 @@ pub struct Source {
     meta_path: str
     created_at: Option<str> = .None
     source_video_path: Option<str> = .None
+    identity_segments:Vec<std.json.Value> = []
+    video_fps:Option<f64> = .None
+    video_duration_s:Option<f64> = .None, video_height:Option<i64> = .None, video_frame_count:Option<i64> = .None
     lineup: Lineup = Lineup {}
 }
 
@@ -52,6 +55,7 @@ priv fn problem(status:u16, detail:str) -> Reply {
 }
 
 priv struct Event {
+    exclude_dead:bool = false, excluded:Vec<Map<str,std.json.Value>> = []
     matches:Vec<Match> = []
     skipped:Vec<Map<str,std.json.Value>> = []
 }
@@ -83,13 +87,14 @@ priv fn read_meta(source:Source) -> Option<Vec<u8>> needs {std.sys.Fs} {
     .Some(move data)
 }
 
-priv fn load_event(req:Request) -> Event needs {std.sys.Fs} {
+priv fn load_event(req:Request) -> Event needs {std.sys.Fs,std.sys.Process} {
     let out = Event {}
     let exclusions = match_exclusions()
     let keys:Vec<str> = []
     let sources = req.sources.clone()
     sources.sort_by(newest)
     for source in sources {
+        if (req.operation == "match" || req.operation == "fuel") && req.match_key != source.match_key {continue}
         if !keys.contains(source.match_key) { keys.push(source.match_key.clone()) }
     }
     keys.sort()
@@ -119,7 +124,9 @@ priv fn load_event(req:Request) -> Event needs {std.sys.Fs} {
             .Ok(data) => {
                 let md = move data
                 md.defense_exclusions = exclusions.get(key) ?? Map.new()
+                if !(std.sys.Fs.exists(md.replay.meta_path) ?? false) {md.replay.meta_path = "web/replays/${md.replay.id}/meta.json"}
                 sidecars(mut md,req)
+                if req.operation == "match" || req.operation == "export" || req.operation == "fuel" || (req.metric == "announcer" && md.announcer.is_object()) {probe_video(mut md.replay)}
                 out.matches.push(move md)
             },
             .Err(msg) => out.skipped.push(skip(key,source.id,msg))
@@ -156,6 +163,11 @@ priv fn teams(req:Request,event:Event) -> Reply {
 priv fn sources(event:Event) -> Vec<SourceRef> {
     let rows:Vec<SourceRef> = []
     for md in event.matches { rows.push(md.source.clone()) }
+    rows.sort_by {a,b =>
+        if a.match_key < b.match_key {return .Less}
+        if a.match_key > b.match_key {return .Greater}
+        .Equal
+    }
     rows
 }
 
@@ -181,7 +193,8 @@ priv fn envelope(req:Request, event:Event, m:Metric, values:Map<str,std.json.Val
     put(mut result,"event_key",req.event_key)
     put(mut result,"year",req.year)
     put(mut result,"generated_at",req.generated_at)
-    put(mut result,"exclude_dead",false)
+    put(mut result,"exclude_dead",event.exclude_dead)
+    if event.exclude_dead {put(mut result,"excluded",event.excluded)}
     put(mut result,"params",values)
     put(mut result,"sources",sources(event))
     put(mut result,"skipped",event.skipped)
@@ -196,7 +209,7 @@ priv fn envelope(req:Request, event:Event, m:Metric, values:Map<str,std.json.Val
     result
 }
 
-pub fn handle(request:Request) -> Reply needs {std.sys.Fs} {
+pub fn handle(request:Request) -> Reply needs {std.sys.Fs,std.sys.Process} {
     let op = request.operation
     let year = request.year
     if op == "metric" || op == "compute" {
@@ -208,6 +221,7 @@ pub fn handle(request:Request) -> Reply needs {std.sys.Fs} {
             if values is .Err(msg) { return problem(400,msg) }
             let .Ok(p) = values else { return problem(400,"invalid parameters") }
             let event = load_event(request)
+            if m.exclude_dead && parse_flag(request.query.get("exclude_dead") ?? "").unwrap_or(false) {exclude_dead(mut event)}
             let .Some(data) = compute(event.matches,m.key,p) else { return problem(501,"metric unavailable") }
             if op == "compute" { return ok(data) }
             return ok(envelope(request,event,m,p,move data))
@@ -216,6 +230,7 @@ pub fn handle(request:Request) -> Reply needs {std.sys.Fs} {
     }
     let event = load_event(request)
     if op == "teams" { return teams(request,event) }
+    if op == "match" || op == "export" {return export_event(request,event)}
     if op == "metrics" {
         let out:Map<str,std.json.Value> = Map.new()
         put(mut out,"year",year)
@@ -228,12 +243,14 @@ pub fn handle(request:Request) -> Reply needs {std.sys.Fs} {
     problem(404,"unknown operation")
 }
 
-priv fn compute(matches:Vec<Match>, key:str, p:Map<str,std.json.Value>) -> Option<Map<str,std.json.Value>> {
+priv fn compute(matches:Vec<Match>, key:str, p:Map<str,std.json.Value>) -> Option<Map<str,std.json.Value>> needs {std.sys.Fs} {
     if key == "auto_paths" {return .Some(auto_paths(matches,p))}
     if key == "shift_heatmap" {return .Some(heatmap(matches,p))}
     if key == "defense" {return .Some(defense(matches,p))}
     if key == "defense_types" {return .Some(defense_types(matches,p))}
     if key == "cycles" {return .Some(cycles(matches,p))}
+    if key == "announcer" {return .Some(announcer(matches,p))}
+    if key == "archetype" {return .Some(archetype(matches,p))}
     if key == "movement" {return .Some(movement(matches,p))}
     .None
 }

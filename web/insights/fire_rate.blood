@@ -1,0 +1,225 @@
+namespace insights
+
+@derive(Copy)
+priv struct Launch { time:f64, weight:f64 }
+
+@derive(Copy)
+priv struct Obs { time:f64, u:f64, v:f64 }
+
+priv struct Ball {
+    id:i64, view:str, launch:Launch, track:Vec<Obs>, index:u64
+    x:f64 = std.f64.NAN, y:f64 = std.f64.NAN
+}
+
+priv struct BallStats {
+    peak:Vec<f64> = [], burst:Vec<f64> = [], stream:Vec<f64> = []
+    beside:f64 = 0.0, n:f64 = 0.0
+}
+
+priv fn observations(e:std.json.Value,start:f64) -> Vec<Obs> {
+    let out:Vec<Obs> = []
+    let .Some(obs) = e.get_view("obs") else {return out}
+    let flat:Vec<f64> = []
+    for i in 0..obs.len() {
+        let .Some(value) = obs.at_view(i) else {return []}
+        if value.is_array() {flat.append_move(numbers(value))}
+        else {flat.push(value_number(value))}
+    }
+    if flat.len()%3 != 0 {return []}
+    for j in 0..(flat.len()/3) {
+        let i = 3*j
+        if !flat[i].is_finite() || !flat[i+1].is_finite() || !flat[i+2].is_finite() {return []}
+        out.push(Obs {time:start+flat[i]/1000.0,u:flat[i+1],v:flat[i+2]})
+    }
+    out
+}
+
+priv fn launches(events:std.json.Value) -> Vec<Ball> {
+    let balls:Vec<Ball> = []
+    for i in 0..events.len() {
+        let .Some(e) = events.at_view(i) else {continue}
+        let kind = jstr(e,"kind")
+        if (kind != "shooting" && kind != "passing") || jbool(e,"ambiguous") {continue}
+        let id = jint(e,"robot")
+        let t = jnum(e,"t_launch")
+        if id == 0 || !t.is_finite() {continue}
+        let mult = otherwise(jnum(e,"mult"),1.0)
+        let launch = Launch {time:t,weight:if mult != 0.0 {mult} else {1.0}}
+        balls.push(Ball {id:id,view:jstr(e,"view"),launch:launch,track:observations(e,t),index:balls.len(),x:jnum(e,"x"),y:jnum(e,"y")})
+    }
+    balls
+}
+
+// Fit v = intercept + slope*t + gravity*t²/2, eliminating the intercept
+// by centering the three columns before solving the two remaining equations.
+priv fn gravity(track:Vec<Obs>) -> f64 {
+    if track.len() < 20 || track[track.len()-1].time <= track[0].time {return std.f64.NAN}
+    let t: f64 = 0.0
+    let q: f64 = 0.0
+    let v: f64 = 0.0
+    for a in track {
+        let dt = a.time-track[0].time
+        t += dt
+        q += dt*dt
+        v += a.v
+    }
+    let n = track.len().to_f64()
+    let xx:f64 = 0.0
+    let xy:f64 = 0.0
+    let yy:f64 = 0.0
+    let xz:f64 = 0.0
+    let yz:f64 = 0.0
+    for a in track {
+        let dt = a.time-track[0].time
+        let x = dt-t/n
+        let y = dt*dt-q/n
+        let z = a.v-v/n
+        xx += x*x
+        xy += x*y
+        yy += y*y
+        xz += x*z
+        yz += y*z
+    }
+    ratio(2.0*(yz*xx-xy*xz),xx*yy-xy*xy)
+}
+
+priv fn continuations(balls:Vec<Ball>) -> Vec<bool> {
+    let gs:Vec<f64> = []
+    let order:Vec<u64> = []
+    for b in balls {
+        if b.track.len() < 2 {continue}
+        order.push(b.index)
+        let g = gravity(b.track)
+        if g > 50.0 && g < 5000.0 {gs.push(g)}
+    }
+    let g = otherwise(median(gs),600.0)
+    order.sort_by {i,j =>
+        let a = balls[i].track[0].time
+        let b = balls[j].track[0].time
+        if a != b {return compare_float(a,b)}
+        compare_float(i.to_f64(),j.to_f64())
+    }
+    let open:Vec<u64> = []
+    let drop = Vec.filled<bool>(balls.len(),false)
+    for i in order {
+        let b = balls[i]
+        let start = b.track[0]
+        let best:u64 = balls.len()
+        let distance:f64 = 2.0
+        let live:Vec<u64> = []
+        for j in open {
+            let old = balls[j]
+            let n = old.track.len()
+            let end = old.track[n-1]
+            let gap = start.time-end.time
+            if gap > 0.35 {continue}
+            live.push(j)
+            if b.id != old.id || b.view != old.view || gap < -1.0/60.0 {continue}
+            gap = std.num.max(0.0,gap)
+            let early = old.track[n-std.num.min(n,4)]
+            let dt = std.num.max(0.001,end.time-early.time)
+            let du = (end.u-early.u)/dt
+            let dv = (end.v-early.v)/dt
+            let u = end.u+du*gap
+            let v = end.v+dv*gap+0.5*g*gap*gap
+            let tol = 50.0+0.35*du.hypot(dv)*gap
+            let error = (start.u-u).hypot(start.v-v)/tol
+            if error <= 1.0 && error < distance {
+                best = j
+                distance = error
+            }
+        }
+        drop[i] = best != balls.len()
+        open.clear()
+        for j in live {if j != best {open.push(j)}}
+        open.push(i)
+    }
+    drop
+}
+
+// Greedily take the fullest half-open interval, never looking through
+// an interval claimed by a previous window.
+priv fn windows(launches:Vec<Launch>,width:f64) -> Vec<f64> {
+    let sorted = launches.clone()
+    sorted.sort_by {a,b => compare_float(a.time,b.time)}
+    let n = sorted.len()
+    let used = Vec.filled<bool>(n,false)
+    let out:Vec<f64> = []
+    while out.len() < 8 {
+        let best:f64 = 0.0
+        let a:u64 = 0
+        let b:u64 = 0
+        for i in 0..n {
+            if used[i] {continue}
+            let j = i
+            let sum:f64 = 0.0
+            while j < n && !used[j] && sorted[j].time < sorted[i].time+width {
+                sum += sorted[j].weight
+                j += 1
+            }
+            if sum > best {a = i; b = j; best = sum}
+        }
+        if a == b {break}
+        for j in a..b {used[j] = true}
+        out.push(best.round_ties_even())
+    }
+    out
+}
+
+priv fn sustained_peak(xs:Vec<f64>,hits:u64) -> f64 {
+    let sorted:Vec<f64> = []
+    for x in xs {if x != 0.0 {sorted.push(x)}}
+    if hits == 0 || sorted.len() < hits {return std.f64.NAN}
+    sorted.sort_by(compare_float)
+    sorted[sorted.len()-hits]
+}
+
+priv fn firing(md:Match) -> Map<i64,BallStats> {
+    let out:Map<i64,BallStats> = Map.new()
+    let fuel = if md.fuel.is_null() {md.floor} else {md.fuel}
+    let .Some(bt) = fuel.get_view("ball_tracking") else {return out}
+    let per:Map<i64,Vec<Launch>> = Map.new()
+    if bt.get_view("events") is .Some(events) {
+        if bt.get_view("peak_windows_by_robot").is_none() || bt.get_view("burst_windows_by_robot").is_none() {
+            let balls = launches(events)
+            let drop = continuations(balls)
+            for b in balls {if !drop[b.index] {per.push_entry(b.id,b.launch)}}
+        }
+    }
+    for team in md.teams {
+        let key = std.text.show(team.id)
+        let stats = BallStats {}
+        if per.get_view(team.id) is .Some(items) {
+            stats.peak = windows(items,1.0)
+            stats.burst = windows(items,0.25)
+        }
+        for name in ["peak_windows_by_robot","burst_windows_by_robot","stream_width_by_robot","side_by_side_by_robot"] {
+            let .Some(by_robot) = bt.get_view(name) else {continue}
+            let .Some(values) = by_robot.get_view(key) else {continue}
+            if name == "peak_windows_by_robot" {stats.peak = numbers(values)}
+            if name == "burst_windows_by_robot" {stats.burst = numbers(values)}
+            if name == "stream_width_by_robot" {
+                for i in 0..values.len() {
+                    let .Some(entry) = values.at_view(i) else {continue}
+                    let width = index_number(entry,0)
+                    if width.is_finite() {stats.stream.push(width)}
+                }
+            }
+            if name == "side_by_side_by_robot" {
+                stats.beside = otherwise(jnum(values,"beside"),0.0)
+                stats.n = otherwise(jnum(values,"n"),0.0)
+            }
+        }
+        out.insert(team.id,move stats)
+    }
+    out
+}
+
+test "ball tracks reappearing across a short gap are not new launches" {
+    let doc = std.json.Value.parse(r#"[{"kind":"shooting","robot":"4","t_launch":1,"obs":[[0,0,0],[100,10,10]]},{"kind":"shooting","robot":4,"t_launch":1.2,"obs":[[0,20,23],[100,30,40]]},{"kind":"passing","robot":4,"t_launch":1.2,"obs":[[0,20,23],[100,30,40]]}]"#) ?? return
+    let balls = launches(doc)
+    let drop = continuations(balls)
+    assert drop.len() == 3 && !drop[0] && drop[1] && !drop[2]
+    let peaks = windows([Launch {time:0.0,weight:1.0},Launch {time:1.0,weight:2.0},Launch {time:1.1,weight:1.0}],1.0)
+    assert peaks.len() == 2 && peaks[0] == 3.0 && peaks[1] == 1.0
+}

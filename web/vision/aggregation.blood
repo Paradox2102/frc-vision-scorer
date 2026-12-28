@@ -1,0 +1,118 @@
+namespace vision
+
+@derive(Copy,std.Json)
+pub struct TagStatistics { id:u32, inliers:u64, seen:u64, std_px:f64 }
+
+pub struct Aggregate {
+    corners:Vec<Detection>
+    diagnostics:Vec<TagStatistics>
+}
+
+priv fn median_number(mut values:Vec<f64>) -> f64 {
+    let n = values.len()
+    if n == 0 { return std.f64.NAN }
+    values.sort_by { a,b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    (values[n/2]+values[(n-1)/2])*0.5
+}
+
+priv fn deviation(values:[f64]) -> f64 {
+    let sum:f64 = 0.0
+    for v in values { sum += v }
+    let mean = sum/values.len().to_f64()
+    let var:f64 = 0.0
+    for v in values { var += (v-mean)*(v-mean) }
+    (var/values.len().to_f64()).sqrt()
+}
+
+priv fn summarize(hits:[Detection], indices:[u64]) -> (Vec<XY>,f64) {
+    let result:Vec<XY> = []
+    let total:f64 = 0.0
+    for j in 0..4u64 {
+        let xs:Vec<f64> = []
+        let ys:Vec<f64> = []
+        for index in indices {
+            xs.push(hits[index].corners[j].x)
+            ys.push(hits[index].corners[j].y)
+        }
+        total += deviation(xs)+deviation(ys)
+        result.push(xy(median_number(mut xs),median_number(mut ys)))
+    }
+    (move result,total/8.0)
+}
+
+pub fn aggregate_tag_corners(hits:[Detection],mad_px:f64) -> Aggregate fails { Error } {
+    let ids:Vec<u32> = []
+    let seen:Set<u32> = Set.new()
+    for hit in hits {
+        if hit.corners.len() != 4 { fail .InvalidCalibration }
+        if seen.insert(hit.id) { ids.push(hit.id) }
+    }
+    let out = Aggregate { corners:[],diagnostics:[] }
+    for id in ids {
+        let indices:Vec<u64> = []
+        for i in 0..hits.len() { if hits[i].id == id { indices.push(i) } }
+        let (med,_) = summarize(hits,indices)
+        let kept:Vec<u64> = []
+        for i in indices {
+            let worst:f64 = 0.0
+            for j in 0..4u64 { worst = std.num.max(worst,med[j].distance(hits[i].corners[j])) }
+            if worst <= mad_px { kept.push(i) }
+        }
+        if kept.is_empty() { kept = indices.clone() }
+        let (corners,std_px) = summarize(hits,kept)
+        out.corners.push(Detection{id:id,corners:move corners})
+        out.diagnostics.push(TagStatistics{id:id,inliers:kept.len(),seen:indices.len(),std_px:std_px})
+    }
+    out
+}
+
+pub fn low_support_tags(stats:[TagStatistics], min_seen:u64,frac:f64) -> Vec<u32> {
+    let peak:u64 = 0
+    for stat in stats { peak = std.num.max(peak,stat.seen) }
+    let threshold = std.num.max(min_seen.to_f64(),frac*peak.to_f64())
+    let out:Vec<u32> = []
+    for stat in stats { if stat.seen.to_f64() < threshold { out.push(stat.id) } }
+    out.sort()
+    out
+}
+
+// Eight passes are sufficient for the byte domain, even with adversarial
+// frame values. The pivot partitions a scratch buffer, never the inputs.
+priv fn upper_middle(mut values:Vec<u8>) -> u8 {
+    let target = values.len()/2
+    let lo:u64 = 0
+    let hi = values.len()
+    let pivot:u16 = 128
+    let step:u16 = 64
+    while hi-lo > 1 && pivot > 0 && pivot < 256 {
+        let j = lo
+        let k = hi
+        while j < k {
+            if values[j].to_u16() < pivot { j += 1; continue }
+            k -= 1
+            let v = values[j]
+            values[j] = values[k]
+            values[k] = v
+        }
+        if target < j { hi = j; pivot -= step } else { lo = j; pivot += step }
+        if step == 0 { break }
+        step /= 2
+    }
+    values[target]
+}
+
+pub fn median_of_frames(frames:[Frame]) -> Frame fails { Error } {
+    if frames.len() == 0 { fail .Decode }
+    let w = frames[0].width
+    let h = frames[0].height
+    for frame in frames {
+        if !frame.valid() || frame.width != w || frame.height != h { fail .Dimensions }
+    }
+    let out = Frame.black(w,h)?
+    let samples = Vec.filled<u8>(frames.len(),0)
+    for i in 0..out.bgr.len() {
+        for j in 0..frames.len() { samples[j] = frames[j].bgr[i] }
+        out.bgr[i] = upper_middle(mut samples)
+    }
+    out
+}

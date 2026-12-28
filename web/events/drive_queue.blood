@@ -1,0 +1,139 @@
+namespace events
+
+pub struct DriveJob { event_key:str, matches:Vec<str> }
+pub struct DriveVideo { event_key:str, match_key:str, local:str }
+pub struct DriveQueue {
+    priv pending:Map<str,Vec<str>> = Map.new(),
+    priv uploading:Map<str,Vec<str>> = Map.new(),
+    priv last:Map<str,std.json.Value> = Map.new(),
+    priv expected:Map<str,DriveVideo> = Map.new(),
+    priv videos:Vec<DriveVideo> = [],
+    priv current:Option<DriveVideo> = .None,
+    priv last_video:Map<str,std.json.Value> = Map.new()
+}
+
+pub fn drive_queue() -> DriveQueue { DriveQueue {} }
+
+priv fn enqueue_match(mut queue:DriveQueue, event_key:str, match_key:str) {
+    let keys = queue.pending.get(event_key) ?? []
+    if !keys.contains(match_key) { keys.push(match_key.clone()) }
+    queue.pending.insert(event_key.clone(),move keys)
+}
+
+pub fn schedule_match(mut queue:DriveQueue, event_key:str, match_key:str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if !valid_key(event_key) || !valid_key(match_key) || !gdrive_config().enabled { return false }
+    enqueue_match(mut queue,event_key,match_key)
+    true
+}
+
+pub fn take_drive(mut queue:DriveQueue) -> Option<DriveJob> {
+    let key = ""
+    for candidate in queue.pending.keys_view() {
+        if !queue.uploading.contains(candidate) {
+            key = candidate.clone()
+            break
+        }
+    }
+    let matches = queue.pending.shift_remove(key) ?? return .None
+    queue.uploading.insert(key.clone(),matches.clone())
+    .Some(DriveJob {event_key:move key,matches:move matches})
+}
+
+pub fn finish_drive(mut queue:DriveQueue, job:DriveJob, summary:std.json.Value) {
+    let _ = queue.uploading.remove(job.event_key)
+    queue.last.insert(job.event_key.clone(),summary.clone())
+}
+
+pub fn schedule_video(mut queue:DriveQueue, event_key:str, match_key:str, local:str) -> bool
+    needs { std.sys.Env, std.sys.Fs } {
+    if !valid_key(event_key) || !valid_key(match_key) || !gdrive_config().enabled || file_size(local).is_none() {
+        return false
+    }
+    queue.videos.push(DriveVideo {event_key:event_key.clone(),match_key:match_key.clone(),local:local.clone()})
+    true
+}
+
+pub fn take_video(mut queue:DriveQueue) -> Option<DriveVideo> {
+    if queue.current.is_some() { return .None }
+    let next = queue.videos.remove(0) ?? return .None
+    queue.current = .Some(next.clone())
+    .Some(move next)
+}
+
+pub fn finish_video(mut queue:DriveQueue, summary:std.json.Value) {
+    if queue.current is .Some(video) { queue.last_video.insert(video.event_key.clone(),summary.clone()) }
+    queue.current = .None
+}
+
+pub fn expect_video_after_render(mut queue:DriveQueue, replay_id:str, event_key:str, match_key:str) {
+    queue.expected.insert(replay_id.clone(),DriveVideo {event_key:event_key.clone(),match_key:match_key.clone(),local:""})
+}
+
+pub fn replay_knobs(path:str) -> Map<str,std.json.Value> needs { std.sys.Fs } {
+    if path.is_empty() { return Map.new() }
+    let bytes = std.sys.Fs.read(path) ?? return Map.new()
+    let summary = std.json.Cursor.new(bytes).field("summary") ?? return Map.new()
+    let cfg = summary.field("config") ?? return Map.new()
+    cfg.decode<Map<str,std.json.Value>>() ?? Map.new()
+}
+
+pub fn wants_video(knobs:Map<str,std.json.Value>) -> bool {
+    for key in ["gdrive_upload","gdrive_upload_video"] {
+        let flag = knobs.get(key) ?? return false
+        if !flag.as_bool().unwrap_or(false) && flag.as_i64().unwrap_or(0) == 0 { return false }
+    }
+    true
+}
+
+priv fn row_text(row:Map<str,std.json.Value>, key:str) -> str { (row.get(key) ?? .Null).as_str() ?? "" }
+
+priv fn render_target(mut queue:DriveQueue, replay_id:str, status:str, local:str, row:Map<str,std.json.Value>)
+    -> Option<DriveVideo> needs { std.sys.Fs } {
+    let expected = queue.expected.remove(replay_id)
+    if status != "rendered" { return .None }
+    if expected is .Some(target) {
+        return .Some(DriveVideo {event_key:target.event_key.clone(),match_key:target.match_key.clone(),local:local.clone()})
+    }
+    if row.contains("status") && row_text(row,"status") != "complete" { return .None }
+    let event_key = row_text(row,"event_key")
+    let match_key = row_text(row,"match_key")
+    if event_key.is_empty() || match_key.is_empty() || !wants_video(replay_knobs(row_text(row,"meta_path"))) {
+        return .None
+    }
+    let path = if local.is_empty() { row_text(row,"video_path") } else { local.clone() }
+    .Some(DriveVideo {event_key:move event_key,match_key:move match_key,local:move path})
+}
+
+pub fn on_render_done(mut queue:DriveQueue, replay_id:str, status:str, local:str, row:Map<str,std.json.Value>)
+    -> bool needs { std.sys.Env,std.sys.Fs } {
+    let .Some(target) = render_target(mut queue,replay_id,status,local,row) else { return false }
+    schedule_video(mut queue,target.event_key,target.match_key,target.local)
+}
+
+pub fn gdrive_status(queue:DriveQueue) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let cfg = gdrive_config()
+    let keys:Vec<str> = []
+    for key in queue.uploading.keys_view() { keys.push(key.clone()) }
+    for key in queue.pending.keys_view() { if !keys.contains(key) { keys.push(key.clone()) } }
+    keys.sort()
+    let active = std.json.object()
+    for key in keys {
+        let item = std.json.object()
+        item.push("uploading",list_of(queue.uploading.get(key) ?? []))
+        item.push("pending",list_of(queue.pending.get(key) ?? []))
+        active.push(key,std.json.ObjectBuilder.finish(move item))
+    }
+    let videos = queue.videos.len()+if queue.current.is_some() { 1u64 } else { 0u64 }
+    let out = std.json.object()
+    out.push("configured",.Bool(cfg.configured))
+    out.push("enabled",.Bool(cfg.enabled))
+    out.push("folder_id_set",.Bool(cfg.folder_id_set))
+    out.push("remote",.Str(cfg.remote.clone()))
+    out.push("rclone",if cfg.rclone is .Some(path) { .Str(path.clone()) } else { .Null })
+    out.push("in_flight",std.json.ObjectBuilder.finish(move active))
+    out.push("last",as_object(queue.last))
+    out.push("last_video",as_object(queue.last_video))
+    out.push("videos_pending",std.json.Value.from_u64(videos))
+    out.push("videos_awaiting_render",std.json.Value.from_u64(queue.expected.len()))
+    std.json.ObjectBuilder.finish(move out)
+}

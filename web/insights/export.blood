@@ -1,0 +1,136 @@
+namespace insights
+
+priv fn path_frame(year:i64) -> Map<str,std.json.Value> {
+    let f = dimensions(year)
+    let row:Map<str,std.json.Value> = Map.new()
+    let dims:Vec<f64> = [f.length,f.width]
+    put(mut row,"units","m")
+    put(mut row,"field_m",dims)
+    put(mut row,"perspective","absolute")
+    put(mut row,"note","WPILib field coordinates: origin at the blue alliance wall's right corner (as seen from the blue driver station), +x toward the red wall, +y to the left; the same for red and blue robots")
+    row
+}
+
+priv fn compact_floor_frame(frame:std.json.Value) -> Map<str,std.json.Value> {
+    let row:Map<str,std.json.Value> = Map.new()
+    for key in ["frame_num","t_match","period","remaining","zones","launches"] {
+        if frame.get_view(key) is .Some(v) {row.insert(key.clone(),v.to_owned())}
+    }
+    let dense:u64 = 0
+    let count:u64 = 0
+    if frame.get_view("clusters") is .Some(list) {
+        count = list.len()
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(c) {if jstr(c,"tier") == "dense" {dense += 1}}
+        }
+    } else {
+        dense = std.num.max(0,jint(frame,"n_dense")).to_u64()
+        count = std.num.max(0,jint(frame,"n_clusters")).to_u64()
+    }
+    let pieces = if frame.get_view("pieces") is .Some(list) {list.len()} else {std.num.max(0,jint(frame,"n_pieces")).to_u64()}
+    put(mut row,"n_clusters",count)
+    put(mut row,"n_dense",dense)
+    put(mut row,"n_pieces",pieces)
+    row
+}
+
+priv fn compact_floor(floor:std.json.Value) -> Map<str,std.json.Value> {
+    let row:Map<str,std.json.Value> = Map.new()
+    row.insert("version",floor.get("version") ?? std.json.Value.from_i64(1))
+    for key in ["sample_hz","grid","ball_tracking","point_attribution"] {
+        row.insert(key.clone(),floor.get(key) ?? .Null)
+    }
+    if floor.get_view("volleys") is .Some(list) {row.insert("volleys",list.to_owned())}
+    else {let empty:Vec<Map<str,std.json.Value>> = [];put(mut row,"volleys",empty)}
+    let frames:Vec<Map<str,std.json.Value>> = []
+    if floor.get_view("frames") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(fr) {frames.push(compact_floor_frame(fr))}
+        }
+    }
+    put(mut row,"frames",frames)
+    row
+}
+
+priv fn match_row(md:Match,paths:bool,log:Draw,legend:Vec<str>,single:Option<i64>) -> Map<str,std.json.Value> needs {std.sys.Fs} {
+    let row = match_fields(md)
+    put(mut row,"replay_id",md.source.replay_id)
+    put(mut row,"replay_created_at",md.source.replay_created_at)
+    put(mut row,"legacy_labels",md.source.legacy_labels)
+    let sides:Map<str,std.json.Value> = Map.new()
+    for red in [true,false] {
+        let ids = lineup_roster(md.replay.lineup,red)
+        if ids.len() == 0 {ids = [.None,.None,.None]}
+        put(mut sides,side(red),ids)
+    }
+    put(mut row,"alliances",sides)
+    row.insert("timeline",timeline(md))
+    row.insert("cameras",md.cameras.clone())
+    let unknown:Map<str,std.json.Value> = Map.new()
+    num(mut unknown,"auto",md.unlabelled[0],1)
+    num(mut unknown,"teleop",md.unlabelled[1],1)
+    put(mut row,"unidentified_s",unknown)
+    if paths {
+        put(mut row,"robots_version",3u64)
+        let auto = if md.clock.auto is .Some(a) {a.first} else {md.field.auto_s}
+        put(mut row,"auto_s",auto)
+        put(mut row,"robots",robot_rows(md,log,legend,single))
+        put(mut row,"unidentified",unidentified(md,log,legend))
+    }
+    if md.floor.is_object() && md.floor.len() > 0 {put(mut row,"floor_fuel",compact_floor(md.floor))}
+    row
+}
+
+priv fn missing_match(req:Request,event:Event) -> Reply {
+    let key = req.match_key
+    for error in event.skipped {
+        let reason = error.get("reason") ?? continue
+        if reason.as_str() is .Some(s) {return problem(404,"$key: $s")}
+    }
+    problem(404,"no analysed match '$key' in ${req.event_key}")
+}
+
+priv fn export_event(req:Request,event:Event) -> Reply needs {std.sys.Fs} {
+    let single = req.operation == "match"
+    if single && event.matches.len() == 0 {return missing_match(req,event)}
+    let paths = single || parse_flag(req.query.get("paths") ?? "true").unwrap_or(true)
+    let logs:Vec<Draw> = []
+    for md in event.matches {logs.push(if paths {draw_log(md)} else {Draw {}})}
+    let legend = camera_legend(logs)
+    let result:Map<str,std.json.Value> = Map.new()
+    put(mut result,"schema",if single {"frc-vision-scorer.scouting-match"} else {"frc-vision-scorer.scouting-export"})
+    put(mut result,"schema_version",3u64)
+    put(mut result,"event_key",req.event_key)
+    put(mut result,"year",req.year)
+    put(mut result,"generated_at",req.generated_at)
+    if paths {
+        put(mut result,"path_frame",path_frame(req.year))
+        put(mut result,"camera_legend",legend)
+    }
+    put(mut result,"cameras",cameras_block(event))
+    let rows:Vec<Map<str,std.json.Value>> = []
+    for i in 0..event.matches.len() {
+        let row = match_row(event.matches[i],paths,logs[i],legend,if single {req.team} else {.None})
+        if single {
+            if req.team is .Some(id) {
+                if row.get_view("robots") is .Some(robots) {
+                    if robots.len() == 0 {return problem(404,"team $id is not in ${req.match_key}")}
+                }
+            }
+            put(mut result,"match",row)
+            return ok(result)
+        }
+        rows.push(move row)
+    }
+    let envelopes:Vec<Map<str,std.json.Value>> = []
+    for m in registry() {
+        if m.year != 0 && m.year != req.year {continue}
+        let p = defaults(m)
+        let .Some(data) = compute(event.matches,m.key,p) else {return problem(501,"metric '${m.key}' unavailable")}
+        envelopes.push(envelope(req,event,m,p,move data))
+    }
+    put(mut result,"matches",rows)
+    put(mut result,"skipped",event.skipped)
+    put(mut result,"envelopes",envelopes)
+    ok(result)
+}

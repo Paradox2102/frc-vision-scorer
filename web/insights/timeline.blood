@@ -1,0 +1,216 @@
+namespace insights
+
+priv fn frame_rate(rate:str) -> f64 {
+    let split = rate.split("/")
+    if split.len() != 2 {return 0.0}
+    let n = std.num.parse_f64(split[0]) ?? return 0.0
+    let d = std.num.parse_f64(split[1]) ?? return 0.0
+    otherwise(ratio(n,d),0.0)
+}
+
+priv fn probe_video(mut source:Source) needs {std.sys.Fs,std.sys.Process} {
+    if source.video_fps.is_some() {return}
+    let .Some(path) = source.source_video_path else {return}
+    if path.is_empty() || !(std.sys.Fs.exists(path) ?? false) {return}
+    let cmd = std.sys.Command {
+        program:"ffprobe",cwd:".",timeout_ns:30000000000,
+        args:["-v","error","-protocol_whitelist","file","-select_streams","v:0","-show_entries",
+              "stream=avg_frame_rate,r_frame_rate,nb_frames,duration,height","-of","json","-i",path.clone()],
+        stdout:.Capture,stderr:.Null
+    }
+    let response = std.sys.Process.run(cmd) ?? return
+    if response.timed_out {return}
+    let doc = std.json.Value.parse(response.stdout) ?? return
+    let .Some(streams) = doc.get_view("streams") else {return}
+    let .Some(video) = streams.at_view(0) else {return}
+    let fps = frame_rate(jstr(video,"avg_frame_rate"))
+    if fps <= 0.0 {fps = frame_rate(jstr(video,"r_frame_rate"))}
+    if fps <= 0.0 {return}
+    source.video_fps = .Some(fps)
+    let frames = jint(video,"nb_frames")
+    let height = jint(video,"height")
+    let duration = jnum(video,"duration")
+    if frames > 0 {source.video_frame_count = .Some(frames)}
+    if height > 0 {source.video_height = .Some(height)}
+    if duration > 0.0 {source.video_duration_s = .Some(duration)}
+}
+
+@derive(Copy)
+priv struct Tick { frame:i64, remaining:f64 }
+
+// The scorer names each cached OCR scan after the first MiB and scan
+// settings. Matching that convention lets either pipeline reuse a scan.
+priv fn clock_ticks(source:Source,fps:f64) -> Vec<Tick> needs {std.sys.Fs} {
+    let .Some(height) = source.video_height else {return []}
+    let .Some(path) = source.source_video_path else {return []}
+    let stat = std.sys.Fs.stat(path) ?? return []
+    let fd = std.sys.Fs.open(path,.Read) ?? return []
+    let data = std.sys.Fs.read_exact_at(fd,0,std.num.min(stat.len,1048576)) ?? {
+        std.sys.Fs.close_quiet(move fd)
+        return []
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let step = std.num.max(1.0,(fps*0.5).round_ties_even()).to_u64()
+    let crop = (height.to_f64()*0.67).to_i64()
+    data.push_str("${stat.len}:$step:$crop")
+    let id = std.enc.hex_str(std.crypto.md5(data))
+    let dir = std.path.parent(path) ?? "."
+    for folder in [dir,"web/uploads"] {
+        let rows = read_json("$folder/clockscan_$id.json")
+        if !rows.is_array() {continue}
+        let out:Vec<Tick> = []
+        for i in 0..rows.len() {
+            let .Some(row) = rows.at_view(i) else {continue}
+            let f = index_number(row,0)
+            let r = index_number(row,1)
+            if f.is_finite() && r.is_finite() {out.push(Tick {frame:f.to_i64(),remaining:r})}
+        }
+        return out
+    }
+    []
+}
+
+priv struct Boundary { value:f64, method:str }
+
+priv fn tick_time(ticks:Vec<Tick>,fps:f64,start:i64,end:i64,length:f64,remaining:f64) -> Option<Boundary> {
+    let low = -1e20
+    let high = 1e20
+    let mid:Vec<f64> = []
+    for i in 1..ticks.len() {
+        let a = ticks[i-1]
+        let b = ticks[i]
+        if a.frame < start || b.frame > end || a.remaining != b.remaining+1.0 || b.remaining < 0.0 ||
+            b.remaining >= length || (b.remaining-remaining).abs() > 6.0 {continue}
+        let t0 = a.frame.to_f64()/fps
+        let t1 = b.frame.to_f64()/fps
+        if t1 <= t0 || t1-t0 > 0.75 {continue}
+        low = std.num.max(low,t0+b.remaining)
+        high = std.num.min(high,t1+b.remaining)
+        mid.push(((t0+b.remaining)+(t1+b.remaining))*0.5)
+    }
+    if mid.len() < 3 {return .None}
+    let center = if low <= high {(low+high)/2.0} else {median(mid)}
+    .Some(Boundary {value:center-remaining-0.5,method:"clock_ticks(${mid.len()})"})
+}
+
+priv fn clock_label(seconds:f64) -> str {
+    let minutes = (seconds/60.0).to_i64()
+    let frac = fixed(seconds-60.0*minutes.to_f64(),2)
+    if frac.len() < 5 {"$minutes:0$frac"} else {"$minutes:$frac"}
+}
+
+priv fn mark(mut marks:Map<str,std.json.Value>,name:str,a:Boundary,fps:f64) -> f64 {
+    let t = std.num.max(0.0,a.value)
+    let row:Map<str,std.json.Value> = Map.new()
+    num(mut row,"t",t,3)
+    put(mut row,"frame",(t*fps).round_ties_even().to_i64())
+    put(mut row,"video_time",clock_label(t))
+    put(mut row,"source",a.method)
+    put(mut marks,name,row)
+    rounded(t,3)
+}
+
+priv fn phase(name:str,start:f64,end:f64,fps:f64,within:bool) -> Map<str,std.json.Value> {
+    let row:Map<str,std.json.Value> = Map.new()
+    put(mut row,"phase",name)
+    num(mut row,"start_s",start,3)
+    num(mut row,"end_s",end,3)
+    num(mut row,"duration_s",end-start,3)
+    put(mut row,"start_frame",(start*fps).round_ties_even().to_i64())
+    put(mut row,"end_frame",(end*fps).round_ties_even().to_i64())
+    if within {put(mut row,"within","teleop")}
+    row
+}
+
+priv fn period_data(md:Match,label:str) -> std.json.Value {
+    for i in 0..md.periods.len() {
+        let .Some(raw) = md.periods.at_view(i) else {continue}
+        if jstr(raw,"label") == label {return raw.to_owned()}
+    }
+    .Null
+}
+
+priv fn period_start(period:Period,raw:std.json.Value,tele:bool,scan:Option<Boundary>,fps:f64) -> Boundary {
+    if period.true_start is .Some(f) {
+        let method = jstr(raw,"start_method")
+        return Boundary {value:f.to_f64()/fps,method:if tele || method.is_empty() {"true_start_frame"} else {move method}}
+    }
+    if scan is .Some(hit) {return hit.clone()}
+    Boundary {value:period.start.to_f64()/fps-if tele {0.4} else {1.0},method:"clock_lead"}
+}
+
+priv fn timeline(md:Match) -> std.json.Value needs {std.sys.Fs} {
+    let fps = md.replay.video_fps.unwrap_or(clock_fps(md.clock))
+    if fps <= 0.0 {return .Null}
+    let ticks = clock_ticks(md.replay,fps)
+    let phases:Vec<Map<str,std.json.Value>> = []
+    let marks:Map<str,std.json.Value> = Map.new()
+    let auto_end = std.f64.NAN
+    let match_start = std.f64.NAN
+    for tele in [false,true] {
+        let .Some(period) = if tele {md.clock.teleop} else {md.clock.auto} else {continue}
+        let raw = period_data(md,if tele {"teleop"} else {"auto"})
+        let len = if md.year < 2022 || md.year > 2026 {period.first-period.last} else if tele {md.field.teleop_s} else {md.field.auto_s}
+        let low = otherwise(jnum(raw,"clock_first_frame"),period.start.to_f64()).to_i64()-fps.to_i64()
+        let high = period.end+(2.0*fps).to_i64()
+        let start = period_start(period,raw,tele,tick_time(ticks,fps,low,high,len,len),fps)
+        let t0 = mark(mut marks,if tele {"teleop_start"} else {"match_start"},start,fps)
+        let rem_end:f64 = if md.year == 2024 || md.year == 2025 {20.0} else {30.0}
+        let ends:Vec<f64> = if !tele {[0.0]} else if md.year == 2026 {[130.0,105.0,80.0,55.0,30.0,0.0]} else {[rem_end,0.0]}
+        let names = ["transition","shift1","shift2","shift3","shift4","endgame"]
+        let previous = std.num.max(0.0,start.value)
+        let t1:f64 = 0.0
+        for i in 0..ends.len() {
+            let rem = ends[i]
+            let hit = tick_time(ticks,fps,low,high,len,rem).unwrap_or(Boundary {
+                value:start.value+len-rem,method:"${start.method}+${decimal(len-rem)}s"
+            })
+            if rem == 0.0 {t1 = mark(mut marks,if tele {"match_end"} else {"auto_end"},hit,fps)}
+            if rem == rem_end {let _ = mark(mut marks,"endgame_start",hit,fps)}
+            let end = std.num.max(0.0,hit.value)
+            if tele && (md.year == 2026 || rem == 0.0) {
+                phases.push(phase(if md.year == 2026 {names[i].clone()} else {"endgame"},previous,end,fps,true))
+            }
+            previous = end
+        }
+        if tele {
+            if auto_end.is_finite() {phases.push(phase("between",auto_end,t0,fps,false))}
+            phases.push(phase("teleop",t0,t1,fps,false))
+        } else {
+            match_start = t0
+            auto_end = t1
+            phases.push(phase("auto",t0,t1,fps,false))
+        }
+    }
+    phases.sort_by {a,b =>
+        if score(a,"start_s") != score(b,"start_s") {return compare_float(score(a,"start_s"),score(b,"start_s"))}
+        compare_float(flag(a.contains("within")),flag(b.contains("within")))
+    }
+    let video:Map<str,std.json.Value> = Map.new()
+    num(mut video,"fps",fps,4)
+    put(mut video,"fps_source",if md.replay.video_fps.is_some() {"video"} else {"clock_estimate"})
+    put(mut video,"frame_count",md.replay.video_frame_count)
+    num(mut video,"duration_s",md.replay.video_duration_s.unwrap_or(std.f64.NAN),3)
+    put(mut video,"youtube_key",md.replay.lineup.video_key)
+    let url:Option<str> = .None
+    if md.replay.lineup.video_key is .Some(key) {
+        if !key.is_empty() && match_start.is_finite() {url = .Some("https://www.youtube.com/watch?v=$key&t=${match_start.to_i64()}s")}
+    }
+    put(mut video,"youtube_url",url)
+    let out:Map<str,std.json.Value> = Map.new()
+    put(mut out,"timeline_version",1u64)
+    put(mut out,"video",video)
+    put(mut out,"marks",marks)
+    put(mut out,"phases",phases)
+    json(out)
+}
+
+test "local OCR brackets fit a countdown and its display lag" {
+    let ticks:Vec<Tick> = []
+    for i in 0..8u64 {
+        ticks.push(Tick {frame:(i*5).to_i64(),remaining:20.0-((i+1)/2).to_f64()})
+    }
+    let .Some(hit) = tick_time(ticks,10.0,0,40,20.0,20.0) else {assert false;return}
+    assert hit.value == -1.25 && hit.method == "clock_ticks(4)"
+    assert clock_label(152.25) == "2:32.25"
+}

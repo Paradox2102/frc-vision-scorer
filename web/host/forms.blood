@@ -1,0 +1,246 @@
+namespace host
+
+// File contents remain borrowed from the request until all configuration
+// checks pass. Keep offsets so large videos are never copied into a string.
+priv struct Part { filename:str, start:u64, end:u64 }
+priv struct Form {
+    fields:Map<str,str> = Map.new()
+    files:Map<str,Part> = Map.new()
+}
+
+priv fn attribute(line:str,key:str) -> Option<str> {
+    let pieces = line.split(";")
+    for part in pieces {
+        let pair = part.trim()
+        let equal = pair.find("=") ?? continue
+        if std.text.lower(pair[0..equal].trim()) != key { continue }
+        let value = pair[equal+1..pair.len()].trim()
+        if value.len() >= 2 && value.byte(0) == 34 && value.byte(value.len()-1) == 34 {
+            return .Some(value[1..value.len()-1].clone())
+        }
+        return .Some(value.clone())
+    }
+    .None
+}
+
+priv fn part_header(lines:str) -> Option<str> {
+    let headers = lines.split("\r\n")
+    for header in headers {
+        if std.text.lower(header).starts_with("content-disposition:") { return .Some(header.clone()) }
+    }
+    .None
+}
+
+priv fn next_boundary(raw:[u8],separator:[u8],from:u64) -> Option<u64> {
+    let offset = from
+    while offset < raw.len() {
+        let at = std.bytes.find(raw,offset,raw.len(),separator)
+        if at >= raw.len() { return .None }
+        let end = at+separator.len()
+        if end+2 > raw.len() { return .None }
+        if (raw[end]==13 && raw[end+1]==10) || (raw[end]=='-' && raw[end+1]=='-') { return .Some(at) }
+        offset = at+1
+    }
+    .None
+}
+
+priv fn multipart(raw:[u8],boundary:str) -> Option<Form> {
+    if boundary.is_empty() || boundary.len() > 200 || boundary.contains("\r") || boundary.contains("\n") {
+        return .None
+    }
+    let first = std.bytes.of_str("--$boundary")
+    let separator = std.bytes.of_str("\r\n--$boundary")
+    let blank = std.bytes.of_str("\r\n\r\n")
+    if !std.bytes.starts_with(raw,first) { return .None }
+    let at = first.len()
+    let out = Form {}
+    let count:u64 = 0
+    while at+2 <= raw.len() {
+        if raw[at]=='-' && raw[at+1]=='-' { return .Some(move out) }
+        if raw[at]!=13 || raw[at+1]!=10 || count >= 512 { return .None }
+        count += 1
+        at += 2
+        let cap = std.num.min(raw.len(),at+16384)
+        let header_end = std.bytes.find(raw,at,cap,blank)
+        if header_end >= cap { return .None }
+        let lines = std.text.from_utf8_slice(raw[at..header_end]) ?? return .None
+        let disposition = part_header(lines) ?? return .None
+        let name = attribute(disposition,"name") ?? return .None
+        let start = header_end+blank.len()
+        let end = next_boundary(raw,separator,start) ?? return .None
+        if attribute(disposition,"filename") is .Some(file) {
+            out.files.insert(name.clone(),Part {filename:file.clone(),start:start,end:end})
+        } else {
+            if end-start > 1048576 { return .None }
+            let value = std.text.from_utf8_slice(raw[start..end]) ?? return .None
+            out.fields.insert(name.clone(),move value)
+        }
+        at = end+separator.len()
+    }
+    .None
+}
+
+priv fn form_data(req:http.Request) -> Option<Form> {
+    let content = req.header("content-type") ?? ""
+    let mime = std.text.lower(content)
+    let raw = req.body_bytes()
+    if raw.len() == 0 { return .Some(Form {}) }
+    if mime.starts_with("multipart/form-data") {
+        return multipart(raw,attribute(content,"boundary") ?? return .None)
+    }
+    if mime.starts_with("application/x-www-form-urlencoded") && raw.len() <= 1048576 {
+        let body = std.text.from_utf8_slice(raw) ?? return .None
+        let form = Form {}
+        let at:u64 = 0
+        while at < body.len() {
+            let pair = std.url.next_param(body,mut at) ?? return .None
+            form.fields.insert(pair.key.clone(),pair.value.clone())
+        }
+        return .Some(move form)
+    }
+    .None
+}
+
+priv fn video_suffix(file:str) -> str {
+    let suffix = std.path.extension(file) ?? return ".mp4"
+    if suffix.is_empty() || suffix.len() > 12 { return ".mp4" }
+    for i in 0..suffix.len() {
+        let c = suffix.byte(i)
+        if !std.text.is_ascii_alpha(c) && !std.text.is_ascii_digit(c) { return ".mp4" }
+    }
+    ".$suffix"
+}
+
+priv fn store_video(req:http.Request,part:Part) -> str needs {std.sys.Fs} fails {std.sys.IoError} {
+    let body = req.body_bytes()
+    let video = body[part.start..part.end]
+    let digest = std.crypto.md5(video)
+    let path = "web/uploads/video_"
+    std.enc.push_hex(mut path,digest,16)
+    path.push(video_suffix(part.filename))
+    if file_info(path) is .Some(info) {
+        if info.kind == .File && info.len == video.len() { return path }
+    }
+    std.sys.Fs.make_dir_all("web/uploads")?
+    std.sys.Fs.write_atomic(path,video)?
+    path
+}
+
+test "multipart preserves binary bytes and ignores near-boundaries inside video" {
+    let bytes = std.bytes.of_str("--abc\r\nContent-Disposition: form-data; name=\"video_file\"; filename=\"test.mp4\"\r\nContent-Type: video/mp4\r\n\r\n")
+    let start = bytes.len()
+    bytes.push(255)
+    bytes.push(0)
+    let end = std.bytes.of_str("\r\n--abcX\r\n--abc\r\nContent-Disposition: form-data; name=\"match_key\"\r\n\r\na\r\n--abc--\r\n")
+    for byte in end { bytes.push(byte) }
+    let form = multipart(bytes,"abc") ?? { assert false; return }
+    let part = form.files.get("video_file")?
+    assert part.start == start && part.end-start == 10
+    assert video_suffix(part.filename) == ".mp4"
+    assert form.fields.get("match_key")? == "a"
+    assert multipart(bytes,"abx").is_none()
+}
+
+priv fn form_config(s:Settings,fields:Map<str,str>) -> Map<str,std.json.Value> fails { ConfigError } {
+    let job:Map<str,std.json.Value> = Map.new()
+    let reader = fields.get("team_reader") ?? ""
+    if reader != "local" && !reader.is_empty() { job.insert("team_reader",.Str(move reader)) }
+    for name in ["tracking_backend","model_size","sam3_max_gpu_frames","sam3_export_scale","cull_hijack_enabled","reanchor_enabled"] {
+        let alias = std.text.replace(name,"sam3_","sam2_")
+        let value = fields.get(name) ?? (fields.get(alias) ?? continue)
+        if value.is_empty() { continue }
+        if name == "model_size" { job.insert("sam2_model_size",.Str(std.text.lower(value))) }
+        else if name == "tracking_backend" { job.insert(name.clone(),.Str(std.text.lower(value))) }
+        else { job.insert(name.clone(),.Str(move value)) }
+    }
+    let extra = fields.get("config_json") ?? ""
+    if !extra.is_empty() {
+        let obj = std.json.Value.parse(extra) ?? fail ConfigError {message:"config_json is not valid JSON"}
+        if !obj.is_object() { fail ConfigError {message:"config_json must be a JSON object"} }
+        let overrides = std.json.decode<Map<str,std.json.Value>>(extra) ?? fail ConfigError {message:"Invalid config"}
+        for key in overrides.keys_view() {
+            let name = key.clone()
+            for k in s.entries {
+                if k.aliases.contains(key) { name = k.name.clone(); break }
+            }
+            if key != name && overrides.contains(name) { continue }
+            job.insert(move name,overrides.get(key) ?? .Null)
+        }
+    }
+    snapshot(s,job)?
+}
+
+priv fn valid_match(key:str) -> bool {
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if i > 0 && (c == '-' || c == '_') { continue }
+        if !std.text.is_ascii_alpha(c) && !std.text.is_ascii_digit(c) { return false }
+    }
+    true
+}
+
+priv fn submit(req:http.Request,path:str,settings:std.sync.Shared<std.sync.Mutex<Settings>>,
+               session:std.sync.Shared<std.sync.Mutex<Session>>,queue:std.sync.Shared<std.sync.Mutex<Jobs>>)
+        -> http.Response needs {std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Env,std.sys.Process,storage.SQLite} {
+    let form = form_data(req) ?? return bad("Malformed form data")
+    let key = form.fields.get("match_key") ?? ""
+    if !valid_match(key) { return bad("match_key may only hold letters, digits, '_' and '-'") }
+    let raw = settings.with_mutex { mut s => try form_config(s,form.fields) }
+    let config = match raw {
+        .Ok(value) => value.clone()
+        .Err(e) => return bad(e.message)
+    }
+    let video = if form.files.lookup("video_file") is .Some(part) {
+        store_video(req,part) ?? return http.Response.status_json(500)
+    } else {
+        let url = form.fields.get("youtube_url") ?? ""
+        if url.is_empty() { return bad("No video file or YouTube URL provided") }
+        let token = std.Uuid.v4() ?? return http.Response.status_json(500)
+        let name = token.text()
+        let file = "web/uploads/$name.mp4"
+        std.sys.Fs.make_dir_all("web/uploads") ?? return http.Response.status_json(500)
+        events.download_video(url,file) catch {
+            events.Error {message} => return http.Response.json(500,BadRequest {error:message.clone()})
+        }
+        file
+    }
+    let input = Submission {video:move video,key:move key,config:move config}
+    register_job(queue,session,path,move input)
+}
+
+priv fn grab_frame(req:http.Request,data:Map<str,std.json.Value>) -> http.Response
+    needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
+    let body = std.json.decode_bytes<Map<str,std.json.Value>>(req.body_bytes()) ?? return bad("Invalid frame request")
+    let time = body.get("timestamp") ?? .Null
+    let frame = events.grab_frame(data,text_field(body,"url"),time.as_f64() ?? 60.0) catch {
+        events.Error {message} => return bad(message)
+    }
+    http.Response.json(200,frame)
+}
+
+@derive(std.Json)
+priv struct Conflict { error:str, path:str, exists:bool = true }
+
+priv fn calibration_videos(req:http.Request,path:str) -> http.Response needs {std.sys.Fs,storage.SQLite} {
+    let db = storage.open(path) ?? return http.Response.status_json(500)
+    defer storage.close(move db)
+    http.Response.json(200,events.calibration_videos(db,param(req,"event").trim()))
+}
+
+priv fn upload_calibration(req:http.Request) -> http.Response needs {std.sys.Fs,vision.Media} {
+    if (req.header("x-frc-calibrate") ?? "") != "1" {
+        return http.Response.json(403,BadRequest {error:"missing X-FRC-Calibrate header"})
+    }
+    let form = form_data(req) ?? return bad("Malformed form data")
+    let file = form.files.get("file") ?? return http.Response.status_json(422)
+    let key = form.fields.get("match_key") ?? ""
+    let force = domain.parse_flag(form.fields.get("force") ?? "")
+    let bytes = req.body_bytes()
+    let result = events.store_calibration_video(file.filename,key.trim(),force,bytes[file.start..file.end]) catch {
+        events.UploadError {status,message,path} => {
+            if status == 409 { return http.Response.json(409,Conflict {error:message.clone(),path:path.clone()}) }
+            return http.Response.json(status,BadRequest {error:message.clone()})
+        }
+    }
+    http.Response.json(200,result)
+}

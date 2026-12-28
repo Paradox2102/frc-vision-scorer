@@ -1,0 +1,113 @@
+namespace vision
+
+@derive(std.Json)
+pub struct Validation {
+    best_m:Option<f64> = .None
+    median_m:Option<f64> = .None
+    worst_m:Option<f64> = .None
+    frames:u64 = 0
+    gate_best_m:Option<f64> = .None
+    gate_tags:u64 = 0
+    verify_gate_best_m:Option<f64> = .None
+    verify_gate_tags:u64 = 0
+    source:Option<str> = .None
+    verify_source:Option<str> = .None
+}
+
+pub fn Validation.accepted(v:Validation,cfg:AutoConfig,existing:bool) -> bool {
+    if v.gate_best_m is .Some(error) { return error < cfg.drift_max_m && v.gate_tags >= cfg.min_tags }
+    if v.verify_gate_best_m is .Some(error) { return existing && error < cfg.drift_max_m }
+    false
+}
+
+pub fn Camera.validate(cam:Camera,samples:[Vec<Correspondence>],median:[Correspondence],cfg:AutoConfig) -> Validation {
+    let values:Vec<f64> = []
+    let gate = std.f64.INFINITY
+    let verify = std.f64.INFINITY
+    let out = Validation {}
+    for rows in samples {
+        let (error,n) = cam.tag_alignment_error(rows)
+        if !error.is_finite() { continue }
+        if n >= cfg.check_min_tags { values.push(error) }
+        if n >= cfg.min_tags && error < gate { gate = error; out.gate_tags = n }
+        if n >= cfg.verify_floor() && error < verify { verify = error; out.verify_gate_tags = n }
+    }
+    if !values.is_empty() {
+        out.frames = values.len()
+        out.median_m = rounded_number(median_number(mut values),1000.0)
+        out.best_m = rounded_number(values[0],1000.0)
+        out.worst_m = rounded_number(values[values.len()-1],1000.0)
+        out.gate_best_m = rounded_number(gate,1000.0)
+        out.verify_gate_best_m = rounded_number(verify,1000.0)
+    } else {
+        out.gate_tags = 0
+        out.verify_gate_tags = 0
+    }
+    if out.gate_best_m.is_none() && median.len() >= cfg.verify_floor() {
+        let (error,n) = cam.tag_alignment_error(median)
+        if error.is_finite() && n >= cfg.min_tags {
+            out.gate_best_m = rounded_number(error,1000.0)
+            out.gate_tags = n
+            out.source = .Some("median")
+            if out.best_m.is_none() { out.best_m = out.gate_best_m }
+        } else if error.is_finite() && out.verify_gate_best_m.is_none() && n >= cfg.verify_floor() {
+            out.verify_gate_best_m = rounded_number(error,1000.0)
+            out.verify_gate_tags = n
+            out.verify_source = .Some("median")
+            if out.best_m.is_none() { out.best_m = out.verify_gate_best_m }
+        }
+    }
+    out
+}
+
+pub fn Camera.visible_model_tags(cam:Camera,field:FieldModel) -> Vec<u32> {
+    let out:Vec<u32> = []
+    for id in field.tags.keys_view() {
+        let tag = field.tags.get(id) ?? continue
+        if cam.center is .Some(c) { if !tag.faces(c) { continue } }
+        if cam.visible_point(tag.position,.Some(0.0)).is_some() { out.push(id) }
+    }
+    out.sort()
+    out
+}
+
+@derive(Copy,std.Json)
+pub struct PoseChange { center_shift_m:f64, rotation_delta_deg:f64 }
+
+pub fn Camera.pose_change(base:Camera,candidate:Camera) -> PoseChange fails { Error } {
+    let .Some(c0) = base.center else { fail .InvalidCalibration }
+    let .Some(c1) = candidate.center else { fail .InvalidCalibration }
+    let delta = c1.sub(c0)
+    let rotation = base.inverse.then(candidate.forward)
+    let cos = (rotation.a.x+rotation.b.y+rotation.c.z-1.0)*0.5
+    let angle = std.num.min(1.0,std.num.max(-1.0,cos)).acos()*90.0/HALF_PI
+    PoseChange {center_shift_m:delta.dot(delta).sqrt(),rotation_delta_deg:angle}
+}
+
+pub fn CameraCalibration.resolve_pose(base:CameraCalibration,rows:[Correspondence],field:FieldModel)
+        -> CameraCalibration needs { Media } fails { Error } {
+    if base.mode != "pinhole" && base.mode != "camera" || base.image_size.len() != 2 { fail .InvalidCalibration }
+    let target = Target{ width:base.image_size[0],height:base.image_size[1],field:.Some(field.clone()),
+                         field_season:base.field_season.clone() }
+    solve_pose(rows,base.lens()?,target,base.pose())?
+}
+
+@derive(std.Json)
+pub struct PoseDecision { passed:bool, reasons:Vec<str>, change:PoseChange }
+
+pub fn evaluate_fix(base:Camera,candidate:Camera,v:Validation,cfg:AutoConfig) -> PoseDecision fails { Error } {
+    let change = base.pose_change(candidate)?
+    let reasons:Vec<str> = []
+    if v.gate_tags < cfg.min_tags { reasons.push("Only ${v.gate_tags} tags aligned. Need ${cfg.min_tags} or more.") }
+    if v.gate_best_m is .Some(error) {
+        if !error.is_finite() || error >= cfg.drift_max_m {
+            reasons.push("Post-fix alignment must be under ${cfg.drift_max_m} m.")
+        }
+    } else {
+        reasons.push("No sampled frame validated the new pose.")
+    }
+    if change.center_shift_m > cfg.max_center_shift_m {
+        reasons.push("Camera center shifted by ${change.center_shift_m} m, above the ${cfg.max_center_shift_m} m limit.")
+    }
+    PoseDecision {passed:reasons.is_empty(),reasons:move reasons,change:change}
+}

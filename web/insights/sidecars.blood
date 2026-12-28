@@ -60,7 +60,10 @@ priv fn sidecars(mut md:Match,req:Request) needs {std.sys.Fs} {
     if !plain_component(event) || !plain_component(key) {return}
     let all = req.operation == "export" || req.operation == "match"
     let metric = req.metric
-    if all || metric == "announcer" {md.announcer = read_json("data/announcer/$event/$key.json")}
+    if all || metric == "announcer" || parse_flag(req.query.get("exclude_dead") ?? "").unwrap_or(false) {
+        let doc = read_json("data/announcer/$event/$key.json")
+        if jint(doc,"version") == 1 {md.announcer = move doc}
+    }
     if all || metric == "archetype" {md.height = read_json("data/robot_height/$event/$key.json")}
     if !all && req.operation != "fuel" && metric != "archetype" && metric != "floor_fuel" && metric != "fuel_harvest" &&
             metric != "shooting_passing" && metric != "defense_types" {return}

@@ -1,0 +1,28 @@
+namespace vision
+
+priv fn ncc_test() -> bool needs { Media } fails { Error } {
+    let grid = ["00000000","00001100","00100110","01001010","01110010","01110000","01001110","00000000"]
+    let image = marker(grid,5)?
+    let pc:Vec<XY> = [xy(125.0,77.0),xy(85.0,77.0),xy(85.0,117.0),xy(125.0,117.0)]
+    let result = image.match_group([pc.clone()],20.0,4,10.0,4.0,.None,4)?
+    assert result.peaks.len() == 4
+    let peak = result.peaks[0]
+    assert peak.shifts[0].distance(xy(-5.0,3.0)) < 0.01
+    assert (peak.ncc-0.7988680005073547).abs() < 0.001
+    let .Some(next) = result.second else { return false }
+    assert (next-0.3856929540634155).abs() < 0.001
+    let anchored = image.match_group([pc.clone(),pc.clone()],20.0,4,10.0,4.0,.Some(xy(-4.0,2.0)),4)?
+    assert anchored.peaks.len() == 1 && anchored.peaks[0].shifts[1].x == -4.0
+    let pair = image.match_group([pc.clone(),pc.clone()],20.0,4,10.0,4.0,.None,4)?
+    assert pair.peaks[0].shifts[0].distance(pair.peaks[0].shifts[1]) < 0.1
+    let stack:Vec<Frame> = []
+    for _ in 0..6u64 { stack.push(image.clone()) }
+    let .Some(stability) = image.patch_stability(stack,xy(100.0,100.0),65.0,70.0) else { return false }
+    assert (stability-1.0).abs() < 1e-8
+    let crop = Frame.decode(image.judge_crop(xy(0.0,0.0),120.0,320)?)?
+    crop.width == 320 && crop.height == 320 && crop.bgr[0] == 128
+}
+
+test "template matching recovers subpixel shifts and alternate peaks with stability and clipped judge crops" {
+    provide { Media } { assert ncc_test() ?? false }
+}

@@ -62,3 +62,12 @@ test "off-screen margin does not bypass near plane or lens fold gates" {
     assert check_visibility() ?? false
     assert (try Camera.from_json(r#"{"image_size":[640,480],"mode":"pinhole"}"#)).is_err()
 }
+
+test "provenance inversion converges with 200-count and 1e-10 error criteria" {
+    let k = Matrix.intrinsics(1134.0,1178.0,974.0,393.0)
+    let uv = xy(10.0,30.0)
+    let pinhole = Lens.new(k,[-0.2,0.014,0.0,0.0,0.001],false)?
+    let fish = Lens.new(k,[-0.01,0.002,0.0005,0.003],true)?
+    assert pinhole.normal_precise(uv).distance(xy(-1.1657371946258488,-0.4225693649393213)) < 1e-10
+    assert fish.normal_precise(uv).distance(xy(-1.2067676472986462,-0.43744253910674724)) < 1e-10
+}

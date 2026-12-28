@@ -1,0 +1,55 @@
+namespace events
+
+// Match exports keep numeric vectors and lists of integer index pairs on
+// one line. Work on JSON values so strings with JSON punctuation stay intact.
+priv fn inline_array(list:std.json.Value) -> bool {
+    let numbers = true
+    let pairs = true
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { return false }
+        if !item.is_number() { numbers = false }
+        if !item.is_array() || item.len() != 2 ||
+            (item.at(0) ?? .Null).as_i64().is_none() || (item.at(1) ?? .Null).as_i64().is_none() {
+            pairs = false
+        }
+        if !numbers && !pairs { return false }
+    }
+    true
+}
+
+priv fn indent(mut out:str, level:u64) {
+    out.push("\n")
+    for _ in 0..level { out.push("  ") }
+}
+
+priv fn emit_pretty(mut out:str, value:std.json.Value, depth:u64) {
+    if value is .Object {keys,values} {
+        out.push("{")
+        for i in 0..keys.len() {
+            if i != 0 { out.push(",") }
+            indent(mut out,depth+1)
+            out.push(std.json.encode(keys.get(i)))
+            out.push(": ")
+            emit_pretty(mut out,values.get(i),depth+1)
+        }
+        if keys.len() != 0 { indent(mut out,depth) }
+        out.push("}")
+    } else if value is .List {items} {
+        let compact = inline_array(value)
+        out.push("[")
+        for i in 0..items.len() {
+            if i != 0 { out.push(if compact { ", " } else { "," }) }
+            if !compact { indent(mut out,depth+1) }
+            emit_pretty(mut out,items.get(i),depth+1)
+        }
+        if !compact && items.len() != 0 { indent(mut out,depth) }
+        out.push("]")
+    } else { out.push(value.encode()) }
+}
+
+pub fn pretty(value:std.json.Value) -> str {
+    let out = ""
+    emit_pretty(mut out,value,0)
+    out.push("\n")
+    out
+}

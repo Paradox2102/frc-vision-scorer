@@ -1,0 +1,17 @@
+Package {
+    name: "hud"
+    version: "0.1.0"
+    deps: [
+        Dep {name:"vision",allow_ffi:true}
+        Dep {name:"storage",allow_ffi:true}
+        Dep {name:"domain",allow_ffi:true}
+    ]
+    ffi: Ffi {
+        symbols: ["pxhud_*"]
+        linux: Link {
+            c_sources: ["draw.cpp"]
+            c_flags: ["-I/usr/include/opencv4"]
+            libs: ["opencv_core","opencv_imgproc","stdc++"]
+        }
+    }
+}

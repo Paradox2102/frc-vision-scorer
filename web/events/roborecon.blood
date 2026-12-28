@@ -1,0 +1,138 @@
+namespace events
+
+pub const ROBORECON_PATH:str = "/api/integrations/vision-scouting"
+priv const SUPPORTED_SCHEMA:i64 = 1
+
+priv fn base_url() -> str needs { std.sys.Env, std.sys.Fs } {
+    let text = configured("ROBORECON_URL")
+    let end = text.len()
+    while end > 0 && text.byte(end-1) == '/' { end -= 1 }
+    text[0..end].clone()
+}
+
+priv fn validated_url() -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let base = base_url()
+    if base.is_empty() { fail problem("ROBORECON_URL not set (add to .env)") }
+    if (!base.starts_with("https://") && !base.starts_with("http://")) ||
+        base.contains("@") || base.contains("#") || base.contains("?") {
+        fail problem("Invalid ROBORECON_URL")
+    }
+    for c in base.chars() { if c <= 32 || c == 127 { fail problem("Invalid ROBORECON_URL") } }
+    "$base$ROBORECON_PATH"
+}
+
+priv fn auth_token() -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let token = configured("ROBORECON_TOKEN")
+    if token.is_empty() { fail problem("ROBORECON_TOKEN not set (add to .env)") }
+    for c in token.chars() { if c <= 32 || c == 127 { fail problem("Invalid ROBORECON_TOKEN") } }
+    token
+}
+
+priv struct Reply { status:i64, body:std.json.Value }
+
+priv fn response(raw:str,token:str) -> Reply fails { Error } {
+    if raw.len() < 4 || raw.byte(raw.len()-4) != '\n' { fail problem("Malformed RoboRecon reply") }
+    let status = std.num.parse_i64(raw[raw.len()-3..raw.len()]) ?? fail problem("Malformed HTTP status")
+    match status {
+        200 | 207 | 400 => (),
+        401 => fail problem("RoboRecon rejected the token (401). Check ROBORECON_TOKEN against VISION_SCOUTING_API_KEY."),
+        503 => fail problem("RoboRecon has no VISION_SCOUTING_API_KEY configured or is restarting (503)"),
+        404 => fail problem("RoboRecon vision-scouting endpoint not found (404)"),
+        _ => fail problem("RoboRecon returned $status")
+    }
+    let payload = raw[0..raw.len()-4].clone()
+    let text = payload.replace(token,"[redacted]")
+    Reply {status:status,body:std.json.Value.parse(text) ?? .Null}
+}
+
+priv fn request(url:str, token:str, body:str) -> Reply needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    // POST bodies are streamed over stdin. Curl's variable expansion keeps
+    // the bearer credential out of argv and shell parsing entirely.
+    let executable = std.sys.which("curl",.BinaryOnly) ?? fail problem("could not reach RoboRecon (curl not found)")
+    let cmd = std.sys.argv_command([move executable,"--disable","--silent","--globoff","--proto","=https,http",
+        "--max-time","120","--variable","%PARALLAX_AUTH","--expand-header","Authorization: Bearer {{PARALLAX_AUTH}}",
+        "--header","Content-Type: application/json","--write-out","\n%{http_code}","--url",url.clone()])
+    cmd.env = .Some(["PARALLAX_AUTH=$token"])
+    if !body.is_empty() {
+        std.sys.arg(mut cmd,"--data-binary")
+        std.sys.arg(mut cmd,"@-")
+    }
+    std.sys.timeout(mut cmd,121000000000)
+    let result = pipe_input(cmd,body) ?? fail problem("could not reach RoboRecon")
+    if result.status != .Code(0) || result.timed_out { fail problem("could not reach RoboRecon") }
+    response(result.stdout,token)?
+}
+
+priv fn connection_status(url:str, reply:Reply) -> std.json.Value {
+    let data = reply.body.get("data") ?? .Null
+    let supported = data.get("supportedSchemaVersions") ?? list_of([])
+    let ok = false
+    for i in 0..supported.len() {
+        if (supported.at(i) ?? .Null).as_i64() == .Some(SUPPORTED_SCHEMA) { ok = true }
+    }
+    let out = std.json.object()
+    out.push("ok",.Bool(ok))
+    out.push("url",.Str(url.clone()))
+    out.push("supported_schema_versions",supported)
+    std.json.ObjectBuilder.finish(move out)
+}
+
+pub fn check_roborecon() -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let url = validated_url()?
+    let token = auth_token()?
+    connection_status(url,request(url,token,"")?)
+}
+
+priv fn collect_results(mut rows:Vec<std.json.Value>, batch:Batch, reply:Reply) -> u64 {
+    let results = (reply.body.get("data") ?? .Null).get("results") ?? .Null
+    let stored:u64 = 0
+    for i in 0..batch.sent.len() {
+        let record = results.at(i) ?? .Null
+        let row = std.json.object()
+        if record is .Object {keys,values} {
+            for j in 0..keys.len() {
+                if keys.get(j) != "teams" { row.push(keys.get(j),values.get(j)) }
+            }
+            if (record.get("status") ?? .Null).as_str() == .Some("stored") { stored += 1 }
+        } else {
+            row.push("index",std.json.Value.from_u64(i))
+            row.push("status",.Str("rejected"))
+            let why = (reply.body.get("error") ?? .Null).as_str() ?? "HTTP ${reply.status}"
+            row.push("errors",list_of([move why]))
+        }
+        if record.get_view("metric").is_none() { row.push("metric",batch.sent[i].metric) }
+        row.push("teams",std.json.Value.from_u64(batch.sent[i].teams))
+        rows.push(std.json.ObjectBuilder.finish(move row))
+    }
+    stored
+}
+
+priv fn value_list(rows:Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for row in rows { items.push(row.clone()) }
+    .List(move items)
+}
+
+pub fn push_event(event_key:str, metrics:Vec<str>, envelopes:Vec<std.json.Value>) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let url = validated_url()?
+    let token = auth_token()?
+    let rows:Vec<std.json.Value> = []
+    let pending = batches(envelopes,MAX_ENVELOPES,MAX_BYTES)
+    let stored:u64 = 0
+    for batch in pending {
+        let reply = request(url,token,batch.body)?
+        stored += collect_results(mut rows,batch,reply)
+    }
+    let out = std.json.object()
+    out.push("event_key",.Str(event_key.clone()))
+    out.push("metrics",list_of(metrics))
+    out.push("sink",.Str("roborecon"))
+    out.push("url",.Str(url.clone()))
+    out.push("ok",.Bool(stored == rows.len()))
+    out.push("requests",std.json.Value.from_u64(pending.len()))
+    out.push("stored",std.json.Value.from_u64(stored))
+    out.push("rejected",std.json.Value.from_u64(rows.len()-stored))
+    out.push("results",value_list(rows))
+    std.json.ObjectBuilder.finish(move out)
+}

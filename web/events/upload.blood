@@ -1,0 +1,97 @@
+namespace events
+
+@derive(Show)
+pub struct UploadError { status:u16, message:str, path:str = "" }
+
+priv fn reject(message:str) -> UploadError { UploadError {status:400,message:message.clone()} }
+priv fn exists_error(path:str) -> UploadError {
+    UploadError {status:409,message:"$path already exists",path:path.clone()}
+}
+priv fn upload_error() -> UploadError { UploadError {status:500,message:"Unable to store calibration video"} }
+
+pub fn sanitize_calib_video_name(filename:str, match_key:str) -> str fails { UploadError } {
+    let name = std.path.file_name(filename.replace("\\","/")) ?? ""
+    if !supported(name) { fail reject("unsupported video extension (allowed: .mp4, .mov, .mkv, .webm)") }
+    let suffix = extension(name)
+    if !match_key.is_empty() {
+        if !valid_match_key(match_key) { fail reject("invalid match key '$match_key'") }
+        return "$match_key.$suffix"
+    }
+    let input = stem(name)
+    let clean = ""
+    let replace = false
+    for i in 0..input.len() {
+        let c = input.byte(i)
+        if plain(c) || c == '-' {
+            if clean.is_empty() && (c == '-' || c == '_') { continue }
+            clean.push(input[i..i+1])
+            replace = false
+        } else if !replace && !clean.is_empty() {
+            clean.push("_")
+            replace = true
+        }
+    }
+    let n = clean.len()
+    while n > 0 && (clean.byte(n-1) == '-' || clean.byte(n-1) == '_') { n -= 1 }
+    let safe = if n == 0 { "video" } else { clean[0..std.num.min(n,120u64)].clone() }
+    "$safe.$suffix"
+}
+
+priv fn readable(path:str) -> vision.VideoInfo needs { vision.Media } fails { vision.Error } {
+    let reader = vision.Reader.open(path)?
+    defer vision.Reader.close(move reader)
+    let .Some(_) = reader.read()? else { fail .Decode }
+    reader.info
+}
+
+priv fn check_staging(stage:std.sys.AtomicFile, bytes:[u8]) -> vision.VideoInfo
+    needs { std.sys.Fs, vision.Media } fails { UploadError } {
+    stage.write_all(bytes) ?? fail upload_error()
+    let path = stage.temp_path().to_str() ?? fail upload_error()
+    readable(path) ?? fail reject("not a readable video (OpenCV could not decode a frame)")
+}
+
+// The host must enforce X-FRC-Calibrate before parsing multipart data.
+// An exclusive staging file is decoded before publication. Without force,
+// a concurrent upload can win but cannot be overwritten by this request.
+pub fn store_calibration_video(filename:str, match_key:str, force:bool, bytes:[u8]) -> std.json.Value
+    needs { std.sys.Fs,vision.Media } fails { UploadError } {
+    let key = match_key.trim()
+    let name = sanitize_calib_video_name(filename,key)?
+    let path = std.path.join(DOWNLOAD_DIR,name)
+    std.sys.Fs.make_dir_all(DOWNLOAD_DIR) ?? fail upload_error()
+    let dir = std.sys.Fs.resolve(DOWNLOAD_DIR) ?? fail upload_error()
+    let destination = std.sys.Fs.resolve(path) ?? fail reject("bad file name")
+    if (std.path.parent(destination) ?? "") != dir { fail reject("bad file name") }
+    if !force && (std.sys.Fs.exists(path) ?? fail upload_error()) { fail exists_error(path) }
+    if bytes.len() == 0 { fail reject("empty file") }
+    if bytes.len() > CALIB_VIDEO_UPLOAD_MAX_BYTES { fail reject("file too large") }
+    let stage = std.sys.AtomicFile.create(path,0o600) ?? fail upload_error()
+    let info = check_staging(stage,bytes) catch { UploadError {status,message,path:failed} => {
+        std.sys.AtomicFile.abort(move stage)
+        fail UploadError {status:status,message:move message,path:move failed}
+    } }
+    if force {
+        std.sys.AtomicFile.commit(move stage) ?? fail upload_error()
+    } else {
+        let linked = try std.sys.Fs.link_os(stage.temp_path(),std.path.OsPath.from_str(path))
+        std.sys.AtomicFile.abort(move stage)
+        if linked.is_err() {
+            if std.sys.Fs.exists(path) ?? false { fail exists_error(path) }
+            fail upload_error()
+        }
+    }
+    let base = stem(name)
+    let body = std.json.object()
+    body.push("status",.Str("ok"))
+    body.push("path",.Str(path.clone()))
+    body.push("name",.Str(name.clone()))
+    body.push("match_key",if valid_match_key(base) { .Str(base.clone()) } else { .Null })
+    body.push("match_default",.Bool(!key.is_empty() && local_video_for(key) == .Some(path.clone())))
+    body.push("size",std.json.Value.from_u64(bytes.len()))
+    body.push("fps",std.json.Value.from_f64((info.fps*1000.0).round()/1000.0))
+    body.push("duration_s",if info.fps > 0.0 {
+        std.json.Value.from_f64((info.frames.to_f64()/info.fps*100.0).round()/100.0)
+    } else { .Null })
+    std.json.ObjectBuilder.finish(move body)
+}

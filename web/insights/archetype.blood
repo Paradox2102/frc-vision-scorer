@@ -1,0 +1,175 @@
+namespace insights
+
+priv struct ProfileSummary {
+    height:Map<str,u64> = Map.new(), shooter:Map<str,u64> = Map.new()
+    basis:Map<str,u64> = Map.new(), confidence:Map<str,u64> = Map.new()
+    check:Map<str,u64> = Map.new()
+    verify:Vec<i64> = [], conflicts:Vec<i64> = [], disagreements:Vec<i64> = []
+}
+
+priv fn increment(mut counts:Map<str,u64>,name:str) {
+    let value = counts.get(name) ?? 0
+    counts.insert(name.clone(),value+1)
+}
+
+priv fn counts(totals:Map<str,u64>,names:[str]) -> Map<str,u64> {
+    let map:Map<str,u64> = Map.new()
+    for name in names {map.insert(name.clone(),totals.get(name) ?? 0)}
+    map
+}
+
+priv fn profile_summary(s:ProfileSummary) -> Map<str,std.json.Value> {
+    let out:Map<str,std.json.Value> = Map.new()
+    put(mut out,"height_class",counts(s.height,["trench","bump","unknown"]))
+    put(mut out,"shooter_type",counts(s.shooter,["drum","turret","unknown"]))
+    put(mut out,"height_conflicts",s.conflicts)
+    put(mut out,"shooter_basis",counts(s.basis,["side_by_side","none"]))
+    put(mut out,"shooter_label_disagreements",s.disagreements)
+    put(mut out,"shooter_confidence",counts(s.confidence,["confident","verify"]))
+    put(mut out,"shooter_scout_check",counts(s.check,["labelled","right","wrong","verify"]))
+    put(mut out,"shooter_verify_teams",s.verify)
+    out
+}
+
+@derive(Copy)
+priv struct Reference { n:u64, typical:f64, relative:bool }
+
+priv fn reference(values:Vec<f64>,minimum:f64) -> Reference {
+    let typical = median(values)
+    Reference {n:values.len(),typical:typical,relative:values.len().to_f64() >= minimum && typical > 0.0}
+}
+
+priv fn relative(value:f64,ref:Reference) -> f64 {
+    if ref.relative {rounded(value/ref.typical,3)} else {std.f64.NAN}
+}
+
+priv fn shooter_profile(t:Profile,width:Reference,side:Reference,peak:Reference,known:std.json.Value,p:Map<str,std.json.Value>,mut s:ProfileSummary) -> Map<str,std.json.Value> {
+    let share = relative(t.share,side)
+    let rate = relative(t.peak,peak)
+    let computed:Option<str> = .None
+    let lean:Option<str> = .None
+    if share.is_finite() {
+        lean = .Some(if share >= 1.0 {"drum"} else {"turret"})
+        if share >= param(p,"drum_side_rel") && rate >= param(p,"drum_peak_rel") {computed = .Some("drum")}
+        else if share <= param(p,"turret_side_rel") {computed = .Some("turret")}
+    }
+    let label:Option<str> = .None
+    for key in ["drum","turret"] {
+        if known.get_view(key) is .Some(list) {
+            if numbers(list).contains(t.id.to_f64()) {label = .Some(key.clone())}
+        }
+    }
+    let agrees:Option<bool> = .None
+    if label is .Some(actual) {
+        increment(mut s.check,"labelled")
+        if computed is .Some(pred) {
+            agrees = .Some(pred == actual)
+            if pred != actual {s.disagreements.push(t.id)}
+            increment(mut s.check,if pred == actual {"right"} else {"wrong"})
+        } else {increment(mut s.check,"verify")}
+    }
+    let basis:Option<str> = if computed.is_none() {.None} else {.Some("side_by_side")}
+    let confidence = if computed.is_none() {"verify"} else {"confident"}
+    increment(mut s.shooter,computed.clone().unwrap_or("unknown"))
+    increment(mut s.basis,basis.clone().unwrap_or("none"))
+    increment(mut s.confidence,confidence)
+    if computed.is_none() {s.verify.push(t.id)}
+    let row:Map<str,std.json.Value> = Map.new()
+    put(mut row,"type",computed)
+    put(mut row,"basis",basis)
+    put(mut row,"computed_type",computed)
+    put(mut row,"lean",lean)
+    put(mut row,"confidence",confidence)
+    put(mut row,"needs_verification",computed.is_none())
+    put(mut row,"scout_label",label)
+    put(mut row,"scout_agrees",agrees)
+    put(mut row,"provisional",true)
+    num(mut row,"peak_rel",rate,3)
+    num(mut row,"side_by_side_share",t.share,4)
+    num(mut row,"side_by_side_rel",share,3)
+    num(mut row,"side_by_side_n",t.stats.n,0)
+    num(mut row,"peak_fire_rate_bps",t.peak,0)
+    num(mut row,"burst_balls_025s",sustained_peak(t.stats.burst,5),0)
+    num(mut row,"stream_width_bd",t.width,3)
+    num(mut row,"stream_width_rel",relative(t.width,width),3)
+    put(mut row,"stream_chunks",t.stats.stream.len())
+    row
+}
+
+priv fn profile_legend(a:Anchor,p:Map<str,std.json.Value>) -> str {
+    let legend = "Height class: a team that regularly drives under the TRENCH (0.565 m clearance) is a trench bot, one that crosses the barrier often but never there is a bump bot; separately, the low quartile of its image height says it fits under or is too tall, and the two methods are combined: trench use decides when it is known, the measured height decides when the robot's crossings are too few to tell, and teams where the two disagree are listed. "
+    if a.anchored {
+        let sign = if a.offset >= 0.0 {"+"} else {""}
+        let offset = fixed(a.offset,3)
+        let margin = fixed(param(p,"trench_bot_margin_m"),3)
+        legend.push("Image heights are shifted per event ($sign$offset m here) so the ${a.reference} teams seen using the trench sit $margin m under its clearance: the camera calibration alone leaves an event-wide bias of several cm. ")
+        if a.source != "off" {
+            let source = if a.source == "reference" {"a robot of known height at this event"} else {"a default factor measured at other events"}
+            legend.push("The inches shown are calibrated in two steps: that shift, then the part above the typical trench robot is stretched by ${fixed(a.stretch,2)}x, a factor fitted to $source, because uncorrected the image method under-reads tall robots by roughly a third of the excess. Expect about +-2 in on tall robots. Robots seen using the trench are known to fit under it, so their figure is not stretched. ")
+        }
+        if a.estimate.is_finite() && a.estimates.len() > 0 {
+            let inches = fixed(score(a.estimates[0],"estimate_in"),0)
+            let team = decimal(score(a.estimates[0],"team"))
+            legend.push("A tall robot's height is given as a range: the low end is the camera reading, the high end is that reading scaled so a robot whose height is estimated at $inches in (team $team) comes out right. ")
+        }
+    } else if param(p,"height_event_anchor") != 0.0 {
+        let needed = decimal(param(p,"height_ref_min_teams"))
+        legend.push("Image heights are unanchored (raw camera heights, which can carry an event-wide bias of several cm): only ${a.reference} teams seen using the trench have an image height, fewer than $needed needed to anchor them. ")
+    } else {
+        legend.push("Image heights are unanchored (anchoring turned off), so they can carry an event-wide bias of several cm from the camera calibration. ")
+    }
+    legend.push("Shooter type: a drum launches several balls side by side, a turret single file. It is decided from the tracked balls alone, at two levels: confident = the tracked balls are clear (a drum's balls fly side by side AND it fires at least as fast as the event's typical robot; a turret's balls rarely sit side by side); verify = not clear enough, a person should check, and the lean is only a hint. Checked against pit scouting at two events, confident calls were right about 19 times in 20 and covered about half the teams; those thresholds were chosen on the same two events, so expect a little worse elsewhere.")
+    legend
+}
+
+priv fn archetype(matches:Vec<Match>,p:Map<str,std.json.Value>) -> Map<str,std.json.Value> needs {std.sys.Fs} {
+    let profiles = robot_profiles(matches,p)
+    let heights = read_json("web/scouting/known_heights.json").get("2026") ?? .Null
+    let labels = read_json("web/scouting/known_shooters.json").get("2026") ?? .Null
+    let a = anchor(profiles,heights,p)
+    let widths:Vec<f64> = []
+    let shares:Vec<f64> = []
+    let rates:Vec<f64> = []
+    for t in profiles {
+        if t.width.is_finite() {widths.push(t.width)}
+        if t.share.is_finite() {shares.push(t.share)}
+        if t.peak.is_finite() {rates.push(t.peak)}
+    }
+    let width = reference(widths,param(p,"stream_ref_min_teams"))
+    let share = reference(shares,param(p,"side_ref_min_teams"))
+    let peak = reference(rates,param(p,"side_ref_min_teams"))
+    let teams:Map<str,std.json.Value> = Map.new()
+    let summary = ProfileSummary {}
+    for t in profiles {
+        let (height,low) = height_profile(t,a,p,mut summary)
+        let row:Map<str,std.json.Value> = Map.new()
+        put(mut row,"team_number",t.id)
+        put(mut row,"matches",t.matches)
+        put(mut row,"n_counted",t.matches)
+        row.insert("rank",.Null)
+        put(mut row,"low_data",low)
+        put(mut row,"height",height)
+        put(mut row,"shooter",shooter_profile(t,width,share,peak,labels,p,mut summary))
+        put(mut teams,std.text.show(t.id),row)
+    }
+    let out:Map<str,std.json.Value> = Map.new()
+    put(mut out,"teams",teams)
+    put(mut out,"params",p)
+    num(mut out,"trench_clearance_m",CLEARANCE,4)
+    put(mut out,"height_calibration",anchor_output(a))
+    let stream:Map<str,std.json.Value> = Map.new()
+    put(mut stream,"relative",width.relative)
+    num(mut stream,"median_bd",width.typical,3)
+    put(mut stream,"teams",width.n)
+    put(mut out,"stream_calibration",stream)
+    let side:Map<str,std.json.Value> = Map.new()
+    put(mut side,"relative",share.relative)
+    num(mut side,"median_share",share.typical,4)
+    put(mut side,"teams",share.n)
+    num(mut side,"peak_reference_bps",if peak.relative {peak.typical} else {std.f64.NAN},2)
+    put(mut side,"peak_reference_teams",peak.n)
+    put(mut out,"side_calibration",side)
+    put(mut out,"event_summary",profile_summary(summary))
+    put(mut out,"legend",profile_legend(a,p))
+    out
+}

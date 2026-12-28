@@ -1,0 +1,64 @@
+namespace events
+
+test "Drive paths, configuration and test isolation" {
+    provide { std.sys.Env.Test, std.sys.MemFs,std.sys.Process.Test } {
+        assert event_export_path("e") == "e/e_scouting_export.json"
+        assert match_path("e","qm8") == "e/e_matches/qm8.json"
+        assert video_path("e","qm8") == "e/videos/qm8.mp4"
+        assert remote_path("a") == "gdrive:a"
+        std.sys.Env.Test.set("GDRIVE_RCLONE_REMOTE","scouting:folder")
+        assert remote_path("a") == "scouting:folder/a"
+        let q = drive_queue()
+        assert !schedule_match(mut q,"e","qm8")
+        std.sys.Env.Test.set("GDRIVE_FOLDER_ID","SECRET_FOLDER")
+        std.sys.Env.Test.set("PYTEST_CURRENT_TEST","offline")
+        let state = gdrive_status(q)
+        assert !state.encode().contains("SECRET_FOLDER")
+        assert state.get("folder_id_set")?.as_bool() == .Some(true)
+        assert state.get("enabled")?.as_bool() == .Some(false)
+        assert (try list_folder()).is_err()
+        assert (try upload_match("e","qm8",.Null)).is_err()
+        assert (try upload_event_export("e","{}")).is_err()
+        assert (try upload_video("e","qm8","missing")).is_err()
+    }
+}
+
+test "Drive coalesces extra work, serializes videos, and honors deferred and restored renders" {
+    provide { std.sys.Env.Test,std.sys.MemFs } {
+        let q = drive_queue()
+        enqueue_match(mut q,"e","a")
+        let batch = take_drive(mut q) ?? fail problem("missing batch")
+        enqueue_match(mut q,"e","b")
+        enqueue_match(mut q,"e","c")
+        enqueue_match(mut q,"e","b")
+        assert take_drive(mut q).is_none()
+        let live = gdrive_status(q).get("in_flight")?.get("e")?
+        assert live.get("pending")?.len() == 2 && live.get("uploading")?.len() == 1
+        finish_drive(mut q,batch,.Null)
+        assert (take_drive(mut q) ?? fail problem("missing second batch")).matches.len() == 2
+        let info = std.json.decode<Map<str,std.json.Value>>(r#"{"event_key":"e","match_key":"a","video_path":"a.mp4","meta_path":"meta"}"#)?
+        assert !wants_video(replay_knobs("missing"))
+        std.sys.write_text("meta",r#"{"summary":{"config":{"gdrive_upload":true,"gdrive_upload_video":true}}}"#)?
+        let restored = render_target(mut q,"id","rendered","",info) ?? fail problem("missing render")
+        assert restored.local == "a.mp4"
+        expect_video_after_render(mut q,"id","new","key")
+        let registered = render_target(mut q,"id","rendered","b.mp4",info) ?? fail problem("missing registered render")
+        assert registered.event_key == "new" && registered.local == "b.mp4"
+        expect_video_after_render(mut q,"failed","e","k")
+        assert !on_render_done(mut q,"failed","render_failed","",info)
+        assert gdrive_status(q).get("videos_awaiting_render")?.as_i64() == .Some(0)
+        q.videos.push(move restored)
+        q.videos.push(move registered)
+        assert take_video(mut q).is_some() && take_video(mut q).is_none()
+        assert gdrive_status(q).get("videos_pending")?.as_i64() == .Some(2)
+        finish_video(mut q,failed_status("missing"))
+        assert take_video(mut q).is_some()
+    }
+}
+
+test "match JSON keeps numeric arrays compact and preserves mixed lists" {
+    let input = std.json.Value.parse(r#"{"t":[0.0,0.1,-0.0025,12],"pairs":[[0,5],[-1,7]],"mixed":[1,"a, b"],"empty":[]}"#)?
+    let text = pretty(input)
+    assert text.contains("[0.0, 0.1, -0.0025, 12]") && text.contains("[[0, 5], [-1, 7]]")
+    assert text.ends_with("\n") && std.json.Value.parse(text)? == input
+}

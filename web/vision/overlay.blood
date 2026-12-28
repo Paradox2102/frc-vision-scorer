@@ -1,0 +1,61 @@
+namespace vision
+
+pub struct OverlayLabel {
+    id:u32
+    used:bool
+    point:XY
+    located:Option<XY> = .None
+    projected:Option<XY> = .None
+}
+
+pub struct Overlay {
+    masks:Vec<Rect> = []
+    detected:Vec<Vec<XY>> = []
+    projected:Vec<Vec<XY>> = []
+    labels:Vec<OverlayLabel> = []
+    camera:Option<Camera> = .None
+    field:FieldModel
+}
+
+pub fn overlay(field:FieldModel,camera:Option<Camera>,detected:[Detection],used_ids:[u32],
+               located:[Located],masks:[Rect]) -> Overlay fails { Error } {
+    let out = Overlay{camera:camera.clone(),field:field.clone()}
+    for r in masks { out.masks.push(r) }
+    for hit in detected {
+        let good = true
+        for p in hit.corners { if !p.x.is_finite() || !p.y.is_finite() { good = false } }
+        if good { out.detected.push(hit.corners.clone()) }
+    }
+    let .Some(cam) = camera else { return out }
+    let used:Set<u32> = Set.new()
+    let bound = 4.0*std.num.max(cam.width,cam.height).to_f64()
+    let ids:Vec<u32> = []
+    for id in used_ids { if used.insert(id) { ids.push(id) } }
+    ids.sort()
+    for id in ids {
+        if !field.tags.contains(id) { continue }
+        let world = field.tag_corners_3d(id)?
+        let points:Vec<XY> = []
+        for p in world {
+            let .Some(q) = cam.visible_point(p,.None) else { break }
+            if q.x.abs() >= bound || q.y.abs() >= bound { break }
+            points.push(q)
+        }
+        if points.len() == 4 { out.projected.push(move points) }
+    }
+    let found:Set<u32> = Set.new()
+    for hit in located { found.insert(hit.id) }
+    for id in cam.visible_model_tags(field) {
+        if found.contains(id) { continue }
+        let tag = field.tags.get(id) ?? continue
+        let q = cam.field_to_image(tag.position)
+        out.labels.push(OverlayLabel{id:id,used:used.contains(id),point:q})
+    }
+    for hit in located {
+        let point = xy(hit.u,hit.v)
+        let proj:Option<XY> = .None
+        if field.tags.lookup(hit.id) is .Some(tag) { proj = cam.visible_point(tag.position,.None) }
+        out.labels.push(OverlayLabel{id:hit.id,used:true,point:point,located:.Some(point),projected:proj})
+    }
+    out
+}

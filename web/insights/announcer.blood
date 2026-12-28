@@ -1,0 +1,180 @@
+namespace insights
+
+priv struct Note {
+    team:i64, quote:str, matched:bool, kind:str, t:f64
+}
+
+priv fn parse_notes(doc:std.json.Value,unmatched:bool) -> Vec<Note> {
+    let out:Vec<Note> = []
+    let .Some(events) = doc.get_view("events") else {return out}
+    for i in 0..events.len() {
+        let .Some(e) = events.at_view(i) else {continue}
+        let matched = jbool(e,"matched")
+        let team = jint(e,"team")
+        if (!matched && !unmatched) || team <= 0 {continue}
+        out.push(Note {team:team,matched:matched,t:otherwise(jnum(e,"t0"),0.0),kind:jstr(e,"type"),quote:jstr(e,"quote")})
+    }
+    out.sort_by {a,b => compare_float(a.t,b.t)}
+    out
+}
+
+priv fn heard_roster(doc:std.json.Value) -> Vec<i64> {
+    let out:Vec<i64> = []
+    let .Some(roster) = doc.get_view("roster") else {return out}
+    if roster is .Object {keys,values} {
+        for i in 0..values.len() {
+            let id = std.num.parse_i64(keys.get(i)) ?? continue
+            if id > 0 && !out.contains(id) {out.push(id)}
+        }
+    } else if roster.is_array() {
+        for id in numbers(roster) {if id > 0.0 && !out.contains(id.to_i64()) {out.push(id.to_i64())}}
+    }
+    out
+}
+
+priv fn exclude_dead(mut event:Event) {
+    event.exclude_dead = true
+    for i in 0..event.matches.len() {
+        let notes = parse_notes(event.matches[i].announcer,false)
+        let skip:Vec<i64> = []
+        for team in event.matches[i].teams {
+            let quotes:Vec<str> = []
+            for note in notes {
+                if note.kind == "dead" && note.team == team.id {quotes.push(note.quote.clone())}
+            }
+            if quotes.len() == 0 {continue}
+            skip.push(team.id)
+            let row = match_fields(event.matches[i])
+            put(mut row,"team",team.id)
+            put(mut row,"quotes",quotes)
+            event.excluded.push(move row)
+        }
+        event.matches[i].excluded = move skip
+    }
+}
+
+priv fn place(c:Clock,frame:i64) -> (Option<str>,f64) {
+    if clock_at(c,frame) is .Some(t) {return (.Some(if t.teleop {"teleop"} else {"auto"}),t.t)}
+    let first = std.f64.NAN
+    let last = std.f64.NAN
+    for period in [c.auto,c.teleop] {
+        let .Some(p) = period else {continue}
+        let start = if p.true_start is .Some(f) {f.to_f64()} else {p.start.to_f64()-period_fps(p)}
+        if !first.is_finite() {first = start}
+        last = start+(p.first-p.last)*period_fps(p)
+    }
+    if !first.is_finite() {return (.None,std.f64.NAN)}
+    if frame.to_f64() < first {return (.Some("pre"),std.f64.NAN)}
+    if frame.to_f64() > last {return (.Some("post"),std.f64.NAN)}
+    (.Some("between"),std.f64.NAN)
+}
+
+priv fn match_fields(md:Match) -> Map<str,std.json.Value> {
+    let row:Map<str,std.json.Value> = Map.new()
+    put(mut row,"match_key",md.source.match_key)
+    put(mut row,"comp_level",md.source.comp_level)
+    put(mut row,"set_number",md.source.set_number)
+    put(mut row,"match_number",md.source.match_number)
+    row
+}
+
+priv fn note_row(md:Match,note:Note,kind:str) -> Map<str,std.json.Value> {
+    let row = match_fields(md)
+    let fps = md.replay.video_fps.unwrap_or(clock_fps(md.clock))
+    let (period,t) = place(md.clock,(note.t*fps).round_ties_even().to_i64())
+    num(mut row,"t_video",note.t,1)
+    num(mut row,"t_match",t,1)
+    put(mut row,"period",period)
+    put(mut row,"type",kind)
+    put(mut row,"quote",note.quote)
+    put(mut row,"matched",note.matched)
+    let url:Option<str> = .None
+    if md.replay.lineup.video_key is .Some(key) {
+        let t0 = std.num.max(0.0,note.t-5.0).to_i64()
+        if !key.is_empty() {url = .Some("https://www.youtube.com/watch?v=$key&t=${t0}s")}
+    }
+    put(mut row,"youtube_url",url)
+    row
+}
+
+priv struct Mentions {
+    id:i64, n:u64 = 0, played:u64 = 0, counts:Map<str,u64> = Map.new()
+    issues:u64 = 0, issue_matches:u64 = 0, notes:Vec<Map<str,std.json.Value>> = []
+}
+
+priv fn heard_team(mut rows:Vec<Mentions>,id:i64) -> u64 {
+    for i in 0..rows.len() {if rows[i].id == id {return i}}
+    rows.push(Mentions {id:id})
+    rows.len()-1
+}
+
+priv fn announcer(matches:Vec<Match>,p:Map<str,std.json.Value>) -> Map<str,std.json.Value> {
+    let kinds:Vec<str> = ["dead","stuck","broken","tipped","defense_played","defended","penalty","other"]
+    let issues:Vec<str> = ["dead","stuck","broken","tipped"]
+    let unmatched = param(p,"include_unmatched") != 0.0
+    let rows:Vec<Mentions> = []
+    let heard:u64 = 0
+    let total:u64 = 0
+    let totals:Map<str,u64> = Map.new()
+    for md in matches {
+        if !md.announcer.is_object() {continue}
+        heard += 1
+        for id in heard_roster(md.announcer) {let _ = heard_team(mut rows,id)}
+    }
+    for md in matches {
+        let roster = heard_roster(md.announcer)
+        let played = roster.clone()
+        for team in md.teams {played.push(team.id)}
+        for i in 0..rows.len() {
+            if played.contains(rows[i].id) {rows[i].played += 1}
+            if roster.contains(rows[i].id) {rows[i].n += 1}
+        }
+        let affected:Vec<i64> = []
+        for note in parse_notes(md.announcer,unmatched) {
+            let i = heard_team(mut rows,note.team)
+            let kind = if kinds.contains(note.kind) {note.kind.clone()} else {"other"}
+            increment(mut rows[i].counts,kind)
+            increment(mut totals,kind)
+            total += 1
+            if issues.contains(kind) {
+                rows[i].issues += 1
+                if !affected.contains(note.team) {affected.push(note.team);rows[i].issue_matches += 1}
+            }
+            rows[i].notes.push(note_row(md,note,kind))
+        }
+    }
+    rows.sort_by {a,b =>
+        if a.issues != b.issues {return compare_float(b.issues.to_f64(),a.issues.to_f64())}
+        if a.notes.len() != b.notes.len() {return compare_float(b.notes.len().to_f64(),a.notes.len().to_f64())}
+        compare_float(a.id.to_f64(),b.id.to_f64())
+    }
+    let teams:Map<str,std.json.Value> = Map.new()
+    for t in rows {
+        let row:Map<str,std.json.Value> = Map.new()
+        put(mut row,"team_number",t.id)
+        row.insert("rank",.Null)
+        put(mut row,"n_counted",t.n)
+        put(mut row,"n_matches",t.played)
+        put(mut row,"low_data",false)
+        for kind in kinds {put(mut row,kind,t.counts.get(kind) ?? 0)}
+        put(mut row,"issues",t.issues)
+        put(mut row,"n_mentions",t.notes.len())
+        put(mut row,"matches_with_issue",t.issue_matches)
+        put(mut row,"notes",t.notes)
+        put(mut teams,std.text.show(t.id),row)
+    }
+    let summary:Map<str,std.json.Value> = Map.new()
+    put(mut summary,"n_matches",matches.len())
+    put(mut summary,"n_matches_heard",heard)
+    put(mut summary,"n_events",total)
+    put(mut summary,"by_type",counts(totals,kinds))
+    let legend = "Notes come from the webcast announcer: the match audio is transcribed and a language model lists what was said about each team (dead or disabled, stuck, a part broken or falling off, tipped over, playing defense, being defended, penalties). Commentary is a hint, not ground truth: the announcer covers one or two robots at a time, reacts a few seconds late and can be wrong, and no note does not mean nothing happened. Counts are mentions (one incident can be mentioned twice) from matches with a transcript only; Matches = matches heard / matches played. "
+    legend.push(if unmatched {"Notes whose quote was only loosely found in the transcript are included (muted). "} else {"Notes whose quote was only loosely found in the transcript are left out. "})
+    legend.push("Match time is the game clock (T+ seconds since auto start, the pause removed). The video link jumps to the moment the announcer said it in our copy of the match video; if the YouTube upload is cut differently the jump is approximate.")
+    let out:Map<str,std.json.Value> = Map.new()
+    put(mut out,"teams",teams)
+    put(mut out,"score_key","issues")
+    put(mut out,"event_summary",summary)
+    put(mut out,"legend",legend)
+    out
+}

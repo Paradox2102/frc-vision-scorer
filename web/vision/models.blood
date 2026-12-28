@@ -105,13 +105,13 @@ pub fn Lens.monotonic(lens:Lens,w:u32,h:u32,points:[XY]) -> bool {
     if points.is_empty() {
         for x in [0.0f64,w.to_f64()] {
             for y in [0.0f64,h.to_f64()] {
-                let p = lens.normal(xy(x,y))
+                let p = lens.sensor_point(xy(x,y))
                 limit = std.num.max(limit,p.x.hypot(p.y))
             }
         }
     } else {
         for pixel in points {
-            let p = lens.normal(pixel)
+            let p = lens.sensor_point(pixel)
             if !p.x.is_finite() || !p.y.is_finite() { return false }
             limit = std.num.max(limit,p.x.hypot(p.y))
         }

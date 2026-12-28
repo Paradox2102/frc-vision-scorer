@@ -1,0 +1,402 @@
+namespace vision
+
+@derive(std.Json)
+pub struct LocateConfig {
+    init_model:str = "pp_k1"
+    max_model:Option<str> = .None
+    jev_verify:bool = true
+    jev_min_p:f64 = 0.6
+    max_residual_px:f64 = 4.0
+    decoded_worsen_px:f64 = 1.5
+    pair_max_sep_m:f64 = 0.6
+    roi_upscale:u32 = 4
+    min_half_px:f64 = 20.0
+    max_half_px:f64 = 150.0
+    ncc_min:f64 = 0.6
+    ambiguity_margin:f64 = 0.06
+    judged_peaks:u64 = 3
+    min_stability:Option<f64> = .Some(0.9)
+}
+
+@derive(Copy,std.Json)
+pub struct TagVotes { single_apriltag:f64 = 0.0, pair_of_apriltags:f64 = 0.0 }
+
+pub fn TagVotes.acceptance(votes:TagVotes,pair:bool) -> f64 {
+    let single = if pair { 0.0 } else { votes.single_apriltag }
+    std.num.min(1.0,single+votes.pair_of_apriltags)
+}
+
+// The caller provides a judge only for jobs that explicitly enable one.
+// Missing confidence never passes an approval gate.
+pub service TagJudge default TagJudge.Disabled {
+    fn available() -> bool
+    fn classify(jpeg:[u8]) -> Option<TagVotes>
+}
+pub layer TagJudge.Disabled:TagJudge {
+    fn available() -> bool { false }
+    fn classify(jpeg:[u8]) -> Option<TagVotes> { .None }
+}
+
+@derive(std.Json)
+pub struct Located {
+    id:u32
+    method:str
+    jev_p:Option<f64>
+    residual_px:f64
+    u:f64
+    v:f64
+}
+
+@derive(std.Json)
+pub struct QuadCandidate {
+    ids:Vec<u32>
+    center:XY
+    size:f64
+    ncc:f64
+    second:Option<f64>
+    stability:Option<f64>
+    votes:Option<TagVotes>
+    verdict:str
+}
+
+@derive(std.Json)
+pub struct LocatedFit {
+    calibration:CameraCalibration
+    model:str
+    rows:Vec<Correspondence>
+    located:Vec<Located> = []
+    candidates:Vec<QuadCandidate> = []
+    notes:Vec<str> = []
+}
+
+priv fn distance_3d(a:XYZ,b:XYZ) -> f64 {
+    let diff = a.sub(b)
+    diff.dot(diff).sqrt()
+}
+
+pub fn FieldModel.tag_pairs(fm:FieldModel,max_sep_m:f64) -> Map<u32,u32> fails { Error } {
+    let ids = fm.tags.keys()
+    ids.sort()
+    let close:Map<u32,u32> = Map.new()
+    for i in ids {
+        let a = fm.tags.get(i) ?? continue
+        let u = a.matrix()?.transpose().a
+        let best = max_sep_m
+        for j in ids {
+            if i == j { continue }
+            let b = fm.tags.get(j) ?? continue
+            let v = b.matrix()?.transpose().a
+            if u.dot(v) < 0.95 { continue }
+            let d = distance_3d(a.position,b.position)
+            if d < best { best = d; close.insert(i,j) }
+        }
+    }
+    let out:Map<u32,u32> = Map.new()
+    for i in ids {
+        let j = close.get(i) ?? continue
+        if close.lookup(j) == .Some(i) { out.insert(i,j) }
+    }
+    out
+}
+
+priv fn ladder(cfg:LocateConfig) -> Vec<str> fails { Error } {
+    let prior = cfg.init_model == "pose" || cfg.init_model == "f_lens"
+    let names:Vec<str> = if prior { ["pose","f_lens","k1","full"] } else { ["pp_k0","pp_k1","k0","k1","full"] }
+    let models:Vec<str> = []
+    for name in names {
+        if models.is_empty() && name != cfg.init_model { continue }
+        models.push(name.clone())
+        if cfg.max_model is .Some(limit) { if limit == name { break } }
+    }
+    if models.is_empty() { fail .InvalidCalibration }
+    models
+}
+
+priv fn allowed_fit(cam:Camera,rows:[Correspondence],decoded:u64,first_new:u64,baseline:f64,cfg:LocateConfig) -> bool {
+    if !cam.monotonic(rows,.None) || cam.reprojection_rms(rows[0..decoded]) > baseline+cfg.decoded_worsen_px { return false }
+    for i in first_new..rows.len() {
+        if cam.reprojection_rms(rows[i..i+1]) > cfg.max_residual_px { return false }
+    }
+    true
+}
+
+priv fn resolve_points(previous:LocatedFit,rows:[Correspondence],decoded:u64,baseline:f64,
+                       cfg:LocateConfig,target:Target,prior:Option<CameraCalibration>)
+        -> Option<Fit> needs { Media } {
+    let models = ladder(cfg) ?? return .None
+    let found:Option<Fit> = .None
+    let current:u64 = 0
+    for i in 0..models.len() { if models[i] == previous.model { current = i } }
+    // First prove the new points under a model no freer than the current fit.
+    // Then allow more terms, provided all previously located points still fit.
+    for relax in [false,true] {
+        if relax && found.is_none() { return .None }
+        for i in 0..models.len() {
+            let rank = models.len()-1-i
+            if (rank > current) != relax { continue }
+            let model = models[rank]
+            let min_tags = model_min_tags(model) ?? continue
+            if rows.len() < min_tags { continue }
+            let start = if found is .Some(fit) { fit.calibration.clone() } else { previous.calibration.clone() }
+            let cal = solve_model(rows,target,model,.Some(move start),prior) ?? continue
+            let cam = cal.prepare() ?? continue
+            let first = if relax { decoded } else { previous.rows.len() }
+            if !allowed_fit(cam,rows,decoded,first,baseline,cfg) { continue }
+            found = .Some(Fit{calibration:move cal,model:model.clone(),spread_m:0.0})
+            break
+        }
+    }
+    found
+}
+
+priv fn finalize_locator(mut fit:LocatedFit,target:Target,decoded:u64,baseline:f64,cfg:LocateConfig,prior:Option<CameraCalibration>)
+        needs { Media } fails { Error } {
+    let cam = fit.calibration.prepare()?
+    if !cam.monotonic(fit.rows,target.field) {
+        let models = ladder(cfg)?
+        for i in 0..models.len() {
+            let model = models[models.len()-1-i]
+            if fit.rows.len() < model_min_tags(model)? { continue }
+            let cal = solve_model(fit.rows,target,model,.Some(fit.calibration.clone()),prior) ?? continue
+            let candidate = cal.prepare() ?? continue
+            if !candidate.monotonic(fit.rows,target.field) { continue }
+            if candidate.reprojection_rms(fit.rows[0..decoded]) > baseline+cfg.decoded_worsen_px { continue }
+            fit.calibration = move cal
+            fit.model = model.clone()
+            cam = move candidate
+            break
+        } else { fit.notes.push("The fitted distortion folds back near the image edge.") }
+    }
+    for i in 0..fit.located.len() {
+        let index = decoded+i
+        let rms = cam.reprojection_rms(fit.rows[index..index+1])
+        fit.located[i].residual_px = (rms*100.0).round_ties_even()/100.0
+    }
+}
+
+priv fn next_group(cam:Camera,fm:FieldModel,known:Map<u32,XY>,tried:Map<u32,u64>,pairs:Map<u32,u32>) -> Vec<Prediction> {
+    let ids = fm.tags.keys()
+    ids.sort()
+    let best = std.f64.INFINITY
+    let out:Vec<Prediction> = []
+    for id in ids {
+        if known.contains(id) || (tried.get(id) ?? 0) >= known.len() { continue }
+        let .Some(pred) = cam.predict_tag(fm,id) else { continue }
+        let a = fm.tags.get(id) ?? continue
+        let distance = std.f64.INFINITY
+        for t in known.keys_view() {
+            let b = fm.tags.get(t) ?? continue
+            distance = std.num.min(distance,distance_3d(a.position,b.position))
+        }
+        if distance >= best { continue }
+        best = distance
+        out = [move pred]
+        let partner = pairs.get(id) ?? continue
+        if !known.contains(partner) && (tried.get(partner) ?? 0) >= known.len() { continue }
+        if cam.predict_tag(fm,partner) is .Some(other) { out.push(move other) }
+    }
+    out.sort_by_key { p => p.id }
+    out
+}
+
+@derive(Copy)
+priv struct SearchBox { center:XY,side:f64,half:f64,span:f64 }
+
+priv fn search_box(group:[Prediction],known:Map<u32,XY>,cfg:LocateConfig) -> SearchBox {
+    let targets:Vec<XY> = []
+    let side:f64 = 0.0
+    for pred in group {
+        if known.contains(pred.id) { continue }
+        side += pred.side_px
+        targets.push(pred.center)
+    }
+    side /= targets.len().to_f64()
+    let ctr = mean_xy(targets)
+    let near = std.f64.INFINITY
+    for id in known.keys_view() {
+        let p = known.get(id) ?? continue
+        near = std.num.min(near,p.distance(ctr))
+    }
+    let half = std.num.max(cfg.min_half_px,std.num.min(cfg.max_half_px,1.5*side+0.12*near))
+    let span:f64 = 0.0
+    for p in group { span = std.num.max(span,p.center.distance(ctr)) }
+    SearchBox {center:ctr,side:side,half:half,span:span}
+}
+
+priv struct Proposal { additions:Vec<Correspondence>,p:Option<f64> }
+
+priv fn shifted_targets(order:[Prediction],peak:Peak) -> Vec<XY> {
+    let out:Vec<XY> = []
+    for i in 0..order.len() {
+        let center = order[i].center
+        let offset = peak.shifts[i]
+        out.push(xy(center.x+offset.x,center.y+offset.y))
+    }
+    out
+}
+
+priv fn assess_peak(mut entry:QuadCandidate,points:[XY],side:f64,ambiguous:bool,
+                    image:Frame,stack:[Frame],cfg:LocateConfig) -> Option<f64> needs { Media,TagJudge } {
+    if entry.ncc < cfg.ncc_min { entry.verdict = "low correlation"; return .None }
+    if !cfg.jev_verify {
+        if ambiguous { entry.verdict = "ambiguous template peak"; return .None }
+        entry.verdict = "accepted"
+        return .None
+    }
+    let low = std.f64.INFINITY
+    for center in points {
+        if image.patch_stability(stack,center,side*2.5,70.0) is .Some(value) { low = std.num.min(low,value) }
+    }
+    if low.is_finite() {
+        entry.stability = .Some(low)
+        if cfg.min_stability is .Some(threshold) {
+            if low < threshold { entry.verdict = "moving patch"; return .None }
+        }
+    }
+    let jpeg = image.judge_crop(entry.center,std.num.max(entry.size,12.0),320) ?? return .None
+    let .Some(votes) = TagJudge.classify(jpeg) else { entry.verdict = "judge unavailable"; return .None }
+    entry.votes = .Some(votes)
+    let p = votes.acceptance(points.len() == 2)
+    if !p.is_finite() || p < cfg.jev_min_p { entry.verdict = "rejected by judge"; return .None }
+    entry.verdict = "accepted"
+    .Some(p)
+}
+
+priv fn template_options(image:Frame,stack:[Frame],fm:FieldModel,group:[Prediction],found:Map<u32,XY>,
+                         box:SearchBox,cfg:LocateConfig,mut log:Vec<QuadCandidate>) -> Vec<Proposal>
+        needs { Media,TagJudge } fails { Error } {
+    let order:Vec<Prediction> = []
+    let pcs:Vec<Vec<XY>> = []
+    let anchor:Option<XY> = .None
+    let missing:Vec<u32> = []
+    for present in [false,true] {
+        for p in group {
+            if found.contains(p.id) != present { continue }
+            order.push(p.clone())
+            pcs.push(p.corners.clone())
+            if found.lookup(p.id) is .Some(center) {
+                anchor = .Some(xy(center.x-p.center.x,center.y-p.center.y))
+            } else { missing.push(p.id) }
+        }
+    }
+    if missing.is_empty() { return [] }
+    let sep = if group.len() == 2 { group[0].center.distance(group[1].center) } else { 0.0 }
+    let tolerance = std.num.max(3.0,0.35*sep)
+    let size = if group.len() == 2 { sep+3.0*box.side } else { 6.0*box.side }
+    let matches = image.match_group(pcs,box.half,cfg.roi_upscale,box.side,tolerance,anchor,std.num.max(4u64,cfg.judged_peaks))?
+    let ambiguous = if matches.second is .Some(other) { other > matches.peaks[0].ncc-cfg.ambiguity_margin } else { false }
+    let options:Vec<Proposal> = []
+    let count = if ambiguous && cfg.jev_verify { std.num.min(matches.peaks.len(),cfg.judged_peaks) } else { 1 }
+    for i in 0..count {
+        let peak = matches.peaks[i]
+        if i > 0 && peak.ncc < cfg.ncc_min { break }
+        let points = shifted_targets(order,peak)
+        let entry = QuadCandidate{ids:missing.clone(),center:mean_xy(points),size:size,ncc:peak.ncc,second:matches.second,
+                                  stability:.None,votes:.None,verdict:"invalid crop"}
+        let probability = assess_peak(mut entry,points,box.side,ambiguous,image,stack,cfg)
+        if entry.verdict == "accepted" {
+            let rows:Vec<Correspondence> = []
+            for j in 0..missing.len() {
+                let id = missing[j]
+                let tag = fm.tags.get(id) ?? fail .InvalidCalibration
+                rows.push(Correspondence{key:"m$id",image:[points[j]],world:[tag.position]})
+            }
+            options.push(Proposal{additions:move rows,p:probability})
+        }
+        log.push(move entry)
+    }
+    options.sort_by { a,b =>
+        let av = if a.p is .Some(p) { p } else { 0.0 }
+        let bv = if b.p is .Some(p) { p } else { 0.0 }
+        if av > bv { .Less } else if av < bv { .Greater } else { .Equal }
+    }
+    options
+}
+
+priv fn initial_fit(rows:[Correspondence],target:Target,prior:Option<CameraCalibration>,cfg:LocateConfig)
+        -> LocatedFit needs { Media } fails { Error } {
+    let names = ladder(cfg)?
+    for name in names {
+        let cal = solve_model(rows,target,name,.None,prior) ?? continue
+        let cam = cal.prepare() ?? continue
+        if !cam.monotonic(rows,.None) { continue }
+        let copied:Vec<Correspondence> = []
+        for row in rows { copied.push(row.clone()) }
+        return LocatedFit{calibration:move cal,model:name.clone(),rows:move copied}
+    }
+    fail .NoSolution
+}
+
+pub fn locate_undecoded(image:Frame,stack:[Frame],rows:[Correspondence],target:Target,
+                         prior:Option<CameraCalibration>,cfg:LocateConfig) -> LocatedFit
+        needs { Media,TagJudge } fails { Error } {
+    let .Some(field) = target.field else { fail .InvalidCalibration }
+    let fit = initial_fit(rows,target,prior,cfg)?
+    let baseline = fit.calibration.prepare()?.reprojection_rms(rows)
+    let quads = !cfg.jev_verify || TagJudge.available()
+    if !quads { fit.notes.push("Judge unavailable. Only decoded AprilTags were considered.") }
+    let pairs = field.tag_pairs(cfg.pair_max_sep_m)?
+    let known:Map<u32,XY> = Map.new()
+    let tried:Map<u32,u64> = Map.new()
+    for row in rows {
+        if row.tag_id() is .Some(id) { known.insert(id,mean_xy(row.image)) }
+    }
+    loop {
+        let cam = fit.calibration.prepare()?
+        let group = next_group(cam,field,known,tried,pairs)
+        if group.is_empty() { break }
+        for pred in group { if !known.contains(pred.id) { tried.insert(pred.id,known.len()) } }
+        let window = search_box(group,known,cfg)
+        let half = window.half+window.span+window.side
+        if !(half > 0.0 && half <= 32768.0) { continue }
+        let additions:Vec<Correspondence> = []
+        let found = known.clone()
+        if has_apriltag() {
+            let hits = image.decode_in_roi(window.center,half.to_u32(),cfg.roi_upscale,field.tag_family) ?? []
+            for pred in group {
+                if known.contains(pred.id) { continue }
+                for hit in hits {
+                    if pred.id != hit.id { continue }
+                    found.insert(hit.id,mean_xy(hit.corners))
+                    additions.push(Correspondence{key:"r${hit.id}",image:hit.corners.clone(),world:field.tag_corners_3d(hit.id)?})
+                    break
+                }
+            }
+        }
+        let options:Vec<Proposal> = []
+        if quads {
+            options = template_options(image,stack,field,group,found,window,cfg,mut fit.candidates) ?? []
+        }
+        if options.is_empty() {
+            if additions.is_empty() { continue }
+            options.push(Proposal{additions:[],p:.None})
+        }
+        for prop in options {
+            let trial = fit.rows.clone()
+            for point in additions { trial.push(point.clone()) }
+            for point in prop.additions { trial.push(point.clone()) }
+            let .Some(solved) = resolve_points(fit,trial,rows.len(),baseline,cfg,target,prior) else {
+                fit.notes.push("Rejected additional tag observations after checking reprojection and lens monotonicity.")
+                continue
+            }
+            for i in fit.rows.len()..trial.len() {
+                let row = trial[i]
+                let .Some(id) = row.tag_id() else { fail .InvalidCalibration }
+                let center = mean_xy(row.image)
+                known.insert(id,center)
+                let roi = row.key.starts_with("r")
+                let method = if roi { "roi_decode" } else if cfg.jev_verify { "quad_jev" } else { "quad" }
+                let p:Option<f64> = if roi { .None } else { prop.p }
+                fit.located.push(Located{id:id,method:method,jev_p:p,residual_px:0.0,
+                                         u:(center.x*100.0).round_ties_even()/100.0,
+                                         v:(center.y*100.0).round_ties_even()/100.0})
+            }
+            fit.rows = move trial
+            fit.calibration = solved.calibration.clone()
+            fit.model = solved.model.clone()
+            break
+        }
+    }
+    finalize_locator(mut fit,target,rows.len(),baseline,cfg,prior)?
+    fit
+}

@@ -181,6 +181,7 @@ priv fn load_match(event:str, year:i64, source:Source, meta:std.json.DocNode) ->
     if frames.len() < 2 { return .Err("no frames") }
     let md = Match {
         source:source_ref(source,!truthy(summary,"window_labels")),replay:source.clone(),
+        cameras:camera_references(summary),
         field:dimensions(year),year:year,event:event.clone(),clock:c.clone(),dt:interval(frames,c),periods:periods.to_value()
     }
     let roster = lineup_fill(source.lineup,mut md)

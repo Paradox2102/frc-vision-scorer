@@ -137,3 +137,65 @@ extern "C" int pxcv_gzip_read(gzFile f,uint8_t *dst,size_t n) noexcept {
 }
 
 extern "C" int pxcv_gzip_close(gzFile f) noexcept { return gzclose(f) == Z_OK; }
+
+extern "C" int pxcv_gray(const uint8_t *src,size_t n,uint32_t w,uint32_t h,
+                          uint8_t *dst,size_t m) noexcept {
+    if (!size_ok(w,h,n) || n/3 != m) return 0;
+    try {
+        cv::Mat gray(int(h),int(w),CV_8UC1,dst);
+        cv::cvtColor(bgr(src,w,h),gray,cv::COLOR_BGR2GRAY);
+        return gray.data == dst;
+    } catch (...) { return 0; }
+}
+
+extern "C" int pxcv_convex(uint8_t *src,size_t n,uint32_t w,uint32_t h,
+                            const int32_t *xy,size_t count,int value) noexcept {
+    if (!size_ok(w,h,3*n) || count < 6 || count > 4096 || count%2) return 0;
+    try {
+        std::vector<cv::Point> pts;
+        for (size_t j=0; j<count; j+=2) pts.emplace_back(xy[j],xy[j+1]);
+        cv::fillConvexPoly(cv::Mat(int(h),int(w),CV_8UC1,src),pts,value);
+        return 1;
+    } catch (...) { return 0; }
+}
+
+extern "C" int pxcv_blur(uint8_t *src,size_t n,uint32_t w,uint32_t h,double sigma) noexcept {
+    if (!size_ok(w,h,3*n) || !(sigma > 0 && sigma < 128)) return 0;
+    try {
+        cv::Mat img(int(h),int(w),CV_8UC1,src);
+        cv::GaussianBlur(img,img,{},sigma);
+        return 1;
+    } catch (...) { return 0; }
+}
+
+extern "C" int pxcv_match(const uint8_t *src,size_t n,uint32_t w,uint32_t h,
+                           const uint8_t *ref,size_t m,uint32_t tw,uint32_t th,
+                           const uint8_t *mask,size_t nm,uint32_t scale,
+                           float *result,size_t count,uint32_t side) noexcept {
+    if (!size_ok(w,h,3*n) || !size_ok(tw,th,3*m) || nm != m || !scale || scale>16 ||
+        side>4096 || count != size_t(side)*side || tw+side-1 > w*scale || th+side-1 > h*scale ||
+        uint64_t(w)*h*scale*scale > 67108864) return 0;
+    try {
+        cv::Mat up,score;
+        cv::resize(cv::Mat(int(h),int(w),CV_8UC1,const_cast<uint8_t *>(src)),up,{},scale,scale,cv::INTER_CUBIC);
+        cv::Mat pattern(int(th),int(tw),CV_8UC1,const_cast<uint8_t *>(ref));
+        cv::Mat mask_image(int(th),int(tw),CV_8UC1,const_cast<uint8_t *>(mask));
+        cv::matchTemplate(up,pattern,score,cv::TM_CCOEFF_NORMED,mask_image);
+        cv::Mat out(int(side),static_cast<int>(side),CV_32FC1,result);
+        score(cv::Rect(0,0,side,side)).copyTo(out);
+        return out.data == reinterpret_cast<uint8_t *>(result);
+    } catch (...) { return 0; }
+}
+
+extern "C" int pxcv_dilate(const float *src,size_t n,uint32_t side,uint32_t radius,
+                            float *dst,size_t m) noexcept {
+    if (!side || side>4096 || n != size_t(side)*side || n != m || radius>4096) return 0;
+    try {
+        const int k = radius*2+1;
+        auto disk = cv::getStructuringElement(cv::MORPH_ELLIPSE,{k,k});
+        cv::Mat img(int(side),static_cast<int>(side),CV_32FC1,const_cast<float *>(src));
+        cv::Mat out(int(side),static_cast<int>(side),CV_32FC1,dst);
+        cv::dilate(img,out,disk);
+        return out.data == reinterpret_cast<uint8_t *>(dst);
+    } catch (...) { return 0; }
+}

@@ -1,1 +1,1 @@
-{"affine": ["vision.Capture","vision.VideoSink","vision.Compressed"]}
+{"affine": ["vision.Capture","vision.VideoSink","vision.Compressed","vision.OverlayLabel"]}

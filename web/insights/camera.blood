@@ -1,0 +1,172 @@
+namespace insights
+
+priv fn camera_references(summary:std.json.DocNode) -> std.json.Value {
+    let out:Map<str,std.json.Value> = Map.new()
+    if summary.get("calibration_version") is .Some(v) {
+        if !v.is_null() {
+            let main:Map<str,std.json.Value> = Map.new()
+            main.insert("version_id",v.to_value())
+            put(mut main,"status","main")
+            main.insert("reason",.Null)
+            put(mut out,"main",main)
+        }
+    }
+    if summary.get("corner_calibration") is .Some(corners) {
+        let it = corners.fields()
+        while it.next(corners) is .Some(entry) {
+            let row:Map<str,std.json.Value> = Map.new()
+            for k in ["version_id","status","reason"] {
+                if entry.value.get(k) is .Some(v) {row.insert(k.clone(),v.to_value())}
+                else {row.insert(k.clone(),.Null)}
+            }
+            put(mut out,entry.key_str(),row)
+        }
+    }
+    json(out)
+}
+
+priv fn rounded_vec(xs:Vec<f64>,digits:u64) -> Vec<f64> {
+    let out:Vec<f64> = []
+    for x in xs {out.push(rounded(x,digits))}
+    out
+}
+
+priv fn rounded_matrix(rows:Vec<Vec<f64>>,digits:u64) -> Vec<Vec<f64>> {
+    let result:Vec<Vec<f64>> = []
+    for row in rows {result.push(rounded_vec(row,digits))}
+    result
+}
+
+priv fn pose_detail(cal:vision.CameraCalibration) -> std.json.Value {
+    if cal.mode == "homography" {return .Null}
+    let .Some(pose) = cal.pose() else {return .Null}
+    let rotation = vision.Matrix.rodrigues(pose.rvec)
+    let center = rotation.transpose().apply(pose.tvec).scale(-1.0)
+    let forward = rotation.c
+    let up = rotation.b.scale(-1.0)
+    let horizontal = forward.x.hypot(forward.y)
+    let ref = if horizontal > 1e-9 {vision.xyz(0.0,0.0,1.0)} else {vision.xyz(1.0,0.0,0.0)}
+    let vertical = ref.sub(forward.scale(ref.dot(forward)))
+    let scale = 180.0/3.141592653589793
+    let row:Map<str,std.json.Value> = Map.new()
+    put(mut row,"position_m",rounded_vec(center.as_vec(),4))
+    num(mut row,"yaw_deg",forward.y.atan2(forward.x)*scale,3)
+    num(mut row,"pitch_deg",forward.z.atan2(horizontal)*scale,3)
+    num(mut row,"roll_deg",vertical.cross(up).dot(forward).atan2(vertical.dot(up))*scale,3)
+    put(mut row,"rotation_matrix",rounded_matrix(rotation.rows(),8))
+    put(mut row,"rvec",rounded_vec(pose.rvec.as_vec(),8))
+    put(mut row,"tvec",rounded_vec(pose.tvec.as_vec(),8))
+    json(row)
+}
+
+priv fn max_shift(cal:vision.CameraCalibration,corners:bool) -> f64 {
+    if cal.mode == "homography" || cal.image_size.len() < 2 {return std.f64.NAN}
+    let lens = cal.lens() ?? return std.f64.NAN
+    let w = cal.image_size[0].to_f64()-1.0
+    let h = cal.image_size[1].to_f64()-1.0
+    if w < 0.0 || h < 0.0 {return std.f64.NAN}
+    let rows:Vec<f64> = if corners {[0.0,h]} else {[h/2.0]}
+    let shift:f64 = 0.0
+    for x in [0.0f64,w] {
+        for y in rows {
+            let original = vision.xy(x,y)
+            let q = lens.normal_precise(original)
+            let check = original.distance(lens.pixel(lens.distort(q)))
+            let delta = original.distance(lens.pixel(q))
+            if !check.is_finite() || !delta.is_finite() || check > 0.5 {return std.f64.NAN}
+            shift = std.num.max(shift,delta)
+        }
+    }
+    shift
+}
+
+priv fn calibration_detail(mut row:Map<str,std.json.Value>,cal:vision.CameraCalibration) {
+    put(mut row,"mode",cal.mode)
+    if cal.field_season.is_empty() {row.insert("field_season",.Null)} else {put(mut row,"field_season",cal.field_season)}
+    put(mut row,"image_size",cal.image_size)
+    put(mut row,"crop_region",cal.crop_region)
+    num(mut row,"rms_error_px",cal.rms_error,3)
+    let intrinsics:Map<str,std.json.Value> = Map.new()
+    if cal.k is .Some(k) {
+        if k.len() >= 2 && k[0].len() >= 3 && k[1].len() >= 3 {
+            num(mut intrinsics,"fx",k[0][0],3)
+            num(mut intrinsics,"fy",k[1][1],3)
+            num(mut intrinsics,"cx",k[0][2],3)
+            num(mut intrinsics,"cy",k[1][2],3)
+            put(mut intrinsics,"K",rounded_matrix(k,6))
+        }
+    }
+    if intrinsics.len() > 0 {put(mut row,"intrinsics",intrinsics)} else {row.insert("intrinsics",.Null)}
+    let distortion:Map<str,std.json.Value> = Map.new()
+    let model:Option<str> = .None
+    if cal.d is .Some(d) {
+        if cal.mode == "camera" {model = .Some("fisheye_kb4")}
+        if cal.mode == "pinhole" {model = .Some("opencv_pinhole")}
+        put(mut distortion,"coefficients",rounded_vec(d,8))
+    } else {distortion.insert("coefficients",.Null)}
+    put(mut distortion,"model",model)
+    num(mut distortion,"edge_shift_px",max_shift(cal,false),2)
+    num(mut distortion,"corner_shift_px",max_shift(cal,true),2)
+    put(mut row,"distortion",distortion)
+    row.insert("pose",pose_detail(cal))
+    row.insert("homography",.Null)
+    if cal.mode == "homography" {if cal.h is .Some(h) {put(mut row,"homography",rounded_matrix(h,10))}}
+}
+
+priv fn version_path(event:str,camera:str,id:str) -> str {
+    if !plain_component(event) || !plain_component(camera) || !plain_component(id) {return ""}
+    if id == "legacy" {"web/uploads/calibration_${event}_$camera.json"}
+    else {"web/uploads/calibration_${event}_${camera}__$id.json"}
+}
+
+priv fn camera_detail(event:str,name:str,id:str) -> Map<str,std.json.Value> needs {std.sys.Fs} {
+    let path = version_path(event,name,id)
+    let row:Map<str,std.json.Value> = Map.new()
+    put(mut row,"version_id",id)
+    let doc = read_json(path)
+    if !doc.is_object() {
+        let dir = std.sys.Fs.read_link("/proc/self/cwd") ?? "."
+        let error = if path.is_empty() {"ValueError: invalid calibration name"}
+            else if modified(path) < 0 {"FileNotFoundError: [Errno 2] No such file or directory: '$dir/$path'"}
+            else {"ValueError: invalid calibration JSON"}
+        put(mut row,"error",error)
+        return row
+    }
+    let data = if id == "legacy" {doc.clone()} else {doc.get("calibration") ?? .Null}
+    let cal = vision.CameraCalibration.from_json(data.encode()) ?? {
+        put(mut row,"error","ValueError: invalid calibration")
+        return row
+    }
+    for key in ["created_at","label","start_match"] {row.insert(key.clone(),doc.get(key) ?? .Null)}
+    if id == "legacy" {put(mut row,"label","legacy")}
+    put(mut row,"rejected",jbool(doc,"rejected"))
+    calibration_detail(mut row,cal)
+    row
+}
+
+priv fn cameras_block(event:Event) -> Map<str,std.json.Value> needs {std.sys.Fs} {
+    let out:Map<str,std.json.Value> = Map.new()
+    let by_camera:Map<str,Vec<str>> = Map.new()
+    for md in event.matches {
+        if md.cameras is .Object {keys,values} {
+            for i in 0..keys.len() {
+                let id = jstr(values.get(i),"version_id")
+                if !id.is_empty() {by_camera.push_entry(keys.get(i).clone(),id)}
+            }
+        }
+    }
+    if event.matches.len() == 0 {return out}
+    for name in by_camera.keys_view() {
+        let versions:Map<str,std.json.Value> = Map.new()
+        let ids = by_camera.get(name) ?? continue
+        ids.sort()
+        for id in ids {
+            if versions.contains(id) {continue}
+            put(mut versions,id,camera_detail(event.matches[0].event,name,id))
+        }
+        let entry:Map<str,std.json.Value> = Map.new()
+        put(mut entry,"versions",versions)
+        put(mut out,name,entry)
+    }
+    out
+}

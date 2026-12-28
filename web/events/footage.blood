@@ -1,0 +1,202 @@
+namespace events
+
+pub const DOWNLOAD_DIR:str = "data/test_footage"
+pub const UPLOAD_DIR:str = "web/uploads"
+pub const CALIB_VIDEO_UPLOAD_MAX_BYTES:u64 = 8589934592
+
+priv fn footage_dirs() -> Vec<str> { [DOWNLOAD_DIR,"data/videos","data/prior_years"] }
+
+priv fn alphanumeric(text:str) -> bool {
+    if text.is_empty() { return false }
+    for c in text.chars() {
+        if !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') { return false }
+    }
+    true
+}
+
+pub fn valid_match_key(key:str) -> bool {
+    let pieces = key.split("_")
+    if pieces.len() != 2 || !alphanumeric(pieces[0]) { return false }
+    let tail = pieces[1]
+    for prefix in ["qm","ef","qf","sf","f"] {
+        if !tail.starts_with(prefix) { continue }
+        let digits:u64 = 0
+        let playoff = false
+        for i in prefix.len()..tail.len() {
+            let c = tail.byte(i)
+            if c == 'm' && !playoff && digits > 0 {
+                playoff = true
+                digits = 0
+            } else if c >= '0' && c <= '9' { digits += 1 }
+            else { return false }
+        }
+        return digits > 0
+    }
+    false
+}
+
+priv fn extension(path:str) -> str { std.text.lower(std.path.extension(path) ?? "") }
+priv fn supported(path:str) -> bool {
+    let ext = extension(path)
+    ext == "mp4" || ext == "mov" || ext == "mkv" || ext == "webm"
+}
+
+priv fn stem(name:str) -> str {
+    let ext = std.path.extension(name) ?? return name.clone()
+    name[0..name.len()-ext.len()-1].clone()
+}
+
+priv fn upload_name(name:str) -> bool {
+    let base = std.text.lower(stem(name))
+    if !supported(name) || !base.starts_with("video_") || base.len() != 38 { return false }
+    for i in 6..base.len() {
+        let c = base.byte(i)
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+priv fn in_footage(path:str) -> bool needs { std.sys.Fs } {
+    for dir in footage_dirs() {
+        let root = std.sys.Fs.resolve(dir) ?? continue
+        if path.starts_with("$root/") { return true }
+    }
+    false
+}
+
+// Resolve the allowed roots too. A checkout may legitimately link an entire
+// footage directory, while a link inside that directory can point outside it.
+pub fn resolve_calib_video_path(raw:str) -> str needs { std.sys.Fs } fails { Error } {
+    let input = raw.trim()
+    if input.is_empty() { fail problem("bad video_path") }
+    for c in input.chars() { if c == 0 { fail problem("bad video_path") } }
+    if input.contains("://") { fail problem("video_path outside allowed directory") }
+    let path = std.sys.Fs.resolve(input) ?? fail problem("bad video_path")
+    if !in_footage(path) {
+        let uploads = std.sys.Fs.resolve(UPLOAD_DIR) ?? fail problem("video_path outside allowed directory")
+        if (std.path.parent(path) ?? "") != uploads || !upload_name(std.path.file_name(path) ?? "") {
+            fail problem("video_path outside allowed directory")
+        }
+    }
+    if !supported(path) { fail problem("unsupported video extension") }
+    path
+}
+
+pub fn local_video_for(match_key:str) -> Option<str> needs { std.sys.Fs } {
+    if !valid_match_key(match_key) { return .None }
+    let event = match_key.split("_")[0].clone()
+    for dir in footage_dirs() {
+        for file in ["$dir/$match_key.mp4","$dir/$event/$match_key.mp4"] {
+            let path = std.sys.Fs.resolve(file) ?? continue
+            if file_size(path).unwrap_or(0) > 0 && in_footage(path) { return .Some(file.clone()) }
+        }
+    }
+    .None
+}
+
+@derive(std.Json)
+pub struct VideoEntry {
+    path:str, name:str, dir:str, source:str, size:u64, mtime:f64,
+    match_key:Option<str>, event_match:bool, match_default:bool, label:Option<str>
+}
+
+priv fn footage_files(dir:str) -> Vec<str> needs { std.sys.Fs } {
+    let files:Vec<str> = []
+    let contents = std.sys.Fs.list(dir) ?? return files
+    for item in contents {
+        let name = item.name
+        if name.starts_with(".") { continue }
+        let path = "$dir/$name"
+        if item.kind == .Dir && name.len() > 4 && alphanumeric(name) &&
+            (std.num.parse_u64(name[0..4]) ?? 10000) < 10000 {
+            for child in std.sys.Fs.list(path) ?? [] {
+                if child.name.starts_with("${name}_") && supported(child.name) && valid_match_key(stem(child.name)) {
+                    files.push("$path/${child.name}")
+                }
+            }
+        } else if supported(name) { files.push(move path) }
+    }
+    files.sort()
+    files
+}
+
+priv fn video_entry(path:str, source:str, event:str, labels:Map<str,Map<str,std.json.Value>>)
+    -> Option<VideoEntry> needs { std.sys.Fs } {
+    let resolved = resolve_calib_video_path(path) ?? return .None
+    let stat = std.sys.Fs.stat(resolved) ?? return .None
+    if stat.kind != .File || stat.len == 0 { return .None }
+    let name = std.path.file_name(path) ?? return .None
+    let dir = std.path.file_name(std.path.parent(path) ?? "") ?? ""
+    let base = stem(name)
+    let row = labels.get(name) ?? Map.new()
+    let key = if source == "upload" { row_text(row,"match_key") } else { base.clone() }
+    let known = valid_match_key(key)
+    let preferred = false
+    if source == "footage" && known {
+        if local_video_for(key) is .Some(file) { preferred = (std.sys.Fs.resolve(file) ?? "") == resolved }
+    }
+    let title = row_text(row,"label")
+    .Some(VideoEntry {
+        path:path.clone(),name:move name,dir:move dir,source:source.clone(),size:stat.len,
+        mtime:stat.modified.ns.to_f64()/1e9,
+        event_match:known && !event.is_empty() && key.starts_with("${event}_"),
+        match_default:preferred,match_key:if known { .Some(move key) } else { .None },
+        label:if !title.is_empty() && title != base { .Some(move title) } else { .None }
+    })
+}
+
+priv fn sort_video(a:VideoEntry,b:VideoEntry) -> Ordering {
+    if a.event_match != b.event_match { return if a.event_match { .Less } else { .Greater } }
+    if a.event_match {
+        let x = domain.rank(a.match_key.clone().unwrap_or(""))
+        let y = domain.rank(b.match_key.clone().unwrap_or(""))
+        for i in 0..3u64 {
+            if x[i] < y[i] { return .Less }
+            if x[i] > y[i] { return .Greater }
+        }
+        if a.match_default != b.match_default { return if a.match_default { .Less } else { .Greater } }
+        if a.source != b.source { return if a.source == "footage" { .Less } else { .Greater } }
+    }
+    if a.mtime > b.mtime { return .Less }
+    if a.mtime < b.mtime { return .Greater }
+    .Equal
+}
+
+pub fn list_calib_videos(event:str, upload_rows:Vec<Map<str,std.json.Value>>) -> Vec<VideoEntry>
+    needs { std.sys.Fs } {
+    let seen = Set.new<str>()
+    let rows:Vec<VideoEntry> = []
+    let labels = Map.new<str,Map<str,std.json.Value>>()
+    for dir in footage_dirs() {
+        for path in footage_files(dir) {
+            let resolved = std.sys.Fs.resolve(path) ?? continue
+            if !seen.insert(move resolved) { continue }
+            let .Some(item) = video_entry(path,"footage",event,labels) else { continue }
+            rows.push(move item)
+        }
+    }
+    for item in upload_rows {
+        let name = std.path.file_name(row_text(item,"source_video_path")) ?? continue
+        if !upload_name(name) { continue }
+        if labels.get_view(name) is .Some(existing) {
+            if !row_text(existing,"match_key").is_empty() || row_text(item,"match_key").is_empty() { continue }
+        }
+        labels.insert(move name,item.clone())
+    }
+    for file in std.sys.Fs.list(UPLOAD_DIR) ?? [] {
+        if !upload_name(file.name) { continue }
+        let .Some(item) = video_entry("$UPLOAD_DIR/${file.name}","upload",event,labels) else { continue }
+        rows.push(move item)
+    }
+    rows.sort_by(sort_video)
+    rows
+}
+
+pub fn calibration_videos(db:storage.Database, event:str) -> std.json.Value needs { storage.SQLite, std.sys.Fs } {
+    let rows = storage.replay_source_videos(db) ?? []
+    let videos = list_calib_videos(event.trim(),rows)
+    let out = std.json.object()
+    out.push("videos",std.json.Value.parse(std.json.encode(videos)) ?? list_of([]))
+    out.push("upload_dir",.Str(DOWNLOAD_DIR))
+    std.json.ObjectBuilder.finish(move out)
+}

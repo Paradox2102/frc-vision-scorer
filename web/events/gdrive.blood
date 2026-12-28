@@ -1,0 +1,111 @@
+namespace events
+
+pub const DEFAULT_REMOTE:str = "gdrive:"
+pub const JSON_TIMEOUT_S:u64 = 300
+pub const EXPORT_TIMEOUT_S:u64 = 1800
+pub const VIDEO_TIMEOUT_S:u64 = 1800
+
+pub struct DriveConfig {
+    configured:bool, enabled:bool, folder_id_set:bool, remote:str, rclone:Option<str>
+}
+
+priv fn drive_remote() -> str needs { std.sys.Env, std.sys.Fs } {
+    let value = configured("GDRIVE_RCLONE_REMOTE")
+    if value.is_empty() { return DEFAULT_REMOTE }
+    if !value.contains(":") { return "$value:" }
+    if value.ends_with(":") || value.ends_with("/") { return value }
+    "$value/"
+}
+
+pub fn gdrive_config() -> DriveConfig needs { std.sys.Env, std.sys.Fs } {
+    let has_folder = !configured("GDRIVE_FOLDER_ID").is_empty()
+    let executable = std.sys.which("rclone",.BinaryOnly)
+    let ready = has_folder && executable.is_some()
+    DriveConfig {configured:ready,enabled:ready && std.sys.Env.var("PYTEST_CURRENT_TEST").is_none(),
+                 folder_id_set:has_folder,remote:drive_remote(),rclone:move executable}
+}
+
+pub fn event_export_path(event_key:str) -> str { "$event_key/${event_key}_scouting_export.json" }
+pub fn match_path(event_key:str,match_key:str) -> str { "$event_key/${event_key}_matches/$match_key.json" }
+pub fn video_path(event_key:str,match_key:str) -> str { "$event_key/videos/$match_key.mp4" }
+
+pub fn remote_path(relative:str) -> str needs { std.sys.Env, std.sys.Fs } { "${drive_remote()}$relative" }
+
+priv fn file_size(path:str) -> Option<u64> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let stat = std.sys.Fs.stat(path) ?? return .None
+    if stat.kind != .File { return .None }
+    .Some(stat.len)
+}
+
+priv fn run_rclone(args:Vec<str>, data:[u8], timeout_s:u64) -> std.sys.Output
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    if std.sys.Env.var("PYTEST_CURRENT_TEST").is_some() { fail problem("refusing to run rclone under pytest") }
+    let folder = configured("GDRIVE_FOLDER_ID")
+    if folder.is_empty() { fail problem("GDRIVE_FOLDER_ID not set") }
+    let executable = std.sys.which("rclone",.BinaryOnly) ?? fail problem("rclone not found")
+    let cmd = std.sys.command(executable)
+    for v in args { std.sys.arg(mut cmd,v) }
+    std.sys.arg(mut cmd,"--drive-root-folder-id")
+    std.sys.arg(mut cmd,folder)
+    std.sys.timeout(mut cmd,timeout_s*1000000000)
+    let result = pipe_input(cmd,data) ?? fail problem("rclone failed to start or exceeded its timeout")
+    if result.timed_out { fail problem("rclone timed out after $timeout_s s") }
+    if result.status != .Code(0) {
+        // Avoid forwarding rclone's verbose credentials, local paths and
+        // remote folder IDs into HTTP responses or background job state.
+        if result.status is .Code(code) { fail problem("rclone exited $code") }
+        fail problem("rclone terminated")
+    }
+    result
+}
+
+pub fn list_folder() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let remote = drive_remote()
+    if remote.starts_with("-") { fail problem("Invalid rclone remote") }
+    let result = run_rclone(["lsf",move remote,"--max-depth","1"],"",60)?
+    let rows:Vec<str> = []
+    for item in result.stdout.lines() { if !item.trim().is_empty() { rows.push(item.clone()) } }
+    rows
+}
+
+priv fn uploaded(relative:str, bytes:u64, duration_ms:u64) -> std.json.Value {
+    let result = std.json.object()
+    result.push("remote",.Str(relative.clone()))
+    result.push("bytes",std.json.Value.from_u64(bytes))
+    result.push("seconds",std.json.Value.from_f64(((duration_ms+50)/100).to_f64()/10.0))
+    std.json.ObjectBuilder.finish(move result)
+}
+
+priv fn upload_text(relative:str, bytes:[u8], timeout_s:u64) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let path = remote_path(relative)
+    if path.starts_with("-") { fail problem("Invalid rclone remote") }
+    // rcat streams the prepared JSON directly. Large event exports need
+    // neither an intermediate file nor space for a second on-disk copy.
+    let out = run_rclone(["rcat",move path,"--size","${bytes.len()}"],bytes,timeout_s)?
+    uploaded(relative,bytes.len(),out.elapsed_ms)
+}
+
+pub fn upload_match(event_key:str, match_key:str, data:std.json.Value) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    if !valid_key(event_key) || !valid_key(match_key) { fail problem("Invalid match export key") }
+    upload_text(match_path(event_key,match_key),pretty(data),JSON_TIMEOUT_S)?
+}
+
+pub fn upload_event_export(event_key:str, bytes:[u8]) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    if !valid_key(event_key) { fail problem("Invalid event export key") }
+    upload_text(event_export_path(event_key),bytes,EXPORT_TIMEOUT_S)?
+}
+
+pub fn upload_video(event_key:str, match_key:str, local:str) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    if !valid_key(event_key) || !valid_key(match_key) { fail problem("Invalid video key") }
+    let size = file_size(local) ?? fail problem("video not found")
+    let relative = video_path(event_key,match_key)
+    let remote = remote_path(relative)
+    if local.starts_with("-") || remote.starts_with("-") { fail problem("Invalid upload path") }
+    let out = run_rclone(["copyto",local.clone(),move remote],"",VIDEO_TIMEOUT_S)?
+    uploaded(relative,size,out.elapsed_ms)
+}

@@ -5,6 +5,9 @@ priv fn report_routes(mut b:http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get,"/api/scouting/field-image/{year}",51)?
     b.add(.Get,"/api/scouting/field-image/{year}/meta",52)?
     b.add(.Get,"/api/scouting/events",53)?
+    b.add(.Get,"/api/scouting/{event_key}/match/{match_key}",57)?
+    b.add(.Get,"/api/scouting/roborecon/status",58)?
+    b.add(.Post,"/api/scouting/{event_key}/push-roborecon",59)?
     b.add(.Get,"/api/scouting/{event_key}/metrics",54)?
     b.add(.Get,"/api/scouting/{event_key}/teams",55)?
     b.add(.Get,"/api/scouting/{event_key}/metric/{key}",56)?
@@ -70,7 +73,7 @@ priv fn report_events(db:storage.Database) -> http.Response
     http.Response.json(200,out)
 }
 
-priv fn report_sources(db:storage.Database,event:str) -> Vec<insights.Source>
+priv fn report_sources(db:storage.Database,event:str,with_segments:bool = false) -> Vec<insights.Source>
     needs {storage.SQLite} fails {storage.Error} {
     let rows = storage.report_sources(db,event)?
     let out:Vec<insights.Source> = []
@@ -86,6 +89,7 @@ priv fn report_sources(db:storage.Database,event:str) -> Vec<insights.Source>
         out.push(insights.Source {
             match_key:text_field(row,"match_key"),id:text_field(row,"id"),
             meta_path:text_field(row,"meta_path"),created_at:optional_text(row,"created_at"),
+            identity_segments:if with_segments { report_segments(db,text_field(row,"id"))? } else { [] },
             source_video_path:optional_text(row,"source_video_path"),lineup:move lineup
         })
     }
@@ -104,7 +108,7 @@ priv fn query_params(req:http.Request) -> Map<str,str> {
 }
 
 priv fn report_request(req:http.Request,path:str) -> http.Response
-    needs {storage.SQLite,std.sys.Fs,std.sys.Clock,std.sys.Process} fails {storage.Error} {
+    needs {storage.SQLite,std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Env} fails {storage.Error} {
     let db = storage.open(path)?
     defer storage.close(move db)
     if req.route_id() == 53 { return report_events(db)? }
@@ -113,6 +117,8 @@ priv fn report_request(req:http.Request,path:str) -> http.Response
         54 => "metrics"
         55 => "teams"
         56 => "metric"
+        57 => "match"
+        59 => "push"
         _ => return missing()
     }
     let season = event_season(key)
@@ -121,10 +127,67 @@ priv fn report_request(req:http.Request,path:str) -> http.Response
     if query.lookup("team") is .Some(raw) {
         team = .Some(std.num.parse_i64(raw) ?? return http.Response.status_json(422))
     }
+    if op == "push" { return push_reports(db,key,season.year,param(req,"metrics"))? }
     let request = insights.Request {
-        event_key:key.clone(),year:season.year,operation:move op,sources:report_sources(db,key)?,
+        event_key:key.clone(),year:season.year,operation:op.clone(),sources:report_sources(db,key,op=="match" || op=="export")?,match_key:req.param(1) ?? "",
         query:move query,team:team,metric:req.param(1) ?? "",generated_at:now()
     }
     let reply = insights.handle(request)
     http.Response.text(reply.status,move reply.body).with_content_type("application/json")
+}
+
+priv fn report_segments(db:storage.Database,id:str) -> Vec<std.json.Value> needs {storage.SQLite} fails {storage.Error} {
+    let rows = storage.get_match_identity_segments(db,id)?
+    let out:Vec<std.json.Value> = []
+    for row in rows {
+        let label = text_field(row,"slot_label")
+        if label.is_empty() { label = optional_text(row,"slot") ?? "" }
+        let segment:Map<str,std.json.Value> = Map.new()
+        for key in ["start_frame","end_frame","score","source"] {
+            segment.insert(key.clone(),row.get(key) ?? .Null)
+        }
+        segment.insert("slot",.Str(move label))
+        segment.insert("confirmed",.Bool((optional_int(row,"confirmed") ?? 0)!=0))
+        if optional_int(row,"team_number") is .Some(team) {
+            segment.insert("team",std.json.Value.from_i64(team))
+        } else { segment.insert("team",.Null) }
+        out.push(std.json.Value.parse(std.json.encode(segment)) ?? continue)
+    }
+    out
+}
+
+priv fn push_reports(db:storage.Database,key:str,year:i64,raw:str) -> http.Response
+    needs {storage.SQLite,std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Env} fails {storage.Error} {
+    let available = std.json.decode<Vec<Map<str,std.json.Value>>>(insights.metric_info(year)) ?? return http.Response.status_json(500)
+    let names:Vec<str> = []
+    for row in available { names.push(text_field(row,"key")) }
+    names.sort()
+    let keys:Vec<str> = []
+    let unknown:Vec<str> = []
+    let parts = raw.split(",")
+    for part in parts {
+        let metric = part.trim()
+        if metric.is_empty() { continue }
+        if !names.contains(metric) { unknown.push(metric.clone()) }
+        keys.push(move metric)
+    }
+    if !unknown.is_empty() {
+        let detail = std.text.join(unknown,", ")
+        return http.Response.json(400,Problem {detail:"metric(s) not available for $year: $detail"})
+    }
+    if keys.is_empty() { keys = names.clone() }
+    let sources = report_sources(db,key)?
+    let envelopes:Vec<std.json.Value> = []
+    for metric in keys {
+        let reply = insights.handle(insights.Request {
+            event_key:key.clone(),year:year,operation:"metric",sources:sources.clone(),
+            metric:metric.clone(),generated_at:now()
+        })
+        if reply.status != 200 { return http.Response.text(reply.status,move reply.body).with_content_type("application/json") }
+        envelopes.push(std.json.Value.parse(reply.body) ?? return http.Response.status_json(500))
+    }
+    let result = events.push_event(key,keys,envelopes) catch {
+        events.Error {message} => return http.Response.json(502,Problem {detail:message.clone()})
+    }
+    http.Response.json(200,result)
 }

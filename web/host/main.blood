@@ -6,14 +6,20 @@ priv fn hold_settings(move initial:Settings) -> std.sync.Shared<std.sync.Mutex<S
 
 priv fn own_path(move path:str) -> str { path }
 
-priv layer Server(move initial:Settings, move db_path:str): http.App needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, storage.SQLite } {
+priv layer Server(move initial:Settings, move db_path:str,move shared:std.sync.Shared<std.sync.Mutex<Jobs>>): http.App needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, vision.Media, storage.SQLite } {
     let path:str = own_path(move db_path)
+    let jobs:std.sync.Shared<std.sync.Mutex<Jobs>> = job_queue(move shared)
     let session:std.sync.Shared<std.sync.Mutex<Session>> = hold_event()
     let settings:std.sync.Shared<std.sync.Mutex<Settings>> = hold_settings(move initial)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         db_routes(mut b)?
+        job_routes(mut b)?
         session_routes(mut b)?
         report_routes(mut b)?
+        b.add(.Get,"/api/gdrive/status",60)?
+        b.add(.Post,"/api/grab-frame",61)?
+        b.add(.Get,"/api/calibration/videos",62)?
+        b.add(.Post,"/api/calibration/videos/upload",63,http.RoutePolicy {max_body:.Some(1073741824)})?
         b.add(.Get,"/api/event/field-season",48)?
         b.add(.Post,"/api/event/field-season",49)?
         b.add(.Get, "/", 1)?
@@ -57,7 +63,22 @@ priv layer Server(move initial:Settings, move db_path:str): http.App needs { std
             47 => session.with_mutex { mut s => current_event(s) }
             48 | 49 => field_choice(req)
             50 | 51 | 52 => drawing(req)
-            53 | 54 | 55 | 56 => report_request(req,path) ?? http.Response.status_json(500)
+            58 => {
+                let queue = jobs.with_mutex { mut state => state.push.clone() }
+                http.Response.json(200,events.roborecon_status(queue))
+            }
+            60 => {
+                let queue = jobs.with_mutex { mut state => state.drive.clone() }
+                http.Response.json(200,events.gdrive_status(queue))
+            }
+            61 => grab_frame(req,session.with_mutex { mut s => s.data.clone() })
+            62 => calibration_videos(req,path)
+            63 => upload_calibration(req)
+            53 | 54 | 55 | 56 | 57 | 59 => report_request(req,path) ?? http.Response.status_json(500)
+            70 => jobs.with_mutex { mut state => active_job(state) }
+            71 | 72 | 73 => jobs.with_mutex { mut state => command(mut state,req.param(0) ?? "",req.route_id()-70) }
+            74 => retry_job(jobs,session,path,req.param(0) ?? "")
+            75 => submit(req,path,settings,session,jobs)
             34 => {
                 let backend = settings.with_mutex { mut s => selected(s,"robot_embedder") }
                 data_request(req,path,gallery_model(backend)) ?? http.Response.status_json(500)
@@ -70,7 +91,7 @@ priv layer Server(move initial:Settings, move db_path:str): http.App needs { std
 priv fn missing() -> http.Response { http.Response.status_json(404) }
 
 pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
-    provide { std.sys.Host, storage.SQLite } {
+    provide { std.sys.Host, storage.SQLite, vision.Media } {
         let initial = read_settings()
         let addr = std.sys.Env.var("FRC_HOST") ?? "0.0.0.0"
         let port_str = std.sys.Env.var("FRC_PORT") ?? "8004"
@@ -85,9 +106,15 @@ pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
             return 1
         } }
         let data = db_path.clone()
-        provide { Server(move initial,move db_path), Streaming(move data), http.Ticker.None,
+        let jobs = std.sync.Shared.new_mutex<Jobs>(Jobs {})
+        defer jobs.release_mutex()
+        defer close_sockets(jobs)
+        let api = jobs.share()
+        let stream = jobs.share()
+        let ticks = jobs.share()
+        provide { Server(move initial,move db_path,move api), Streaming(move data,move stream), SocketPoll(move ticks),
                   http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
-            let (server,handle) = http.BoundServer.bind(http.ServerConfig {addr:ip.bits(), port:port.to_u16()})?
+            let (server,handle) = http.BoundServer.bind(http.ServerConfig {addr:ip.bits(), port:port.to_u16(),tick_ms:.Some(20)})?
             defer handle.release()
             std.sys.Stdio.write_out("Parallax listening on $addr:$port\n") ?? ()
             server.run_on_signals(signals)?

@@ -1,0 +1,49 @@
+namespace events
+
+test "stream and video modes choose resolution before codec and only use existing optional files" {
+    provide { std.sys.MemFs, std.sys.Env.Test,std.sys.Process.Test } {
+        let url = "https://www.youtube.com/watch?v=abc"
+        let simple = video_command(url,.None)?
+        assert simple.stdout == .Capture
+        assert !simple.args.contains("--cookies") && simple.args.contains(STREAM_FORMAT)
+        assert simple.args.contains("--skip-download")
+        std.sys.Env.Test.set("HOME","sandbox")
+        std.sys.Env.Test.set("YTDLP_COOKIES_FILE","~/cookie file")
+        assert cookie_file().is_none()
+        std.sys.Fs.make_dir_all("sandbox/.deno/bin")?
+        std.sys.write_text("sandbox/.deno/bin/deno","")?
+        std.sys.write_text("sandbox/cookie file","")?
+        let save = video_command(url,.Some("target/100%.mp4"))?
+        assert save.args.contains(VIDEO_FORMAT) && save.args.contains("res:1080,vcodec:h264")
+        assert save.args.contains("--cookies") && save.args.contains("sandbox/cookie file")
+        assert save.args.contains("deno:sandbox/.deno/bin/deno")
+        assert save.args.contains("target/100%%.mp4") && !save.args.contains("--skip-download")
+        assert (try download_video("--help","file.mp4")).is_err()
+        assert (try download_video(url,"file.mp4")).is_err()
+        assert (try grab_frame(Map.new(),"",60.0)).is_err()
+        assert (try stream_frame("file:///x",0.0,false)).is_err()
+    }
+}
+
+test "direct and separate video formats, stream cache expiry and frame dimensions" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let merged = std.json.Value.parse(r#"{"requested_formats":[
+            {"vcodec":"none","url":"https://example.invalid/audio"},
+            {"vcodec":"avc1","url":"https://example.invalid/video"}]}"#)?
+        assert stream_from_info(merged)? == "https://example.invalid/video"
+        let data = std.json.decode<Map<str,std.json.Value>>(r#"{
+            "matches":[{"key":"e_qm1","video_key":null},{"key":"e_qm2","video_key":"abc"}]
+        }"#)?
+        let cache = stream_cache()
+        cache.entries.insert("abc",Stream {url:"https://example.invalid/video",expires_at:600})
+        assert video_key(data,.None)? == "abc"
+        assert match_stream_url(mut cache,data,"e_qm2")? == "https://example.invalid/video"
+        assert (try match_stream_url(mut cache,data,"e_qm1")).is_err()
+        cache.entries.insert("abc",Stream {url:"expired",expires_at:0})
+        assert (try match_stream_url(mut cache,data,"e_qm2")).is_err()
+        let jpeg:Vec<u8> = [255,216,255,224,0,3,77,255,192,0,8,8,2,211,7,128,0,255,217]
+        let (w,h) = dimensions(jpeg)?
+        assert w == 1920 && h == 723
+        assert (try dimensions(jpeg[0..15])).is_err()
+    }
+}

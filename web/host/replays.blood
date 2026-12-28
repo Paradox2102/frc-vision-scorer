@@ -177,12 +177,15 @@ priv fn empty_streams() -> std.sync.Shared<std.sync.Mutex<Map<u64,Transfer>>> {
     std.sync.Shared.new_mutex<Map<u64,Transfer>>(Map.new())
 }
 
-priv layer Streaming(move db_path:str): http.Exchange needs { http.App, storage.SQLite, std.sys.Fs } {
+priv layer Streaming(move db_path:str,move shared:std.sync.Shared<std.sync.Mutex<Jobs>>): http.Exchange
+    needs { http.App, storage.SQLite, std.sys.Fs, std.sys.Clock, std.sys.Net } {
+    let jobs:std.sync.Shared<std.sync.Mutex<Jobs>> = job_queue(move shared)
     let path:str = own_path(move db_path)
     let streams:std.sync.Shared<std.sync.Mutex<Map<u64,Transfer>>> = empty_streams()
 
     fn routes(mut b:http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
+        b.add(.Get,"/ws/infer/{job_id}",76)?
         b.add(.Get,"/api/replays/{replay_id}/video",30)?
         b.add(.Get,"/api/replays/{replay_id}/download/video",31)?
         b.add(.Get,"/api/replays/{replay_id}/download/data",32)?
@@ -195,6 +198,9 @@ priv layer Streaming(move db_path:str): http.Exchange needs { http.App, storage.
                 transfer_request(req,path,meta.request_id,mut open) ?? .Reply(http.Response.status_json(500))
             }
         }
+        if meta.route_id == 76 && meta.match_status == 200 {
+            return jobs.with_mutex { mut state => handshake(req,meta.request_id,mut state) }
+        }
         .Reply(http.App.handle(mut req))
     }
 
@@ -202,7 +208,14 @@ priv layer Streaming(move db_path:str): http.Exchange needs { http.App, storage.
         streams.with_mutex { mut open => send_chunk(mut open,flight.raw(),mut out) }
     }
 
+    fn on_upgrade(_meta:http.RequestMeta,flight:http.FlightId,move conn:http.DetachedConn) -> Option<http.DetachedConn> {
+        let (_,fd,bytes) = http.DetachedConn.into_raw(move conn)
+        jobs.with_mutex { mut state => attach(mut state,flight.raw(),fd,move bytes) }
+        .None
+    }
+
     fn on_close(meta:http.RequestMeta,_reason:http.StreamCloseReason) {
+        if meta.route_id==76 { jobs.with_mutex { mut state => let _ = state.upgrades.remove(meta.request_id) } }
         streams.with_mutex { mut open => let _ = open.remove(meta.request_id) }
     }
 }

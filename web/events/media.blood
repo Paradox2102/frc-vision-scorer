@@ -1,0 +1,171 @@
+namespace events
+
+priv const STREAM_FORMAT:str = "bestvideo[height<=1080]/best[height<=1080]/bestvideo/best"
+priv const VIDEO_FORMAT:str = "bestvideo[height<=1080]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
+
+priv struct Stream { url:str, expires_at:u64 }
+pub struct StreamCache { priv entries:Map<str,Stream> = Map.new() }
+pub fn stream_cache() -> StreamCache { StreamCache {} }
+
+pub fn cookie_file() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = (std.sys.Env.var("YTDLP_COOKIES_FILE") ?? "").trim()
+    if path.starts_with("~/") {
+        let home = std.sys.Env.var("HOME") ?? return .None
+        path = std.path.join(home,path[2..path.len()].clone())
+    }
+    if file_size(path).is_some() { return .Some(move path) }
+    .None
+}
+
+priv fn http_url(url:str) -> bool {
+    if !url.starts_with("https://") && !url.starts_with("http://") { return false }
+    for c in url.chars() { if c <= 32 || c == 127 { return false } }
+    true
+}
+
+// Never send a caller's file path, arbitrary protocol, or yt-dlp option
+// as a source URL. Paths for completed downloads come from the job owner.
+priv fn video_command(url:str, destination:Option<str>) -> std.sys.Command
+    needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if !http_url(url) { fail problem("Invalid video URL") }
+    let cmd = std.sys.argv_command(["yt-dlp","--ignore-config","--no-playlist","--quiet","--no-warnings",
+        "--format-sort","res:1080,vcodec:h264","--format",if destination.is_some() { VIDEO_FORMAT } else { STREAM_FORMAT }])
+    if cookie_file() is .Some(file) {
+        std.sys.arg(mut cmd,"--cookies")
+        std.sys.arg(mut cmd,file)
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let deno = std.path.join(home,".deno/bin/deno")
+        if file_size(deno).is_some() {
+            std.sys.arg(mut cmd,"--js-runtimes")
+            std.sys.arg(mut cmd,"deno:$deno")
+        }
+    }
+    if destination is .Some(path) {
+        if !path.ends_with(".mp4") { fail problem("Invalid video destination") }
+        for flag in ["--merge-output-format","mp4","--remux-video","mp4","--output"] { std.sys.arg(mut cmd,flag) }
+        std.sys.arg(mut cmd,path.replace("%","%%"))
+        std.sys.timeout(mut cmd,1800000000000)
+    } else {
+        cmd.stdout = .Capture
+        std.sys.arg(mut cmd,"--dump-single-json")
+        std.sys.arg(mut cmd,"--skip-download")
+        std.sys.timeout(mut cmd,90000000000)
+    }
+    std.sys.arg(mut cmd,"--")
+    std.sys.arg(mut cmd,url)
+    cmd
+}
+
+pub fn download_video(url:str, path:str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let cmd = video_command(url,.Some(path.clone()))?
+    let _ = std.sys.Process.run(cmd) ?? fail problem("yt-dlp failed to download the requested video")
+    if file_size(path).unwrap_or(0) == 0 { fail problem("yt-dlp did not write the requested video") }
+}
+
+priv fn stream_from_info(info:std.json.Value) -> str fails { Error } {
+    let direct = (info.get("url") ?? .Null).as_str() ?? ""
+    if http_url(direct) { return direct }
+    let selected = info.get("requested_formats") ?? .Null
+    for i in 0..selected.len() {
+        let .Some(item) = selected.at_view(i) else { continue }
+        if (item.get("vcodec") ?? .Null).as_str() == .Some("none") { continue }
+        let url = (item.get("url") ?? .Null).as_str() ?? ""
+        if http_url(url) { return url }
+    }
+    fail problem("Could not resolve a video stream URL for the match.")
+}
+
+pub fn resolve_stream_url(url:str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let cmd = video_command(url,.None)?
+    let out = std.sys.Process.run(cmd) ?? fail problem("yt-dlp failed to resolve the requested video")
+    let info = std.json.Value.parse(out.stdout) ?? fail problem("Invalid yt-dlp metadata")
+    stream_from_info(info)?
+}
+
+priv fn video_key(data:Map<str,std.json.Value>, match_key:Option<str>) -> str fails { Error } {
+    let .Some(matches) = data.get_view("matches") else { fail problem("No event loaded — load the event first.") }
+    for i in 0..matches.len() {
+        let .Some(item) = matches.at_view(i) else { continue }
+        if match_key.is_some() && (item.get("key") ?? .Null).as_str() != match_key { continue }
+        let key = (item.get("video_key") ?? .Null).as_str() ?? ""
+        if !key.is_empty() { return key }
+        if match_key is .Some(k) { fail problem("Match '$k' has no YouTube video on TBA.") }
+    }
+    if match_key is .Some(k) { fail problem("Match '$k' is not in the loaded event.") }
+    fail problem("No video available — no matches with YouTube URLs found")
+}
+
+pub fn match_stream_url(mut cache:StreamCache, data:Map<str,std.json.Value>, match_key:str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    let key = video_key(data,.Some(match_key.clone()))?
+    let now = std.sys.Clock.now()/1000000000
+    if cache.entries.get_view(key) is .Some(entry) {
+        if entry.expires_at > now { return entry.url.clone() }
+    }
+    let url = resolve_stream_url("https://www.youtube.com/watch?v=$key")?
+    cache.entries.insert(move key,Stream {url:url.clone(),expires_at:now+600})
+    url
+}
+
+pub fn stream_frame(url:str, timestamp:f64, overhead:bool) -> Vec<u8>
+    needs { std.sys.Process } fails { Error } {
+    if !http_url(url) || !timestamp.is_finite() || timestamp < 0.0 { fail problem("Invalid frame source or timestamp") }
+    let cmd = std.sys.argv_command(["ffmpeg","-nostdin","-hide_banner","-loglevel","error","-ss","$timestamp",
+        "-protocol_whitelist","http,https,tcp,tls,crypto","-i",url.clone(),"-frames:v","1"])
+    cmd.stdout = .Capture
+    if overhead {
+        std.sys.arg(mut cmd,"-vf")
+        std.sys.arg(mut cmd,"crop=iw:trunc(ih*0.67):0:0:exact=1")
+    }
+    for flag in ["-q:v","2","-c:v","mjpeg","-f","image2pipe","pipe:1"] { std.sys.arg(mut cmd,flag) }
+    std.sys.timeout(mut cmd,if overhead { 30000000000 } else { 45000000000 })
+    let result = std.sys.run_bytes(cmd,67108864) ?? fail problem("Unable to run ffmpeg")
+    if result.timed_out { fail problem("Frame extraction timed out") }
+    if result.truncated || result.status != .Code(0) || result.stdout.is_empty() {
+        fail problem("ffmpeg could not extract a frame from the match video.")
+    }
+    move result.stdout
+}
+
+priv fn word(data:[u8], pos:u64) -> u64 { data[pos].to_u64()*256+data[pos+1].to_u64() }
+
+// The encoded frame already contains the final crop size. Read it directly
+// instead of decoding and recompressing the JPEG a second time.
+priv fn dimensions(data:[u8]) -> (u64,u64) fails { Error } {
+    if data.len() < 4 || word(data,0) != 65496 { fail problem("Invalid JPEG frame") }
+    let i:u64 = 2
+    while i+4 <= data.len() {
+        if data[i] != 255 { break }
+        let marker = data[i+1]
+        if marker == 255 {
+            i += 1
+            continue
+        }
+        if marker == 218 || marker == 217 { break }
+        let n = word(data,i+2)
+        if n < 2 || i+2+n > data.len() { break }
+        if (marker == 192 || marker == 193 || marker == 194) && n >= 8 {
+            return (word(data,i+7),word(data,i+5))
+        }
+        i += n+2
+    }
+    fail problem("Missing JPEG frame size")
+}
+
+pub fn grab_frame(data:Map<str,std.json.Value>, url:str, timestamp:f64) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let link = if url.is_empty() {
+        let key = video_key(data,.None)?
+        "https://www.youtube.com/watch?v=$key"
+    } else { url.clone() }
+    let frame = stream_frame(resolve_stream_url(link)?,timestamp,true)?
+    let (width,height) = dimensions(frame)?
+    let encoded = ""
+    std.enc.push_base64(mut encoded,frame,frame.len(),.Standard)
+    let out = std.json.object()
+    out.push("frame",.Str(move encoded))
+    out.push("width",std.json.Value.from_u64(width))
+    out.push("height",std.json.Value.from_u64(height))
+    std.json.ObjectBuilder.finish(move out)
+}

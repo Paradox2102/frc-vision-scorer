@@ -1,0 +1,229 @@
+namespace insights
+
+priv const CLEARANCE:f64 = 0.5651499999999999
+priv const INCH:f64 = 0.0254
+
+priv struct Profile {
+    id:i64, matches:u64 = 0, heights:Vec<f64> = [], height_matches:u64 = 0
+    trench:u64 = 0, bump:u64 = 0, other:u64 = 0, trench_matches:u64 = 0
+    use_class:str = "unknown", raw:f64 = std.f64.NAN, low:f64 = std.f64.NAN, mid:f64 = std.f64.NAN
+    stats:BallStats = BallStats {}, width:f64 = std.f64.NAN, share:f64 = std.f64.NAN, peak:f64 = std.f64.NAN
+}
+
+priv fn crossing_lanes(mut profile:Profile,team:Team,p:Map<str,std.json.Value>) {
+    let samples = team.samples.clone()
+    samples.sort_by {a,b => compare_float(a.time.t,b.time.t)}
+    let before = profile.trench
+    let margin = param(p,"margin_m")
+    let gap_limit = param(p,"max_gap_s")
+    let vmax = param(p,"v_max")
+    for band in [[HUB_NEAR,HUB_FAR],[11.3186,12.5124]] {
+        let last_side:i64 = 0
+        let last:u64 = 0
+        for i in 0..samples.len() {
+            let s = samples[i]
+            let side:i64 = if s.x < band[0]-margin {-1} else if s.x > band[1]+margin {1} else {0}
+            if side == 0 {continue}
+            let prev = samples[last]
+            let gap = s.time.t-prev.time.t
+            if side*last_side == -1 && gap > 0.0 && gap <= gap_limit && s.time.teleop == prev.time.teleop &&
+                (s.x-prev.x).hypot(s.y-prev.y)/gap <= vmax {
+                let ys:Vec<f64> = []
+                for j in (last+1)..i {
+                    if samples[j].time.t > prev.time.t && samples[j].time.t < s.time.t {ys.push(samples[j].y)}
+                }
+                ys.sort_by(compare_float)
+                let y = if ys.len() > 0 {ys[ys.len()/2]} else {
+                    prev.y+((band[0]+band[1])*0.5-prev.x)/(s.x-prev.x)*(s.y-prev.y)
+                }
+                let kind = lane(y)
+                if kind == "trench" {profile.trench += 1}
+                else if kind == "bump" {profile.bump += 1}
+                else {profile.other += 1}
+            }
+            last_side = side
+            last = i
+        }
+    }
+    if before < profile.trench {profile.trench_matches += 1}
+}
+
+priv fn height_readings(doc:std.json.Value,id:i64) -> Vec<f64> {
+    let out:Vec<f64> = []
+    if jint(doc,"schema_version") != 1 {return out}
+    let .Some(teams) = doc.get_view("teams") else {return out}
+    let .Some(rows) = teams.get_view(std.text.show(id)) else {return out}
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else {continue}
+        let width = index_number(row,8)
+        let x = index_number(row,9)
+        let y = index_number(row,10)
+        if !(x > 0.5 && x < FIELD_2026-0.5 && y > 0.4 && y < 8.069-0.9 && width > 0.6 && width < 1.5) {continue}
+        if (x >= HUB_NEAR-0.9 && x <= HUB_FAR+0.9) || (x >= 11.3186-0.9 && x <= 12.5124+0.9) {continue}
+        let depth = std.num.min(1.2,std.num.max(0.5,width-0.083))
+        let height = index_number(row,6)-depth*index_number(row,7)
+        if height.is_finite() {out.push(rounded(height,4))}
+    }
+    out
+}
+
+priv fn classify(mut t:Profile,p:Map<str,std.json.Value>) {
+    let n = (t.trench+t.bump+t.other).to_f64()
+    let share = otherwise(ratio(t.trench.to_f64(),n),0.0)
+    if n >= param(p,"bump_min_crossings") && share <= param(p,"bump_max_share") {t.use_class = "bump"}
+    else if t.trench.to_f64() >= param(p,"trench_min_crossings") && t.trench_matches.to_f64() >= param(p,"trench_min_matches") &&
+         share >= param(p,"trench_min_share") {t.use_class = "trench"}
+    if t.heights.len().to_f64() >= param(p,"height_min_obs") && t.height_matches.to_f64() >= param(p,"height_min_matches") {
+        t.raw = rounded(quantile(t.heights,param(p,"height_quantile")/100.0),3)
+        t.low = rounded(quantile(t.heights,0.1),3)
+        t.mid = rounded(median(t.heights),3)
+    }
+    if t.stats.stream.len().to_f64() >= param(p,"stream_min_chunks") {t.width = rounded(median(t.stats.stream),3)}
+    if t.stats.n >= param(p,"side_min_n") {t.share = rounded(ratio(t.stats.beside,t.stats.n),4)}
+    t.peak = sustained_peak(t.stats.peak,5)
+}
+
+priv fn robot_profiles(matches:Vec<Match>,p:Map<str,std.json.Value>) -> Vec<Profile> {
+    let out:Vec<Profile> = []
+    let index:Map<i64,u64> = Map.new()
+    for id in team_ids(matches) {index.insert(id,out.len());out.push(Profile {id:id})}
+    for md in matches {
+        let stats = firing(md)
+        for team in md.teams {
+            let i = index.get(team.id) ?? continue
+            out[i].matches += 1
+            crossing_lanes(mut out[i],team,p)
+            let heights = height_readings(md.height,team.id)
+            if heights.len() > 0 {
+                out[i].heights.append_move(move heights)
+                out[i].height_matches += 1
+            }
+            if stats.get_view(team.id) is .Some(b) {
+                out[i].stats.peak.append_copy(b.peak)
+                out[i].stats.burst.append_copy(b.burst)
+                out[i].stats.stream.append_copy(b.stream)
+                out[i].stats.n += b.n
+                out[i].stats.beside += b.beside
+            }
+        }
+    }
+    for i in 0..out.len() {classify(mut out[i],p)}
+    out
+}
+
+priv struct Anchor {
+    anchored:bool = false, offset:f64 = 0.0, reference:u64 = 0, typical:f64 = std.f64.NAN
+    nominal:f64, stretch:f64 = 1.0, source:str = "off", references:Vec<Map<str,std.json.Value>> = []
+    estimate:f64 = std.f64.NAN, estimates:Vec<Map<str,std.json.Value>> = []
+}
+
+priv fn stretch_references(teams:Vec<Profile>,doc:std.json.Value,key:str,offset:f64,nominal:f64,mut refs:Vec<Map<str,std.json.Value>>) -> f64 {
+    let .Some(known) = doc.get_view(key) else {return std.f64.NAN}
+    let values:Vec<f64> = []
+    for t in teams {
+        let actual = jnum(known,std.text.show(t.id))*INCH
+        let anchored = rounded(t.raw+offset,3)
+        if !(actual > 0.0 && anchored >= nominal+0.05) {continue}
+        let stretch = rounded((actual-nominal)/(anchored-nominal),3)
+        let ref:Map<str,std.json.Value> = Map.new()
+        put(mut ref,"team",t.id)
+        num(mut ref,if key == "heights_in" {"true_in"} else {"estimate_in"},actual/INCH,1)
+        num(mut ref,"anchored_in",anchored/INCH,1)
+        num(mut ref,"stretch",stretch,3)
+        refs.push(move ref)
+        values.push(stretch)
+    }
+    if values.len() == 0 {return std.f64.NAN}
+    std.num.min(2.5,std.num.max(1.0,median(values)))
+}
+
+priv fn anchor(teams:Vec<Profile>,doc:std.json.Value,p:Map<str,std.json.Value>) -> Anchor {
+    let refs:Vec<f64> = []
+    for t in teams {if t.use_class == "trench" && t.raw.is_finite() {refs.push(t.raw)}}
+    let a = Anchor {reference:refs.len(),typical:rounded(median(refs),4),nominal:CLEARANCE-param(p,"trench_bot_margin_m")}
+    if param(p,"height_event_anchor") == 0.0 || refs.len().to_f64() < param(p,"height_ref_min_teams") {return a}
+    a.anchored = true
+    a.offset = a.nominal-a.typical
+    if param(p,"height_reference_stretch") != 0.0 {
+        let v = stretch_references(teams,doc,"heights_in",a.offset,a.nominal,mut a.references)
+        a.source = if v.is_finite() {"reference"} else {"default"}
+        a.stretch = otherwise(v,param(p,"height_stretch_default"))
+    }
+    if a.source != "reference" && param(p,"height_estimate_range") != 0.0 {
+        a.estimate = stretch_references(teams,doc,"estimates_in",a.offset,a.nominal,mut a.estimates)
+    }
+    a
+}
+
+priv fn anchor_output(a:Anchor) -> Map<str,std.json.Value> {
+    let row:Map<str,std.json.Value> = Map.new()
+    put(mut row,"anchored",a.anchored)
+    num(mut row,"offset_m",a.offset,4)
+    put(mut row,"reference_teams",a.reference)
+    num(mut row,"reference_median_raw_m",a.typical,4)
+    num(mut row,"stretch",a.stretch,3)
+    put(mut row,"stretch_source",a.source)
+    put(mut row,"stretch_references",a.references)
+    num(mut row,"estimate_stretch",a.estimate,3)
+    put(mut row,"estimate_references",a.estimates)
+    row
+}
+
+priv fn trench_row(t:Profile) -> Map<str,std.json.Value> {
+    let row:Map<str,std.json.Value> = Map.new()
+    let n = t.trench+t.bump+t.other
+    put(mut row,"class",t.use_class)
+    put(mut row,"crossings",n)
+    put(mut row,"trench_crossings",t.trench)
+    put(mut row,"bump_crossings",t.bump)
+    put(mut row,"other_crossings",t.other)
+    num(mut row,"trench_share",ratio(t.trench.to_f64(),n.to_f64()),3)
+    put(mut row,"matches_with_trench",t.trench_matches)
+    row
+}
+
+priv fn stretch(height:f64,nominal:f64,factor:f64) -> f64 {
+    if height <= nominal {height} else {nominal+factor*(height-nominal)}
+}
+
+priv fn height_profile(t:Profile,a:Anchor,p:Map<str,std.json.Value>,mut summary:ProfileSummary) -> (Map<str,std.json.Value>,bool) {
+    let h = rounded(t.raw+a.offset,3)
+    let measured = if h <= CLEARANCE+param(p,"fits_margin_m") {"trench"}
+        else if h >= CLEARANCE+param(p,"tall_margin_m") {"bump"} else {"unknown"}
+    let icls = if measured == "trench" {"fits"} else if measured == "bump" {"tall"} else {"unknown"}
+    let stretched = a.source != "off" && t.use_class != "trench" && h.is_finite()
+    let shown = if stretched {rounded(stretch(h,a.nominal,a.stretch),3)} else {h}
+    let image:Map<str,std.json.Value> = Map.new()
+    put(mut image,"class",icls)
+    num(mut image,"height_m",shown,3)
+    num(mut image,"anchored_height_m",h,3)
+    put(mut image,"stretched",stretched)
+    num(mut image,"raw_height_m",t.raw,3)
+    num(mut image,"height_in",shown/INCH,1)
+    num(mut image,"p10_m",t.low+a.offset,3)
+    num(mut image,"p50_m",t.mid+a.offset,3)
+    put(mut image,"n",t.heights.len())
+    put(mut image,"matches",t.height_matches)
+    let high = stretch(shown,a.nominal,a.estimate)
+    let range:Option<Vec<f64>> = .None
+    if t.use_class != "trench" && high-shown >= 0.5*INCH {range = .Some([rounded(shown/INCH,1),rounded(high/INCH,1)])}
+    put(mut image,"height_range_in",range)
+    let class = if t.use_class != "unknown" {t.use_class.clone()} else {measured.clone()}
+    let source:Option<str> = .None
+    let agreement:Option<bool> = .None
+    if t.use_class != "unknown" {
+        source = .Some("trench")
+        if measured != "unknown" {
+            agreement = .Some(measured == t.use_class)
+            if measured == t.use_class {source = .Some("both")} else {summary.conflicts.push(t.id)}
+        }
+    } else if measured != "unknown" {source = .Some("image")}
+    increment(mut summary.height,class)
+    let row:Map<str,std.json.Value> = Map.new()
+    put(mut row,"class",class)
+    put(mut row,"source",source)
+    put(mut row,"agree",agreement)
+    put(mut row,"trench",trench_row(t))
+    put(mut row,"image",image)
+    (move row,class == "unknown")
+}

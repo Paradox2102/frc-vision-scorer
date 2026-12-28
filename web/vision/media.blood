@@ -5,6 +5,11 @@ namespace vision
 priv struct Capture { priv raw: u64 }
 
 pub extern service Media {
+    fn gray(src:[u8], w:u32, h:u32, mut dst:[u8]) -> i32 = "pxcv_gray"
+    fn convex(mut src:[u8], w:u32, h:u32, points:[i32], value:i32) -> i32 = "pxcv_convex"
+    fn blur(mut src:[u8], w:u32, h:u32, sigma:f64) -> i32 = "pxcv_blur"
+    fn correlate(src:[u8],w:u32,h:u32,pattern:[u8],tw:u32,th:u32,mask:[u8],scale:u32,mut out:[f32],side:u32) -> i32 = "pxcv_match"
+    fn dilate(src:[f32],side:u32,radius:u32,mut dst:[f32]) -> i32 = "pxcv_dilate"
     fn writer(path:[u8],w:u32,h:u32,fps:f64,h264:i32) -> Option<VideoSink> = "pxcv_writer"
     fn append(writer:VideoSink,src:[u8],w:u32,h:u32) -> i32 = "pxcv_append"
     fn finish(writer:VideoSink) = "pxcv_finish"

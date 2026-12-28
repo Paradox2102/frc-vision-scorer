@@ -1,0 +1,86 @@
+namespace events
+
+test "JSON file sink and team-preserving RoboRecon request limits" {
+    provide { std.sys.MemFs } {
+        let e = std.json.Value.parse(r#"{"event_key":"2026cur","metric":"auto_paths","teams":{
+            "111":{"matches":[1,2,3,4]},"222":{"matches":[1,2,3,4]},"333":{"matches":[1,2,3,4]}
+        }}"#)?
+        let written = push_json_files("out",[e.clone()])?
+        assert written.get("written")?.at(0)?.as_str() == .Some("out/2026cur/auto_paths.json")
+        assert std.sys.Fs.read_text("out/2026cur/auto_paths.json")? == e.encode()
+        let blocks = batches([e.clone(),e.clone(),e.clone()],2,MAX_BYTES)
+        assert blocks.len() == 2 && blocks[0].sent.len() == 2
+        let parts = batches([e.clone()],100,116)
+        assert parts.len() == 3
+        let teams = Set.new<str>()
+        for b in parts {
+            assert b.body.len() <= 116
+            let item = std.json.Value.parse(b.body)?.get("envelopes")?.at(0)?
+            assert item.get("metric")?.as_str() == .Some("auto_paths")
+            let group = item.get("teams")?
+            assert group.len() == 1
+            for key in ["111","222","333"] {
+                if group.get_view(key) is .Some(v) {
+                    assert v.get("matches")?.len() == 4
+                    assert teams.insert(key.clone())
+                }
+            }
+        }
+        assert teams.len() == 3
+        assert batches([e.clone()],100,32).len() == 3
+    }
+}
+
+test "RoboRecon handles schema checks, partial rejection and bad replies without exposing credentials" {
+    provide { std.sys.Env.Test,std.sys.MemFs,std.sys.Process.Test } {
+        assert (try check_roborecon()).is_err()
+        std.sys.Env.Test.set("ROBORECON_URL","https://example.invalid/")
+        std.sys.Env.Test.set("ROBORECON_TOKEN","fake-secret")
+        assert validated_url()? == "https://example.invalid/api/integrations/vision-scouting"
+        let reply = response("{\"data\":{\"supportedSchemaVersions\":[1]}}\n200","fake-secret")?
+        assert connection_status("example",reply).get("ok")?.as_bool() == .Some(true)
+        let e = std.json.Value.parse(r#"{"metric":"cycles","teams":{"254":{}}}"#)?
+        let work = batches([e.clone(),e.clone()],2,MAX_BYTES)
+        let mixed = response("{\"data\":{\"results\":[{\"status\":\"stored\"},{\"status\":\"rejected\",\"errors\":[\"bad\"]}]}}\n207","fake-secret")?
+        let results:Vec<std.json.Value> = []
+        assert collect_results(mut results,work[0],mixed) == 1
+        assert results[0].get("teams")?.as_i64() == .Some(1)
+        assert results[1].get("errors")?.at(0)?.as_str() == .Some("bad")
+        let malformed = response("{\"error\":\"bad fake-secret\"}\n400","fake-secret")?
+        assert collect_results(mut results,work[0],malformed) == 0
+        assert results.len() == 4 && !results[2].encode().contains("fake-secret")
+        for code in ["401","404","500","503"] {
+            let failed = (try response("fake-secret\n$code","fake-secret")).err() ?? problem("")
+            assert failed.message.contains(code) && !failed.message.contains("fake-secret")
+        }
+        let denied = (try push_event("e",["cycles"],[move e])).err() ?? problem("")
+        assert denied.message.contains("could not reach") && !denied.message.contains("fake-secret")
+    }
+}
+
+test "opt-in auto push coalesces events and remains off during test runs" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
+        let q = push_queue()
+        assert !schedule_push(mut q,"2026cur")
+        std.sys.Env.Test.set("ROBORECON_URL","https://example.invalid")
+        std.sys.Env.Test.set("ROBORECON_TOKEN","fake-secret")
+        assert !schedule_push(mut q,"2026cur")
+        std.sys.Env.Test.set("ROBORECON_AUTO_PUSH","yes")
+        assert schedule_push(mut q,"2026cur")
+        let one = take_push(mut q) ?? fail problem("missing first job")
+        assert one.event_key == "2026cur" && one.metrics[0] == "auto_paths"
+        std.sys.Env.Test.set("ROBORECON_AUTO_PUSH_METRICS","cycles, auto_paths,")
+        assert schedule_push(mut q,"2026cur") && schedule_push(mut q,"2026cur")
+        assert take_push(mut q).is_none()
+        let busy = roborecon_status(q)
+        assert busy.get("auto_push")?.get("in_flight")?.get("2026cur")?.as_str() == .Some("pending")
+        assert !busy.encode().contains("fake-secret")
+        finish_push(mut q,one,failed_status("offline"))
+        let two = take_push(mut q) ?? fail problem("missing coalesced job")
+        assert two.metrics.len() == 2 && two.metrics[0] == "cycles"
+        finish_push(mut q,two,failed_status("retry"))
+        assert take_push(mut q).is_none()
+        std.sys.Env.Test.set("PYTEST_CURRENT_TEST","active")
+        assert !schedule_push(mut q,"2026cur")
+    }
+}

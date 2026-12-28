@@ -1,0 +1,146 @@
+namespace insights
+
+priv struct Identity {
+    slot:str, source:Option<str>, id:i64
+    start:i64, end:i64, confirmed:bool, score:f64, weight:f64
+}
+
+priv fn collapse(rows:Vec<std.json.Value>) -> Vec<Identity> {
+    let ordered:Vec<Identity> = []
+    for r in rows {
+        let first = jint(r,"start_frame")
+        let last = jint(r,"end_frame")
+        let source = r.get("source") ?? .Null
+        ordered.push(Identity {slot:jstr(r,"slot"),source:source.as_str(),id:jint(r,"team"),
+            start:first,end:last,confirmed:jbool(r,"confirmed"),score:jnum(r,"score"),weight:std.num.max(1.0,last.to_f64()-first.to_f64()+1.0)})
+    }
+    ordered.sort_by {a,b =>
+        if a.slot < b.slot {return .Less}
+        if a.slot > b.slot {return .Greater}
+        compare_float(a.start.to_f64(),b.start.to_f64())
+    }
+    let out:Vec<Identity> = []
+    for r in ordered {
+        if out.len() > 0 {
+            let i = out.len()-1
+            if r.slot == out[i].slot && r.source == out[i].source && r.id == out[i].id {
+                let w = out[i].weight
+                if r.score.is_finite() {
+                    out[i].score = if out[i].score.is_finite() {(out[i].score*w+r.score*r.weight)/(w+r.weight)} else {r.score}
+                }
+                out[i].weight += r.weight
+                out[i].end = std.num.max(out[i].end,r.end)
+                out[i].confirmed = out[i].confirmed && r.confirmed
+                continue
+            }
+        }
+        out.push(r.clone())
+    }
+    out
+}
+
+priv fn identity(mut row:Map<str,std.json.Value>,id:i64,md:Match,segments:Vec<Identity>) {
+    let step = md.dt*clock_fps(md.clock)
+    let entries:Vec<Map<str,std.json.Value>> = []
+    let totals:Map<str,f64> = Map.new()
+    for s in segments {
+        if s.id != id {continue}
+        let entry:Map<str,std.json.Value> = Map.new()
+        put(mut entry,"slot",s.slot)
+        put(mut entry,"start_frame",s.start)
+        put(mut entry,"end_frame",s.end)
+        num(mut entry,"start_t",match_seconds(md.clock,s.start),2)
+        num(mut entry,"end_t",match_seconds(md.clock,s.end),2)
+        put(mut entry,"source",s.source)
+        let key = s.source.clone().unwrap_or("unknown")
+        let camera:Option<str> = if key == "window_digits" || key == "window_lineup" {.Some("main")} else {.None}
+        put(mut entry,"read_camera",camera)
+        num(mut entry,"score",s.score,4)
+        put(mut entry,"confirmed",s.confirmed)
+        entries.push(move entry)
+        let seconds = totals.get(key) ?? 0.0
+        for value in [md.clock.auto,md.clock.teleop] {
+            let .Some(p) = value else {continue}
+            let fps = period_fps(p)
+            let start = if p.true_start is .Some(f) {f.to_f64()} else {p.start.to_f64()-fps}
+            let end = start+(p.first-p.last)*fps
+            let overlap = std.num.min(end,s.end.to_f64()+step)-std.num.max(start,s.start.to_f64())
+            seconds += std.num.max(0.0,overlap)/fps
+        }
+        totals.insert(key,seconds)
+    }
+    let summary:Map<str,std.json.Value> = Map.new()
+    for key in totals.keys_view() {num(mut summary,key,totals.get(key) ?? 0.0,1)}
+    put(mut row,"identity",entries)
+    put(mut row,"identity_s",summary)
+}
+
+priv struct Draw {
+    present:bool = false, frames:Map<i64,Map<str,Vec<str>>> = Map.new(), names:Vec<str> = []
+}
+
+priv fn visible(slots:std.json.DocNode,name:str,mut frame:Map<str,Vec<str>>) {
+    let it = slots.elems()
+    while it.next(slots) is .Some(s) {
+        if name == "main" && truthy(s,"ghost") {continue}
+        let slot = text_at(s,"slot")
+        if !slot.is_empty() {frame.push_entry(slot,name.clone())}
+    }
+}
+
+priv fn draw_frame(mut draw:Draw,line:[u8]) {
+    let doc = std.json.Doc.parse_bytes(line) ?? return
+    let root = doc.root()
+    let .Some(n) = integer_at(root,"frame_num") else {return}
+    if draw.frames.contains(n) {return}
+    let frame:Map<str,Vec<str>> = Map.new()
+    if root.get("main") is .Some(slots) {visible(slots,"main",mut frame)}
+    if root.get("corners") is .Some(corners) {
+        let it = corners.fields()
+        while it.next(corners) is .Some(c) {
+            let name = c.key_str()
+            if !draw.names.contains(name) {draw.names.push(name.clone())}
+            visible(c.value,name,mut frame)
+        }
+    }
+    draw.frames.insert(n,move frame)
+}
+
+priv fn draw_log(md:Match) -> Draw needs {std.sys.Fs} {
+    let dir = std.path.parent(md.replay.meta_path) ?? "."
+    let compressed = std.sys.Fs.read("$dir/draw.jsonl.gz") ?? return Draw {}
+    let data = std.compress.gzip.decompress(compressed,1073741824) ?? return Draw {}
+    let out = Draw {present:true}
+    let start:u64 = 0
+    for i in 0..(data.len()+1) {
+        if i == data.len() || data[i] == 10 {
+            if i > start {draw_frame(mut out,data.view_of()[start..i])}
+            start = i+1
+        }
+    }
+    out
+}
+
+priv fn camera_legend(logs:Vec<Draw>) -> Vec<str> {
+    let legend:Vec<str> = ["main","corner_left","corner_right"]
+    let extra:Vec<str> = []
+    for log in logs {
+        for name in log.names {
+            if !legend.contains(name) && !extra.contains(name) {extra.push(name.clone())}
+        }
+    }
+    extra.sort()
+    legend.append_move(move extra)
+    legend
+}
+
+priv fn draw_mask(draw:Draw,legend:Vec<str>,frame:i64,slot:str) -> Option<u64> {
+    if slot.is_empty() {return .None}
+    let .Some(seen) = draw.frames.get_view(frame) else {return .None}
+    let .Some(names) = seen.get_view(slot) else {return .Some(0)}
+    let bits:u64 = 0
+    for i in 0..std.num.min(64,legend.len()) {
+        if names.contains(legend[i]) {bits = bits | (1u64 << i)}
+    }
+    .Some(bits)
+}

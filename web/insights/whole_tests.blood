@@ -1,0 +1,108 @@
+namespace insights
+
+// The live slot trace is deliberately inconsistent with the solved samples.
+priv fn replay_fixture(extra:str) -> str {
+    let content = r#"{"summary":{"#
+    content.push(extra)
+    content.push(r#""periods":[
+        {"label":"auto","start_frame":10,"end_frame":210,"start_seconds":20,"end_seconds":0},
+        {"label":"teleop","start_frame":260,"end_frame":1660,"start_seconds":140,"end_seconds":0}],
+        "autonomous_paths":{"B1":[{"frame_num":0,"field_pos":[9,1]},{"frame_num":2,"field_pos":[9,2]}]}},
+        "frames":[
+        {"frame_num":0,"robots":[{"team_number":1,"slot":"B1","field_pos":[1,3]}]},
+        {"frame_num":2,"robots":[{"team_number":1,"slot":"B1","field_pos":[2,4],"state":"estimated"}]}]}"#)
+    content
+}
+
+priv fn replay_request() -> Request {
+    let src = Source {match_key:"2026test_qm1",id:"solved",meta_path:"replay/meta.json",
+        created_at:.Some("2026-01-01"),lineup:Lineup {blue:[.Some(1)]}}
+    Request {operation:"metric",year:2026,event_key:"2026test",sources:[src],metric:"movement",match_key:"2026test_qm1"}
+}
+
+test "a complete solved replay outranks a newer legacy replay and supplies every export source" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        let req = replay_request()
+        let other = req.sources[0].clone()
+        other.id = "new"
+        other.created_at = .Some("2026-02-01")
+        other.meta_path = "legacy.json"
+        req.sources.push(other)
+        std.sys.Fs.make_dir_all("replay")?
+        std.sys.write_text("legacy.json",replay_fixture(""))?
+        std.sys.write_text("replay/meta.json",replay_fixture(r#""path_source":"whole_match","#))?
+        for op in ["metric","metrics","match","export"] {
+            req.operation = op.clone()
+            let reply = handle(req)
+            assert reply.status == 200
+            let doc = std.json.Value.parse(reply.body)?
+            let origin = if op == "match" {doc.get("match")?}
+                else if op == "export" {doc.get("matches")?.at(0)?}
+                else {doc.get("sources")?.at(0)?}
+            assert origin.get("replay_id")?.as_str() == .Some("solved")
+            assert origin.get("path_source")?.as_str() == .Some("whole_match")
+            assert origin.get("legacy_labels")?.as_bool() == .Some(false)
+            if op == "export" {
+                let all = doc.get("envelopes")?
+                assert all.len() > 1
+                for i in 0..all.len() {
+                    let source = all.at(i)?.get("sources")?.at(0)?
+                    assert source.get("path_source")?.as_str() == .Some("whole_match")
+                }
+            }
+        }
+        std.sys.write_text("replay/meta.json",replay_fixture(r#""path_source":"whole_match","config":{"auto_period_only":true},"#))?
+        req.operation = "metrics"
+        let doc = std.json.Value.parse(handle(req).body)?
+        let origin = doc.get("sources")?.at(0)?
+        assert origin.get("replay_id")?.as_str() == .Some("new")
+        assert origin.get_view("path_source").is_none()
+        assert origin.get("legacy_labels")?.as_bool() == .Some(true)
+    }
+}
+
+test "solved auto samples keep short runs and estimates instead of re-voting live slots" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        let req = replay_request()
+        std.sys.Fs.make_dir_all("replay")?
+        std.sys.write_text("replay/meta.json",replay_fixture(r#""path_source":"whole_match","#))?
+        let solved = load_event(req)
+        let team = solved.matches[0].teams[0]
+        assert team.auto_source == .Some("frames") && team.auto_slot.is_none()
+        assert team.path.len() == 2 && team.path[0].x == 1.0 && team.path[1].x == 2.0
+        std.sys.write_text("replay/meta.json",replay_fixture(r#""path_source":"other","#))?
+        let legacy = load_event(req)
+        assert legacy.matches[0].source.legacy_labels
+        assert legacy.matches[0].teams[0].auto_source == .Some("autonomous_paths")
+        assert legacy.matches[0].teams[0].path[0].x == 9.0
+        let doc = std.json.Value.parse(handle(req).body)?
+        assert doc.get("sources")?.at(0)?.get("path_source")?.as_str() == .Some("other")
+    }
+}
+
+test "solved replay never borrows floor tracks or attributed volleys from a different run" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        let req = replay_request()
+        req.metric = "shooting_passing"
+        std.sys.Fs.make_dir_all("replay")?
+        std.sys.Fs.make_dir_all("data/floor_fuel/2026test")?
+        std.sys.Fs.make_dir_all("data/fuel_attribution/2026test/matches")?
+        let external = "data/fuel_attribution/2026test/matches/2026test_qm1.json"
+        let backfill = r#"{"src":"live","volleys":[{}]}"#
+        std.sys.write_text("data/floor_fuel/2026test/2026test_qm1.json",backfill)?
+        std.sys.write_text(external,backfill)?
+        std.sys.write_text("replay/meta.json",replay_fixture(""))?
+        let legacy = load_event(req)
+        assert legacy.matches[0].floor.get("src")?.as_str() == .Some("live")
+        assert legacy.matches[0].fuel.get("src")?.as_str() == .Some("live")
+        std.sys.write_text("replay/meta.json",replay_fixture(r#""path_source":"whole_match","#))?
+        let missing = load_event(req)
+        assert missing.matches[0].floor_path.is_empty()
+        assert missing.matches[0].floor.is_null() && missing.matches[0].fuel.is_null()
+        std.sys.write_text("replay/floor_fuel.json",r#"{"src":"own","volleys":[{}]}"#)?
+        std.sys.write_text(external,backfill)?
+        let local = load_event(req)
+        assert local.matches[0].floor.get("src")?.as_str() == .Some("own")
+        assert local.matches[0].fuel.get("src")?.as_str() == .Some("own")
+    }
+}

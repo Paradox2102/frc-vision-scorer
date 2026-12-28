@@ -87,6 +87,7 @@ priv struct SourceRef {
 priv struct Label {slot:str, id:i64, frame:i64}
 
 priv struct Match {
+    path_source:str=""
     source:SourceRef, replay:Source, field:Field, year:i64, event:str
     dt:f64, clock:Clock, periods:std.json.Value = .Null, cameras:std.json.Value = .Null
     tracked:[f64;2] = [0.0,0.0], labelled:[f64;2] = [0.0,0.0]

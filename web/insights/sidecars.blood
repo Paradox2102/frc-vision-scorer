@@ -75,14 +75,17 @@ priv fn sidecars(mut md:Match,req:Request) needs {std.sys.Fs} {
     }
     let dir = std.path.parent(path) ?? "."
     let local = floor_path(dir,"floor_fuel")
-    md.floor_path = if local.is_empty() {floor_path("data/floor_fuel/$event",key)} else {local.clone()}
+    let solved=md.path_source=="whole_match"
+    md.floor_path = if !solved && local.is_empty() {floor_path("data/floor_fuel/$event",key)} else {local.clone()}
     md.floor = read_json(md.floor_path)
     if req.operation == "fuel" || metric == "floor_fuel" {return}
     let external = "data/fuel_attribution/$event/matches/$key.json"
     // Backfill provides floor playback only. Attributed volleys come from
     // a replay's own sidecar or the newer standalone attribution run.
     let have = !local.is_empty() && attribution(md.floor)
-    if !have || modified(external) >= modified(local) {
+    // Match-level backfills can still refer to the live slots of an
+    // earlier run. Solved paths must use only the selected replay's file.
+    if !solved && (!have || modified(external) >= modified(local)) {
         let doc = read_json(external)
         if attribution(doc) {md.fuel = move doc;return}
     }
@@ -108,7 +111,7 @@ priv fn load_stream(mut md:Match) needs {std.sys.Fs} {
     if camera.center.is_none() {return}
     let events = observation_events(md.fuel)
     if events.is_null() {events = observation_events(md.floor)}
-    if events.is_null() {
+    if events.is_null() && md.path_source!="whole_match" {
         let path = "data/fuel_attribution/${md.event}/matches/${md.source.match_key}.json"
         events = observation_events(read_json(path))
     }

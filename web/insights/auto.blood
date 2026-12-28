@@ -133,7 +133,9 @@ priv fn select_pieces(mut t:Team,pieces:Vec<Piece>,field:Field) {
 
 priv fn attach_paths(mut md:Match,auto:Vec<TrackPoint>,summary:std.json.DocNode) {
     let pieces:Vec<Piece> = []
-    if summary.get("autonomous_paths") is .Some(paths) {
+    // Solved paths already include short, team-specific estimates. Feeding
+    // them through slot voting would drop short runs and bridge real gaps.
+    if md.path_source!="whole_match" && summary.get("autonomous_paths") is .Some(paths) {
         let slots = paths.fields()
         while slots.next(paths) is .Some(entry) {
             let slot = entry.key_str()

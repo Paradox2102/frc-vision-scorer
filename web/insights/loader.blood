@@ -56,9 +56,13 @@ priv fn match_clock(periods:std.json.DocNode) -> Clock {
     c
 }
 
+priv fn labelled_replay(summary:std.json.DocNode) -> bool {
+    truthy(summary,"window_labels") || text_at(summary,"path_source")=="whole_match"
+}
+
 priv fn replay_priority(meta:std.json.DocNode) -> i64 {
     let .Some(s) = meta.get("summary") else { return 0 }
-    let rank:i64 = if truthy(s,"window_labels") {1} else {0}
+    let rank:i64 = if labelled_replay(s) {1} else {0}
     if s.get("config") is .Some(c) { if truthy(c,"auto_period_only") {return rank} }
     if s.get("periods") is .Some(periods) {
         let it = periods.elems()
@@ -143,7 +147,7 @@ priv fn load_frame(mut md:Match, mut auto:Vec<TrackPoint>, robots:std.json.DocNo
         } else if alliance.is_empty() { red = slot.starts_with("R") || slot.starts_with("r") }
         let .Some(s) = sample(rb,at,md.field,red,slot,id.is_some() && truthy(rb,"confirmed")) else { continue }
         md.tracked[period] += md.dt
-        if !at.teleop && !slot.is_empty() {
+        if !at.teleop && !slot.is_empty() && md.path_source!="whole_match" {
             auto.push(TrackPoint {s:s.clone(),id:if valid {id} else {.None}})
         }
         if !valid { md.off_roster += 1; continue }
@@ -180,7 +184,7 @@ priv fn load_match(event:str, year:i64, source:Source, meta:std.json.DocNode) ->
     let .Some(frames) = meta.get("frames") else { return .Err("no frames") }
     if frames.len() < 2 { return .Err("no frames") }
     let md = Match {
-        source:source_ref(source,!truthy(summary,"window_labels")),replay:source.clone(),
+        source:source_ref(source,!labelled_replay(summary)),replay:source.clone(),path_source:text_at(summary,"path_source"),
         cameras:camera_references(summary),
         field:dimensions(year),year:year,event:event.clone(),clock:c.clone(),dt:interval(frames,c),periods:periods.to_value()
     }

@@ -162,14 +162,19 @@ priv fn teams(req:Request,event:Event) -> Reply {
     ok(result)
 }
 
-priv fn sources(event:Event) -> Vec<SourceRef> {
-    let rows:Vec<SourceRef> = []
-    for md in event.matches { rows.push(md.source.clone()) }
-    rows.sort_by {a,b =>
-        if a.match_key < b.match_key {return .Less}
-        if a.match_key > b.match_key {return .Greater}
-        .Equal
-    }
+priv fn source_fields(md:Match) -> Map<str,std.json.Value> {
+    let row=match_fields(md)
+    put(mut row,"replay_id",md.source.replay_id)
+    put(mut row,"replay_created_at",md.source.replay_created_at)
+    put(mut row,"legacy_labels",md.source.legacy_labels)
+    if !md.path_source.is_empty() {put(mut row,"path_source",md.path_source)}
+    row
+}
+
+priv fn sources(event:Event) -> Vec<Map<str,std.json.Value>> {
+    let rows:Vec<Map<str,std.json.Value>>=[]
+    for md in event.matches {rows.push(source_fields(md))}
+    rows.sort_by_key {row=>(row.get("match_key") ?? .Null).as_str() ?? ""}
     rows
 }
 

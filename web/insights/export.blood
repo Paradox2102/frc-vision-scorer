@@ -53,10 +53,7 @@ priv fn compact_floor(floor:std.json.Value) -> Map<str,std.json.Value> {
 }
 
 priv fn match_row(md:Match,paths:bool,log:Draw,legend:Vec<str>,single:Option<i64>) -> Map<str,std.json.Value> needs {std.sys.Fs} {
-    let row = match_fields(md)
-    put(mut row,"replay_id",md.source.replay_id)
-    put(mut row,"replay_created_at",md.source.replay_created_at)
-    put(mut row,"legacy_labels",md.source.legacy_labels)
+    let row = source_fields(md)
     let sides:Map<str,std.json.Value> = Map.new()
     for red in [true,false] {
         let ids = lineup_roster(md.replay.lineup,red)

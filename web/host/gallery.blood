@@ -27,7 +27,7 @@ priv fn image_gallery(job:Job,event:str,path:str) -> Gallery needs {std.sys.Fs,s
     fails {inference.Error} {
     let g=Gallery{}
     if text_field(job.input.config,"robot_embedder")=="dinov3" {
-        g.model=storage.DEFAULT_EMBED_MODEL.clone()
+        g.model=storage.active_model()
         g.threshold=0.88
         g.gap=0.06
         g.supplement=0.80

@@ -77,8 +77,9 @@ priv fn track_cameras(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut so
 }
 
 priv fn track_export(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut cameras:Vec<inference.TrackingInputs>,
-                     mut a:Analysis,s:Map<str,std.json.Value>)
+                     mut a:Analysis,requested:Map<str,std.json.Value>)
         needs {std.sys.Clock,std.sys.Fs,std.sys.Process,std.sys.Env,vision.Media,std.tasks.Tasks} fails {inference.Error} {
+    let s=requested.clone()
     let loading=std.sys.Clock.now()
     if job_limit()==1 && !job.view_bench {
         if inference.enabled(s,"judge_phase_exclusive",true) {identity.stop_warm_judge()}
@@ -89,11 +90,18 @@ priv fn track_export(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut cam
     let worker=inference.Worker.open()?
     defer inference.Worker.close(move worker)
     let model:Option<inference.Appearance>=.None
+    if inference.resolve_appearance(mut worker,mut s)? is .Some(reason) {
+        a.messages.push(reason.clone())
+        a.tr.settings.insert("robot_embedder",.Str("dinov3"))
+    }
     if inference.number(s,"selective_app_weight",0.0)>0.0 {
         update_progress(queue,job.id,"Loading robot appearance model",15.0)
         match try inference.appearance(mut worker,s) {
             .Ok(net)=>model=.Some(net.clone())
-            .Err(err)=>a.messages.push("Appearance model unavailable: ${err.message}")
+            .Err(err)=>{
+                a.capture.appearance_available=false
+                a.messages.push("Appearance model unavailable: ${err.message}")
+            }
         }
     }
     update_progress(queue,job.id,"Loading ${a.backend}",15.0)

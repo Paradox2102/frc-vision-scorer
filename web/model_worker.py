@@ -95,6 +95,46 @@ class Models:
             "bias": [self.bias.get(k, 0.0) for k in teams],
         }
 
+    def dino(self, header, frame):
+        """Use the checkpoint's image transform and the unpooled CLS token."""
+        import torch
+        from web.model_device import best_device
+
+        path = header["weights"]
+        timm_model = path.startswith("timm/")
+        if path not in self.embedders:
+            if timm_model:
+                import timm
+
+                net = timm.create_model(path, pretrained=True, num_classes=0)
+                cfg = timm.data.resolve_model_data_config(net)
+                preprocess = timm.data.create_transform(**cfg, is_training=False)
+            else:
+                from transformers import AutoImageProcessor, AutoModel
+
+                preprocess = AutoImageProcessor.from_pretrained(path)
+                net = AutoModel.from_pretrained(path)
+            self.embedders[path] = (net.to(best_device()).eval(), preprocess)
+        if header["op"] == "embed_spec":
+            return {}
+        net, preprocess = self.embedders[path]
+        p = next(net.parameters())
+        crops, top = [], 0
+        for w, h in header["options"]["shapes"]:
+            crops.append(frame[top : top + h, :w, ::-1].copy())
+            top += h
+        with torch.inference_mode():
+            if timm_model:
+                from PIL import Image
+
+                x = torch.stack([preprocess(Image.fromarray(c)) for c in crops])
+                cls = net.forward_features(x.to(p))[:, 0]
+            else:
+                x = preprocess(images=crops, return_tensors="pt").to(p.device, p.dtype)
+                cls = net(**x).last_hidden_state[:, 0]
+            rows = torch.nn.functional.normalize(cls, dim=1)
+            return {"vectors": rows.float().cpu().tolist()}
+
     def embeddings(self, header, frame):
         import torch
         from pathlib import Path
@@ -104,22 +144,12 @@ class Models:
         path = header["weights"]
         if path not in self.embedders:
             device = best_device()
-            if header["options"].get("dinov3"):
-                import timm
-
-                net = (
-                    timm.create_model(path, pretrained=True, num_classes=0)
-                    .to(device)
-                    .eval()
-                )
-                size = net.pretrained_cfg.get("input_size", (3, 224, 224))[1]
-            else:
-                net, ck = load_net(Path(path), device)
-                size = int((ck.get("input") or {}).get("size", 224))
-                if device.startswith("cuda"):
-                    net.half()
-                    if getattr(net, "head_mode", "mlp") == "bnneck":
-                        net.proj.float()
+            net, ck = load_net(Path(path), device)
+            size = int((ck.get("input") or {}).get("size", 224))
+            if device.startswith("cuda"):
+                net.half()
+                if getattr(net, "head_mode", "mlp") == "bnneck":
+                    net.proj.float()
             self.embedders[path] = (net, size)
         net, size = self.embedders[path]
         if header["op"] == "embed_spec":
@@ -160,7 +190,13 @@ class Models:
 
     def predict(self, header, frame):
         op = header["op"]
+        if op == "model_device":
+            from web.model_device import best_device
+
+            return {"device": best_device()}
         if op in {"embed_spec", "embed"}:
+            if header["options"].get("dinov3"):
+                return self.dino(header, frame)
             return self.embeddings(header, frame)
         if op in {"field_spec", "field_keypoints"}:
             return self.field_keypoints(header, frame)

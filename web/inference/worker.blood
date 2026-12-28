@@ -39,7 +39,7 @@ pub struct Generation { text:str,tokens:Vec<str>=[],probs:Vec<f64>=[] }
 pub struct Prediction {
     generations:Vec<Generation>=[]
     benchmark:std.json.Value = .Null
-    free_bytes:u64=0,sam_device:str=""
+    free_bytes:u64=0,sam_device:str="",device:str=""
     field_spec:Option<FieldSpec> = .None
     active_ids:Vec<u64>=[],propagated:Vec<u64>=[]
     vectors:Vec<Vec<f64>>=[], probabilities:Vec<f64>=[]

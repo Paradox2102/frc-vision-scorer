@@ -75,3 +75,16 @@ test "an occluded slot waits for motion near field structures" {
     tr.advance([sample_bot(2.4,1,"blue")],0.2,hidden)
     assert tr.slots[0].hits==2 && !tr.slots[0].occluded
 }
+
+test "24 fps at a nominal five Hz uses the reference knob values after stride rounding" {
+    let cfg=std.json.decode<Map<str,std.json.Value>>(r#"{"sam3_track_fps":5,"identity_warmup_frames":5}"#)?
+    let tr=field_tracker(16.5,cfg,4.8,[],[],.None)
+    assert number(tr.settings,"max_coast_occluded",0.0)==90.0
+    assert number(tr.settings,"kf_q",0.0)==2.0 && assoc_config(cfg,4.8).scale==1.0
+    cfg.insert("sam3_track_fps",.from_i64(10))
+    let faster=field_tracker(16.5,cfg,12.0,[],[],.None)
+    assert number(faster.settings,"max_coast_occluded",0.0)==180.0
+    assert assoc_config(cfg,12.0).scale==0.5 && assoc_config(cfg,12.0).warm==10.0
+    cfg.insert("frame_knobs_fps_relative",.Bool(false))
+    assert assoc_config(cfg,12.0).scale==1.0
+}

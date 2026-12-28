@@ -101,7 +101,8 @@ priv struct Assoc {
 
 priv fn assoc_config(settings:Map<str,std.json.Value>,rate:f64) -> Assoc {
     let dino=(settings.get("robot_embedder") ?? .Null).as_str()==.Some("dinov3")
-    let scale=if enabled(settings,"frame_knobs_fps_relative",true) && rate>0.0 {5.0/rate}else{1.0}
+    let nominal=number(settings,"sam3_track_fps",rate)
+    let scale=if enabled(settings,"frame_knobs_fps_relative",true) && nominal>0.0 {5.0/nominal}else{1.0}
     Assoc{continuity:enabled(settings,"identity_continuity",true),limit:number(settings,"identity_continuity_max_m",1.4),
         per_camera:enabled(settings,"identity_per_cam_appearance",true),floor:if dino {0.55}else{0.412},
         margin:if dino {0.05}else{0.008},confident:if dino {0.1}else{0.048},

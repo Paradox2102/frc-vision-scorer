@@ -154,8 +154,12 @@ priv fn matching_bands(bands:Vec<Detection>,wholes:Vec<Detection>,expand:f64,uni
     result
 }
 
+pub fn person_coverage() -> f64 needs {std.sys.Env} {
+    std.num.parse_f64(std.sys.Env.var("PERSON_ROBOT_REJECT_COVERAGE") ?? "") ?? 0.6
+}
+
 pub fn seed_detections(v:View,frame:vision.Frame,objects:Objects,prev:[u8],current:[u8],scale:f64,top:f64,
-                       length:f64,width:f64,s:Map<str,std.json.Value>,elapsed:f64=0.0,initial:bool=false) -> Vec<TbdDetection> {
+                       length:f64,width:f64,s:Map<str,std.json.Value>,elapsed:f64=0.0,initial:bool=false,person_limit:f64=0.6) -> Vec<TbdDetection> {
     let max_frac=if (s.get("det_frac_backstop") ?? .Null).as_str()==.Some("uncalibrated") {0.9f64}else{0.5f64}
     let policy=seed_policy(s,elapsed,!prev.is_empty())
     if initial {policy.corrob=0.0}
@@ -208,7 +212,7 @@ pub fn seed_detections(v:View,frame:vision.Frame,objects:Objects,prev:[u8],curre
     for i in 0..list.len() {
         let item=list[i]
         if ball_pile(item,objects.balls) {continue}
-        let veto=for p in objects.people {if item.box.coverage(p)>=0.6 {break true}}else{false}
+        let veto=for p in objects.people {if item.box.coverage(p)>=person_limit {break true}}else{false}
         if veto {continue}
         let contact=point(v,item.box.source(scale,top),length,width,policy.offset,max_frac>0.5) ?? continue
         let side:u64=if contact.x<length*0.5 {0}else{1}

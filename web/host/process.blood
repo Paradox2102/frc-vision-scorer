@@ -76,7 +76,7 @@ priv fn analyze(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Analys
     let launch=std.path.join(inference.model_root(),"models/fuel_launch_net.pt")
     let has_launch=(std.sys.Fs.exists(launch) ?? false) && field.season.starts_with("2026")
     let audit=if inference.enabled(job.input.config,"frame_knobs_fps_relative",true) {
-        std.num.max(1u64,(3.0*info.fps/a.stride.to_f64()).round_ties_even().to_u64())
+        std.num.max(1u64,(3.0*inference.number(job.input.config,"sam3_track_fps",info.fps/a.stride.to_f64())).round_ties_even().to_u64())
     }else{15u64}
     let t0=std.sys.Clock.now()
     let bands=a.stream.background.clone() ?? bumper_pass(a,job)
@@ -89,6 +89,16 @@ priv fn analyze(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Analys
     let quality=std.num.clamp(inference.number(job.input.config,"frame_stream_jpeg_quality",70.0),1.0,100.0).to_u8()
     let send_after:u64=0
     let detect_time:f64=0.0
+    let embed_time:f64=0.0
+    let appearance:Option<inference.Appearance>=.None
+    if !a.capture.tracked.is_empty() && a.capture.appearance_available {
+        match try inference.appearance(mut worker,job.input.config) {
+            .Ok(net)=>appearance=.Some(net.clone())
+            .Err(err)=>a.messages.push("Appearance model unavailable during analysis: ${err.message}")
+        }
+    }
+    let scale=inference.number(job.input.config,"sam3_export_scale",0.5)
+    let person_limit=inference.person_coverage()
     let draw_time:f64=0.0
     let start=std.sys.Clock.now()
     for raw in frames {
@@ -111,8 +121,25 @@ priv fn analyze(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Analys
             let names=cj(scene.names)
             queue.with_mutex {mut jobs => jobs.classes=names.clone()}
         }
+        let crops:Map<str,vision.Frame>=Map.new()
+        for v in a.views {
+            if v.calibration.is_some() && v.view.active_at(n) {
+                let crop=v.view.extract(frame) ?? continue
+                crops.insert(v.view.name.clone(),move crop)
+            }
+        }
+        a.capture.apply(n,mut scene,person_limit)
+        let cuts=a.capture.cutouts.remove(n) ?? Map.new<str,inference.SelectiveMask>()
+        if appearance is .Some(model) {
+            let begin=std.sys.Clock.now()
+            let result=try inference.embed_scene(mut worker,model,crops,mut scene,scale,cuts)
+            if result is .Err(err) {
+                a.messages.push("Appearance processing failed, continuing with positions: ${err.message}")
+                appearance=.None
+            }
+            embed_time+=elapsed_s(begin)
+        }
         let association=std.sys.Clock.now()
-        a.capture.apply(n,mut scene)
         let hidden=a.capture.occlusion(a.views,a.tr,n,scene)
         let fused=inference.fuse(scene.observations,job.input.config)
         let originals:Vec<inference.Fused>=if a.hindsight.active {fused.clone()}else{[]}
@@ -136,13 +163,6 @@ priv fn analyze(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Analys
         trace_slots(mut a.decisions,a.tr,a.ids,fused,job,index,a.done,info.fps,a.stride)
         if a.hindsight.active {
             h_update(mut a.hindsight,index,a.stride.to_f64()/info.fps,scene.observations,originals,fused,a.tr,hidden,portals,a.decisions.boundaries)
-        }
-        let crops:Map<str,vision.Frame>=Map.new()
-        for v in a.views {
-            if v.calibration.is_some() && v.view.active_at(n) {
-                let crop=v.view.extract(frame) ?? continue
-                crops.insert(v.view.name.clone(),move crop)
-            }
         }
         read_robots(mut a,bus,queue,job,scene,crops,fused,index,info.fps)
         record_evidence(mut a,index,scene,fused)
@@ -202,6 +222,7 @@ priv fn analyze(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Analys
     prefetch_stats(a.stream,mut a.times)
     a.times.insert("loop",elapsed_s(start))
     a.times.insert("loop.detect",detect_time)
+    a.times.insert("loop.embed",embed_time)
     a.times.insert("loop.draw",draw_time)
     if a.done==0 {fail inference.Error{message:"Stopped by user"}}
 }
@@ -278,6 +299,13 @@ priv fn run_video(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,db_path:st
     a.evidence.overlap=env_decimal("PERSON_OVERLAP_IOS",0.3)
     if !job.view_bench {a.gallery=image_gallery(job,event,db_path)?}
     track_cameras(queue,job,mut source,mut a,field)?
+    // Keep the requested settings in provenance. A fallback must use DINO's
+    // gallery, identity gates and reader thresholds for the rest of this job.
+    let effective=job.clone()
+    if text_field(a.tr.settings,"robot_embedder")=="dinov3" && text_field(flags,"robot_embedder")!="dinov3" {
+        effective.input.config.insert("robot_embedder",.Str("dinov3"))
+        if !job.view_bench {a.gallery=image_gallery(effective,event,db_path)?}
+    }
     a.times.insert("clock_scan",scan_s)
     if job.view_bench {return finish_views(queue,job,a,elapsed_s(start))?}
     update_progress(queue,job.id,"Scoring tracked frames",60.0)
@@ -286,7 +314,7 @@ priv fn run_video(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,db_path:st
     let rec=vision.Recorder.open(dir,"hud.mp4",example,info.fps/a.stride.to_f64(),!a.post) ??
         fail inference.Error{message:"Cannot open replay recorder"}
     a.hindsight=h_start(".parallax-dev/hindsight/captures",job,info.fps,a.stride,a.tr,a.views)
-    let result=try frame_pass(queue,job,mut a,mut source,mut rec,field)
+    let result=try frame_pass(queue,effective,mut a,mut source,mut rec,field)
     let session=match move result {
         .Ok(session)=>session
         .Err(err)=>{vision.Recorder.abort(move rec);fail err}

@@ -5,7 +5,7 @@ pub struct TrackingInputs {
     folder:str, width:u32, height:u32, view:View, frames:Vec<u64>, prompt:u64, fps:f64
     scale:f64, top:f64, length:f64, field_width:f64,
     video:str="",mirrors:Vec<vision.CameraLayout>=[],prompt_source:Option<u64>=.None
-    reseed_age:u64=24,seeds:Vec<Vec<TbdDetection>>=[],sampled:Set<u64>=Set.new()
+    reseed_age:u64=24,person_limit:f64=0.6,seeds:Vec<Vec<TbdDetection>>=[],sampled:Set<u64>=Set.new()
     people:Vec<Vec<Box>>=[],static_zones:Vec<vision.RectZone>=[],ray_zones:Vec<vision.RectZone>=[]
     user_zones:Vec<vision.RectZone>=[],source_fps:f64=0.0,stride:f64=1.0,reprompt_every:u64=0
 }

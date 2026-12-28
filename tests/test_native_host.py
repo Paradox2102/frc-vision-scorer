@@ -96,8 +96,16 @@ def native_server(tmp_path, request):
         "PARALLAX_DB_PATH": str(db),
     }
     mode = getattr(request, "param", 1)
-    if mode in ("warm", "exclusive"):
+    if isinstance(mode, str):
+        env["ROBOT_EMBEDDER_MODEL"] = "fixture/dino"
         env["MAX_CONCURRENT_JOBS"] = "1"
+    if mode in ("s4_cpu", "s4_accelerator"):
+        checkpoint = tmp_path / "data/teacher/models/s4_embedder.pt"
+        checkpoint.parent.mkdir(parents=True, exist_ok=True)
+        checkpoint.touch()
+        if mode == "s4_accelerator":
+            (tmp_path / "fake_accelerator").touch()
+    if mode in ("warm", "exclusive"):
         local_reader(tmp_path, request)
     with (
         subprocess.Popen([HOST], cwd=tmp_path, env=env) as proc,
@@ -709,7 +717,11 @@ def test_native_task_and_diagnostic_stream(native_server, tmp_path):
     assert client.post("/api/replays/missing/render").status_code == 404
 
 
-@pytest.mark.parametrize("native_server", [1, "warm", "exclusive"], indirect=True)
+@pytest.mark.parametrize(
+    "native_server",
+    ["zero", "warm", "exclusive", "s4_cpu", "s4_missing", "s4_accelerator"],
+    indirect=True,
+)
 def test_native_calibrated_job_records_and_renders(native_server, tmp_path, request):
     """Run the real codecs, inference loop, tracker, scorer, WS and database.
 
@@ -746,7 +758,7 @@ def test_native_calibrated_job_records_and_renders(native_server, tmp_path, requ
     weights.mkdir(parents=True)
     (weights / "best.pt").touch()
     (tmp_path / "web/model_worker.py").write_text("""
-import json,sys
+import json,sys,os
 source=sys.stdin.buffer
 while line:=source.readline():
     q=json.loads(line)
@@ -758,6 +770,24 @@ while line:=source.readline():
         print(json.dumps({'names':{'0':'robot','1':'blue_bumper','2':'red_bumper'},
                           'boxes':[[80*s,80*s,160*s,160*s,.94,0],
                                    [80*s,130*s,160*s,160*s,.95,1]]}),flush=True)
+    elif q['op']=='model_device':
+        device='cuda' if os.path.exists('fake_accelerator') else 'cpu'
+        print(json.dumps({'device':device}),flush=True)
+    elif q['op'] in ('embed_spec','embed'):
+        dino=q['options'].get('dinov3',False)
+        if dino:
+            assert q['weights']=='fixture/dino'
+        else:
+            assert os.path.exists('fake_accelerator')
+            assert q['weights'].endswith('s4_embedder.pt')
+        if q['op']=='embed_spec':
+            print(json.dumps({} if dino else {'width':96}),flush=True)
+        else:
+            shapes=q['options']['shapes'] if dino else [[96,96]]*(h//96)
+            assert w==max(x for x,_ in shapes) and h==sum(y for _,y in shapes)
+            with open('appearance.jsonl','a') as log:
+                print(json.dumps([os.getpid(),shapes]),file=log)
+            print(json.dumps({'vectors':[[0.6,0.8] for _ in shapes]}),flush=True)
     elif q['op']=='vlm':
         assert len(q['options']['prompts'])==len(q['options']['shapes'])
         generation={'text':json.dumps({'team':'3128','color':'blue','surface':'bumper'}),
@@ -795,6 +825,8 @@ while line:=source.readline():
         "team_reader": "local",
     }
     mode = request.node.callspec.params["native_server"]
+    if mode in ("s4_cpu", "s4_missing", "s4_accelerator"):
+        config.update(robot_embedder="s4", selective_app_weight=0.3)
     if mode in ("warm", "exclusive"):
         config.update(team_reader="jev", judge_phase_exclusive=mode == "exclusive")
     result = client.post(
@@ -825,6 +857,20 @@ while line:=source.readline():
     assert meta["frames"][0]["robots"][0]["field_pos"] == pytest.approx([3.0, 4.0])
     assert {row["robots"][0]["identity_id"] for row in meta["frames"]} == {0}
     assert meta["summary"]["identity_churn"]["births"] == 1
+    if mode in ("s4_cpu", "s4_missing"):
+        reason = "needs a GPU" if mode == "s4_cpu" else "checkpoint missing"
+        notices = meta["summary"]["degradation_warnings"]
+        assert any(reason in entry["message"] for entry in notices)
+    # The detector batch and the post-tracking re-ID batch use different
+    # workers. Zero detector weight must not suppress the re-ID pass.
+    logs = (tmp_path / "appearance.jsonl").read_text().splitlines()
+    batches = [json.loads(line) for line in logs]
+    workers = 2 if config["selective_app_weight"] else 1
+    assert len(batches) == workers * 6
+    assert len({pid for pid, _ in batches}) == workers
+    # An 80px box at half export scale loses 3px per side for DINO.
+    expected = [96, 96] if mode == "s4_accelerator" else [34, 34]
+    assert all(shapes == [expected] for _, shapes in batches)
     if mode in ("warm", "exclusive"):
         end = time.monotonic() + 2
         while (
@@ -891,6 +937,14 @@ while line:=source.readline():
         == b"ftyp"
     )
     with sqlite3.connect(db) as con:
+        model = "fixture/dino"
+        if mode == "s4_accelerator":
+            model = "s4:s4_embedder:" + hashlib.sha256(b"").hexdigest()[:10]
+        assert con.execute(
+            "select distinct embed_model,length(embedding) "
+            "from match_robot_crop where job_id=?",
+            (key,),
+        ).fetchall() == [(model, 8)]
         row = con.execute(
             "select status,render_status,frame_count from replays where id=?", (key,)
         ).fetchone()

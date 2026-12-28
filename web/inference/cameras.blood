@@ -11,6 +11,9 @@ pub struct CapturePlan {
     rejected:Vec<RejectedDetection>=[]
     detections:Map<str,Map<u64,Vec<Box>>>=Map.new()
     samples:Map<u64,Vec<Observation>>=Map.new()
+    // Only DINO needs box-local masks when replaying camera observations.
+    cutouts:Map<u64,Map<str,SelectiveMask>>=Map.new()
+    appearance_available:bool=true
     stats:Map<str,std.json.Value>=Map.new()
     tracked:Set<str>=Set.new()
     prisms:Vec<vision.Prism>=[]
@@ -70,7 +73,7 @@ pub fn track_inputs(v:View,field:vision.FieldModel,event:str,s:Map<str,std.json.
     .Some(TrackingInputs{folder:folder.clone(),width:(r.width.to_f64()*scale).to_u32(),
         height:((r.height.to_f64()-top)*scale).to_u32(),view:v.clone(),frames:move local,
         prompt:result[1].to_u64(),prompt_source:.Some(frames[initial.to_u64()].to_u64()),fps:rate/stride,scale:scale,top:top,length:field.length_m,field_width:field.width_m,
-        reseed_age:mask_reseed_age(s,rate),static_zones:move fixed,ray_zones:move ray,user_zones:move zones,stride:stride,
+        reseed_age:mask_reseed_age(s,rate),person_limit:person_coverage(),static_zones:move fixed,ray_zones:move ray,user_zones:move zones,stride:stride,
         reprompt_every:std.num.max(1u64,(number(s,"reprompt_seconds",2.0)*rate/stride).round_ties_even().to_u64())})
 }
 
@@ -112,7 +115,7 @@ pub fn seed_frame(mut worker:Worker,mut inputs:TrackingInputs,s:Map<str,std.json
     let elapsed=seed_elapsed(inputs,i)
     let obj=robot_objects(mut worker,v,image,seed_policy(s,elapsed,!prev.is_empty()))?
     let gray=image.gray() ?? fail problem("Cannot convert camera frame")
-    let dets=seed_detections(v,image,obj,prev,gray,inputs.scale,inputs.top,inputs.length,inputs.field_width,s,elapsed)
+    let dets=seed_detections(v,image,obj,prev,gray,inputs.scale,inputs.top,inputs.length,inputs.field_width,s,elapsed,false,inputs.person_limit)
     if model is .Some(net) {embed_boxes(mut worker,net,image,mut dets)?}
     inputs.people.push(obj.people.clone())
     inputs.seeds.push(move dets)
@@ -156,7 +159,7 @@ pub fn uniform_seed_frame(mut worker:Worker,mut inputs:TrackingInputs,mut r:visi
     let image=uniform_source(mut r,inputs,i)?
     let gray=image.gray() ?? fail problem("Cannot convert original camera frame")
     let obj=robot_objects(mut worker,inputs.view,image,policy)?
-    let dets=seed_detections(inputs.view,image,obj,prev,gray,1.0,inputs.top,inputs.length,inputs.field_width,s,elapsed,initial)
+    let dets=seed_detections(inputs.view,image,obj,prev,gray,1.0,inputs.top,inputs.length,inputs.field_width,s,elapsed,initial,inputs.person_limit)
     let cfg=uniform_config(inputs,s)
     let seed=first
     let scaled:Vec<TbdDetection>=[]
@@ -201,6 +204,7 @@ pub fn CapturePlan.record(mut plan:CapturePlan,inputs:TrackingInputs,output:Trac
     }
     plan.detections.insert(name.clone(),move archive)
     let footprint=enabled(s,"mask_footprint_pos",false)
+    let dino=(s.get("robot_embedder") ?? .Null).as_str()==.Some("dinov3")
     let offset=number(s,"ground_center_offset_m",0.0)
     let close=(s.get("det_frac_backstop") ?? .Null).as_str()==.Some("uncalibrated")
     let _=plan.tracked.insert(name.clone())
@@ -212,6 +216,7 @@ pub fn CapturePlan.record(mut plan:CapturePlan,inputs:TrackingInputs,output:Trac
         for id in row.keys_view() {
             let hit=row.get_view(id) ?? continue
             let b=hit.box.source(inputs.scale,inputs.top)
+            if masked_box(v,b) {continue}
             let p=point(v,b,inputs.length,inputs.field_width,offset,close) ?? continue
             if footprint && hit.mask is .Some(mask) {
                 if mask.bottom_center() is .Some(foot) {
@@ -223,13 +228,11 @@ pub fn CapturePlan.record(mut plan:CapturePlan,inputs:TrackingInputs,output:Trac
             if weight<=0.0 {continue}
             let col=output.colors.get(id) ?? ""
             let color=if col.is_empty(){"unknown"}else{col.clone()}
-            let vector:Vec<f64>=[]
-            let best:f64=0.3
-            if i<inputs.seeds.len() {
-                for d in inputs.seeds[i] {
-                    if d.emb.is_empty() {continue}
-                    let overlap=expanded_iou(hit.box,d.box,0.0)
-                    if overlap>best {best=overlap;vector=d.emb.clone()}
+            if dino && hit.mask is .Some(mask) {
+                if local_mask(mask,hit.box) is .Some(cut) {
+                    let masks=plan.cutouts.remove(index) ?? Map.new<str,SelectiveMask>()
+                    masks.insert("$name:$id",cut.clone())
+                    plan.cutouts.insert(index,move masks)
                 }
             }
             let outline:Vec<Vec<i64>>=[]
@@ -244,7 +247,7 @@ pub fn CapturePlan.record(mut plan:CapturePlan,inputs:TrackingInputs,output:Trac
                 }
             }
             obs.push(Observation{point:p,camera:name.clone(),box:.Some(b),color:move color,outline:move outline,
-                appearance:move vector,confidence:hit.evidence.det_conf ?? 1.0,tracking:hit.evidence.tracker_prob,
+                confidence:hit.evidence.det_conf ?? 1.0,tracking:hit.evidence.tracker_prob,
                 weight:weight,center:cam.center,object:.Some(id.to_i64()),
                 occluded:vision.main_shadow(cam,plan.prisms,p)})
         }
@@ -252,8 +255,19 @@ pub fn CapturePlan.record(mut plan:CapturePlan,inputs:TrackingInputs,output:Trac
     }
 }
 
-pub fn CapturePlan.apply(plan:CapturePlan,index:u64,mut scene:Scene) {
+priv fn person_covers(d:Observation,scene:Scene,limit:f64) -> bool {
+    let b=d.box ?? return false
+    let data=scene.cameras.get_view(d.camera) ?? return false
+    for p in data.persons {
+        if p.len()<4 {continue}
+        if b.coverage(Box{x1:p[0],y1:p[1],x2:p[2],y2:p[3]})>=limit {return true}
+    }
+    false
+}
+
+pub fn CapturePlan.apply(plan:CapturePlan,index:u64,mut scene:Scene,person_limit:f64=0.6) {
     let chosen=plan.samples.get(index) ?? Vec.new<Observation>()
+    chosen.retain { d => !person_covers(d,scene,person_limit) }
     for d in scene.observations {
         if !plan.tracked.contains(d.camera) {chosen.push(d.clone())}
     }

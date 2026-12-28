@@ -11,8 +11,9 @@ pub fn field_tracker(length:f64,settings:Map<str,std.json.Value>,rate:f64,
     tr.suspect=vision.prism_bounding_zones(prisms,0.0)
     tr.prisms=prisms.clone()
     tr.blind=blind.clone()
-    if rate<=0.0 || !enabled(settings,"frame_knobs_fps_relative",true) {return tr}
-    let ratio=rate/5.0
+    let nominal=number(settings,"sam3_track_fps",rate)
+    if nominal<=0.0 || !enabled(settings,"frame_knobs_fps_relative",true) {return tr}
+    let ratio=nominal/5.0
     let controls:Vec<(str,f64)>=[("max_coast_open",8.0),("max_coast_occluded",90.0),("guard_motion_window",5.0),
                        ("dup_reap_updates",8.0),("blind_zone_max_coast",0.0)]
     for (key,base) in controls {

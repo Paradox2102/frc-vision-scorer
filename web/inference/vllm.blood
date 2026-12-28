@@ -141,3 +141,10 @@ test "large cards allocate the absolute reader budget and retain 24 GiB defaults
     assert vllm_util(model,48.0,"invalid")==0.225
     assert vllm_util(model,12.0,"24")==0.92
 }
+
+test "Qwen reader arm uses the escape prompt, disabled thinking and twelve GiB on large cards" {
+    let model=reader_model("qwen3.5-4b")?
+    assert model.read_prompt=="escape" && model.hf_repo=="Qwen/Qwen3.5-4B"
+    assert std.json.Value.parse(model.extra_body_json)?.get("chat_template_kwargs")?.get("enable_thinking")?.as_bool()==.Some(false)
+    assert vllm_util(model,95.6,"")==0.126
+}

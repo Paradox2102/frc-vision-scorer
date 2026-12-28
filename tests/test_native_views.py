@@ -50,12 +50,18 @@ while line:=source.readline():
         result={'names':{'0':'robot','1':'blue_bumper','2':'red_bumper'},
                 'boxes':[[80*s,80*s,160*s,160*s,.94,0],
                          [80*s,130*s,160*s,160*s,.95,1]]}
+    elif op=='model_device':
+        result={'device':'cuda'}
     elif op=='sam_load':
         result={'free_bytes':64*2**30,'sam_device':'cuda'}
     elif op=='embed_spec':
         result={'width':32}
     elif op=='embed':
         result={'vectors':[[1.,0.]]*(h//w)}
+    elif op=='vlm':
+        reply={'text':json.dumps({'team':'3128','color':'blue','surface':'bumper'}),
+               'tokens':['3128'],'probs':[0.96]}
+        result={'generations':[reply for _ in q['options']['prompts']]}
     else:
         raise ValueError(op)
     print(json.dumps(result),flush=True)

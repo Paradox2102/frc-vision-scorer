@@ -94,3 +94,38 @@ test "uniform rejections for mining preserve original image coordinates and sour
         assert events[0].reason=="implausible_seed_box"
     }
 }
+
+test "tracked observations reject masked centers and full-resolution person coverage before fusion" {
+    provide {vision.Media,std.sys.Env.Test} {
+        let inputs=uniform_inputs()
+        inputs.scale=0.5
+        inputs.top=10.0
+        inputs.view.view.masks=[vision.Rect{x:30,y:35,width:5,height:10}]
+        let row=Map.new<u64,SelectiveResult>()
+        for oid in 1..3u64 {
+            let x=10.0*oid.to_f64()
+            let b=Box{x1:x,x2:x+10.0,y1:10.0,y2:20.0}
+            let mask=SelectiveMask{x:x.to_u32(),y:10,width:10,height:10,pixels:Vec.filled<u8>(100,1)}
+            row.insert(oid,SelectiveResult{box:b,mask:.Some(move mask),evidence:SelectiveEvidence{kind:"initial"}})
+            inputs.seeds[0].push(TbdDetection{box:b,emb:[0.6,0.8]})
+        }
+        let output=TrackingOutput{}
+        output.history.insert(0,move row)
+        let plan=CapturePlan{}
+        let s=Map.new<str,std.json.Value>()
+        s.insert("robot_embedder",.Str("dinov3"))
+        plan.record(inputs,output,s)
+        let tracked=plan.samples.get(0)?
+        assert tracked.len()==1 && tracked[0].object==.Some(2)
+        // A selective seed vector must never substitute for the actual crop.
+        assert tracked[0].appearance.is_empty()
+        assert plan.cutouts.get(0)?.contains("main:2")
+        let scene=Scene{}
+        scene.cameras.insert("main",CameraData{persons:[[40.0,30.0,52.0,50.0]]})
+        plan.apply(0,mut scene,person_coverage())
+        assert scene.observations.is_empty()
+        std.sys.Env.Test.set("PERSON_ROBOT_REJECT_COVERAGE","0.61")
+        plan.apply(0,mut scene,person_coverage())
+        assert scene.observations.len()==1
+    }
+}

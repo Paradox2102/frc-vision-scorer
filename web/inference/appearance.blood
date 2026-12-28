@@ -2,14 +2,32 @@ namespace inference
 
 pub struct Appearance {path:str,size:u32,vit:bool}
 
+/// Resolve the job's appearance backend before configuring tracker thresholds.
+/// The model interpreter is authoritative for CUDA or Apple device visibility.
+pub fn resolve_appearance(mut worker:Worker,mut cfg:Map<str,std.json.Value>) -> Option<str>
+        needs {std.sys.Env,std.sys.Fs} fails {Error} {
+    let requested=(cfg.get("robot_embedder") ?? .Null).as_str() ?? "s4"
+    if requested=="dinov3" {return .None}
+    let checkpoint=std.path.join(model_root(),"data/teacher/models/s4_embedder.pt")
+    let reason=if requested!="s4" {"Unknown robot embedder"}
+        else if !(std.sys.Fs.exists(checkpoint) ?? false) {"S4 checkpoint missing"}
+        else {
+            let info=worker.request(vision.Frame{width:1,height:1,bgr:[0,0,0]},"model_device","",Map.new())?
+            if info.device!="cpu" {return .None}
+            "S4 needs a GPU"
+        }
+    cfg.insert("robot_embedder",.Str("dinov3"))
+    .Some("$reason. Using dinov3.")
+}
+
 pub fn appearance(mut worker:Worker,cfg:Map<str,std.json.Value>) -> Appearance needs {std.sys.Fs,std.sys.Env} fails {Error} {
     let vit=(cfg.get("robot_embedder") ?? .Null).as_str()==.Some("dinov3")
-    let path=if vit {"timm/vit_small_patch16_dinov3.lvd1689m"} else {std.path.join(model_root(),"data/teacher/models/s4_embedder.pt")}
+    let path=if vit {storage.active_model()} else {std.path.join(model_root(),"data/teacher/models/s4_embedder.pt")}
     if !vit && !(std.sys.Fs.exists(path) ?? false) {fail problem("Missing S4 appearance checkpoint")}
     let args:Map<str,std.json.Value>=Map.new()
     args.insert("dinov3",.Bool(vit))
     let spec=worker.request(vision.Frame{width:1,height:1,bgr:[0,0,0]},"embed_spec",path,move args)?
-    if spec.width<16 || spec.width>1024 {fail problem("Bad appearance network input dimensions")}
+    if !vit && (spec.width<16 || spec.width>1024) {fail problem("Bad appearance network input dimensions")}
     Appearance{path:move path,size:spec.width,vit:vit}
 }
 
@@ -27,9 +45,72 @@ pub fn letterbox(image:vision.Frame,size:u32) -> vision.Frame needs {vision.Medi
     square.resize_area(size,size) ?? fail problem("Cannot reduce appearance tile")
 }
 
+// DINO's transform comes from the model, so transport unscaled rectangular
+// crops. Unmasked detector boxes lose 8 percent on each side after clamping.
+priv fn dino_bounds(box:Box,frame:vision.Frame,masked:bool=false) -> Option<vision.Rect> {
+    let b=box.rect(frame) ?? return .None
+    if b.width<10 || b.height<10 {return .None}
+    if masked {return .Some(b)}
+    let dx=b.width*8/100
+    let dy=b.height*8/100
+    .Some(vision.Rect{x:b.x+dx,y:b.y+dy,width:b.width-2*dx,height:b.height-2*dy})
+}
+
+priv fn dino_batch(mut worker:Worker,path:str,frame:vision.Frame,mut dets:Vec<TbdDetection>,masks:[Option<SelectiveMask>]) fails {Error} {
+    let next:u64=0
+    while next<dets.len() {
+        let slots:Vec<u64>=[]
+        let bounds:Vec<vision.Rect>=[]
+        let shapes:Vec<Vec<u32>>=[]
+        let width:u32=0
+        let height:u32=0
+        while next<dets.len() && slots.len()<64 {
+            let masked=next<masks.len() && masks[next].is_some()
+            let .Some(b)=dino_bounds(dets[next].box,frame,masked) else {next+=1;continue}
+            let w=std.num.max(width,b.width)
+            let h=height+b.height
+            if h>32768 || w.to_u64()*h.to_u64()>128*1024*1024 {
+                if slots.is_empty() {fail problem("DINO image exceeds worker limit")}
+                break
+            }
+            slots.push(next)
+            shapes.push([b.width,b.height])
+            bounds.push(b)
+            width=w
+            height=h
+            next+=1
+        }
+        if slots.is_empty() {return}
+        let tensor=vision.Frame.black(width,height) ?? fail problem("Cannot allocate DINO input")
+        let at:u32=0
+        for j in 0..bounds.len() {
+            let b=bounds[j]
+            let crop=frame.crop(b) ?? fail problem("Invalid appearance crop")
+            if slots[j]<masks.len() {if masks[slots[j]] is .Some(mask) {black_background(mut crop,mask)}}
+            tensor.paste(crop,0,at) ?? fail problem("Invalid DINO tensor")
+            at+=b.height
+        }
+        let args=Map.new<str,std.json.Value>()
+        args.insert("dinov3",.Bool(true))
+        args.insert("shapes",std.json.Value.parse(std.json.encode(shapes)) ?? fail problem("Invalid appearance shapes"))
+        let response=worker.request(tensor,"embed",path,move args)?
+        if response.vectors.len()!=slots.len() {fail problem("Incorrect appearance batch length")}
+        for j in 0..slots.len() {dets[slots[j]].emb=response.vectors[j].clone()}
+    }
+}
+
+test "DINO bounds clamp and truncate before insetting and retain ten-pixel crops" {
+    let frame=vision.Frame.black(128,80)?
+    let .Some(b)=dino_bounds(Box{x1:-23.0,y1:5.2,x2:100.8,y2:55.8},frame) else {assert false;return}
+    assert b.x==8 && b.y==9 && b.width==84 && b.height==42
+    assert dino_bounds(Box{x1:118.0,y1:70.0,x2:150.0,y2:80.0},frame).is_some()
+    assert dino_bounds(Box{x1:119.0,y1:70.0,x2:150.0,y2:80.0},frame).is_none()
+}
+
 pub fn embed_boxes(mut worker:Worker,model:Appearance,frame:vision.Frame,mut dets:Vec<TbdDetection>)
         needs {vision.Media} fails {Error} {
     if dets.is_empty(){return}
+    if model.vit {return dino_batch(mut worker,model.path,frame,mut dets,[])?}
     let slots:Vec<u64>=[]
     let batch=vision.Frame{width:model.size,height:0,bgr:[]}
     for i in 0..dets.len() {
@@ -40,7 +121,7 @@ pub fn embed_boxes(mut worker:Worker,model:Appearance,frame:vision.Frame,mut det
         let dy=0.1*b.height()
         let pad=Box{x1:(b.x1-dx).floor(),y1:(b.y1-dy).floor(),x2:(b.x2+dx).ceil(),y2:(b.y2+dy).ceil()}
         let crop=frame.crop(pad.rect(frame) ?? continue) ?? continue
-        let field=if !model.vit && vision.comb_ratio(crop)>0.9 {
+        let field=if vision.comb_ratio(crop)>0.9 {
             vision.field_frame(crop) ?? crop.clone()
         }else{crop.clone()}
         let tile=letterbox(field,model.size)?
@@ -74,4 +155,94 @@ pub fn pieces(mut worker:Worker,frame:vision.Frame,rect:bool) -> Option<Vec<Piec
     let found:Vec<Piece>=[]
     for b in pred.boxes {if b.len()>=5 {found.push(Piece{box:[b[0],b[1],b[2],b[3]],conf:b[4]})}}
     .Some(move found)
+}
+
+// Crop to the raw tracker box before the export-scale mask is mapped back
+// onto the camera image. Top cropping shifts that image relative to SAM.
+priv fn local_mask(mask:SelectiveMask,b:Box) -> Option<SelectiveMask> {
+    let x=std.num.max(0.0,b.x1).to_u32()
+    let y=std.num.max(0.0,b.y1).to_u32()
+    let right=std.num.max(0.0,b.x2).to_u32()
+    let bottom=std.num.max(0.0,b.y2).to_u32()
+    if x>=right || y>=bottom || right>32768 || bottom>32768 {return .None}
+    let w=right-x
+    let h=bottom-y
+    if mask.width.to_u64()*mask.height.to_u64()!=mask.pixels.len() || w.to_u64()*h.to_u64()>128*1024*1024 {return .None}
+    if x==mask.x && y==mask.y && w==mask.width && h==mask.height {return .Some(mask.clone())}
+    let pixels=Vec.filled<u8>(w.to_u64()*h.to_u64(),0)
+    let start=std.num.max(x,mask.x)
+    let stop=std.num.min(right,mask.x+mask.width)
+    if start<stop {
+        let lo=std.num.max(y,mask.y)
+        let hi=std.num.min(bottom,mask.y+mask.height)
+        if lo<hi {
+            for row in lo.to_u64()..hi.to_u64() {
+                let src=(row-mask.y.to_u64())*mask.width.to_u64()+(start-mask.x).to_u64()
+                pixels.copy_from_slice((row-y.to_u64())*w.to_u64()+(start-x).to_u64(),mask.pixels,src,(stop-start).to_u64())
+            }
+        }
+    }
+    .Some(SelectiveMask{x:x,y:y,width:w,height:h,pixels:move pixels})
+}
+
+priv fn black_background(mut image:vision.Frame,mask:SelectiveMask) {
+    // INTER_NEAREST, including asymmetric one-pixel rounding at crop edges.
+    let w=image.width.to_u64()
+    let h=image.height.to_u64()
+    if mask.width==0 || mask.height==0 || mask.pixels.len()!=mask.width.to_u64()*mask.height.to_u64() {return}
+    for y in 0..h {
+        let source=y*mask.height.to_u64()/h*mask.width.to_u64()
+        for x in 0..w {
+            if mask.pixels[source+x*mask.width.to_u64()/w]!=0 {continue}
+            let j=(y*w+x)*3
+            image.bgr[j]=0
+            image.bgr[j+1]=0
+            image.bgr[j+2]=0
+        }
+    }
+}
+
+/// Seed descriptors serve camera tracking only. Re-ID uses all surviving
+/// tracked boxes, including propagated frames with no detector result.
+pub fn embed_scene(mut worker:Worker,model:Appearance,crops:Map<str,vision.Frame>,mut scene:Scene,
+                   scale:f64,cutouts:Map<str,SelectiveMask>) needs {vision.Media} fails {Error} {
+    for name in crops.keys_view() {
+        let indices:Vec<u64>=[]
+        let boxes:Vec<TbdDetection>=[]
+        let masks:Vec<Option<SelectiveMask>>=[]
+        for i in 0..scene.observations.len() {
+            let ob=scene.observations[i]
+            if ob.camera!=name {continue}
+            let oid=ob.object ?? continue
+            let box=ob.box ?? continue
+            if model.vit {
+                let cut=cutouts.lookup("${ob.camera}:$oid")
+                masks.push(move cut)
+            }
+            boxes.push(TbdDetection{box:if model.vit {scale_seed(box,scale)}else{box}})
+            indices.push(i)
+        }
+        if boxes.is_empty() {continue}
+        let image=crops.get_view(name) ?? continue
+        if model.vit {
+            let w=(image.width.to_f64()*scale).to_u32()
+            let h=(image.height.to_f64()*scale).to_u32()
+            let small=image.resize_area(w,h) ?? fail problem("Cannot resize appearance view")
+            dino_batch(mut worker,model.path,small,mut boxes,masks)?
+        }else{
+            embed_boxes(mut worker,model,image,mut boxes)?
+        }
+        for j in 0..indices.len() {scene.observations[indices[j]].appearance=boxes[j].emb.clone()}
+    }
+}
+
+test "DINO uses a box-local mask before nearest scaling without the unmasked inset" {
+    let frame=vision.Frame.black(64,64)?
+    let .Some(b)=dino_bounds(Box{x1:0.0,y1:0.0,x2:25.0,y2:25.0},frame,true) else {assert false;return}
+    assert b.width==25 && b.height==25
+    let mask=SelectiveMask{x:1,y:1,width:2,height:2,pixels:[1,1,1,0]}
+    let .Some(local)=local_mask(mask,Box{x1:0.0,y1:0.0,x2:3.0,y2:3.0}) else {assert false;return}
+    let img=vision.Frame{width:6,height:6,bgr:Vec.filled<u8>(108,255)}
+    black_background(mut img,local)
+    assert img.bgr[0]==0 && img.bgr[42]==255 && img.bgr[107]==0
 }

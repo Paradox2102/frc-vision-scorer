@@ -85,6 +85,15 @@ priv fn corner_weight(name:str,pt:vision.XY,length:f64,center:Option<vision.XYZ>
     (-std.num.max(0.0,x-4.8)/2.0).exp()
 }
 
+priv fn masked_box(v:View,b:Box) -> bool {
+    let x=(b.x1+b.x2)*0.5
+    let y=(b.y1+b.y2)*0.5
+    for m in v.view.masks {
+        if x>=m.x.to_f64() && x<(m.x+m.width).to_f64() && y>=m.y.to_f64() && y<(m.y+m.height).to_f64() {return true}
+    }
+    false
+}
+
 pub fn Scene.add(mut scene:Scene,v:View,objects:Objects,length:f64,width:f64,config:Map<str,std.json.Value>) {
     let data=CameraData{}
     scene.bands.insert(v.view.name.clone(),objects.bumpers.clone())
@@ -107,12 +116,7 @@ pub fn Scene.add(mut scene:Scene,v:View,objects:Objects,length:f64,width:f64,con
     if robots.is_empty() && !objects.unified {robots=objects.robots.clone()}
     for item in robots {
         let b=item.box
-        let x=(b.x1+b.x2)*0.5
-        let y=(b.y1+b.y2)*0.5
-        let masked=for m in v.view.masks {
-            if x>=m.x.to_f64() && x<(m.x+m.width).to_f64() && y>=m.y.to_f64() && y<(m.y+m.height).to_f64() {break true}
-        } else {false}
-        if masked {continue}
+        if masked_box(v,b) {continue}
         let p=point(v,b,length,width,offset,close) ?? continue
         let cam=v.calibration ?? continue
         let weight=corner_weight(panel,p,length,cam.center)

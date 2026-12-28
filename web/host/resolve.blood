@@ -122,7 +122,7 @@ priv fn backward_confirm(mut a:Analysis,mut replay:vision.Replay,job:Job,fps:f64
     let threshold=env_decimal("MOTION_CONFIRM_M",0.75)
     let overlap=env_decimal("PERSON_OVERLAP_FRAC",0.5)
     let window=if inference.enabled(cfg,"frame_knobs_fps_relative",true) {
-        std.num.max(1.0,(fps/a.stride.to_f64()).round_ties_even()).to_u64()
+        std.num.max(1.0,inference.number(cfg,"sam3_track_fps",fps/a.stride.to_f64()).round_ties_even()).to_u64()
     }else{5u64}
     if global && inference.enabled(cfg,"identity_segment_resolve",true) {
         let overlap_frames=std.num.max(1.0,(window.to_f64()*0.4).round_ties_even()).to_u64()

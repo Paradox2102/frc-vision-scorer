@@ -1,0 +1,245 @@
+namespace domain
+
+@derive(Copy)
+priv struct Point { x: f64, y: f64 }
+@derive(Copy)
+priv struct Rect { x0: f64, y0: f64, x1: f64, y1: f64 }
+
+priv fn point(x: f64, y: f64) -> Point { Point { x:x, y:y } }
+priv fn separation(a: Point, b: Point) -> f64 { (a.x-b.x).hypot(a.y-b.y) }
+
+priv fn inside(p: Point, r: Rect) -> bool {
+    r.x0 < p.x && p.x < r.x1 && r.y0 < p.y && p.y < r.y1
+}
+
+// Liang-Barsky clipping. Positive-length overlap excludes tangencies.
+priv fn enters(a: Point, b: Point, r: Rect, shrink: f64) -> bool {
+    let dx = b.x-a.x
+    let dy = b.y-a.y
+    let scale = [-dx,dx,-dy,dy]
+    let edge = [a.x-(r.x0+shrink),r.x1-shrink-a.x,a.y-(r.y0+shrink),r.y1-shrink-a.y]
+    let low: f64 = 0.0
+    let high: f64 = 1.0
+    for i in 0..4u64 {
+        if scale[i] == 0.0 {
+            if edge[i] < 0.0 { return false }
+        } else {
+            let t = edge[i]/scale[i]
+            if scale[i] < 0.0 { low = std.num.max(low,t) }
+            else { high = std.num.min(high,t) }
+            if high < low { return false }
+        }
+    }
+    high-low > 1e-12
+}
+
+@export("px_segment_enters")
+pub fn segment_enters(data: [u8], mut buf: [u8]) -> u64 {
+    let p = decode<Vec<f64>>(data) ?? return 0
+    if p.len() != 9 { return 0 }
+    let r = Rect {x0:p[4],y0:p[5],x1:p[6],y1:p[7]}
+    write_json(enters(point(p[0],p[1]),point(p[2],p[3]),r,p[8]),mut buf)
+}
+
+@derive(std.Json)
+priv struct FieldInput {
+    length: f64, width: f64, margin: f64,
+    line: f64, tolerance: f64, noise: f64, window: f64, speed: f64, accel: f64,
+    epsilon: f64, shrink: f64, obstacles: Vec<Vec<f64>>, samples: Vec<Vec<f64>>
+}
+
+priv struct Field { length: f64, width: f64, margin: f64, rects: Vec<Rect>, shrink: f64 }
+
+priv fn clear(a: Point, b: Point, field: Field) -> bool {
+    for r in field.rects { if enters(a,b,r,field.shrink) { return false } }
+    true
+}
+
+priv fn legal(p: Point, field: Field) -> bool {
+    for r in field.rects { if inside(p,r) { return false } }
+    true
+}
+
+priv fn clamp(v: f64, lo: f64, hi: f64) -> f64 { std.num.min(std.num.max(v,lo),hi) }
+
+priv fn project(p: Point, field: Field) -> Point {
+    let q = p
+    for _ in 0..4u64 {
+        let prev = q
+        q.x = clamp(q.x,field.margin,field.length-field.margin)
+        q.y = clamp(q.y,field.margin,field.width-field.margin)
+        for r in field.rects {
+            if !inside(q,r) { continue }
+            let d = [q.x-r.x0,r.x1-q.x,q.y-r.y0,r.y1-q.y]
+            let best: u64 = 0
+            for k in 1..4u64 { if d[k] < d[best] { best = k } }
+            if best == 0 { q.x = r.x0 }
+            if best == 1 { q.x = r.x1 }
+            if best == 2 { q.y = r.y0 }
+            if best == 3 { q.y = r.y1 }
+        }
+        if prev.x == q.x && prev.y == q.y { break }
+    }
+    q
+}
+
+// Project onto the start band minus open obstacles. Include the edges of
+// the trench lane, where a sideways correction may be the shortest one.
+priv fn start_position(p: Point, left: f64, right: f64, f: Field) -> Point {
+    let bottom = f.margin
+    let top = f.width-f.margin
+    let options: Vec<Point> = [point(clamp(p.x,left,right),clamp(p.y,bottom,top))]
+    for r in f.rects {
+        let lo = std.num.max(r.x0,left)
+        let hi = std.num.min(r.x1,right)
+        if lo <= hi {
+            for y in [r.y0,r.y1] { options.push(point(clamp(p.x,lo,hi),clamp(y,bottom,top))) }
+        }
+        for x in [r.x0,r.x1] {
+            if left <= x && x <= right {
+                options.push(point(x,clamp(clamp(p.y,r.y0,r.y1),bottom,top)))
+            }
+        }
+    }
+    let best = options[0]
+    let cost: f64 = 1e300
+    for q in options {
+        let d = separation(p,q)
+        if d < cost && legal(q,f) { best = q; cost = d }
+    }
+    best
+}
+
+priv fn corners(f: Field, e: f64) -> Vec<Point> {
+    let nodes: Vec<Point> = []
+    for r in f.rects {
+        for p in [point(r.x0-e,r.y0-e),point(r.x1+e,r.y0-e),
+                  point(r.x1+e,r.y1+e),point(r.x0-e,r.y1+e)] {
+            if p.x >= f.margin-1e-9 && p.y >= f.margin-1e-9 &&
+                p.x <= f.length-f.margin+1e-9 && p.y <= f.width-f.margin+1e-9 && legal(p,f) {
+                nodes.push(p)
+            }
+        }
+    }
+    nodes
+}
+
+// Dijkstra on the small corner visibility graph. Break equal costs by index.
+priv fn detour(a: Point,b: Point,f: Field, vertices: Vec<Point>) -> Vec<Point> {
+    let pts = vertices.clone()
+    let src = pts.len()
+    let dest = src+1
+    pts.push(a)
+    pts.push(b)
+    let n = pts.len()
+    let distance = Vec.filled<f64>(n,1e300)
+    let done = Vec.filled<bool>(n,false)
+    let parent = Vec.filled<u64>(n,n)
+    distance[src] = 0.0
+    for _ in 0..n {
+        let u = n
+        for j in 0..n {
+            if !done[j] && (u == n || distance[j] < distance[u]) { u = j }
+        }
+        if u == n || u == dest || distance[u] == 1e300 { break }
+        done[u] = true
+        for v in 0..n {
+            if done[v] || !clear(pts[u],pts[v],f) { continue }
+            let d = distance[u]+separation(pts[u],pts[v])
+            if d < distance[v]-1e-12 { distance[v] = d; parent[v] = u }
+        }
+    }
+    let path: Vec<Point> = []
+    let k = parent[dest]
+    while k < src { path.push(pts[k]); k = parent[k] }
+    path
+}
+
+test "grazing an obstacle is not a crossing" {
+    let r = Rect {x0:0.0,y0:0.0,x1:2.0,y1:1.0}
+    assert !enters(point(-1.0,0.0),point(3.0,0.0),r,1e-6)
+    assert enters(point(-1.0,0.5),point(3.0,0.5),r,1e-6)
+}
+
+@derive(std.Json)
+priv struct Waypoint { t: f64, x: f64, y: f64, kind: str, source: Option<u64> }
+@derive(std.Json)
+priv struct PathReport {
+    points: Vec<Waypoint>, n_clamped: u64, n_detour: u64,
+    start_check: Option<str>, start_offset_m: Option<f64>
+}
+
+priv fn sample(t: f64, p: Point, kind: str, source: Option<u64>) -> Waypoint {
+    Waypoint { t:t,x:p.x,y:p.y,kind:kind.clone(),source:source.clone() }
+}
+
+priv fn append_segment(mut result: PathReport, w: Waypoint, f: Field, nodes: Vec<Point>) {
+    if !result.points.is_empty() {
+        let last = result.points.len()-1
+        let t0 = result.points[last].t
+        let a = point(result.points[last].x,result.points[last].y)
+        let b = point(w.x,w.y)
+        if !clear(a,b,f) {
+            let path = detour(a,b,f,nodes)
+            let n = path.len()
+            let cumulative = Vec.filled<f64>(n,0.0)
+            let total: f64 = 0.0
+            let prev = a
+            for i in 0..n {
+                let q = path[n-1-i]
+                total += separation(prev,q)
+                cumulative[i] = total
+                prev = q
+            }
+            total += separation(prev,b)
+            if total == 0.0 { total = 1.0 }
+            for i in 0..n {
+                let t = t0 + (w.t-t0)*cumulative[i]/total
+                result.points.push(sample(t,path[n-1-i],"detour",.None))
+                result.n_detour += 1
+            }
+        }
+    }
+    result.points.push(w.clone())
+}
+
+@export("px_auto_path")
+pub fn auto_path(data: [u8], mut buf: [u8]) -> u64 {
+    let q = decode<FieldInput>(data) ?? return 0
+    let m = q.margin
+    let rects: Vec<Rect> = []
+    for r in q.obstacles {
+        if r.len() != 4 { return 0 }
+        rects.push(Rect {x0:r[0]-m,y0:r[1]-m,x1:r[2]+m,y1:r[3]+m})
+    }
+    let f = Field {length:q.length,width:q.width,margin:m,rects:move rects,shrink:q.shrink}
+    let result = PathReport {points:[],n_clamped:0,n_detour:0,start_check:.None,start_offset_m:.None}
+    let nodes = corners(f,q.epsilon)
+    for i in 0..q.samples.len() {
+        let row = q.samples[i]
+        if row.len() != 3 { return 0 }
+        let t = row[0]
+        let pos = project(point(row[1],row[2]),f)
+        let moved = (pos.x-row[1]).abs() > 1e-9 || (pos.y-row[2]).abs() > 1e-9
+        if moved { result.n_clamped += 1 }
+        let kind = if moved { "clamped" } else { "seen" }
+        let current = sample(t,pos,kind,.Some(i))
+        if i == 0 {
+            if t > q.window { result.start_check = .Some("unseen") }
+            else {
+                let start = start_position(pos,q.line-q.tolerance,q.line+q.tolerance,f)
+                let d = separation(pos,start)
+                let reach = std.num.min(q.speed*t,0.5*q.accel*t*t)+q.noise
+                result.start_offset_m = .Some(d)
+                if d < 1e-9 { result.start_check = .Some("ok") }
+                else if d <= reach {
+                    result.start_check = .Some("inferred")
+                    if t > 0.0 { result.points.push(sample(0.0,start,"start",.None)) }
+                    else { current = sample(t,start,"start",.Some(i)) }
+                } else { result.start_check = .Some("violation") }
+            }
+        }
+        append_segment(mut result,current,f,nodes)
+    }
+    write_json(result,mut buf)
+}

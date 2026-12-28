@@ -736,36 +736,6 @@ def _find_clock_period(
     return dict(zip(keys, map(int, bounds))) if found else None
 
 
-def _merge_frame_ranges(ranges: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
-    values = [v for pair in sorted(ranges) for v in pair]
-    size, *bounds = map(int, native.call("ranges", values, len(values) + 1))
-    return list(zip(bounds[:size:2], bounds[1:size:2]))
-
-
-def _pad_clock_period(
-    label: str,
-    period: dict,
-    fps: float,
-    total_frames: int,
-    lead_frames: int,
-    tail_frames: int,
-    floor_frame: Optional[int] = None,
-) -> dict:
-    """Label a raw clock period and add its padded processing window.
-
-    Extends the end by any residual clock seconds (the countdown is sampled
-    sparsely, so the true end is `end_frame` + `end_seconds`), then pads
-    `lead_frames` before the countdown start and `tail_frames` after. With
-    ``floor_frame`` the padded start never goes earlier than it.
-    """
-    item = dict(period, label=label)
-    bounds = native.call("period", [period["start_frame"], period["end_frame"],
-        period["end_seconds"], fps, total_frames, lead_frames, tail_frames, floor_frame or 0], 3)
-    item["end_frame"], item["processing_start_frame"], item["processing_end_frame"] = map(int, bounds)
-    item["end_seconds"] = min(0, period["end_seconds"])
-    return item
-
-
 def _retile_segment_indices(segs, moves) -> frozenset:
     """camera_segments: indices of steady segments that START right after a move
     every camera made at once (``all_cams``) or with other cameras (``coincident``)
@@ -895,57 +865,25 @@ def compute_active_windows(
     ``lead_seconds`` as teleop). Lead beyond ``lead_seconds`` stops at the
     auto clock run's first sample (``clock_first_frame``).
     """
-    full_range = [(0, max(0, total_frames - 1))]
-    if not samples or fps <= 0 or total_frames <= 0:
-        return full_range, [], True, "missing clock samples or video metadata"
-
-    auto = _find_clock_period(samples, int(round(auto_s)), fps=fps)
-    if auto is None:
-        return full_range, [], True, "autonomous countdown was not found"
-
-    lead_frames = int(round(lead_seconds * fps))
-    tail_frames = int(round(tail_seconds * fps))
-    auto_lead_frames = (
-        lead_frames if auto_lead_seconds is None
-        else int(round(auto_lead_seconds * fps))
-    )
-    # The clamp only trims the EXTRA auto lead: the legacy lead_seconds pad
-    # is never shortened, so auto_lead_seconds == lead_seconds is unchanged.
-    auto_floor = min(
-        auto.get("clock_first_frame", 0), auto["start_frame"] - lead_frames
-    )
-
-    def pad_auto():
-        return _pad_clock_period(
-            "auto", auto, fps, total_frames, auto_lead_frames, tail_frames,
-            floor_frame=auto_floor,
-        )
-
-    if auto_only:
-        item = pad_auto()
-        return (
-            [(item["processing_start_frame"], item["processing_end_frame"])],
-            [item],
-            False,
-            None,
-        )
-
-    teleop = _find_clock_period(
-        samples, int(round(teleop_s)), after_frame=auto["end_frame"], fps=fps
-    )
-    if teleop is None:
-        return full_range, [dict(auto, label="auto")], True, "teleop countdown was not found"
-
+    values = [fps, total_frames, lead_seconds, tail_seconds,
+              lead_seconds if auto_lead_seconds is None else auto_lead_seconds,
+              auto_only, auto_s, teleop_s, MATCH_CLOCK_BAD_GAP_SECONDS]
+    for frame, value in samples or ():
+        values.extend((frame, value is not None, value or 0))
+    result = list(map(int, native.call("active_windows", values, 21)))
+    status, count, n_ranges = result[:3]
+    spans = [(result[3 + 2*i], result[4 + 2*i]) for i in range(n_ranges)]
     periods = []
-    padded = []
-    for label, period in (("auto", auto), ("teleop", teleop)):
-        item = (
-            pad_auto() if label == "auto"
-            else _pad_clock_period(label, period, fps, total_frames, lead_frames, tail_frames)
-        )
-        periods.append(item)
-        padded.append((item["processing_start_frame"], item["processing_end_frame"]))
-    return _merge_frame_ranges(padded), periods, False, None
+    fields = ("start_frame", "end_frame", "start_seconds", "end_seconds",
+              "clock_first_frame", "processing_start_frame", "processing_end_frame")
+    for i in range(count):
+        start = 7 + i * 7
+        # A lone autonomous period in a failed teleop scan has no processing pads.
+        row = dict(zip(fields, result[start:start + (5 if status else 7)]))
+        periods.append(dict(row, label=("auto", "teleop")[i]))
+    reason = (None, "missing clock samples or video metadata",
+              "autonomous countdown was not found", "teleop countdown was not found")
+    return spans, periods, bool(status), reason[status]
 
 
 def frame_in_ranges(frame: int, ranges: List[Tuple[int, int]]) -> bool:

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from itertools import permutations
+from web import native
 from typing import Dict, Iterable, List, Optional, Set
 
 
@@ -47,19 +47,13 @@ def resolve_group_assignment(
         return AmbiguityResolution("incomplete", {}, 0.0, 0.0)
 
     scores = {(c.identity_id, c.slot_id): float(c.score) for c in candidates}
-    ranked = []
-    for slot_perm in permutations(slots):
-        mapping = dict(zip(identities, slot_perm))
-        score = sum(scores.get((identity_id, slot_id), float("-inf"))
-                    for identity_id, slot_id in mapping.items())
-        ranked.append((score, mapping))
-    ranked.sort(key=lambda item: item[0], reverse=True)
-
-    best_score, best_mapping = ranked[0]
-    second_score = ranked[1][0] if len(ranked) > 1 else float("-inf")
-    margin = float("inf") if second_score == float("-inf") else best_score - second_score
-    status = "resolved" if margin >= decisive_margin else "ambiguous"
-    return AmbiguityResolution(status, best_mapping, best_score, margin)
+    matrix = [scores.get((i, j), float("-inf")) for i in identities for j in slots]
+    resolved, best, margin, *assignment = native.call(
+        "reappearance", [decisive_margin, float("-inf"), float("inf"), *matrix],
+        len(identities) + 3,
+    )
+    mapping = {i: slots[int(j)] for i, j in zip(identities, assignment)}
+    return AmbiguityResolution("resolved" if resolved else "ambiguous", mapping, best, margin)
 
 
 class CoOcclusionTracker:

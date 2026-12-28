@@ -1,0 +1,49 @@
+namespace scorer
+
+priv fn contained(x: f64,y: f64,rects: [f64]) -> bool {
+    for i in 0..(rects.len()/4) {
+        let j = 4*i
+        if std.num.min(rects[j],rects[j+2]) <= x && x <= std.num.max(rects[j],rects[j+2]) &&
+           std.num.min(rects[j+1],rects[j+3]) <= y && y <= std.num.max(rects[j+1],rects[j+3]) { return true }
+    }
+    false
+}
+
+// Probe a contact itself or extend its ground ray behind the observed point.
+// Input: contact x/y, camera x/y, range, step (0 for point), rectangles.
+@export("px_zone")
+pub fn zone(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() < 6 || (p.len()-6)%4 != 0 || out.len() != 1 { return 0 }
+    let rects = p[6..p.len()]
+    if p[5] == 0.0 {
+        out[0] = if contained(p[0],p[1],rects) { 1.0 } else { 0.0 }
+        return 1
+    }
+    if p[5] < 0.0 || !p[4].is_finite() { return 0 }
+    let dx = p[0]-p[2]
+    let dy = p[1]-p[3]
+    let norm = (dx*dx+dy*dy).sqrt()
+    out[0] = 0.0
+    if norm < 1e-6 { return 1 }
+    let t = p[5]
+    while t <= p[4] {
+        if contained(p[0]+t*(dx/norm),p[1]+t*(dy/norm),rects) { out[0] = 1.0; break }
+        let next = t+p[5]
+        if next <= t { return 0 }
+        t = next
+    }
+    1
+}
+
+@export("px_inflate")
+pub fn inflate(p: [f64], mut out: [f64]) -> u32 {
+    if p.len()%5 != 0 || out.len() != (p.len()/5)*4 { return 0 }
+    for i in 0..(p.len()/5) {
+        let j = 5*i
+        for k in 0..2u64 {
+            out[4*i+k] = std.num.min(p[j+k],p[j+2+k])-p[j+4]
+            out[4*i+k+2] = std.num.max(p[j+k],p[j+2+k])+p[j+4]
+        }
+    }
+    1
+}

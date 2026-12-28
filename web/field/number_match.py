@@ -5,9 +5,10 @@ with robot masks.
 """
 from __future__ import annotations
 
-import cv2
 import numpy as np
 import supervision as sv
+
+from web import native
 
 
 def match_numbers_to_robots(
@@ -46,30 +47,16 @@ def match_numbers_to_robots(
     # Shape of ios_matrix is (N, M)
     ios_matrix = sv.mask_iou_batch(number_masks, stacked_robot_masks, overlap_metric=sv.OverlapMetric.IOS)
 
-    result = {}
-    best_ios = {}
     h, w = frame.shape[:2]
-
-    for i in range(len(boxes_arr)):
-        # Find which robot masks this number box overlaps with by >= 0.9
-        matching_robot_indices = [j for j in range(len(track_ids)) if ios_matrix[i, j] >= 0.9]
-
-        if len(matching_robot_indices) == 1:
-            # Single unambiguous match
-            robot_idx = matching_robot_indices[0]
-            track_id = track_ids[robot_idx]
-            ios_val = ios_matrix[i, robot_idx]
-
-            # If this is the best match (or only match) for this robot track ID
-            if track_id not in best_ios or ios_val > best_ios[track_id]:
-                x1, y1, x2, y2 = map(int, boxes_arr[i])
-                x1, y1 = max(0, x1), max(0, y1)
-                x2, y2 = min(w, x2), min(h, y2)
-                
-                if x2 > x1 and y2 > y1:
-                    crop = frame[y1:y2, x1:x2]
-                    if crop.size > 0:
-                        result[track_id] = crop
-                        best_ios[track_id] = ios_val
-
+    boxes = [(max(0, int(x1)), max(0, int(y1)), min(w, int(x2)), min(h, int(y2)))
+             for x1, y1, x2, y2 in boxes_arr]
+    valid = [x2 > x1 and y2 > y1 for x1, y1, x2, y2 in boxes]
+    # Preserve NumPy scalar comparison at the float32 IoS threshold.
+    threshold = ios_matrix.dtype.type(0.9) if np.issubdtype(ios_matrix.dtype, np.floating) else 0.9
+    indices = native.call("bumpers", [threshold, *valid, *ios_matrix.ravel()], len(track_ids))
+    result = {}
+    for track, index in zip(track_ids, indices):
+        if index >= 0:
+            x1, y1, x2, y2 = boxes[int(index)]
+            result[track] = frame[y1:y2, x1:x2]
     return result

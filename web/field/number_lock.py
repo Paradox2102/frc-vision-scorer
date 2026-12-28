@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from typing import Optional
 
+from web import native
+
 
 class ConsecutiveValueTracker:
     def __init__(self, n_consecutive: int = 3, n_override: int = 2) -> None:
@@ -52,22 +54,13 @@ class ConsecutiveValueTracker:
         if not value_str:
             return self.locked_value, self.confirmed
 
-        if value_str == self.current_value:
-            self.consecutive_count += 1
-        else:
-            self.current_value = value_str
-            self.consecutive_count = 1
-
-        # Overriding a confirmed lock with a different value needs only n_override
-        # consecutive reads; establishing/reaffirming a lock needs n_consecutive.
-        overriding = (
-            self.confirmed
-            and self.locked_value is not None
-            and value_str != self.locked_value
-        )
-        threshold = self.n_override if overriding else self.n_consecutive
-
-        if self.consecutive_count >= threshold:
+        count, lock = native.call("lock", [
+            value_str == self.current_value, self.consecutive_count, self.confirmed,
+            self.locked_value is not None and value_str != self.locked_value,
+            self.n_consecutive, self.n_override,
+        ], 2)
+        self.current_value, self.consecutive_count = value_str, int(count)
+        if lock:
             self.locked_value = value_str
             self.confirmed = True
 

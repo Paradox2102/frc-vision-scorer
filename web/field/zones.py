@@ -13,6 +13,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from web import native
+
 Zone = tuple  # (xmin, ymin, xmax, ymax) in field meters
 
 UPLOAD_DIR = Path(__file__).resolve().parents[1] / "uploads"
@@ -22,11 +24,8 @@ def point_in_zones(xy, zones) -> bool:
     """True if field point (x, y) falls inside any zone (corners any order)."""
     if not zones:
         return False
-    x, y = float(xy[0]), float(xy[1])
-    for x1, y1, x2, y2 in zones:
-        if min(x1, x2) <= x <= max(x1, x2) and min(y1, y2) <= y <= max(y1, y2):
-            return True
-    return False
+    return bool(native.call("zone", [float(xy[0]), float(xy[1]), 0, 0, 0, 0,
+                                      *(v for r in zones for v in r)])[0])
 
 
 def start_zones(field_dims, depth_m) -> list:
@@ -41,21 +40,18 @@ def start_zones(field_dims, depth_m) -> list:
 
 def prism_bounding_zones(prisms, margin=0.2) -> list:
     """Convert static prism footprints to rectangular no-robot zones."""
-    zones = []
+    rows = []
     for prism in prisms:
-        xs = prism.footprint[:, 0]
-        ys = prism.footprint[:, 1]
-        # A reef is a hexagon: its bounding rect already overhangs the four angled
-        # faces, where robots score with their centres ~0.4 m off the face, so a
-        # margin would block seeding them (rect corners reach past the faces).
-        m = 0.0 if getattr(prism, "kind", "hub") == "reef" else margin
-        zones.append((
-            float(xs.min()) - m,
-            float(ys.min()) - m,
-            float(xs.max()) + m,
-            float(ys.max()) + m,
-        ))
-    return zones
+        xs, ys = prism.footprint[:, 0], prism.footprint[:, 1]
+        # Hexagonal reefs already overhang their angled faces.
+        padding = 0.0 if getattr(prism, "kind", "hub") == "reef" else margin
+        rows.extend([xs.min(), ys.min(), xs.max(), ys.max(), padding])
+    return _inflate(rows)
+
+
+def _inflate(rows):
+    values = iter(native.call("inflate", rows, len(rows) // 5 * 4))
+    return list(zip(values, values, values, values))
 
 
 def inflate_zones(zones, margin: float) -> list:
@@ -65,15 +61,7 @@ def inflate_zones(zones, margin: float) -> list:
     a tightly drawn rect."""
     if not zones:
         return []
-    out = []
-    for x1, y1, x2, y2 in zones:
-        out.append((
-            min(x1, x2) - margin,
-            min(y1, y2) - margin,
-            max(x1, x2) + margin,
-            max(y1, y2) + margin,
-        ))
-    return out
+    return _inflate([v for rect in zones for v in (*rect, margin)])
 
 
 def ray_enters_zones(camera_xy, contact_xy, zones,
@@ -88,19 +76,10 @@ def ray_enters_zones(camera_xy, contact_xy, zones,
     (2026hop qm28: blue outpost contact landed 1.9m short of its zone)."""
     if not zones:
         return False
-    cx, cy = float(camera_xy[0]), float(camera_xy[1])
-    px, py = float(contact_xy[0]), float(contact_xy[1])
-    dx, dy = px - cx, py - cy
-    norm = (dx * dx + dy * dy) ** 0.5
-    if norm < 1e-6:
-        return False
-    dx, dy = dx / norm, dy / norm
-    t = step_m
-    while t <= max_beyond_m:
-        if point_in_zones((px + t * dx, py + t * dy), zones):
-            return True
-        t += step_m
-    return False
+    if step_m <= 0:
+        raise ValueError("step_m must be positive")
+    return bool(native.call("zone", [*contact_xy[:2], *camera_xy[:2], max_beyond_m, step_m,
+                                      *(v for r in zones for v in r)])[0])
 
 
 def _path(event_key: str) -> Path:

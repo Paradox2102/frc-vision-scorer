@@ -378,3 +378,76 @@ pub fn project(p: [f64], mut out: [f64]) -> u32 {
     }
     1
 }
+
+// Score distinct robot-to-slot permutations, keeping the first winner and
+// the second-best score, including ties. A missing observation is -infinity.
+@export("px_reappearance")
+pub fn reappearance(p: [f64], mut out: [f64]) -> u32 {
+    if out.len() < 4 { return 0 }
+    let n = out.len()-3
+    if p.len() != 3+n*n { return 0 }
+    let order = Vec.filled<u64>(n,0)
+    for i in 0..n { order[i] = i }
+    let best = p[1]
+    let second = p[1]
+    let first = true
+    let more = true
+    while more {
+        let score: f64 = 0.0
+        for i in 0..n { score += p[3+i*n+order[i]] }
+        if first || score > best {
+            first = false
+            second = best
+            best = score
+            for i in 0..n { out[i+3] = order[i].to_f64() }
+        } else if score > second { second = score }
+        more = next_order(mut order,n)
+    }
+    let margin = if second == p[1] { p[2] } else { best-second }
+    out[0] = if margin >= p[0] { 1.0 } else { 0.0 }
+    out[1] = best
+    out[2] = margin
+    1
+}
+
+// One update of the consecutive-read state machine. Keep the current lock
+// while collecting evidence for a replacement, even if the first read disagrees.
+@export("px_lock")
+pub fn lock_read(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() != 6 || out.len() != 2 { return 0 }
+    out[0] = if p[0] != 0.0 { p[1]+1.0 } else { 1.0 }
+    let threshold = if p[2] != 0.0 && p[3] != 0.0 { std.num.max(1.0,std.num.min(p[4],p[5])) } else { p[4] }
+    out[1] = if out[0] >= threshold { 1.0 } else { 0.0 }
+    1
+}
+
+// IoS matrix follows per-box validity flags. Multiple matches are ambiguous
+// even when one candidate has much better overlap. First-on-tie is intentional.
+@export("px_bumpers")
+pub fn bumper_matches(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() < 1 || (p.len()-1)%(1+out.len()) != 0 { return 0 }
+    let n = (p.len()-1)/(1+out.len())
+    for k in 0..out.len() { out[k] = -1.0 }
+    for i in 0..n {
+        if p[i+1] == 0.0 { continue }
+        let start = 1+n+i*out.len()
+        let track = out.len()
+        for j in 0..out.len() {
+            if p[start+j] >= p[0] {
+                if track != out.len() { track = out.len(); break }
+                track = j
+            }
+        }
+        if track == out.len() { continue }
+        if out[track] < 0.0 || p[start+track] > p[1+n+out[track].to_u64()*out.len()+track] {
+            out[track] = i.to_f64()
+        }
+    }
+    1
+}
+
+test "ambiguous bumper crops do not replace a unique match" {
+    let result = Vec.filled<f64>(2,0.0)
+    assert bumper_matches([0.9,1.0,1.0,0.91,0.3,0.99,0.94],mut result) == 1
+    assert result[0] == 0.0 && result[1] == -1.0
+}

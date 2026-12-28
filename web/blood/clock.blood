@@ -126,3 +126,58 @@ pub fn indicator(p: [f64], mut out: [f64]) -> u32 {
     }
     1
 }
+
+// Header: fps, frame count, lead, tail, extra auto lead, auto-only,
+// auto seconds, teleop seconds, permitted OCR gap. Rows: frame, valid, seconds.
+// Response: status, period count, range count, two pairs, two 7-field periods.
+// Status 0 = success, 1 = missing metadata, 2/3 = missing auto/teleop.
+@export("px_active_windows")
+pub fn active_windows(p: [f64], mut out: [f64]) -> u32 {
+    if p.len() < 9 || (p.len()-9)%3 != 0 || out.len() != 21 { return 0 }
+    for i in 0..21u64 { out[i] = 0.0 }
+    out[2] = 1.0
+    out[4] = std.num.max(0.0,p[1]-1.0)
+    if p.len() == 9 || p[0] <= 0.0 || p[1] <= 0.0 { out[0] = 1.0; return 1 }
+    let query = Vec.filled<f64>(p.len()-5,0.0)
+    query[1] = -1.0
+    query[2] = p[0]
+    query[3] = p[8]
+    for i in 9..p.len() { query[i-5] = p[i] }
+    let n: u64 = if p[5] == 0.0 { 2 } else { 1 }
+    let raw = Vec.filled<f64>(6,0.0)
+    for i in 0..n {
+        query[0] = p[6+i].round_ties_even()
+        if clock(query,mut raw) != 1 { return 0 }
+        if raw[0] == 0.0 { out[0] = 2.0+i.to_f64(); return 1 }
+        query[1] = raw[2]
+        out[1] += 1.0
+        for k in 0..5u64 { out[7+7*i+k] = raw[k+1] }
+    }
+    let lead = (p[2]*p[0]).round_ties_even()
+    let tail = (p[3]*p[0]).round_ties_even()
+    let times = Vec.filled<f64>(n*2,0.0)
+    for i in 0..n {
+        let a = 7+7*i
+        let floor = if i == 0 { std.num.min(out[a+4],out[a]-lead) } else { 0.0 }
+        let start = if i == 0 { (p[4]*p[0]).round_ties_even() } else { lead }
+        let bounds = Vec.filled<f64>(3,0.0)
+        if period([out[a],out[a+1],out[a+3],p[0],p[1],start,tail,floor],mut bounds) != 1 { return 0 }
+        out[a+1] = bounds[0]
+        out[a+3] = std.num.min(0.0,out[a+3])
+        out[a+5] = bounds[1]
+        out[a+6] = bounds[2]
+        times[2*i] = bounds[1]
+        times[2*i+1] = bounds[2]
+    }
+    let merged = Vec.filled<f64>(n*2+1,0.0)
+    if ranges(times,mut merged) != 1 { return 0 }
+    out[2] = merged[0]*0.5
+    for i in 0..merged[0].to_u64() { out[3+i] = merged[1+i] }
+    1
+}
+
+test "a clipped match without a clock falls back to the full recording" {
+    let answer = Vec.filled<f64>(21,0.0)
+    assert active_windows([60.0,400.0,2.0,3.0,3.0,0.0,20.0,140.0,1.0],mut answer) == 1
+    assert answer[0] == 1.0 && answer[1] == 0.0 && answer[4] == 399.0
+}

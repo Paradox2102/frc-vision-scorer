@@ -53,10 +53,16 @@ priv fn track_chunk(mut w:Worker,inputs:TrackingInputs,tr:TbdTracker,mut episode
     while seg<hi {
         let stop=hi
         let seeds:u64=0
+        let carry=if seg>lo && (episode.retire || episode.lazy) {resume_mask_ids(mut w)?}else{Set.new<u64>()}
         for i in 0..episode.live.len() {
             let p=episode.live[i]
             if p.retired || p.seed>=hi {continue}
             if episode.lazy && p.seed>seg {stop=std.num.min(stop,p.seed);continue}
+            if p.started && carry.contains(p.id) {
+                refine_mask(mut w,p.id,seg-lo)?
+                seeds+=1
+                continue
+            }
             if p.started && seg>p.latest+24 {continue}
             let prompt=std.num.max(lo,p.latest)
             let success=sam_prompt(mut w,prompt-lo,p.id,p.box,inputs.width,inputs.height,episode.sam2,[])?

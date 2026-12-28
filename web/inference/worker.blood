@@ -32,6 +32,9 @@ pub struct Reading { text:str, confidence:f64, points:Vec<Vec<f64>> }
 
 @derive(std.Json)
 pub struct Prediction {
+    free_bytes:u64=0
+    field_spec:Option<FieldSpec> = .None
+    active_ids:Vec<u64>=[],propagated:Vec<u64>=[]
     vectors:Vec<Vec<f64>>=[], probabilities:Vec<f64>=[]
     eof:bool=false, index:u64=0, width:u32=0, height:u32=0, masks:Vec<Plane>=[],refused:bool=false
     names:Map<str,str> = Map.new(), boxes:Vec<Vec<f64>> = [],

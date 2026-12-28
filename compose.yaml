@@ -11,9 +11,18 @@ services:
     environment:
       # PyTorch queries the user name even for numeric UIDs absent from /etc/passwd.
       USER: parallax
+      HF_TOKEN:
+      SAM3_CHECKPOINT:
       TEAM_READER: jev
+      PARALLAX_MODEL_ROOT: /workspace/parallax-models
+      PARALLAX_MODEL_PYTHON: /opt/parallax/bin/python
       FRC_HOST: "0.0.0.0"
       FRC_PORT: "8004"
     volumes:
       - .:/workspace/frc
+      - type: bind
+        source: ${PARALLAX_MODEL_ROOT:-.}
+        target: /workspace/parallax-models
+        read_only: true
+        bind: {create_host_path: false}
       - ${PARALLAX_HOME:-${HOME}/.cache/parallax}:/home/parallax

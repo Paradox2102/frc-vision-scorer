@@ -1,0 +1,203 @@
+namespace scoring
+
+priv fn morph(src:Vec<u8>,w:u64,radius:i32,ellipse:bool) -> Vec<u8> needs {ImageOps} {
+    if radius == 0 || w == 0 || src.is_empty() {return src.clone()}
+    let dst = Vec.filled<u8>(src.len(),0)
+    let _ = ImageOps.morph(src,w.to_u32(),(src.len()/w).to_u32(),radius,if ellipse {1} else {0},mut dst)
+    dst
+}
+
+priv fn project_hull(cam:vision.Camera,pts:Vec<vision.XYZ>) -> Vec<vision.XY> {
+    let points:Vec<vision.XY> = []
+    for p in pts {
+        let uv = cam.visible_point(p,.None) ?? return []
+        if uv.x.abs() > 1e6 || uv.y.abs() > 1e6 {return []}
+        points.push(vision.xy(uv.x.to_f32().to_f64(),uv.y.to_f32().to_f64()))
+    }
+    vision.convex_hull(points)
+}
+
+priv struct Footprint {
+    x:u64,y:u64,w:u64,h:u64,inside:bool,sil:Vec<u8>,core:Vec<u8>,grown:Vec<u8>
+}
+
+priv fn silhouette(hull:Vec<vision.XY>,w:u64,h:u64,precise:bool) -> Option<Footprint> needs {ImageOps} {
+    if hull.len() < 3 {return .None}
+    let x0 = w.to_f64()
+    let y0 = h.to_f64()
+    let x1:f64 = 0.0
+    let y1:f64 = 0.0
+    for p in hull {
+        x0 = std.num.min(x0,p.x); y0 = std.num.min(y0,p.y)
+        x1 = std.num.max(x1,p.x); y1 = std.num.max(y1,p.y)
+    }
+    let inside = x0 >= 1.0 && y0 >= 1.0 && x1 <= w.to_f64()-2.0 && y1 <= h.to_f64()-2.0
+    let x = std.num.max(0.0,x0.floor()-10.0).to_u64()
+    let y = std.num.max(0.0,y0.floor()-10.0).to_u64()
+    let endx = std.num.min(w,x1.ceil().to_u64()+11)
+    let endy = std.num.min(h,y1.ceil().to_u64()+11)
+    if endx <= x || endy <= y {return .None}
+    let width = endx-x
+    let height = endy-y
+    let scale:f64 = if precise {16.0} else {1.0}
+    let xy:Vec<i32> = []
+    for p in hull {
+        xy.push(((p.x-x.to_f64())*scale).round_ties_even().to_i32())
+        xy.push(((p.y-y.to_f64())*scale).round_ties_even().to_i32())
+    }
+    let sil = Vec.filled<u8>(width*height,0)
+    let status = ImageOps.polygon(xy,width.to_u32(),height.to_u32(),if precise {4} else {0},mut sil)
+    if status != 1 {return .None}
+    let core = morph(sil,width,-1,false)
+    let n:u64 = 0
+    for pixel in core {n += pixel.to_u64()}
+    if n < 6 {core = sil.clone()}
+    let grown = morph(sil,width,2,true)
+    .Some(Footprint {x:x,y:y,w:width,h:height,inside:inside,sil:sil,core:core,grown:grown})
+}
+
+priv fn index_of(fp:Footprint,i:u64,w:u64) -> u64 {(fp.y+i/fp.w)*w+(fp.x+i%fp.w)}
+
+@derive(Copy)
+priv struct Cover {first:u64=0,last:u64=0}
+
+priv fn cover_slot(mut p:Cover,i:u64) {
+    if i < 64 {p.first = p.first | (1u64 << i)}
+    else if i < 128 {p.last = p.last | (1u64 << (i-64))}
+}
+
+priv fn without_slot(p:Cover,i:u64) -> Cover {
+    let out = p
+    if i < 64 {out.first = out.first & ~(1u64 << i)}
+    else if i < 128 {out.last = out.last & ~(1u64 << (i-64))}
+    out
+}
+
+pub struct Layer {
+    first:u64,last:u64,indices:Vec<u64> = []
+    usable:Vec<u32> = [],white:Vec<u32> = [],history:Vec<Vec<u8>> = []
+}
+
+pub struct CoralMask {
+    idx:u64,face:u64,back:bool,depth:f64,pref:f64,validity:f64 = 0.0
+    core:Vec<u64> = [],weights:Vec<f64> = [],total:f64 = 0.0
+    ring:Vec<u64> = [],samples:Vec<vision.XY> = [],groups:Vec<Layer> = []
+    values:Vec<f64> = [],flags:Vec<u8> = []
+}
+
+pub struct TroughMask {face:u64,pixels:Vec<u64> = [],history:Vec<Vec<u8>> = []}
+
+pub struct ReefPanel {
+    cam:vision.Camera,id:str,owner:str,slots:Vec<CoralMask> = [],troughs:Vec<TroughMask> = []
+    times:Vec<f64> = [],frames:Vec<i64> = []
+}
+
+priv fn join_layer(mut layers:Vec<Layer>,bits:Cover,k:u64) {
+    for i in 0..layers.len() {
+        if layers[i].first == bits.first && layers[i].last == bits.last {layers[i].indices.push(k); return}
+    }
+    layers.push(Layer {first:bits.first,last:bits.last,indices:[k]})
+}
+
+priv struct Stencil {w:u64,h:u64,banner:Vec<u8>,overlap:Vec<u8>,blocked:Vec<u8>,covers:Vec<Cover>}
+
+priv fn panel_mask(st:Stencil,fp:Footprint,i:u64,r:ReefSlot,angle:f64,eye:vision.XYZ,owner:str) -> Option<CoralMask> needs {ImageOps} {
+    if !fp.inside {return .None}
+    let back = angle <= 0.2 && r.level != "L4"
+    let pref = if owner != "" && r.key.starts_with(owner) && angle >= 0.5 {2.0f64} else {1.0f64}
+    let d = r.center.sub(eye)
+    let m = CoralMask {idx:i,face:r.face,back:back,depth:d.dot(d).sqrt(),pref:pref}
+    let area:f64 = 0.0
+    let covered:f64 = 0.0
+    let outer = morph(fp.sil,fp.w,8,true)
+    for j in 0..fp.sil.len() {
+        let k = index_of(fp,j,st.w)
+        if fp.sil[j] != 0 {area += 1.0; covered += st.banner[k].to_f64()}
+        if st.banner[k] != 0 {continue}
+        if fp.core[j] != 0 {
+            m.core.push(k)
+            if back {join_layer(mut m.groups,without_slot(st.covers[k],i),k)}
+            let weight:f64 = if st.overlap[k] > 1 {0.15} else {1.0}
+            m.weights.push(weight)
+            m.total += weight
+        }
+        if fp.grown[j] == 0 && outer[j] != 0 && st.blocked[k] == 0 {m.ring.push(k)}
+    }
+    if area == 0.0 || m.core.len() < 4 {return .None}
+    let eff = m.total/m.core.len().to_f64()
+    if back {
+        if covered/area > 0.5 || m.core.len() < 12 {return .None}
+    } else {
+        if covered/area > 0.25 || eff < 0.3 {return .None}
+        let facing = if angle <= 0.2 {0.5} else {std.num.min(1.0,std.num.max(0.15,(angle-0.1)/0.6))}
+        m.validity = facing*std.num.min(1.0,area/300.0)*eff
+    }
+    let stride = std.num.max(1u64,m.core.len()/24)
+    for j in 0..m.core.len() {
+        if j%stride != 0 {continue}
+        let k = m.core[j]
+        m.samples.push(vision.xy((k%st.w).to_f64()+0.5,(k/st.w).to_f64()+0.5))
+    }
+    .Some(m)
+}
+
+priv fn build_panel(id:str,cal:vision.CameraCalibration,faces:Vec<ReefFace>,rows:Vec<ReefSlot>) -> Option<ReefPanel> needs {ImageOps} {
+    let cam = cal.prepare() ?? return .None
+    let eye = cam.center ?? return .None
+    let w = cam.width.to_u64()
+    let h = cam.height.to_u64()
+    if w*h == 0 || w*h > 16777216 {return .None}
+    let owner = if id == "corner_left" {"blue"} else if id == "corner_right" {"red"} else {""}
+    let panel = ReefPanel {cam:cam.clone(),id:id.clone(),owner:owner.clone()}
+    let st = Stencil {w:w,h:h,banner:Vec.filled<u8>(w*h,0),overlap:Vec.filled<u8>(w*h,0),blocked:[],
+                      covers:Vec.filled<Cover>(w*h,Cover {})}
+    for rect in cal.masks {
+        if rect.len() != 4 {continue}
+        let x0 = rect[0].to_u64(); let y0 = rect[1].to_u64()
+        if x0 >= w || y0 >= h {continue}
+        for y in y0..std.num.min(h,y0+rect[3].to_u64()) {
+            for x in x0..std.num.min(w,x0+rect[2].to_u64()) {st.banner[y*w+x] = 1}
+        }
+    }
+    let shapes:Vec<Footprint> = []
+    let indices:Vec<u64> = []
+    let angles:Vec<f64> = []
+    let back_pad = if id == "main" {5i32} else {2i32}
+    let excluded = Vec.filled<u8>(w*h,0)
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let hull = project_hull(cam,coral_cylinder(r))
+        let fp = silhouette(hull,w,h,true) ?? continue
+        let angle = face_angle(r.tip,r.normal,eye)
+        let overlap = if angle <= 0.2 {morph(fp.sil,fp.w,back_pad,true)} else {fp.sil.clone()}
+        for j in 0..fp.sil.len() {
+            let k = index_of(fp,j,w)
+            if fp.grown[j] != 0 {cover_slot(mut st.covers[k],i)}
+            if overlap[j] != 0 {st.overlap[k] += 1}
+            if fp.sil[j] != 0 {excluded[k] = 1}
+        }
+        shapes.push(fp)
+        indices.push(i)
+        angles.push(angle)
+    }
+    st.blocked = morph(st.overlap,w,1,false)
+    for j in 0..indices.len() {
+        let i = indices[j]
+        let m = panel_mask(st,shapes[j],i,rows[i],angles[j],eye,owner) ?? continue
+        panel.slots.push(m)
+    }
+    excluded = morph(excluded,w,3,false)
+    for i in 0..faces.len() {
+        let f = faces[i]
+        if (owner != "" && f.side != owner) || face_angle(f.center,f.normal,eye) < 0.15 {continue}
+        let fp = silhouette(project_hull(cam,trough_box(f)),w,h,false) ?? continue
+        let m = TroughMask {face:i}
+        for j in 0..fp.sil.len() {
+            if fp.sil[j] == 0 {continue}
+            let k = index_of(fp,j,w)
+            if k%2 == 0 && (k/w)%2 == 0 && excluded[k] == 0 && st.banner[k] == 0 {m.pixels.push(k)}
+        }
+        if m.pixels.len() >= 30 {panel.troughs.push(m)}
+    }
+    .Some(panel)
+}

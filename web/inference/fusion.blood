@@ -15,7 +15,7 @@ pub struct Observation {
     box:Option<Box> = .None, object:Option<i64> = .None
     confidence:f64 = 1.0, tracking:Option<f64> = .None
     weight:f64 = 1.0, center:Option<vision.XYZ> = .None
-    occluded:bool = false, appearance:Vec<f64> = []
+    occluded:bool = false, appearance:Vec<f64> = [], outline:Vec<Vec<i64>>=[]
 }
 
 pub struct Fused {

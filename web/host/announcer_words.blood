@@ -1,0 +1,218 @@
+namespace host
+
+@derive(std.Json)
+priv struct AnnouncedTeam {
+    alliance:str, nickname:Option<str>=.None, aliases:Vec<str>=[]
+}
+
+priv struct AnnounceRoster {
+    order:Vec<str>=[], teams:Map<str,AnnouncedTeam>=Map.new()
+}
+
+@derive(std.Json)
+priv struct Spoken {t0:f64,t1:f64,text:str}
+
+priv fn generic_name(s:str) -> bool {
+    let word=std.text.lower(s)
+    word=="robotics" || word=="team" || word=="frc" || word=="engineering"
+}
+
+priv fn team_aliases(name:str) -> Vec<str> {
+    let parts=std.text.split_whitespace(name)
+    if parts.is_empty() {return []}
+    let full=std.text.join(parts," ")
+    let start=if parts.len()>1 && std.text.lower(parts[0])=="the" {1u64}else{0u64}
+    let end=parts.len()
+    let base=std.text.join(std.slice.to_vec(parts[start..end])," ")
+    let choices:Vec<str>=[full.clone(),base.clone()]
+    while end>start+1 && generic_name(parts[end-1]) {end-=1}
+    while start+1<end && generic_name(parts[start]) {start+=1}
+    let core=std.text.join(std.slice.to_vec(parts[start..end])," ")
+    if !generic_name(core) {choices.push(move core)}
+    if end>start+1 {
+        let last=parts[end-1]
+        let n:u64=0
+        for i in 0..last.len() {if std.text.is_ascii_alpha(last.byte(i)) {n+=1}}
+        if n>=4 && !generic_name(last) {choices.push(last.clone())}
+    }
+    let seen=Set.new<str>()
+    let result:Vec<str>=[]
+    for alias in choices {if seen.insert(std.text.lower(alias)) {result.push(alias.clone())}}
+    result
+}
+
+priv fn announce_number(raw:str) -> str {
+    let key=raw.trim()
+    if std.text.lower(key).starts_with("frc") {return key[3..key.len()].clone()}
+    key.clone()
+}
+
+priv fn announce_nickname(value:std.json.Value) -> Option<str> {
+    let text=value.as_str() ?? return .None
+    let name=std.text.join(std.text.split_whitespace(text)," ")
+    if name.is_empty() {return .None}
+    if std.text.lower(name).starts_with("team") {
+        let suffix=name[4..name.len()].trim()
+        let numeric=!suffix.is_empty()
+        for i in 0..suffix.len() {if !std.text.is_ascii_digit(suffix.byte(i)) {numeric=false;break}}
+        if numeric {return .None}
+    }
+    .Some(move name)
+}
+
+priv fn announce_roster(roster:Roster,teams:std.json.Value) -> AnnounceRoster {
+    let out=AnnounceRoster{}
+    for side in ["red","blue"] {
+        let list=if side=="red" {roster.red.clone()}else{roster.blue.clone()}
+        for raw in list {
+            let key=announce_number(raw)
+            if key.is_empty() {continue}
+            let entry=teams.get(key) ?? .Null
+            let nickname=announce_nickname(entry.get("name") ?? .Null)
+            let info=AnnouncedTeam{alliance:side.clone(),nickname:nickname.clone()}
+            if nickname is .Some(name) {info.aliases=team_aliases(name)}
+            if !out.teams.contains(key) {out.order.push(key.clone())}
+            out.teams.insert(move key,move info)
+        }
+    }
+    out
+}
+
+priv fn whisper_prompt(roster:AnnounceRoster,year:i64) -> str {
+    let terms=if year==2026 {"alliance, hub, fuel, bump, trench"}else{"alliance"}
+    let prompt=""
+    for with_names in [true,false] {
+        let names:Vec<str>=[]
+        for key in roster.order {
+            let info=roster.teams.get(key) ?? continue
+            if with_names {
+                if info.nickname is .Some(name) {names.push("$key $name");continue}
+            }
+            names.push(key.clone())
+        }
+        prompt="FIRST Robotics Competition match commentary."
+        if !names.is_empty() {prompt.push(" Teams: ");prompt.push(std.text.join(names,", "));prompt.push(".")}
+        prompt.push(" Terms: $terms, autonomous, teleop, endgame, ranking point, defense.")
+        if std.text.char_count(prompt)<=700 {return prompt}
+    }
+    let pos:u64=0
+    for _ in 0..700 {if pos<prompt.len() {pos+=std.text.decode_char(prompt,pos).len}}
+    prompt[0..pos].clone()
+}
+
+// Keep version 2 of the validated extraction prompt byte-for-byte, including
+// the timestamp padding and the order used by the webcast team introductions.
+priv fn announce_prompt(roster:AnnounceRoster,sentences:[Spoken],year:i64) -> str {
+    let game=if year==2026 {" (2026 game REBUILT: robots shoot fuel into their alliance's hub; bumps and trenches on the field)"}else{""}
+    let lines:Vec<str>=[
+        "Below is the announcer's commentary from one FIRST Robotics Competition match$game. Timestamps are seconds into the video.",
+        "",
+        r#"Teams in this match (announcers often use nicknames or short forms, e.g. "the Poofs" = 254):"#
+    ]
+    for key in roster.order {
+        let info=roster.teams.get(key) ?? continue
+        let name=if info.nickname is .Some(n) {" \"$n\""}else{""}
+        lines.push("- $key$name (${info.alliance})")
+    }
+    lines.push("");lines.push("Commentary:")
+    for sentence in sentences {
+        let stamp=std.text.fmt_f64_fixed_ties_even(sentence.t0,1)
+        while stamp.len()<5 {stamp=" $stamp"}
+        lines.push("[${stamp}s] ${sentence.text}")
+    }
+    lines.push("")
+    lines.push("List every statement about a SPECIFIC team's robot that a scout would want to know: robot dead/disabled/lost power/rebooting, stuck (on a bump or on fuel), mechanism broken or falling off, tipped over, playing defense, being defended, penalties, or anything else notable. Skip generic scoring play-by-play.")
+    lines.push(r#"Types: dead = not moving, lost power, disabled, rebooting or "powered back on"; stuck = beached, high-centered or hung up on a bump, fuel or field element; broken = a part broken, falling off or hanging; defense_played = this team defends; defended = this team is being defended, pushed or pinned by an opponent."#)
+    lines.push(r#"Only list what actually happened: "almost", "nearly" or "able to avoid" means it did not. A hub or goal going offline or inactive is part of the game, not a robot being dead. Bulldozing fuel or driving under a trench is driving, not stuck."#)
+    lines.push("If one statement is about two teams, output one item per team.")
+    lines.push("Output a JSON array only, each item:")
+    lines.push(r#"{"t": seconds, "team": "number", "type": "dead|stuck|broken|tipped|defense_played|defended|penalty|other", "quote": "exact words from the commentary"}"#)
+    std.text.join(lines,"\n")
+}
+
+priv fn announce_tokens(raw:str) -> Vec<str> {
+    let value=""
+    for c in raw.chars() {
+        if (c>=33 && c<=126 && !std.text.is_alphanumeric(c)) || (c>=8216 && c<=8217) ||
+            (c>=8220 && c<=8221) || c==8211 || c==8212 {
+            value.push(" ")
+        } else {std.text.push_char(mut value,std.text.lower_char(c))}
+    }
+    std.text.split_whitespace(value)
+}
+
+priv fn matching_gram(keys:[str],a:u64,b:u64,n:u64) -> bool {
+    if b+n>keys.len() {return false}
+    for i in 0..n {
+        if keys[a+i].is_empty() || keys[a+i]!=keys[b+i] {return false}
+    }
+    true
+}
+
+priv fn announce_collapse(words:[Spoken]) -> Vec<Spoken> {
+    let result:Vec<Spoken>=[]
+    let keys:Vec<str>=[]
+    for word in words {keys.push(std.text.join(announce_tokens(word.text),""))}
+    let i:u64=0
+    while i<words.len() {
+        let n=std.num.min(8u64,(words.len()-i)/3)
+        let kept:u64=1
+        let step:u64=1
+        while n>0 {
+            let j=i+n
+            while matching_gram(keys,i,j,n) {j+=n}
+            if j>=i+3*n {kept=n;step=j-i;break}
+            n-=1
+        }
+        for j in 0..kept {result.push(words[i+j].clone())}
+        i+=step
+    }
+    result
+}
+
+priv fn announce_seconds(value:f64) -> f64 {
+    std.num.parse_f64(std.text.fmt_f64_fixed_ties_even(value,2)) ?? 0.0
+}
+
+priv fn spoken_time(value:std.json.Value) -> Option<f64> {
+    let n=value.as_f64() ?? (std.num.parse_f64(value.as_str() ?? "") ?? return .None)
+    if n.is_finite() {.Some(n)}else{.None}
+}
+
+priv fn announce_words(raw:std.json.Value) -> Vec<Spoken> {
+    let out:Vec<Spoken>=[]
+    for i in 0..raw.len() {
+        let item=raw.at_view(i) ?? continue
+        let start=spoken_time(item.at(0) ?? .Null) ?? continue
+        let end=spoken_time(item.at(1) ?? .Null) ?? continue
+        let text=((item.at(2) ?? .Null).as_str() ?? "").trim()
+        if text.is_empty() {continue}
+        out.push(Spoken{t0:announce_seconds(start),t1:announce_seconds(std.num.max(start,end)),text:move text})
+    }
+    out
+}
+
+priv fn speech_stop(text:str) -> bool {
+    let last=false
+    for c in text.chars() {
+        if c==34 || c==39 || c==41 || c==93 || c==125 || c==8221 || c==8217 {continue}
+        last=c==46 || c==33 || c==63
+    }
+    last
+}
+
+priv fn sentences_from_words(words:[Spoken]) -> Vec<Spoken> {
+    let out:Vec<Spoken>=[]
+    let pos:u64=0
+    while pos<words.len() {
+        let t0=words[pos].t0
+        let text=words[pos].text.clone()
+        pos+=1
+        while pos<words.len() && !speech_stop(words[pos-1].text) && words[pos].t1-t0<=25.0 {
+            text.push(" ");text.push(words[pos].text)
+            pos+=1
+        }
+        out.push(Spoken{t0:t0,t1:words[pos-1].t1,text:move text})
+    }
+    out
+}

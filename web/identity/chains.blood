@@ -67,6 +67,7 @@ priv fn window_vote(w:Window,lab:Labels) -> Option<Decision> {
     .Some(Decision {team:move team,rank:0,p:p,length:w.idx.len()})
 }
 
+@derive(Copy)
 priv struct End {chain:u64,point:vision.XY}
 
 priv fn endpoints(frames:[Frame],windows:[Window],chains:Chains,slack:i64) -> Map<i64,Vec<End>> {
@@ -145,6 +146,7 @@ priv fn candidates(mut out:Vec<Candidate>,frames:[Frame],windows:[Window],lab:La
     }
 }
 
+@derive(Copy)
 pub struct FillStats {frames:u64 = 0, windows:u64 = 0, bridged:u64 = 0}
 
 pub fn fill_runs(frames:[Frame],windows:[Window],mut lab:Labels,chains:Chains,signals:Signals,roster:Roster,slack:i64) -> FillStats {
@@ -159,11 +161,10 @@ pub fn fill_runs(frames:[Frame],windows:[Window],mut lab:Labels,chains:Chains,si
         let key = "${item.index}/${item.team}"
         let id = groups.get(key) ?? groups.len()
         groups.insert(move key,id)
-        let held = false
-        for slot in lab.rows[item.index].keys_view() {
+        let held = for slot in lab.rows[item.index].keys_view() {
             let e = lab.rows[item.index].get(slot) ?? continue
-            if e.team == item.team && slot != windows[item.wid].slot { held = true; break }
-        }
+            if e.team == item.team && slot != windows[item.wid].slot { break true }
+        } else {false}
         values.push(id.to_f64())
         values.push(item.distance.to_f64())
         values.push(if held {1.0} else {0.0})
@@ -184,7 +185,9 @@ pub fn fill_runs(frames:[Frame],windows:[Window],mut lab:Labels,chains:Chains,si
     FillStats {frames:total,windows:used.len(),bridged:chains.bridged}
 }
 
+@derive(Copy)
 pub struct ElimStats {frames:u64 = 0,chains:u64 = 0,skipped:u64 = 0}
+@derive(Copy)
 priv struct Pending {index:u64,wid:u64,chain:u64}
 
 priv fn append_partners(mut values:Vec<f64>,pending:Pending,w:Window,frames:[Frame],lab:Labels,ids:Map<str,u64>,teams:[str]) {

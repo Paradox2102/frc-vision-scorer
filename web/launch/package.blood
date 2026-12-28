@@ -1,0 +1,16 @@
+Package {
+    name: "launch", entry: "launch.main"
+    ffi: Ffi {
+        symbols: ["pxui_*"]
+        linux: Link {c_sources:["ui_window.c"],libs:["dl"]}
+        macos: Link {c_sources:["ui_window.c"]}
+    }
+    deps: [
+        Dep { name: "vision", allow_ffi: true }
+        Dep { name: "inference", allow_ffi: true }
+        Dep { name: "judge", allow_ffi: true, caps: [.Clock,.Fs,.Net,.Process,.Random,.Scheduler] }
+        Dep { name: "domain", allow_ffi: true }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock,.Fs,.Net,.Process,.Random,.Scheduler] }
+    ]
+}

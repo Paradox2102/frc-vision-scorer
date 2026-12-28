@@ -1,0 +1,28 @@
+namespace vision
+
+priv fn textured_image(w:u32,h:u32) -> Frame fails {Error} {
+    let image = Frame.black(w,h)?
+    let seed:u64 = 97531
+    for i in 0..image.bgr.len() {
+        seed = (seed*48271)%2147483647
+        image.bgr[i] = (seed%256).to_u8()
+    }
+    image
+}
+
+priv fn registration_test() -> bool needs {Media} fails {Error} {
+    let ref = textured_image(448,320)?
+    let shifted = Frame.black(448,320)?
+    assert !register_views(ref,shifted).ok
+    shifted.paste(ref,9,12)?
+    let reg = register_views(ref,shifted)
+    assert reg.ok && reg.matches >= reg.inliers && reg.inliers > 200
+    assert !reg.same(8.0) && reg.same(16.0)
+    assert (reg.disp_px ?? 0.0) >= 14.9
+    let same = register_views(ref,ref)
+    same.same(0.01) && same.inliers == same.matches && same.corner_disp_px == .Some(0.0)
+}
+
+test "view registration requires distributed agreement and measures camera displacement" {
+    provide {Media} { assert registration_test() ?? false }
+}

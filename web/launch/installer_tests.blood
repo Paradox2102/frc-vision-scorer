@@ -1,0 +1,90 @@
+namespace launch
+
+test "read symlinked interpreter without allowing repair through a symlinked environment" {
+    provide {std.sys.Host} {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let venv = temp.join(".venv")?
+        std.sys.Fs.make_dir_all("$venv/bin")?
+        assert setup_state(root,SETUP_APP,"CUDA","x86_64") == "broken"
+        std.sys.write_text("$root/interpreter","fixture")?
+        std.sys.Fs.symlink("$root/interpreter","$venv/bin/python")?
+        assert setup_state(root,SETUP_APP,"CUDA","x86_64") == "existing"
+        assert !setup_check_env(root,SETUP_APP,"existing",false)?
+        assert (try setup_check_env(root,SETUP_APP,"existing",true)).is_err()
+        std.sys.write_text("$venv/pyvenv.cfg","version=3.12")?
+        assert setup_check_env(root,SETUP_APP,"existing",true)?
+        std.sys.Fs.symlink(venv,"$root/.venv-gemma4")?
+        assert setup_state(root,SETUP_JUDGE,"CUDA","x86_64") == "existing"
+        assert (try setup_check_env(root,SETUP_JUDGE,"existing",true)).is_err()
+        std.sys.write_text("$venv/$SETUP_MARKER","")?
+        assert setup_state(root,SETUP_APP,"CUDA","x86_64") == "interrupted"
+        std.sys.Fs.remove("$venv/$SETUP_MARKER")?
+        std.sys.write_text("$venv/$SETUP_STAMP","old")?
+        assert setup_state(root,SETUP_APP,"CUDA","x86_64") == "outdated"
+        std.sys.write_text("$venv/$SETUP_STAMP",fingerprint(".",SETUP_APP,"CUDA","x86_64"))?
+        assert setup_state(root,SETUP_APP,"CUDA","x86_64") == "current"
+    }
+}
+
+test "dependency fingerprints match reference stamps before requirements are present" {
+    provide {std.sys.Host} {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        assert fingerprint(temp.path(),SETUP_APP,"CUDA","x86_64") == "314bfe22fa8105b49884fb7b95bae78da4b04b61738ab47e1062cad6824e7ede"
+        assert fingerprint(temp.path(),SETUP_JUDGE,"CUDA","x86_64") == "f628fcf15f69a73fbf582461724bc0e4cb5caf4ecaa9ea25d6679c6658003cbf"
+        assert fingerprint(temp.path(),SETUP_APP,"ROCm","x86_64") == "7e80c1ef57de69c5034eb27738832a1c52840939c759e6dc3287d8155048b004"
+        assert setup_wheels("MPS","arm64") == "Metal"
+        assert setup_wheels("CUDA","aarch64") == "cu130"
+    }
+}
+
+test "LFS placeholders remain missing until a full file exists" {
+    provide {std.sys.Host} {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let path = std.path.join(root,SETUP_BUMPER)
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        std.sys.write_text(path,"version https://git-lfs.github.com/spec/v1")?
+        assert missing_weights(root,false).len() == 6
+        std.sys.Fs.write(path,Vec.filled<u8>(1024,1))?
+        assert missing_weights(root,false).len() == 5 && !missing_weights(root,false).contains(SETUP_BUMPER)
+        assert missing_weights(root,true).len() == 6
+    }
+}
+
+test "updater requires a published version, official origin and matching project metadata" {
+    assert update_newer("2026.10.0.0","2026.2.9.9")?
+    for invalid in ["2026.0.1.2","2026.01.0.0","2026.2.0.0rc1","2027.1.0.1\n","v2026.1.0.0"] {
+        assert (try update_number(invalid)).is_err()
+    }
+    assert update_origin("git@github.com:Paradox2102/frc-vision-scorer.git")
+    assert !update_origin("https://example.org/Paradox2102/frc-vision-scorer.git")
+    assert !update_origin("https://github.com/Paradox2102/frc-vision-scorer.git/other")
+    assert update_version_matches("[project]\nversion = '2026.3.0.1'\n","2026.3.0.1")
+    assert !update_version_matches("[other]\nversion = '2026.3.0.1'\n","2026.3.0.1")
+    assert update_reply("unavailable\n404",true)? == "{}"
+    assert (try update_reply("unavailable\n404",false)).is_err()
+    let stable = std.json.Value.parse(r#"{"tag_name":"v2026.2.0.0","draft":false,"prerelease":false}"#)?
+    let draft = std.json.Value.parse(r#"{"tag_name":"v2026.2.0.0","draft":true}"#)?
+    assert update_release(stable,"2026.1.0.0")? == .Some("2026.2.0.0")
+    assert update_release(stable,"2026.2.0.0")?.is_none()
+    assert (try update_release(draft,"2026.1.0.0")).is_err()
+}
+
+test "unsupported ROCm targets are rejected before launching kernels" {
+    assert !doctor_target("gfx1036:sramecc+",["gfx1100","gfx1030:xnack-"]).is_empty()
+    assert doctor_target("gfx1036:sramecc+",["gfx1036:xnack-"]).is_empty()
+    assert doctor_target("gfx1036",[]).is_empty()
+}
+
+test "runtime diagnostics parse structured check rows without including dependency output" {
+    let report = Report {}
+    doctor_collect(mut report,"package output\nPARALLAX_RESULT {\"name\":\"SAM 3\",\"status\":\"fail\",\"detail\":\"OOM\"}\n",false)
+    assert !report.ok && report.checks.len() == 1 && report.checks[0].name == "SAM 3"
+    let missing = Report {}
+    doctor_collect(mut missing,"arbitrary subprocess text",true)
+    assert !missing.ok && missing.checks[0].name == "Runtime"
+}

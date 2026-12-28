@@ -18,7 +18,7 @@ HOST = Path(
 
 
 @pytest.fixture
-def native_server(tmp_path):
+def native_server(tmp_path, request):
     if not HOST.is_file():
         pytest.fail("Build the server first with bash web/host/build.sh")
     (tmp_path / "web").mkdir()
@@ -35,6 +35,7 @@ def native_server(tmp_path):
         "AUTO_CALIB_ON_LOAD": "0",
         "VLM_SERVER_URL": "http://127.0.0.1:1/v1",
         "SAM3_TRACK_FPS": "6",
+        "MAX_CONCURRENT_JOBS": str(getattr(request, "param", 1)),
         "PARALLAX_DB_PATH": str(db),
     }
     with (
@@ -784,3 +785,44 @@ while line:=source.readline():
                 break
             time.sleep(0.03)
         assert status == "rendered"
+
+
+@pytest.mark.parametrize("native_server", [2], indirect=True)
+def test_two_admitted_jobs_reclaim_slots_on_stop(native_server):
+    from contextlib import ExitStack
+    from websockets.sync.client import connect
+
+    client, _ = native_server
+    with ExitStack() as stack:
+        jobs = []
+        peers = []
+        for _ in range(3):
+            job = client.post(
+                "/api/infer", files={"video_file": ("invalid.mp4", b"not a video")}
+            ).json()["job_id"]
+            assert client.post(f"/api/job/{job}/pause").status_code == 200
+            url = (
+                str(client.base_url).replace("http:", "ws:").rstrip("/")
+                + "/ws/infer/"
+                + job
+            )
+            jobs.append(job)
+            peers.append(
+                stack.enter_context(
+                    connect(url, open_timeout=3, close_timeout=1, proxy=None)
+                )
+            )
+        for peer in peers[:2]:
+            assert json.loads(peer.recv(timeout=4))["status"] == "processing"
+        assert json.loads(peers[2].recv(timeout=4))["status"] == "queued"
+        assert client.post(f"/api/job/{jobs[0]}/stop").status_code == 200
+        assert json.loads(peers[0].recv(timeout=4))["type"] == "error"
+        for _ in range(4):
+            if json.loads(peers[2].recv(timeout=3))["status"] == "processing":
+                break
+        else:
+            pytest.fail("A stop did not release the occupied slot")
+        for job, peer in zip(jobs[1:], peers[1:]):
+            assert client.post(f"/api/job/{job}/stop").status_code == 200
+            assert json.loads(peer.recv(timeout=4))["type"] == "error"
+        assert client.get("/api/job/active").json() == {"job_id": None}

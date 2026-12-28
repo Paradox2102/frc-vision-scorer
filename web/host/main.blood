@@ -103,7 +103,7 @@ priv layer Server(move initial:Settings, move db_path:str,move shared:std.sync.S
 priv fn missing() -> http.Response { http.Response.status_json(404) }
 
 pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
-    provide { std.sys.Host, storage.SQLite, vision.Media, hud.Draw, scoring.ImageOps, vision.TagJudge.Disabled, vision.KeypointDetector.Disabled } {
+    provide { std.sys.Host, storage.SQLite, vision.Media, hud.Draw, scoring.ImageOps, LocalTagJudge,ModelKeypoints } {
         if std.sys.Env.var("PARALLAX_CALIBRATION_JOB") is .Some(file) { return calibration_worker(file) }
         let initial = read_settings()
         let addr = std.sys.Env.var("FRC_HOST") ?? "0.0.0.0"
@@ -135,7 +135,7 @@ pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
                     let env = std.sys.Env.snapshot()
                     let worker = fork {
                         let local = env.clone()
-                        provide { std.sys.Env.Fixed(move local) } { dispatch(jobs,worker_db) }
+                        provide { std.sys.Env.Fixed(move local) } { dispatch_slots(jobs,worker_db,job_limit()) }
                     }
                     defer { let _ = std.tasks.Task.join<(),std.tasks.NoError>(move worker) }
                     defer close_sockets(jobs)

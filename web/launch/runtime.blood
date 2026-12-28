@@ -1,0 +1,116 @@
+namespace launch
+
+pub linear struct Scorer {
+    child:std.sys.IoChild,lock:std.os.Fd,port:u16,container:str,judge_pid:str
+}
+
+pub fn port_free(port:u16) -> bool needs {std.sys.Net} {
+    let fd=std.sys.Net.listen(std.sys.SocketAddr.localhost(port),std.sys.ListenOptions{}) ?? return false
+    std.sys.Net.close_quiet(move fd)
+    true
+}
+
+pub fn listening(port:u16) -> bool needs {std.sys.Net} {
+    let fd=std.sys.Net.connect(std.sys.SocketAddr.localhost(port),.Some(std.os.Timespec{sec:0,nsec:200000000})) ?? return false
+    std.sys.Net.close_quiet(move fd)
+    true
+}
+
+priv fn command_for(plan:Plan,secrets:Map<str,str>,name:str) -> Vec<str> needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+    if plan.runtime!="docker" {return [".parallax-dev/blood/parallax"]}
+    let port=plan.settings.port
+    let cmd:Vec<str>=["docker","compose","-f","compose.yaml","run","--rm","-T","--name",name.clone(),"-p","127.0.0.1:$port:$port"]
+    let additions=overrides(plan,secrets)
+    for k in additions.keys_view() {
+        if k=="PARALLAX_UID" || k=="PARALLAX_GID" {continue}
+        cmd.push("-e")
+        cmd.push(k.clone())
+    }
+    cmd.push("parallax")
+    cmd
+}
+
+pub fn start(plan:Plan,secrets:Map<str,str>) -> Scorer
+        needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Net,std.sys.Random} fails {Error} {
+    let errors=plan.issues.clone()
+    errors.append_cloned(plan.missing)
+    if !errors.is_empty() {fail problem(std.text.join(errors," "))}
+    let port=plan.settings.port.to_u16()
+    if !port_free(port) {fail problem("Port $port is busy. Choose another port.")}
+    if plan.reader=="local" && (port==8105 || (plan.runtime=="native" && !port_free(8105))) {
+        fail problem("Local Gemma needs port 8105. Stop the existing reader or change the app port.")
+    }
+    let id=std.sys.Process.pid()
+    let (_,salt)=std.sys.Fs.temp_seed("scorer")
+    let name=if plan.runtime=="docker" {"parallax-$id-$salt"}else{""}
+    let args=command_for(plan,secrets,name)
+    let cmd=std.sys.argv_command(args)
+    let environment=child_env(plan,secrets)
+    let logs=config_dir()
+    let pid=""
+    if plan.runtime=="native" && plan.reader=="local" {
+        pid="$logs/judge-$id-$salt.pid"
+        environment.push("FRC_JUDGE_PORT=8105")
+        environment.push("FRC_LOGS=$logs")
+        environment.push("FRC_JUDGE_PID=$pid")
+    }
+    cmd.env=.Some(move environment)
+    std.sys.Fs.make_dir_all(logs) ?? fail problem("Cannot prepare launcher logs")
+    let log=log_path()
+    if !(std.sys.Fs.exists(log) ?? true) {
+        let file=std.sys.Fs.open_mode_os(std.path.OsPath.from_str(log),.CreateNew,384) ?? fail problem("Cannot create launcher log")
+        std.sys.Fs.close_quiet(move file)
+    }
+    let lock=checkout_lock(false)?
+    errdefer unlock(move lock)
+    let options=std.sys.SpawnOptions{stdin:.Null,stdout:.File{path:log.clone(),append:true},
+        stderr:.MergeStdout,own_group:true,reset_sigpipe:true}
+    let proc=std.sys.spawn_io(cmd,options) ?? fail problem("Could not launch server. See $log.")
+    Scorer{child:move proc,lock:move lock,port:port,container:move name,judge_pid:move pid}
+}
+
+pub fn running(mut s:Scorer) -> bool needs {std.sys.Process} {
+    let exit=s.child.try_wait() ?? return false
+    exit.is_none()
+}
+
+pub fn stop(move s:Scorer) needs {std.sys.Process,std.sys.Fs,std.sys.Env} {
+    let Scorer{child,lock,port,container,judge_pid}=move s
+    defer unlock(move lock)
+    if (child.try_wait() ?? .None).is_none() {
+        std.sys.Process.kill(child.pid().to_u64(),15) ?? ()
+        let _=child.wait_within(8000000000) ?? .None
+    }
+    // abort reaps a finished child and kills the owned process group on timeout.
+    std.sys.IoChild.abort(move child)
+    if !container.is_empty() {
+        let cmd=std.sys.argv_command(["docker","rm","-f",container.clone()])
+        cmd.timeout_ns=12000000000
+        let _=try std.sys.Process.run_status(cmd)
+    }
+    if !judge_pid.is_empty() && (std.sys.Fs.exists(judge_pid) ?? false) {
+        let cmd=std.sys.argv_command(["env","FRC_JUDGE_PID=$judge_pid","FRC_JUDGE_PORT=8105","bash","web/stop_judge.sh"])
+        cmd.timeout_ns=22000000000
+        let _=try std.sys.Process.run_status(cmd)
+    }
+}
+
+pub fn foreground(plan:Plan,secrets:Map<str,str>) -> u8
+    needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Net,std.sys.Random,std.sys.Signals,std.sys.Stdio} fails {Error} {
+    let signals=std.sys.Signals.open([.Int,.Term]) ?? fail problem("Cannot open signal watcher")
+    defer {signals.close() ?? ()}
+    let scorer=start(plan,secrets)?
+    defer stop(move scorer)
+    let log=log_path()
+    std.sys.Stdio.write_out("Starting Parallax. Logs: $log\n") ?? ()
+    let ready=false
+    loop {
+        if !running(mut scorer) {fail problem("Server exited. See $log.")}
+        if !ready && listening(scorer.port) {
+            ready=true
+            std.sys.Stdio.write_out("Ready at http://127.0.0.1:${scorer.port}\n") ?? ()
+        }
+        let caught=std.sys.Signals.wait(signals,.Some(250000000)) ?? fail problem("Signal watcher failed")
+        if caught.is_some() {return 0}
+    }
+}

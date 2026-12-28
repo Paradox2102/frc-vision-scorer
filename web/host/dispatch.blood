@@ -78,11 +78,12 @@ priv fn job_control(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,id:str,frame:i64
 }
 
 priv fn dispatch(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,db_path:str)
-    needs {std.sys.Clock,std.sys.Process,std.sys.Env,std.sys.Fs,vision.Media,storage.SQLite,hud.Draw,scoring.ImageOps,std.tasks.Tasks} {
+    needs {std.sys.Clock,std.sys.Process,std.sys.Env,std.sys.Fs,vision.Media,storage.SQLite,hud.Draw,scoring.ImageOps,std.tasks.Tasks,std.sys.Random} {
     loop {
         let render=queue.with_mutex {mut jobs => take_render(mut jobs)}
         if render is .Some(id) {
-            let _=hud.run(id,db_path,.None)
+            let (code,_)=hud.run_with_status(id,db_path,.None)
+            finish_render_upload(queue,db_path,id,code==0,true)
             queue.with_mutex {mut jobs => jobs.render_active=.None}
             continue
         }
@@ -103,5 +104,38 @@ priv fn dispatch(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,db_path:str)
                 }
             }
         }
+    }
+}
+
+priv fn job_limit() -> u64 needs {std.sys.Env} {
+    std.num.clamp(std.num.parse_u64(std.sys.Env.var("MAX_CONCURRENT_JOBS") ?? "1") ?? 1,1u64,4u64)
+}
+
+// Each job gets its own model process and SQLite connection. Only queue
+// transitions and progress notifications hold the shared state mutex.
+priv fn dispatch_analysis(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,db:str,n:u64)
+    needs {std.sys.Clock,std.sys.Process,std.sys.Env,std.sys.Fs,vision.Media,storage.SQLite,hud.Draw,scoring.ImageOps,std.tasks.Tasks,std.sys.Random} {
+    if n==1 {dispatch(queue,db);return}
+    scope {
+        let env=std.sys.Env.snapshot()
+        let other=fork {
+            let local=env.clone()
+            provide {std.sys.Env.Fixed(move local)} {dispatch(queue,db)}
+        }
+        dispatch_analysis(queue,db,n-1)
+        let _=std.tasks.Task.join<(),std.tasks.NoError>(move other)
+    }
+}
+
+priv fn dispatch_slots(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,db:str,n:u64)
+    needs {std.sys.Clock,std.sys.Process,std.sys.Env,std.sys.Fs,vision.Media,storage.SQLite,hud.Draw,scoring.ImageOps,std.tasks.Tasks,std.sys.Random} {
+    scope {
+        let env=std.sys.Env.snapshot()
+        let outgoing=fork {
+            let local=env.clone()
+            provide {std.sys.Env.Fixed(move local)} {outbound_worker(queue,db)}
+        }
+        dispatch_analysis(queue,db,n)
+        let _=std.tasks.Task.join<(),std.tasks.NoError>(move outgoing)
     }
 }

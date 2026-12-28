@@ -1,0 +1,173 @@
+namespace scoring
+
+priv struct SlotRead {idx:u64,face:u64,back:bool,values:Vec<f64>,weights:Vec<f64>,valid:f64}
+
+priv fn filled_at(sols:Vec<SlotSolution>,t:Vec<f64>,p:Periods) -> Vec<Cover> {
+    let full = Vec.filled<Cover>(t.len(),Cover {})
+    for i in 0..sols.len() {
+        let s = sols[i]
+        if s.kind == "empty" {continue}
+        let a = s.fill_t ?? (if s.in_auto {p.auto_start_s} else {p.auto_end_s})
+        let b = if s.kind == "knocked_off" && s.fill_t.is_none() {p.match_end_s}
+                else {s.remove_t ?? 1e9}
+        for j in 0..t.len() {
+            if t[j] >= a && t[j] < b {cover_slot(mut full[j],i)}
+        }
+    }
+    full
+}
+
+priv fn back_read(m:CoralMask,panel:ReefPanel,state:Vec<Cover>,before:f64) -> SlotRead {
+    let n = panel.frames.len()
+    let out = SlotRead {idx:m.idx,face:m.face,back:true,values:zeros(n),weights:zeros(n),valid:0.0}
+    let early:Vec<f64> = []
+    for i in 0..n {
+        if m.flags[i] == 2 {continue}
+        let full = state[panel.frames[i].to_u64()]
+        let usable:u64 = 0
+        let white:u64 = 0
+        for g in m.groups {
+            if (full.first & g.first) != 0 || (full.last & g.last) != 0 {continue}
+            usable += g.usable[i].to_u64()
+            white += g.white[i].to_u64()
+        }
+        if usable < 12 {continue}
+        out.values[i] = white.to_f64()/usable.to_f64()
+        out.weights[i] = 0.6*std.num.min(1.0,usable.to_f64()/150.0)
+        if panel.times[i] < before {early.push(out.values[i])}
+    }
+    if early.len() >= 5 {
+        let base = std.num.max(0.0,median(early))
+        for i in 0..n {out.values[i] -= base}
+    }
+    out
+}
+
+priv fn front_read(m:CoralMask) -> SlotRead {
+    let w = zeros(m.flags.len())
+    for i in 0..m.flags.len() {if m.flags[i] == 0 {w[i] = m.validity*m.pref}}
+    SlotRead {idx:m.idx,face:m.face,back:false,values:m.values.clone(),weights:w,valid:m.validity}
+}
+
+// Three branches on one face changing together generally indicate a
+// robot crossing in front of the face. Exclude those jumps from history.
+priv fn suppress_flags(mut reads:Vec<SlotRead>,n:u64,nfaces:u64) {
+    let hist = Vec.filled<Vec<f64>>(reads.len(),[])
+    for i in 0..n {
+        let jumps = Vec.filled<u64>(nfaces,0)
+        for j in 0..reads.len() {
+            if reads[j].weights[i] <= 0.0 || hist[j].len() < 3 {continue}
+            if (reads[j].values[i]-median(hist[j])).abs() > 0.3 {jumps[reads[j].face] += 1}
+        }
+        for j in 0..reads.len() {
+            if reads[j].weights[i] <= 0.0 {continue}
+            if jumps[reads[j].face] >= 3 {reads[j].weights[i] *= 0.2; continue}
+            if hist[j].len() >= 10 {hist[j] = hist[j].slice(1,10)}
+            hist[j].push(reads[j].values[i])
+        }
+    }
+    for j in 0..reads.len() {
+        if !reads[j].back {continue}
+        let ws:Vec<f64> = []
+        for w in reads[j].weights {if w > 0.0 {ws.push(w)}}
+        if ws.len() >= 20 {reads[j].valid = median(ws)}
+    }
+}
+
+priv struct PanelReads {items:Vec<SlotRead> = []}
+
+priv fn read_camera(p:ReefPanel,n:u64,r:Reef,solutions:Vec<SlotSolution>,state:Vec<Cover>) -> PanelReads {
+    let front:Vec<SlotRead> = []
+    let back:Vec<SlotRead> = []
+    for m in p.slots {
+        if m.back {
+            if solutions.is_empty() {continue}
+            let start = if solutions[m.idx].in_auto {r.periods.auto_start_s} else {r.periods.auto_end_s}
+            back.push(back_read(m,p,state,start))
+        } else {front.push(front_read(m))}
+    }
+    suppress_flags(mut front,p.frames.len(),n)
+    suppress_flags(mut back,p.frames.len(),n)
+    for rec in back {front.push(rec.clone())}
+    PanelReads {items:front}
+}
+
+priv fn branch_traces(r:Reef,faces:Vec<ReefFace>) -> Vec<BranchTrace> {
+    let traces:Vec<BranchTrace> = []
+    for row in r.slots {
+        let side = faces[row.face].side
+        let auto = false
+        let final = false
+        if r.official.get_view(side) is .Some(gt) {
+            auto = (gt.auto.branches.get(row.level) ?? "").contains(row.branch)
+            final = (gt.final.branches.get(row.level) ?? "").contains(row.branch)
+        }
+        traces.push(BranchTrace {key:row.key.clone(),in_auto:auto,in_final:final,score:zeros(r.times.len()),
+                                weight:zeros(r.times.len()),best_valid:0.0})
+    }
+    traces
+}
+
+priv struct Solved {solutions:Vec<SlotSolution> = [],traces:Vec<BranchTrace> = []}
+
+priv fn cap_back(mut sol:SlotSolution,b:BranchTrace,r:Reef,i:u64,panels:Vec<PanelReads>) {
+    if sol.conf_level != "high" {return}
+    let t = sol.fill_t ?? return
+    let count:u64 = 0
+    let agree:u64 = 0
+    for k in 0..panels.len() {
+        for read in panels[k].items {
+            if read.idx != i {continue}
+            if !read.back {
+                for w in read.weights {if w > 0.0 {return}}
+                continue
+            }
+            count += 1
+            let tr = BranchTrace {key:b.key.clone(),in_auto:b.in_auto,in_final:b.in_final,
+                                  score:read.values.clone(),weight:read.weights.clone()}
+            let solo = solve_slot(r.panels[k].times,tr,r.periods)
+            if (solo.conf ?? 0.0) >= 0.15 && ((solo.fill_t ?? -1e9)-t).abs() <= 1.5 {agree += 1}
+        }
+    }
+    if count == 0 {return}
+    if sol.note != "" {sol.note.push("; ")}
+    sol.note.push("back face, ${agree}/${count} cameras agree")
+    if agree < 2 {sol.conf = .Some(0.59); sol.conf_level = "low"}
+}
+
+priv fn solve_branches(r:Reef,faces:Vec<ReefFace>) -> Solved {
+    let result = Solved {}
+    for pass in 0..3u64 {
+        let state = filled_at(result.solutions,r.times,r.periods)
+        let panels:Vec<PanelReads> = []
+        let traces = branch_traces(r,faces)
+        for p in r.panels {
+            let reads = read_camera(p,faces.len(),r,result.solutions,state)
+            for read in reads.items {
+                let i = read.idx
+                if read.valid > 0.0 {
+                    traces[i].best_valid = std.num.max(traces[i].best_valid,read.valid)
+                    traces[i].cams.push(if read.back {"${p.id}(back)"} else {p.id.clone()})
+                }
+                for j in 0..p.frames.len() {
+                    let k = p.frames[j].to_u64()
+                    traces[i].score[k] += read.values[j]*read.weights[j]
+                    traces[i].weight[k] += read.weights[j]
+                }
+            }
+            panels.push(reads)
+        }
+        let solutions:Vec<SlotSolution> = []
+        for i in 0..traces.len() {
+            for j in 0..r.times.len() {
+                if traces[i].weight[j] > 1e-9 {traces[i].score[j] /= traces[i].weight[j]}
+            }
+            let s = solve_slot(r.times,traces[i],r.periods)
+            if pass == 2 {cap_back(mut s,traces[i],r,i,panels)}
+            solutions.push(s)
+        }
+        result.solutions = solutions
+        result.traces = traces
+    }
+    result
+}

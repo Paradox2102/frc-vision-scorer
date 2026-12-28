@@ -1,0 +1,70 @@
+namespace host
+
+// Probe memory after the primary predictor is resident. Include a CUDA
+// context and private detector models in every additional process.
+priv struct Budget {
+    cpus:u64,available:u64,free:u64,chunk:f64
+    margin:f64=4.0,model:f64=3.5,frame:f64=14.0,session:f64=2.0
+}
+
+priv fn slots(b:Budget,max_views:u64) -> u64 {
+    let gig:u64=1073741824
+    let n=std.num.min(max_views,b.cpus/3)
+    let session=std.num.max(1.0,b.chunk)*b.frame/1024.0+b.session
+    while n>1 {
+        let need=(n-1).to_f64()*(b.model+2.5)+n.to_f64()*session+b.margin
+        if b.available/gig>=6+8*(n-1) && b.free.to_f64()/gig.to_f64()>=need {return n}
+        n-=1
+    }
+    1
+}
+
+priv fn memory_file(path:str) -> Option<u64> needs {std.sys.Fs} {
+    let s=std.sys.Fs.read_text(path) ?? return .None
+    .Some(std.num.parse_u64(s.trim()) ?? return .None)
+}
+
+priv fn available_memory() -> u64 needs {std.sys.Fs} {
+    let available:u64=0
+    let data=std.sys.Fs.read_text("/proc/meminfo") ?? ""
+    for row in data.lines() {
+        if !row.starts_with("MemAvailable:") {continue}
+        available=(std.num.parse_u64(row[13..row.len()].trim().split(" ")[0]) ?? 0)*1024
+    }
+    for pair in [["memory.max","memory.current"],["memory/memory.limit_in_bytes","memory/memory.usage_in_bytes"]] {
+        let cap=memory_file("/sys/fs/cgroup/${pair[0]}") ?? continue
+        let used=memory_file("/sys/fs/cgroup/${pair[1]}") ?? continue
+        available=std.num.min(available,cap-std.num.min(cap,used))
+    }
+    available
+}
+
+priv fn view_count(s:Map<str,std.json.Value>,views:u64,free:u64)
+        -> u64 needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+    if free==0 || views<2 || (s.get("tracking_backend") ?? .Null).as_str()!=.Some("sam3") {return 1}
+    if !inference.enabled(s,"sam3_view_processes",false) && !inference.enabled(s,"sam3_parallel_views",false) {return 1}
+    let count=std.num.min(views,inference.number(s,"sam3_parallel_max",3.0).to_u64())
+    let cmd=std.sys.argv_command(["nproc"])
+    cmd.stdout=.Capture
+    let result=std.sys.Process.run(cmd) ?? return 1
+    let cpus=std.num.parse_u64(result.stdout.trim()) ?? return 1
+    let (quota,period)=std.sys.parse_cgroup_cpu_max(std.sys.Fs.read_text("/sys/fs/cgroup/cpu.max") ?? "")
+    if quota>0 && period>0 {cpus=std.num.min(cpus,1+(quota-1)/period)}
+    slots(Budget{cpus:cpus,available:available_memory(),free:free,chunk:inference.number(s,"sam3_chunk_frames",200.0),
+        model:env_decimal("SAM3_PARALLEL_MODEL_GIB",3.5),margin:env_decimal("SAM3_PARALLEL_MARGIN_GIB",4.0),
+        session:env_decimal("SAM3_PARALLEL_SESSION_OVERHEAD_GIB",2.0),frame:env_decimal("SAM3_PARALLEL_FRAME_MIB",14.0)},count)
+}
+
+test "parallel masks reserve RAM, CPU and GPU per additional predictor" {
+    let b=Budget{cpus:12,available:32*1073741824,free:33*1073741824,chunk:200.0}
+    assert slots(b,3)==3
+    b.cpus=8
+    assert slots(b,3)==2
+    b.cpus=16
+    b.available=14*1073741824
+    assert slots(b,3)==2
+    b.free=19*1073741824
+    assert slots(b,2)==1
+    b.free=0
+    assert slots(b,3)==1
+}

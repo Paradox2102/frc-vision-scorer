@@ -3,6 +3,7 @@ namespace scorer
 // Each alliance has three camera slots. Zero denotes an unassigned slot.
 // A tied optimum supplies a name only where all optimal solutions agree.
 @export("px_alliance")
+pub fn abi_alliance(p:[f64],mut out:[f64]) -> u32 { alliance(p,mut out) }
 pub fn alliance(p: [f64], mut out: [f64]) -> u32 {
     if out.len() != 3 || p.len() < 2 || (p.len()-2)%3 != 0 { return 0 }
     let n = (p.len()-2)/3
@@ -52,6 +53,7 @@ pub fn alliance(p: [f64], mut out: [f64]) -> u32 {
 // Supply the dense assignment costs to the external linear assignment solver.
 // Segments can only link forward in time and within the physical speed bound.
 @export("px_links")
+pub fn abi_links(p:[f64],mut out:[f64]) -> u32 { links(p,mut out) }
 pub fn links(p: [f64], mut out: [f64]) -> u32 {
     if p.len() < 6 || (p.len()-6)%7 != 0 { return 0 }
     let n = (p.len()-6)/7
@@ -213,6 +215,7 @@ pub fn nearest(p: [f64], mut out: [f64]) -> u32 {
 // Viterbi over slot permutations. Prefer a stationary assignment on exact
 // ties. A crossed path can exchange two names only at an open swap gate.
 @export("px_viterbi")
+pub fn abi_viterbi(p:[f64],mut out:[f64]) -> u32 { viterbi(p,mut out) }
 pub fn viterbi(p: [f64], mut out: [f64]) -> u32 {
     if p.len() < 4 || out.len() == 0 { return 0 }
     let n = out.len()

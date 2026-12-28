@@ -286,6 +286,7 @@ priv fn perform_calibration(job:CalJob)
             if status == "failed" { failed.push(name.clone()) }
         }
     }
+    if todo.contains("main") { cross_fallback(video,event,field,samples) }
 }
 
 priv fn calibration_worker(job_path:str) -> u8

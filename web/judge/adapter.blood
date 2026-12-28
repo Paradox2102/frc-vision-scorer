@@ -1,0 +1,83 @@
+namespace judge
+
+priv fn file_present(path:str) -> bool needs {std.sys.Fs} {
+    let stat = std.sys.Fs.stat(path) ?? return false
+    stat.kind == .File && stat.len > 0
+}
+
+priv fn ready_adapter(path:str,signature:str) -> bool needs {std.sys.Fs} {
+    file_present("$path/adapter_config.json") && file_present("$path/adapter_model.safetensors")
+        && (std.sys.Fs.read_text("$path/.tar_mtime") ?? "").trim() == signature
+}
+
+// Stream only the two model files to known paths. No archive paths, links or
+// permissions are ever materialized in the scorer's filesystem.
+priv fn unpack(path:str,dir:str,signature:str) needs {std.sys.Fs,std.sys.Process} fails {Error} {
+    let list = std.sys.argv_command(["tar","-tf",path.clone()])
+    list.stdout = .Capture
+    let contents = std.sys.Process.run(list) ?? fail problem("cannot read adapter archive")
+    for filename in ["adapter_config.json","adapter_model.safetensors"] {
+        let member = ""
+        for entry in contents.stdout.lines() {
+            if entry.ends_with("/") || (std.path.file_name(entry) ?? "") != filename {continue}
+            if !member.is_empty() {fail problem("duplicate file in judge adapter")}
+            member = entry.clone()
+        }
+        if member.is_empty() {fail problem("adapter archive missing $filename")}
+        let target = "$dir/$filename"
+        let extract = std.sys.argv_command(["tar","-xOf",path.clone(),"--",member.clone()])
+        extract.stdout = .File {path:target.clone()}
+        let _ = std.sys.Process.run(extract) ?? fail problem("cannot unpack judge adapter")
+        if !file_present(target) {fail problem("empty judge adapter file")}
+    }
+    std.sys.write_text("$dir/.tar_mtime","$signature\n") ?? fail problem("cannot stamp judge adapter")
+}
+
+priv fn adapter(path:str) -> str needs {std.sys.Fs,std.sys.Process,std.sys.Env} fails {Error} {
+    let file = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? fail problem("judge adapter not found")
+    if file.kind == .Dir {return path.clone()}
+    if file.kind != .File || !path.ends_with(".tar") {fail problem("judge adapter must be a directory or tar file")}
+    let dest = path[0..path.len()-4].clone()
+    if std.sys.Env.var_non_empty("FRC_JUDGE_ADAPTER_CACHE") is .Some(dir) {
+        let name = std.path.file_name(dest) ?? fail problem("invalid judge adapter name")
+        if name == "." || name == ".." {fail problem("invalid judge adapter name")}
+        let key = std.enc.hex_32(std.crypto.sha256(path))
+        let base = std.path.join(dir,key)
+        std.sys.Fs.make_dir_all(base) ?? fail problem("cannot create judge adapter cache")
+        dest = std.path.join(base,name)
+    }
+    let signature = "${file.len}:${file.modified.ns/1000000000}"
+    if ready_adapter(dest,signature) {return dest}
+    let pid = std.sys.Process.pid()
+    let temp = "$dest.tmp.$pid"
+    std.sys.Fs.create_dir(temp) ?? fail problem("cannot create temporary judge adapter directory")
+    errdefer {std.sys.Fs.remove_tree(temp) ?? ()}
+    unpack(path,temp,signature)?
+    if !(std.sys.Fs.exists(dest) ?? true) {
+        std.sys.Fs.rename(temp,dest) ?? fail problem("cannot install judge adapter")
+    } else {
+        // Never delete a user-supplied directory that happens to have the
+        // archive's stem. Refresh only a known generated cache.
+        if !file_present("$dest/.tar_mtime") { fail problem("judge adapter destination already exists") }
+        let saved = "$dest.old.$pid"
+        std.sys.Fs.rename(dest,saved) ?? fail problem("cannot refresh judge adapter")
+        std.sys.Fs.rename(temp,dest) ?? {
+            std.sys.Fs.rename(saved,dest) ?? ()
+            fail problem("cannot install judge adapter")
+        }
+        std.sys.Fs.remove_tree(saved) ?? ()
+    }
+    dest
+}
+
+priv fn resolve_adapter(root:str,custom:str) -> str needs {std.sys.Fs,std.sys.Process,std.sys.Env} fails {Error} {
+    if !custom.is_empty() {
+        if std.path.is_abs(custom) || (std.sys.Fs.exists(custom) ?? false) {return adapter(custom)?}
+        return adapter(std.path.join(root,custom))?
+    }
+    for candidate in ["data/teacher/models/frc_judge_e4b_v3.tar","checkpoints/frc_judge_e4b_v3_polish/last"] {
+        let path = std.path.join(root,candidate)
+        if std.sys.Fs.exists(path) ?? false {return adapter(path)?}
+    }
+    ""
+}

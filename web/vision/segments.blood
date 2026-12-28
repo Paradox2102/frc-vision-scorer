@@ -1,0 +1,147 @@
+namespace vision
+
+// Camera segment intervals and gaps use inclusive video frame numbers.
+// CameraView.active_until_frame is exclusive. Convert at the host boundary.
+@derive(std.Json)
+pub struct CameraMove {
+    t_s:f64 = 0.0
+    f_move_start:u64
+    f_move_end:u64
+    shift_px:Option<f64> = .None
+    method:str = "orb"
+    dur_s:f64 = 0.0
+    returned:bool = false
+    settled:bool = true
+    gap:Vec<u64> = []
+    coincident:Vec<str> = []
+    all_cams:bool = false
+}
+
+@derive(std.Json)
+pub struct CameraSegments {
+    segments:Vec<Vec<u64>> = []
+    gaps:Vec<Vec<u64>> = []
+    moves:Vec<CameraMove> = []
+    samples:u64 = 0
+    seconds:f64 = 0.0
+}
+
+pub fn CameraSegments.moved(report:CameraSegments) -> bool {
+    report.segments.len() > 1 || !report.gaps.is_empty()
+}
+
+pub fn CameraSegments.movement_after(report:CameraSegments,index:u64,returned:bool) -> bool {
+    if index == 0 || index >= report.segments.len() { return false }
+    let a = report.segments[index-1][1]
+    let b = report.segments[index][0]
+    for item in report.moves {
+        if item.gap.len() != 2 || item.gap[0] <= a || item.gap[0] > b { continue }
+        if returned { if item.returned { return true } }
+        else if item.all_cams || !item.coincident.is_empty() { return true }
+    }
+    false
+}
+
+pub fn build_segments(move moves:Vec<CameraMove>,lo:u64,hi:u64,min_len:u64,pad:u64) -> CameraSegments {
+    moves.sort_by_key { m => m.f_move_start }
+    let gaps:Vec<Vec<u64>> = []
+    for i in 0..moves.len() {
+        let start = moves[i].f_move_start
+        let a = std.num.max(lo,start-std.num.min(start,pad))
+        let end = std.num.min(hi,moves[i].f_move_end)
+        let b = end+std.num.min(pad,hi-end)
+        moves[i].gap = [a,b]
+        if a > b { continue }
+        if !gaps.is_empty() {
+            let prev = gaps.len()-1
+            let last = gaps[prev][1]
+            if a <= last || a-last <= std.num.max(min_len,1u64) {
+                gaps[prev][1] = std.num.max(last,b)
+                continue
+            }
+        }
+        gaps.push([a,b])
+    }
+    // Absorb short boundary fragments only if an actual move was detected.
+    if !gaps.is_empty() {
+        if gaps[0][0]-lo < min_len { gaps[0][0] = lo }
+        let last = gaps.len()-1
+        if hi-gaps[last][1] < min_len { gaps[last][1] = hi }
+    }
+    let runs:Vec<Vec<u64>> = []
+    let cursor = lo
+    for gap in gaps {
+        if gap[0] > cursor { runs.push([cursor,gap[0]-1]) }
+        cursor = gap[1]+1
+    }
+    if cursor <= hi { runs.push([cursor,hi]) }
+    CameraSegments{segments:move runs,gaps:move gaps,moves:move moves}
+}
+
+pub struct ActiveWindows { windows:Vec<Vec<u64>>,gaps:Vec<Vec<u64>>,bridged:Vec<Vec<u64>> }
+
+// A small, measured pan can hand over at the midpoint. A broadcast cut,
+// missing displacement or an unsettled camera must leave an inactive gap.
+pub fn CameraSegments.windows(report:CameraSegments,limit:f64) -> ActiveWindows {
+    let windows = report.segments.clone()
+    let gaps:Vec<Vec<u64>> = []
+    let bridged:Vec<Vec<u64>> = []
+    for gap in report.gaps {
+        let k = for i in 1..report.segments.len() {
+            if report.segments[i-1][1] < gap[0] && report.segments[i][0] > gap[1] { break i }
+        } else { 0u64 }
+        let safe = false
+        if k > 0 && limit > 0.0 {
+            for item in report.moves {
+                if item.gap.len() != 2 || item.gap[0] < gap[0] || item.gap[1] > gap[1] { continue }
+                safe = item.settled && !item.all_cams && item.coincident.is_empty() &&
+                       (item.shift_px ?? std.f64.INFINITY) <= limit
+                if !safe { break }
+            }
+        }
+        if safe {
+            let a = report.segments[k-1][1]
+            let b = report.segments[k][0]
+            let mid = a+(b-a)/2
+            windows[k-1][1] = mid
+            windows[k][0] = mid+1
+            bridged.push(gap.clone())
+        } else { gaps.push(gap.clone()) }
+    }
+    ActiveWindows{windows:move windows,gaps:move gaps,bridged:move bridged}
+}
+
+priv fn coincident(moves:[CameraMove],all:[CameraSegments],index:u64,panels:[CameraView],tol:u64) -> Vec<CameraMove> {
+    let marked:Vec<CameraMove> = []
+    for item in moves {
+        let row = item.clone()
+        for j in 0..all.len() {
+            if j == index { continue }
+            for candidate in all[j].moves {
+                if candidate.f_move_start <= row.f_move_end+tol && row.f_move_start <= candidate.f_move_end+tol {
+                    row.coincident.push(panels[j].name.clone())
+                    break
+                }
+            }
+        }
+        row.all_cams = all.len() > 1 && row.coincident.len()+1 == all.len()
+        marked.push(move row)
+    }
+    marked
+}
+
+test "segment padding, short runs and safe small-move handovers" {
+    let a = CameraMove{f_move_start:30,f_move_end:34,shift_px:.Some(12.0)}
+    let b = CameraMove{f_move_start:42,f_move_end:44,shift_px:.Some(16.0)}
+    let c = CameraMove{f_move_start:75,f_move_end:80,shift_px:.Some(30.0)}
+    let report = build_segments([a,b,c],0,100,10,2)
+    assert report.segments == [[0u64,27],[47u64,72],[83u64,100]]
+    assert report.gaps == [[28u64,46],[73u64,82]]
+    let active = report.windows(24.0)
+    assert active.windows == [[0u64,37],[38u64,72],[83u64,100]]
+    assert active.gaps == [[73u64,82]]
+    report.moves[1].coincident.push("main")
+    assert report.movement_after(1,false)
+    assert report.windows(24.0).bridged.is_empty()
+    assert build_segments([],0,8,10,3).segments == [[0u64,8]]
+}

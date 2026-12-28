@@ -1,0 +1,125 @@
+namespace scoring
+
+priv struct Obstacle {
+    center:vision.XY,radius:f64,poly:Vec<vision.XY>,inner:Vec<vision.XY>,stations:Vec<vision.XY>
+}
+
+priv fn reef_obstacle(faces:Vec<ReefFace>,side:str) -> Obstacle {
+    let x:f64 = 0.0
+    let y:f64 = 0.0
+    let angles:Vec<f64> = []
+    for f in faces {
+        if f.side != side {continue}
+        x += f.center.x; y += f.center.y
+        angles.push(f.normal.y.atan2(f.normal.x))
+    }
+    angles.sort_by(compare_float)
+    let n = std.num.max(1.0,angles.len().to_f64())
+    let center = vision.xy(x/n,y/n)
+    let radius:f64 = 0.0
+    for f in faces {
+        if f.side == side {radius += center.distance(vision.xy(f.center.x,f.center.y))/n}
+    }
+    let polygon:Vec<vision.XY> = []
+    let inner:Vec<vision.XY> = []
+    let grown = (radius+0.45)/0.8660254037844386
+    for a in angles {
+        let dx = grown*(a+3.141592653589793/6.0).cos()
+        let dy = grown*(a+3.141592653589793/6.0).sin()
+        polygon.push(vision.xy(center.x+dx,center.y+dy))
+        inner.push(vision.xy(center.x+dx*0.97,center.y+dy*0.97))
+    }
+    let sx:f64 = if side == "blue" {0.851} else {16.697}
+    Obstacle {center:center,radius:radius,poly:polygon,inner:inner,stations:[vision.xy(sx,0.655),vision.xy(sx,7.396)]}
+}
+
+priv fn push_out(r:Obstacle,p:vision.XY) -> vision.XY {
+    let d = p.distance(r.center)
+    if d >= r.radius+0.45 || d < 1e-6 {return p}
+    let scale = (r.radius+0.451)/d
+    vision.xy(r.center.x+(p.x-r.center.x)*scale,r.center.y+(p.y-r.center.y)*scale)
+}
+
+priv fn blocked_path(r:Obstacle,a:vision.XY,b:vision.XY) -> bool {
+    if r.inner.len() < 3 {return false}
+    let lo:f64 = 0.0
+    let hi:f64 = 1.0
+    for i in 0..r.inner.len() {
+        let p = r.inner[i]
+        let q = r.inner[(i+1)%r.inner.len()]
+        let nx = q.y-p.y
+        let ny = p.x-q.x
+        if nx*(r.center.x-p.x)+ny*(r.center.y-p.y) > 0.0 {nx = -nx; ny = -ny}
+        let num = nx*(a.x-p.x)+ny*(a.y-p.y)
+        let den = nx*(b.x-a.x)+ny*(b.y-a.y)
+        if den.abs() < 1e-12 {
+            if num > 0.0 {return false}
+            continue
+        }
+        if den < 0.0 {lo = std.num.max(lo,-num/den)} else {hi = std.num.min(hi,-num/den)}
+        if lo > hi {return false}
+    }
+    hi-lo > 1e-6
+}
+
+// Shortest drive around the robot-sized expansion of the hexagon.
+priv fn drive(r:Obstacle,from:vision.XY,to:vision.XY) -> f64 {
+    let a = push_out(r,from)
+    let b = push_out(r,to)
+    if !blocked_path(r,a,b) {return a.distance(b)}
+    let nodes:Vec<vision.XY> = [a,b]
+    for p in r.poly {nodes.push(p)}
+    let n = nodes.len()
+    let d = Vec.filled<f64>(n,1e12)
+    let seen = Vec.filled<bool>(n,false)
+    d[0] = 0.0
+    for _ in 0..n {
+        let i = n
+        for j in 0..n {if !seen[j] && (i == n || d[j] < d[i]) {i = j}}
+        if i == n || d[i] >= 1e12 {break}
+        if i == 1 {return d[1]}
+        seen[i] = true
+        for j in 0..n {
+            if seen[j] || blocked_path(r,nodes[i],nodes[j]) {continue}
+            let dist = d[i]+nodes[i].distance(nodes[j])
+            d[j] = std.num.min(d[j],dist)
+        }
+    }
+    a.distance(b)*1.6
+}
+
+priv fn scoring_pose(f:ReefFace) -> vision.XY {
+    vision.xy(f.center.x+0.65*f.normal.x,f.center.y+0.65*f.normal.y)
+}
+
+priv fn pose_fit(f:ReefFace,xy:vision.XY) -> f64 {
+    let x = xy.x-f.center.x
+    let y = xy.y-f.center.y
+    let dn = x*f.normal.x+y*f.normal.y
+    if dn <= 0.05 {return 0.0}
+    let u = (dn-0.65)/0.4
+    let v = (y*f.normal.x-x*f.normal.y)/0.5
+    (-0.5*(u*u+v*v)).exp()
+}
+
+priv fn nearby(tr:TeamPath,t:f64,tol:f64,trust:f64) -> Option<u64> {
+    let best = tr.rows.len()
+    let d = tol+1e-12
+    for i in lower_pose(tr.rows,t-tol)..tr.rows.len() {
+        let r = tr.rows[i]
+        if r.t > t+tol {break}
+        if r.trust >= trust && (r.t-t).abs() < d {best = i;d = (r.t-t).abs()}
+    }
+    if best == tr.rows.len() {.None} else {.Some(best)}
+}
+
+priv fn heading(tr:TeamPath,i:u64,target:vision.XY,before:bool) -> f64 {
+    let here = tr.rows[i].xy
+    let t = tr.rows[i].t
+    let j = if before {lower_pose(tr.rows,t-0.6)} else {lower_pose(tr.rows,t+0.6+1e-9)-1}
+    let from = tr.rows[j].xy
+    let dt = (tr.rows[j].t-t).abs()
+    if j == i || dt < 0.1 || from.distance(here)/dt < 0.3 || target.distance(here) < 1e-6 {return 0.5}
+    let dot = (here.x-from.x)*(target.x-here.x)+(here.y-from.y)*(target.y-here.y)
+    0.5+0.5*dot/(from.distance(here)*target.distance(here))
+}

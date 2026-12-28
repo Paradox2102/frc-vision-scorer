@@ -1,0 +1,355 @@
+namespace host
+
+priv struct CornerRequest {
+    event:str,key:str,video:str,config:Map<str,std.json.Value>
+    lo:u64,hi:u64,fps:f64,flip:Option<vision.CameraLayout> = .None
+    prior:Map<str,std.json.Value> = Map.new()
+    segment:bool = false,last:bool = true,main:bool = false,retile:bool = false
+}
+
+priv struct CornerReview {
+    status:str,reason:str
+    metrics:Map<str,std.json.Value> = Map.new()
+    record:Option<vision.AutoRecord> = .None
+    preview:Option<Vec<u8>> = .None
+}
+
+priv fn corner_config(req:CornerRequest) -> vision.AutoConfig {
+    vision.AutoConfig{t_lo:req.lo.to_f64()/req.fps,t_hi:req.hi.to_f64()/req.fps,
+        drift_max_m:if req.main { inference.number(req.config,"calib_drift_max_m",0.5) } else { inference.number(req.config,"corner_resolve_max_m",0.15) },flip:req.flip.clone()}
+}
+
+priv fn epoch_image(req:CornerRequest,panel:vision.CameraView,epoch:vision.Version,field:vision.FieldModel,
+                     mut metrics:Map<str,std.json.Value>) -> Option<vision.Frame> needs {std.sys.Fs,vision.Media} {
+    let src = c_map(epoch.source.clone() ?? .Null)
+    let mk = text_field(src,"match_key")
+    cp_field(mut metrics,"same_view_ref",c_optional(mk))
+    let stamp = c_num(src,"timestamp",-1.0)
+    if mk.is_empty() || stamp < 0.0 || !valid_match(mk) {
+        metrics.insert("same_view_reason",.Str("The calibration has no source frame."))
+        return .None
+    }
+    let crop = std.json.decode<Vec<u32>>(c_item(src,"crop").encode()) ?? []
+    if crop != panel.crop.as_vec() {
+        metrics.insert("same_view_reason",.Str("The calibration crop differs from the current layout."))
+        return .None
+    }
+    let id = epoch.version_id
+    if !valid_match(id) { return .None }
+    let file = "web/uploads/calibration_refview_${req.event}_${panel.name}__$id.jpg"
+    if (try std.sys.Fs.read_regular_bounded_nofollow(file,67108864)) is .Ok(bytes) {
+        if (try vision.Frame.decode(bytes.into_vec())) is .Ok(image) { return .Some(move image) }
+    }
+    let .Some(path) = events.local_video_for(mk) else {
+        metrics.insert("same_view_reason",.Str("The source video $mk is unavailable locally."))
+        return .None
+    }
+    let cfg = vision.AutoConfig{t_lo:std.num.max(0.0,stamp-10.0),t_hi:stamp}
+    if cal_layout(req.event,panel.name) is .Some(layout) {
+        let frames = vision.video_samples(path) ?? []
+        if (try vision.inspect_frames(frames,layout,field)) is .Ok(decision) {
+            if decision.status == "mirrored" { cfg.flip = .Some(layout.clone()) }
+        }
+    }
+    let frame = vision.median_crop(path,panel.crop,cfg) ?? return .None
+    if (try frame.jpeg(95)) is .Ok(jpg) { std.sys.Fs.write_atomic(file,jpg) ?? () }
+    .Some(move frame)
+}
+
+priv fn corner_preview(image:vision.Frame,overlay:vision.Overlay) -> Option<Vec<u8>> needs {std.sys.Fs,vision.Media,hud.Draw} {
+    let drawn = image.clone()
+    hud.render_overlay(mut drawn,overlay)
+    .Some(drawn.jpeg(85) ?? return .None)
+}
+
+priv fn corner_overlay(image:vision.Frame,panel:inference.View,field:vision.FieldModel)
+        -> Option<Vec<u8>> needs {std.sys.Fs,vision.Media,hud.Draw} {
+    let hits = image.median_decodes(field.tag_family) ?? []
+    let ids:Vec<u32> = []
+    let detections:Vec<vision.Detection> = []
+    for hit in hits {
+        if !field.tags.contains(hit.id) { continue }
+        ids.push(hit.id)
+        detections.push(hit.clone())
+    }
+    let draw = vision.overlay(field,panel.calibration,detections,ids,[],panel.view.masks) ?? return .None
+    corner_preview(image,draw)
+}
+
+priv fn corner_reference(req:CornerRequest,panel:inference.View,epoch:vision.Version,field:vision.FieldModel,
+                         median:vision.Frame,mut review:CornerReview) -> bool needs {std.sys.Fs,vision.Media} {
+    let .Some(image) = epoch_image(req,panel.view,epoch,field,mut review.metrics) else { return false }
+    let gate = inference.number(req.config,"corner_same_view_max_px",8.0)
+    let reg = vision.register_views(image,median)
+    cp_field(mut review.metrics,"same_view_px",if reg.ok { reg.disp_px } else { Option<f64>.None })
+    cp_field(mut review.metrics,"same_view_corner_px",reg.corner_disp_px)
+    cp_field(mut review.metrics,"same_view_inliers",reg.inliers)
+    cp_field(mut review.metrics,"same_view_matches",reg.matches)
+    cp_field(mut review.metrics,"same_view_gate_px",gate)
+    if reg.same(gate) {
+        review.status = "kept"
+        review.reason = "Too few tags to check this epoch. The camera matches its source frame within $gate px (${reg.inliers} inliers)."
+        return true
+    }
+    let why = if reg.ok { "View moved more than $gate px." } else { reg.reason.clone() }
+    cp_field(mut review.metrics,"same_view_reason",why)
+    false
+}
+
+priv fn alt_lenses(event:str,camera:str,key:str,epoch:vision.Version) -> Vec<vision.Version> needs {std.sys.Fs} {
+    let eligible:Vec<vision.Version> = []
+    let segment:Option<vision.Version> = .None
+    for v in c_versions(event,camera) {
+        let src = c_map(v.source.clone() ?? .Null)
+        if text_field(src,"method") != "auto_per_match" { eligible.push(v.clone()) }
+        if text_field(c_map(c_item(src,"segment")),"match_key") == key { segment = .Some(v.clone()) }
+    }
+    let choices = [epoch.clone()]
+    for entry in [vision.select_epoch(eligible,key,false),segment] {
+        let .Some(v) = entry else { continue }
+        let duplicate = for base in choices {
+            if base.version_id == v.version_id || (base.calibration.k == v.calibration.k && base.calibration.d == v.calibration.d) { break true }
+        } else { false }
+        if !duplicate { choices.push(v.clone()) }
+    }
+    choices
+}
+
+priv fn corner_solve(req:CornerRequest,panel:inference.View,field:vision.FieldModel,epoch:vision.Version,
+                     mut outcome:CornerReview)
+        needs {std.sys.Fs,std.sys.Clock,vision.Media,hud.Draw,vision.TagJudge,vision.KeypointDetector} {
+    let name = panel.view.name
+    let cfg = corner_config(req)
+    let prepared = vision.prepare_inputs(req.video,panel.view.crop,field,cfg) ?? {
+        outcome.reason = "${outcome.reason} No usable frames for re-calibration."
+        return
+    }
+    let request = vision.AutoRequest{match_key:req.key.clone(),camera:name.clone(),created_at:now(),
+        force_resolve:true,config:move cfg,masks:panel.view.masks.clone()}
+    let lenses = alt_lenses(req.event,name,req.key,epoch)
+    let fresh = req.main || inference.enabled(req.config,"calib_auto_on_move",true)
+    let best:Option<vision.AutoResult> = .None
+    for i in 0..(lenses.len()+1) {
+        if i == lenses.len() && !fresh { break }
+        request.epoch = if i < lenses.len() { .Some(lenses[i].clone()) } else { .None }
+        let result = vision.calibrate_prepared(prepared,field,request) ?? continue
+        if result.record.status == "ready" && result.record.calibration.is_some() {
+            best = .Some(move result)
+            break
+        }
+        if best.is_none() { best = .Some(move result) }
+    }
+    let .Some(solution) = best else { outcome.reason = "${outcome.reason} No plausible pose could be fitted."; return }
+    if prepared.median is .Some(image) { outcome.preview = corner_preview(image,solution.overlay) }
+    let record = solution.record.clone()
+    let metrics = c_map(cj(record.metrics))
+    for key in ["n_tags","rms_px","val_median_m","val_source","located_tags","center_shift_m","rotation_delta_deg"] {
+        outcome.metrics.insert(key.clone(),c_item(metrics,key))
+    }
+    outcome.metrics.insert("val_best_m",c_item(metrics,"val_gate_best_m"))
+    if record.status != "ready" || record.calibration.is_none() {
+        outcome.reason = "${outcome.reason} The per-match solve did not validate. ${record.reason}"
+        return
+    }
+    cp_field(mut outcome.metrics,"lens_from",if request.epoch is .Some(v) { Option<str>.Some(v.version_id.clone()) } else { Option<str>.None })
+    if request.epoch.is_none() {
+        outcome.metrics.insert("method",.Str("full_solve"))
+        if !record.excluded_tags.is_empty() { cp_field(mut outcome.metrics,"excluded_tags",record.excluded_tags) }
+    }
+    outcome.status = "adopted"
+    outcome.reason = "${outcome.reason} Re-solved on ${req.key}. ${record.reason}"
+    outcome.record = .Some(move record)
+}
+
+priv fn assess_corner(req:CornerRequest,panel:inference.View,field:vision.FieldModel,epoch:vision.Version,inspection:vision.Inspection)
+        -> CornerReview needs {std.sys.Fs,std.sys.Clock,vision.Media,hud.Draw,vision.TagJudge,vision.KeypointDetector} {
+    let cfg = corner_config(req)
+    let drop = inference.enabled(req.config,"corner_drop_on_fail",true)
+    let out = CornerReview{status:if drop { "dropped" } else { "failed_kept" },reason:""}
+    let check = inspection.check
+    let gate = inference.number(req.config,"corner_check_max_m",0.10)
+    let target = vision.Target{width:panel.view.crop.width,height:panel.view.crop.height,
+        field_season:field.season.clone(),field:.Some(field.clone())}
+    let implausible:Option<str> = if panel.calibration is .Some(cam) { cam.plausibility([],target) } else { .Some("missing pose") }
+    let median:Option<vision.Frame> = .None
+    if inspection.motion.moved {
+        out.status = "dropped"
+        out.reason = "Camera moved mid-match. Tracking would use two different poses."
+        cp_field(mut out.metrics,"moved_mid_match",inspection.motion)
+    } else {
+        cp_field(mut out.metrics,"check_best_m",check.best_m)
+        cp_field(mut out.metrics,"check_tags",check.n_tags)
+        cp_field(mut out.metrics,"check_min_tags",check.min_tags_used)
+        cp_field(mut out.metrics,"check_frames",check.frames)
+        if implausible is .Some(reason) {
+            cp_field(mut out.metrics,"check_implausible",reason)
+            out.reason = "The selected pose is implausible ($reason)."
+        } else if check.best_m is .Some(error) {
+            if error <= gate {
+                out.status = "kept"
+                out.reason = "Epoch ${epoch.version_id} holds on ${req.key}. Best alignment $error m over ${check.n_tags} tags."
+            } else { out.reason = "Epoch ${epoch.version_id} is $error m off on ${req.key} (gate $gate m)." }
+        } else {
+            out.reason = "No check frame showed enough tags."
+            if inference.enabled(req.config,"corner_same_view_fallback",true) {
+                if (try vision.median_crop(req.video,panel.view.crop,cfg)) is .Ok(image) {
+                    let _ = corner_reference(req,panel,epoch,field,image,mut out)
+                    median = .Some(move image)
+                }
+            }
+        }
+        if out.status != "kept" {
+            if req.retile {
+                out.status = "dropped"
+                out.reason = "The previous calibration does not hold after a broadcast layout change."
+            } else if text_field(req.prior,"status") == "rejected" {
+                out.reason = "${out.reason} The operator rejected the per-match calibration. Calibrate manually."
+            } else {
+                corner_solve(req,panel,field,epoch,mut out)
+            }
+        }
+    }
+    if out.preview.is_none() {
+        let image = median ?? (vision.median_crop(req.video,panel.view.crop,cfg) ?? return move out)
+        out.preview = corner_overlay(image,panel,field)
+    }
+    out
+}
+
+priv fn store_corner(req:CornerRequest,mut panel:inference.View,epoch:vision.Version,mut review:CornerReview,
+                     mut selected:Map<str,str>,start:u64,endgame:std.json.Value) -> std.json.Value
+        needs {std.sys.Fs,std.sys.Clock,std.sys.Random} {
+    let camera = panel.view.name.clone()
+    let prefix = per_prefix(req.event,camera)
+    let log = c_read("$prefix.json")
+    let previous = c_map(c_item(log,req.key))
+    let rejected = text_field(previous,"status") == "rejected"
+    let entry:Map<str,std.json.Value> = Map.new()
+    let id:Option<str> = .None
+    if endgame != .Null {
+        entry.insert("endgame_cutoff",endgame.clone())
+        let fields = c_map(endgame)
+        review.metrics.insert("endgame_cutoff_s",c_item(fields,"cutoff_s"))
+        review.metrics.insert("endgame_cutoff_method",c_item(fields,"method"))
+    }
+    if rejected && review.status == "adopted" {
+        review.status = "dropped"
+        review.reason = "The operator rejected the per-match calibration during verification."
+    }
+    if review.status == "adopted" {
+        if review.record is .Some(record) {
+            if record.calibration is .Some(candidate) {
+                let cal = candidate.clone()
+                preserve_settings(mut cal,.Some(epoch.clone()))
+                let method = if !req.last { "auto_segment" } else if req.main { "auto_on_move" } else { "auto_per_match" }
+                let label = if !req.last { "auto segment ${req.lo}-${req.hi+1} (camera moved mid-match)" }
+                            else if req.main { "auto: camera moved" } else { "auto per-match (corner)" }
+                let source = c_source(req.event,camera,method)
+                if req.segment {
+                    let position:Map<str,std.json.Value> = Map.new()
+                    cp_field(mut position,"match_key",req.key)
+                    cp_field(mut position,"from_frame",req.lo)
+                    cp_field(mut position,"until_frame",req.hi+1)
+                    cp_field(mut source,"segment",position)
+                }
+                cp_field(mut source,"auto_tags",record.auto_tags)
+                cp_field(mut source,"manual_tags",record.manual_tags)
+                cp_field(mut source,"metrics",review.metrics)
+                cp_field(mut source,"match_key",req.key)
+                cp_field(mut source,"base_epoch",epoch.version_id)
+                cp_field(mut source,"timestamp",req.hi.to_f64()/req.fps)
+                if (try cal.prepare()) is .Ok(prepared) {
+                    let saved:Option<str> = try cal_save_version(req.event,camera,cal.clone(),.Some(req.key.clone()),
+                                             .Some(label.clone()),source)
+                    if saved is .Some(version) {
+                        id = .Some(version.clone())
+                        if req.last { selected.insert(camera.clone(),version.clone()) }
+                        panel.calibration = .Some(move prepared)
+                        panel.view.calibration = .Some(move cal)
+                    }
+                }
+            }
+        }
+        if id.is_none() { review.status = "dropped"; review.reason = "The corrected calibration could not be saved." }
+    }
+    let elapsed = (elapsed_s(start)*10.0).round_ties_even()/10.0
+    let summary:Map<str,std.json.Value> = Map.new()
+    cp_field(mut summary,"status",review.status)
+    cp_field(mut summary,"version_id",id)
+    cp_field(mut summary,"epoch_checked",epoch.version_id)
+    cp_field(mut summary,"metrics",review.metrics)
+    cp_field(mut summary,"reason",review.reason)
+    cp_field(mut summary,"seconds",elapsed)
+    for key in summary.keys_view() { entry.insert(key.clone(),c_item(summary,key)) }
+    cp_field(mut entry,"created_at",now())
+    cp_field(mut entry,"job_outcome",review.status)
+    entry.insert("preview",.Null)
+    if req.last && review.preview is .Some(bytes) {
+        let file = "${prefix}__${req.key}.jpg"
+        if (try std.sys.Fs.write_atomic(file,bytes)) is .Ok(_) { cp_field(mut entry,"preview",std.path.file_name(file) ?? "") }
+    }
+    if rejected {
+        entry.insert("status",.Str("rejected"))
+        for key in ["rejected_version","prev_status","rejected_at"] { entry.insert(key.clone(),c_item(previous,key)) }
+    }
+    if review.status == "kept" || review.status == "failed_kept" { cp_field(mut summary,"version_id",epoch.version_id) }
+    if req.last { log.insert(req.key.clone(),cj(entry)); c_save("$prefix.json",log) ?? () }
+    cj(summary)
+}
+
+priv fn corner_checks(job:Job,info:vision.VideoInfo,plan:inference.Windows,field:vision.FieldModel,
+                      mut out:ViewPlan,mut selected:Map<str,str>)
+        needs {std.sys.Fs,std.sys.Clock,std.sys.Random,vision.Media,hud.Draw,vision.TagJudge,vision.KeypointDetector} {
+    let event = text_field(job.event.data,"event_key")
+    if event.is_empty() || job.input.key.is_empty() || plan.ranges.is_empty() ||
+       !inference.enabled(job.input.config,"corner_per_match_calib",true) { return }
+    let lo = plan.ranges[0].first
+    let hi = plan.ranges[plan.ranges.len()-1].last
+    let corners:Vec<vision.CameraView> = []
+    for panel in out.views {
+        if vision.is_main_camera(panel.view.name) || panel.view.camera.is_some() { continue }
+        corners.push(panel.view.clone())
+        if panel.view.active_until_frame is .Some(end) {
+            if end > lo+1 { hi = std.num.min(hi,end-1) }
+        }
+    }
+    if corners.is_empty() { return }
+    if !vision.has_apriltag() {
+        let unavailable:Map<str,std.json.Value> = Map.new()
+        for view in corners {
+            let review = CornerReview{status:"failed_kept",reason:"Local AprilTag detector unavailable. Using the selected camera calibration without verification."}
+            let entry:Map<str,std.json.Value> = Map.new()
+            cp_field(mut entry,"status",review.status)
+            cp_field(mut entry,"reason",review.reason)
+            cp_field(mut entry,"version_id",selected.lookup(view.name))
+            unavailable.insert(view.name.clone(),cj(entry))
+        }
+        cp_field(mut out.report,"corner_calibration",unavailable)
+        return
+    }
+    let started = std.sys.Clock.now()
+    let checks = vision.inspect_cameras(job.input.video,lo,hi,corners,out.mirrors,field,!out.report.contains("camera_segments")) ?? Map.new()
+    let share = (std.sys.Clock.now()-started)/corners.len()
+    let results = c_map(c_item(out.report,"corner_calibration"))
+    let active:Vec<inference.View> = []
+    for panel in out.views {
+        let name = panel.view.name
+        if vision.is_main_camera(name) || panel.view.camera.is_some() { active.push(panel.clone()); continue }
+        let .Some(epoch) = vision.select_epoch(c_versions(event,name),job.input.key,true) else { active.push(panel.clone()); continue }
+        let log = c_read("${per_prefix(event,name)}.json")
+        let req = CornerRequest{event:event.clone(),key:job.input.key.clone(),video:job.input.video.clone(),
+            config:job.input.config.clone(),lo:lo,hi:hi,fps:info.fps,prior:c_map(c_item(log,job.input.key))}
+        for layout in out.mirrors { if layout.name == name { req.flip = .Some(layout.clone()) } }
+        let start = std.sys.Clock.now()-share
+        let review = if checks.lookup(name) is .Some(found) { assess_corner(req,panel,field,epoch,found) } else {
+            CornerReview{status:if inference.enabled(req.config,"corner_drop_on_fail",true) { "dropped" } else { "failed_kept" },
+                         reason:"The camera check failed. Check the video and local AprilTag detector."}
+        }
+        let next = panel.clone()
+        let summary = store_corner(req,mut next,epoch,mut review,mut selected,start,c_item(out.report,"endgame_cutoff"))
+        if review.status != "dropped" { active.push(move next) }
+        results.insert(name.clone(),move summary)
+    }
+    out.views = move active
+    cp_field(mut out.report,"corner_calibration",results)
+}

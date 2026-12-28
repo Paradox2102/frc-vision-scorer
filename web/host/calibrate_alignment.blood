@@ -1,0 +1,143 @@
+namespace host
+
+priv fn alignment_count() -> u64 needs {std.sys.Env} {
+    std.num.clamp(std.num.parse_u64(std.sys.Env.var("CALIB_CHECK_SAMPLE_FRAMES") ?? "5") ?? 5,1u64,1000000)
+}
+
+priv fn alignment_enabled(name:str) -> bool needs {std.sys.Env} {
+    let value = std.text.lower(std.sys.Env.var(name) ?? "1")
+    value != "0" && value != "false"
+}
+
+priv fn record_cal_error(event:str,name:str,key:str,epoch:str,error:f64) needs {std.sys.Fs,std.sys.Clock} {
+    if key.is_empty() { return }
+    let path = drift_path(event)
+    let data = c_read(path)
+    let panel = c_map(c_item(data,name))
+    let row:Map<str,std.json.Value> = Map.new()
+    cp_field(mut row,"error_m",(error*1000.0).round_ties_even()/1000.0)
+    cp_field(mut row,"epoch",epoch)
+    row.insert("at",.Str(now()))
+    cp_field(mut panel,key,row)
+    cp_field(mut data,name,panel)
+    c_save(path,data) ?? ()
+}
+
+priv fn save_proposal(req:CornerRequest,version:vision.Version,panel:inference.View,field:vision.FieldModel)
+        -> bool needs {std.sys.Fs,std.sys.Clock,vision.Media,vision.TagJudge,vision.KeypointDetector} {
+    if version.calibration.mode != "camera" && version.calibration.mode != "pinhole" { return false }
+    let request = vision.AutoRequest{match_key:req.key.clone(),camera:panel.view.name.clone(),epoch:.Some(version.clone()),
+        created_at:now(),force_resolve:true,masks:panel.view.masks.clone(),config:corner_config(req)}
+    let solved = vision.run_camera(req.video,panel.view.crop,field,request) ?? return false
+    let record = solved.result.record
+    if record.status != "ready" { return false }
+    let .Some(cal) = record.calibration else { return false }
+    let row:Map<str,std.json.Value> = Map.new()
+    cp_field(mut row,"calibration",cal)
+    cp_field(mut row,"base_epoch",version.version_id)
+    cp_field(mut row,"created_at",record.created_at)
+    let summary = c_map(cj(record.metrics))
+    cp_field(mut summary,"reason",record.reason)
+    cp_field(mut summary,"passed",true)
+    cp_field(mut row,"summary",summary)
+    let path = pending_path(req.event,panel.view.name)
+    let pending = c_read(path)
+    cp_field(mut pending,req.key,row)
+    c_save(path,pending) ?? return false
+    true
+}
+
+priv fn camera_request(job:Job,panel:inference.View,mirrors:[vision.CameraLayout],lo:u64,hi:u64,fps:f64)
+        -> CornerRequest needs {std.sys.Fs,std.sys.Env} {
+    let event = text_field(job.event.data,"event_key")
+    let name = panel.view.name
+    let log = c_read("${per_prefix(event,name)}.json")
+    let req = CornerRequest{event:event.clone(),key:job.input.key.clone(),video:job.input.video.clone(),
+        config:job.input.config.clone(),lo:lo,hi:hi,fps:fps,main:vision.is_main_camera(name),
+        prior:c_map(c_item(log,job.input.key))}
+    if req.main { cp_field(mut req.config,"calib_drift_max_m",c_auto_cfg("main").drift_max_m) }
+    for layout in mirrors { if layout.name == name { req.flip = .Some(layout.clone()) } }
+    req
+}
+
+priv fn main_review(req:CornerRequest,panel:inference.View,field:vision.FieldModel,epoch:vision.Version,
+                   samples:[Vec<vision.Correspondence>],force:bool) -> CornerReview
+        needs {std.sys.Fs,std.sys.Clock,std.sys.Env,vision.Media,hud.Draw,vision.TagJudge,vision.KeypointDetector} {
+    let cfg = c_auto_cfg("main")
+    let .Some(cam) = panel.calibration else { return CornerReview{status:"dropped",reason:"No main camera pose."} }
+    let check = cam.alignment(samples,cfg.check_min_tags)
+    let error = check.best_m ?? std.f64.INFINITY
+    let holds = error <= cfg.drift_max_m
+    let out = CornerReview{status:"dropped",reason:"The previous calibration does not hold on these frames."}
+    cp_field(mut out.metrics,"check_best_m",check.best_m)
+    cp_field(mut out.metrics,"check_tags",check.n_tags)
+    if !force && holds {
+        out.status = "kept"
+        out.reason = "The previous calibration holds over ${check.n_tags} tags."
+        return move out
+    }
+    if req.retile { out.reason = "The feed changed with the other cameras. The calibration no longer holds."; return move out }
+    if req.key.is_empty() || req.event.is_empty() { out.reason = "Missing event or match key."; return move out }
+    if text_field(req.prior,"status") == "rejected" { out.reason = "The operator rejected this match's calibration."; return move out }
+    corner_solve(req,panel,field,epoch,mut out)
+    if out.record is .Some(record) {
+        if record.calibration is .Some(candidate) {
+            if (try candidate.prepare()) is .Ok(ready) {
+                let after = ready.alignment(samples,cfg.check_min_tags)
+                cp_field(mut out.metrics,"recheck_best_m",after.best_m)
+                cp_field(mut out.metrics,"recheck_tags",after.n_tags)
+                if (after.best_m ?? 0.0) > cfg.drift_max_m {
+                    out.status = "dropped"
+                    out.reason = "The proposed calibration failed the independent drift check."
+                }
+            }
+        }
+    }
+    if out.status != "adopted" && holds {
+        out.status = "kept"
+        out.reason = "${out.reason} The earlier pose still passes the tag check."
+    }
+    out
+}
+
+priv fn verify_alignment(job:Job,info:vision.VideoInfo,plan:inference.Windows,field:vision.FieldModel,
+                         mut out:ViewPlan,mut selected:Map<str,str>)
+        needs {std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Random,vision.Media,hud.Draw,vision.TagJudge,vision.KeypointDetector}
+        fails {inference.Error} {
+    if !alignment_enabled("CALIB_CHECK_ENABLED") || plan.ranges.is_empty() || !vision.has_apriltag() { return }
+    let index = for i in 0..out.views.len() { if out.views[i].view.name == "main" { break i } } else { return }
+    let panel = out.views[index].clone()
+    let .Some(camera) = panel.calibration else { return }
+    let cfg = c_auto_cfg("main")
+    let window = plan.ranges[0]
+    let samples = vision.alignment_samples(job.input.video,panel.view,out.mirrors,field,window.first,window.last,alignment_count()) ?? return
+    let check = camera.alignment(samples,cfg.check_min_tags)
+    cp_field(mut out.report,"alignment_check",check)
+    let .Some(error) = check.best_m else { return }
+    let cutoff = c_num(c_map(c_item(out.report,"endgame_cutoff")),"cutoff_frame",0.0)
+    let hi = plan.ranges[plan.ranges.len()-1].last
+    if cutoff > window.first.to_f64() { hi = std.num.min(hi,cutoff.to_u64()) }
+    let req = camera_request(job,panel,out.mirrors,window.first,hi,info.fps)
+    if error <= cfg.drift_max_m { clear_cal_drift(req.event,"main",req.key) ?? (); return }
+    let .Some(epoch) = vision.select_epoch(c_versions(req.event,"main"),req.key,true) else { return }
+    let prompt = "/calibrate?match=${req.key}&camera=main"
+    let reason = "Calibrate manually at $prompt."
+    if inference.enabled(req.config,"calib_auto_on_move",true) && !req.key.is_empty() {
+        let started = std.sys.Clock.now()
+        let review = main_review(req,panel,field,epoch,samples,true)
+        if review.status == "dropped" { review.status = "failed" }
+        let row = store_corner(req,mut out.views[index],epoch,mut review,mut selected,started,.Null)
+        out.report.insert("main_calibration",move row)
+        if review.status == "adopted" {
+            cp_field(mut out.report,"calibration_version",selected.lookup("main"))
+            clear_cal_drift(req.event,"main",req.key) ?? ()
+            return
+        }
+        reason = "${review.reason} $reason"
+    } else if alignment_enabled("CALIB_AUTOFIX_ENABLED") && !req.key.is_empty() {
+        if save_proposal(req,epoch,panel,field) { reason = "A corrected pose is available for review at $prompt." }
+    }
+    record_cal_error(req.event,"main",req.key,epoch.version_id,error)
+    let metres = (error*100.0).round_ties_even()/100.0
+    fail inference.Error{message:"Calibration drift for the main camera on ${req.key}. AprilTags are $metres m off. $reason"}
+}

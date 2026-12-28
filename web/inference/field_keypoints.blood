@@ -1,0 +1,72 @@
+namespace inference
+
+@derive(std.Json)
+pub struct FieldSpec { season:str,names:Option<Vec<str>> = .None,count:u64,height:u32,width:u32 }
+
+priv fn compatible(spec:FieldSpec,season:str,landmarks:[vision.FieldKeypoint]) -> bool {
+    if spec.season != season || spec.count != landmarks.len() || spec.count == 0 { return false }
+    if spec.width == 0 || spec.height == 0 || spec.width > 8192 || spec.height > 8192 { return false }
+    if spec.names is .Some(names) {
+        if names.len() != landmarks.len() { return false }
+        for i in 0..names.len() { if names[i] != landmarks[i].name { return false } }
+    }
+    true
+}
+
+priv struct Letterbox { image:vision.Frame,scale:f64,x:u32,y:u32 }
+
+priv fn field_input(image:vision.Frame,spec:FieldSpec) -> Letterbox needs {vision.Media} fails {Error} {
+    if !image.valid() { fail problem("Invalid field model input") }
+    let scale = std.num.min(spec.width.to_f64()/image.width.to_f64(),spec.height.to_f64()/image.height.to_f64())
+    let w = std.num.max(1u32,(image.width.to_f64()*scale).round_ties_even().to_u32())
+    let h = std.num.max(1u32,(image.height.to_f64()*scale).round_ties_even().to_u32())
+    let x = (spec.width-w)/2
+    let y = (spec.height-h)/2
+    let resized = image.resize(w,h) ?? fail problem("Cannot resize field image")
+    let canvas = vision.Frame.black(spec.width,spec.height) ?? fail problem("Cannot allocate field image")
+    std.slice.fill(mut canvas.bgr,114)
+    // The torch model consumes RGB. Keep the same wire framing as all
+    // other packed image tensors, with the channel order expected by it.
+    for j in 0..h.to_u64() {
+        let row = ((j+y.to_u64())*spec.width.to_u64()+x.to_u64())*3
+        for i in 0..w.to_u64() {
+            let at = (j*w.to_u64()+i)*3
+            canvas.bgr[row+i*3] = resized.bgr[at+2]
+            canvas.bgr[row+i*3+1] = resized.bgr[at+1]
+            canvas.bgr[row+i*3+2] = resized.bgr[at]
+        }
+    }
+    Letterbox{image:move canvas,scale:scale,x:x,y:y}
+}
+
+pub fn Worker.field_keypoints(mut worker:Worker,image:vision.Frame,model:str,season:str,
+                              points:[vision.FieldKeypoint]) -> vision.PredictionSet needs {vision.Media} fails {Error} {
+    let stub = vision.Frame.black(1,1) ?? fail problem("Cannot prepare model request")
+    let info = worker.request(stub,"field_spec",model,Map.new())?
+    let .Some(spec) = info.field_spec else { fail problem("Missing field model metadata") }
+    if !compatible(spec,season,points) { fail problem("Field model does not match the $season landmarks") }
+    let input = field_input(image,spec)?
+    let data = worker.request(input.image,"field_keypoints",model,Map.new())?
+    if data.vectors.len() != spec.count || data.probabilities.len() != spec.count { fail problem("Missing field keypoints") }
+    let uv:Vec<vision.XY> = []
+    for row in data.vectors {
+        if row.len() != 2 { fail problem("Invalid field keypoint coordinates") }
+        // Match the float32 post-processing of the model's training wrapper.
+        let u = (row[0].to_f32()*spec.width.to_f32()-input.x.to_f32())/input.scale.to_f32()
+        let v = (row[1].to_f32()*spec.height.to_f32()-input.y.to_f32())/input.scale.to_f32()
+        uv.push(vision.xy(u.to_f64(),v.to_f64()))
+    }
+    vision.PredictionSet{uv:move uv,vis_prob:data.probabilities.clone()}
+}
+
+test "field model inputs use centered RGB padding and reject unrelated metadata" {
+    provide {vision.Media} {
+        let image = vision.Frame{width:2,height:1,bgr:[2u8,3,4,8,7,6]}
+        let spec = FieldSpec{width:2,height:3,count:1,season:"2026"}
+        let input = field_input(image,spec)?
+        assert input.scale == 1.0 && input.x == 0 && input.y == 1
+        assert input.image.bgr[0] == 114 && input.image.bgr[6] == 4 && input.image.bgr[8] == 2
+        assert input.image.bgr[9] == 6 && input.image.bgr[11] == 8 && input.image.bgr[12] == 114
+        assert !compatible(spec,"2025",[])
+    }
+}

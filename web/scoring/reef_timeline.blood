@@ -1,0 +1,131 @@
+namespace scoring
+
+@derive(std.Json)
+pub struct BranchTrace {
+    key:str, in_auto:bool, in_final:bool, score:Vec<f64>, weight:Vec<f64>
+    best_valid:f64 = 1.0, cams:Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct SlotSolution {
+    key:str,alliance:str,branch:str,level:str,in_auto:bool,in_final:bool
+    @std.Json(rename:"case") kind:str
+    window:Option<Vec<f64>> = .None,fill_t:Option<f64> = .None,remove_t:Option<f64> = .None
+    conf:Option<f64> = .None,conf_level:str = "none",margin:f64 = 0.0,n_before:u64 = 0,n_after:u64 = 0
+    remove_conf:Option<f64> = .None,seen_weight:f64 = 0.0,best_valid:f64,cams:Vec<str>
+    false_full_frac:Option<f64> = .None,false_full_run_s:Option<f64> = .None,note:str = ""
+}
+
+priv fn branch_likelihood(value:f64) -> f64 {
+    if !value.is_finite() {return 0.0}
+    std.num.max(-2.5,std.num.min(2.5,(value-0.20)/0.08))
+}
+
+priv fn empty_slot(mut s:SlotSolution,t:Vec<f64>,score:Vec<f64>,weight:Vec<f64>) {
+    let seen:u64 = 0
+    let full:u64 = 0
+    let last:f64 = -1e9
+    let start:f64 = -1e9
+    let longest:f64 = 0.0
+    for i in 0..t.len() {
+        if weight[i] <= 0.1 {continue}
+        seen += 1
+        if score[i] < 0.40 {continue}
+        if t[i]-last > 1.0 {start = t[i]}
+        last = t[i]
+        full += 1
+        longest = std.num.max(longest,t[i]-start)
+    }
+    if seen == 0 {return}
+    s.false_full_frac = .Some(rounded(full.to_f64()/seen.to_f64(),3))
+    s.false_full_run_s = .Some(rounded(longest,3))
+}
+
+/// Infer a fill, or a fill and later removal, from time-ordered camera
+/// evidence constrained by the two official branch snapshots. Entries with
+/// zero weight represent occlusions. Solutions use source video seconds.
+pub fn solve_slot(t:Vec<f64>,trace:BranchTrace,p:Periods) -> SlotSolution {
+    let key = trace.key
+    let kind = if trace.in_auto {if trace.in_final {"auto"} else {"knocked_off"}}
+               else if trace.in_final {"teleop"} else {"empty"}
+    let side = if key.starts_with("blue_") {"blue"} else {"red"}
+    let i = side.len()+1
+    let valid = key.len() == i+3
+    let s = SlotSolution {key:key.clone(),alliance:side,branch:if valid {key[i..(i+1)].clone()} else {""},
+        level:if valid {key[(i+1)..key.len()].clone()} else {""},in_auto:trace.in_auto,in_final:trace.in_final,
+        kind:kind.clone(),best_valid:rounded(trace.best_valid,3),cams:trace.cams.clone()}
+    if trace.score.len() != t.len() || trace.weight.len() != t.len() {
+        s.note = "inconsistent sample counts"
+        return s
+    }
+    let lo = if trace.in_auto {p.auto_start_s} else {p.auto_end_s}
+    let hi = if trace.in_auto {p.auto_end_s+3.0} else {p.match_end_s+1.0}
+    let w:Vec<f64> = []
+    let x:Vec<f64> = []
+    let seen:f64 = 0.0
+    for j in 0..t.len() {
+        let weight = if trace.score[j].is_finite() {std.num.min(2.5,otherwise(trace.weight[j],0.0))} else {0.0}
+        w.push(weight)
+        x.push(weight*branch_likelihood(trace.score[j]))
+        if kind == "empty" || (t[j] >= lo-8.0 && t[j] <= hi+8.0) {seen += weight}
+    }
+    s.seen_weight = rounded(seen,3)
+    if kind == "empty" {empty_slot(mut s,t,trace.score,w); return s}
+    s.window = .Some([rounded(lo,3),rounded(hi,3)])
+    let result = if kind == "knocked_off" {removed_branch(t,x,p)} else {change_point(t,x,lo,hi,2.0)}
+    let .Some(r) = result else {s.note = "no samples in window"; return s}
+    let count = side_counts(t,w,r.at,r.margin)
+    s.margin = rounded(r.margin,3)
+    s.n_before = count.before; s.n_after = count.after
+    if r.removed is .Some(end) {
+        s.remove_conf = .Some(rounded(side_counts(t,w,end,r.margin_end).confidence,3))
+    }
+    if seen < 3.0 || trace.best_valid <= 0.0 {s.note = "unseen"; return s}
+    s.fill_t = .Some(r.at)
+    s.remove_t = r.removed
+    let conf = count.confidence
+    if r.at-lo < 0.2 || hi-r.at < 0.2 {
+        s.note = if r.at-lo < 0.2 {"pinned to window start"} else {"pinned to window end"}
+        conf = std.num.min(conf,0.59)
+    }
+    if trace.best_valid < 0.3 {
+        conf = std.num.min(conf,0.59)
+        if s.note != "" {s.note.push("; ")}
+        s.note.push("oblique view only")
+    }
+    s.conf = .Some(rounded(conf,3))
+    s.conf_level = confidence_level(conf)
+    s
+}
+
+priv fn slot_record(solution:SlotSolution) -> std.json.Value {
+    let row = solution.clone()
+    if row.fill_t is .Some(t) {row.fill_t = .Some(rounded(t,3))}
+    if row.remove_t is .Some(t) {row.remove_t = .Some(rounded(t,3))}
+    json(row)
+}
+
+test "the 2025 solver distinguishes a permanent placement from a removal and an unseen slot" {
+    let t:Vec<f64> = []
+    let b = BranchTrace {key:"blue_AL4",in_auto:true,in_final:false,score:[],weight:[]}
+    for i in 0..1700u64 {
+        t.push(i.to_f64()/10.0)
+        b.score.push(if i >= 100 && i < 520 {0.8} else {0.03})
+        b.weight.push(if i >= 190 && i <= 250 {0.0} else {1.0})
+    }
+    let p = Periods {auto_start_s:5.0,auto_end_s:20.0,teleop_start_s:23.0,match_end_s:160.0}
+    let lost = solve_slot(t,b,p)
+    assert lost.kind == "knocked_off" && lost.fill_t == .Some(10.0) && lost.remove_t == .Some(52.0)
+    assert lost.conf_level == "high" && coral_points(lost.level,lost.kind) == 0
+    b.in_auto = false; b.in_final = true
+    for i in 0..1700u64 {b.score[i] = if i >= 811 {0.63} else {0.08}}
+    let final = solve_slot(t,b,p)
+    assert final.fill_t == .Some(81.1) && final.conf_level == "high" && coral_points(final.level,final.kind) == 5
+    assert reef_clock(81.1,p) == "T 1:17"
+    b.in_final = false
+    let empty = solve_slot(t,b,p)
+    assert empty.false_full_run_s == .Some(88.8)
+    b.in_final = true; b.weight = zeros(1700)
+    let unseen = solve_slot(t,b,p)
+    assert unseen.fill_t.is_none() && unseen.note == "unseen"
+}

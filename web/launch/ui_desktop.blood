@@ -1,0 +1,63 @@
+namespace launch
+
+priv extern service Window {
+    fn open(url:[u8]) -> i32 = "pxui_open"
+    fn poll() -> i32 = "pxui_poll"
+    fn close() = "pxui_close"
+}
+
+priv fn ui_desktop_entry(root:str) -> str {
+    // Exec is first unescaped as a desktop-entry string, then as a quoted argv.
+    let exe=root.replace("%","%%").replace("\\","\\\\\\\\")
+    for ch in ["\"",r#"$"#,"`"] {exe=exe.replace(ch,"\\\\$ch")}
+    let icon=root.replace("\\","\\\\")
+    "[Desktop Entry]\nType=Application\nName=Parallax Launcher\nExec=\"$exe/parallax\" desktop\nIcon=$icon/web/static/brand/apple-touch-icon.png\nTerminal=false\nCategories=Utility;\n"
+}
+
+priv fn ui_app_script(root:str) -> str {
+    let exe=root.replace("'","'\\''")
+    "#!/bin/sh\nexec '$exe/parallax' desktop\n"
+}
+
+priv fn ui_file(path:str,body:str,mode:u32) needs {std.sys.Fs} fails {Error} {
+    let dir=std.path.parent(path) ?? fail problem("Invalid desktop path")
+    std.sys.Fs.make_dir_all(dir) ?? fail problem("Cannot create $dir")
+    let (pid,n)=std.sys.Fs.temp_seed("desktop")
+    let temp="$path.$pid.$n.tmp"
+    let fd=std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp),.CreateNew,mode) ?? fail problem("Cannot create $path")
+    errdefer {std.sys.Fs.remove(temp) ?? ()}
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,std.bytes.of_str(body)) ?? fail problem("Cannot write $path")
+    std.sys.Fs.sync(fd,.Stable) ?? fail problem("Cannot flush $path")
+    std.sys.Fs.rename(temp,path) ?? fail problem("Cannot install $path")
+}
+
+priv fn ui_shortcut() -> str needs {std.sys.Env,std.sys.Fs,std.sys.Process} fails {Error} {
+    let home=std.sys.Env.var_non_empty("HOME") ?? fail problem("No home directory available.")
+    let root=std.sys.Fs.resolve(".") ?? fail problem("Missing checkout.")
+    if root.contains("\n") || root.contains("\r") {fail problem("Invalid checkout path.")}
+    if std.os.target() is .Linux {
+        let path=std.path.join(home,".local/share/applications/parallax-launcher.desktop")
+        ui_file(path,ui_desktop_entry(root),493)?
+        return path
+    }
+    if std.os.target() is .MacOs {
+        let bundle=std.path.join(home,"Applications/Parallax Launcher.app")
+        let release=version().replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
+        let plist="<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n"
+        plist.push("<key>CFBundleName</key><string>Parallax Launcher</string>\n")
+        plist.push("<key>CFBundleIdentifier</key><string>org.paradox2102.parallax.launcher</string>\n")
+        plist.push("<key>CFBundlePackageType</key><string>APPL</string>\n")
+        plist.push("<key>CFBundleExecutable</key><string>parallax</string>\n")
+        plist.push("<key>CFBundleVersion</key><string>$release</string>\n</dict>\n</plist>\n")
+        ui_file("$bundle/Contents/Info.plist",plist,420)?
+        ui_file("$bundle/Contents/MacOS/parallax",ui_app_script(root),493)?
+        return bundle
+    }
+    fail problem("Desktop shortcuts require Linux or macOS.")
+}
+
+test "desktop commands preserve spaces, apostrophes and field codes" {
+    assert ui_desktop_entry("/my 100% app").contains("Exec=\"/my 100%% app/parallax\" desktop")
+    assert ui_app_script("/Sam's Mac").contains("exec '/Sam'\\''s Mac/parallax' desktop")
+}

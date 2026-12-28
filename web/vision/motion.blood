@@ -1,0 +1,238 @@
+namespace vision
+
+@derive(Copy)
+pub struct MotionConfig {
+    stride_sec:f64 = 3.0, move_px:f64 = 8.0, min_side:u64 = 3,
+    noise_k:f64 = 4.0, agree_frac:f64 = 0.6, single_tag_k:f64 = 1.5
+}
+
+@derive(Copy)
+pub struct TagSample { time:f64, center:XY }
+pub struct TagTrack { id:u32, rows:Vec<TagSample> }
+
+@derive(std.Json)
+pub struct MotionStep { n:u64, step_px:f64, t_s:f64, noise_px:f64 }
+
+@derive(std.Json)
+pub struct Motion {
+    moved:bool = false
+    t_s:Option<f64> = .None
+    shift_px:f64 = 0.0
+    stepping:Vec<u32> = []
+    two_sided:Vec<u32> = []
+    per_tag:Map<str,MotionStep> = Map.new()
+    samples:u64 = 0
+}
+
+priv fn center_track(rows:[TagSample],lo:u64,hi:u64) -> XY {
+    let xs:Vec<f64> = []
+    let ys:Vec<f64> = []
+    for i in lo..hi { xs.push(rows[i].center.x); ys.push(rows[i].center.y) }
+    xy(median_number(mut xs),median_number(mut ys))
+}
+
+priv fn track_noise(rows:[TagSample],lo:u64,hi:u64,p:XY) -> f64 {
+    let errors:Vec<f64> = []
+    for i in lo..hi { errors.push(p.distance(rows[i].center)) }
+    median_number(mut errors)
+}
+
+priv fn best_split(rows:[TagSample],min_side:u64) -> MotionStep {
+    let best = MotionStep{n:rows.len(),step_px:0.0,t_s:0.0,noise_px:0.0}
+    let score = -std.f64.INFINITY
+    for k in min_side..(rows.len()-min_side+1) {
+        let a = center_track(rows,0,k)
+        let b = center_track(rows,k,rows.len())
+        let shift = a.distance(b)
+        let noise = std.num.max(track_noise(rows,0,k,a),track_noise(rows,k,rows.len(),b))
+        let value = shift-3.0*noise
+        if value <= score { continue }
+        score = value
+        best.step_px = shift
+        best.noise_px = noise
+        best.t_s = (rows[k-1].time+rows[k].time)/2.0
+    }
+    best
+}
+
+// Each tag nominates its strongest change point. Other tags vote only if
+// tracked on both sides of that time. This filters partial occlusion and
+// misdetections, and imposes a stronger displacement gate on one-tag crops.
+pub fn analyze_tracks(tracks:[TagTrack],cfg:MotionConfig=MotionConfig{}) -> Motion {
+    let result = Motion{}
+    if cfg.min_side == 0 { return move result }
+    let eligible:Vec<TagTrack> = []
+    let candidates:Vec<f64> = []
+    for track in tracks {
+        if track.rows.len()/2 < cfg.min_side { continue }
+        let item = track.clone()
+        item.rows.sort_by { a,b => if a.time < b.time { .Less } else if a.time > b.time { .Greater } else { .Equal } }
+        let split = best_split(item.rows,cfg.min_side)
+        if split.step_px >= cfg.move_px && split.step_px >= cfg.noise_k*split.noise_px+1.0 { candidates.push(split.t_s) }
+        split.step_px = (split.step_px*100.0).round_ties_even()/100.0
+        split.noise_px = (split.noise_px*100.0).round_ties_even()/100.0
+        split.t_s = (split.t_s*10.0).round_ties_even()/10.0
+        result.per_tag.insert("${item.id}",move split)
+        eligible.push(move item)
+    }
+    let best:f64 = 0.0
+    for t in candidates {
+        let both:Vec<u32> = []
+        let agree:Vec<u32> = []
+        let shifts:Vec<f64> = []
+        for item in eligible {
+            let rows = item.rows
+            let i:u64 = 0
+            while i < rows.len() && rows[i].time < t { i += 1 }
+            let j = i
+            while j < rows.len() && rows[j].time <= t { j += 1 }
+            if i < cfg.min_side || rows.len()-j < cfg.min_side { continue }
+            both.push(item.id)
+            let shift = center_track(rows,0,i).distance(center_track(rows,j,rows.len()))
+            if shift >= cfg.move_px { agree.push(item.id); shifts.push(shift) }
+        }
+        if agree.is_empty() { continue }
+        let fraction = agree.len().to_f64()/both.len().to_f64()
+        if fraction < best || (fraction == best && agree.len() <= result.stepping.len()) { continue }
+        best = fraction
+        let shift = median_number(mut shifts)
+        result.moved = fraction >= cfg.agree_frac && (both.len() >= 2 || shift >= cfg.move_px*cfg.single_tag_k)
+        result.t_s = .Some((t*10.0).round_ties_even()/10.0)
+        result.shift_px = (shift*10.0).round_ties_even()/10.0
+        result.two_sided = move both
+        result.stepping = move agree
+    }
+    result
+}
+
+pub fn Detection.center(hit:Detection) -> XY {
+    let x:f64 = 0.0
+    let y:f64 = 0.0
+    for p in hit.corners { x += p.x; y += p.y }
+    let n = std.num.max(1u64,hit.corners.len()).to_f64()
+    xy(x/n,y/n)
+}
+
+priv fn collect_motion(mut tracks:Vec<TagTrack>,t:f64,hits:[Detection]) {
+    for hit in hits {
+        let index = for i in 0..tracks.len() { if tracks[i].id == hit.id { break i } } else { tracks.len() }
+        if index == tracks.len() { tracks.push(TagTrack{id:hit.id,rows:[]}) }
+        tracks[index].rows.push(TagSample{time:t,center:hit.center()})
+    }
+}
+
+@derive(std.Json)
+pub struct EpochCheck {
+    best_m:Option<f64> = .None, n_tags:u64 = 0, min_tags_used:Option<u64> = .None
+    frames:u64 = 0, frames_used:u64 = 0
+}
+
+pub struct Inspection { motion:Motion, check:EpochCheck }
+
+priv struct Observations { tracks:Vec<TagTrack> = [], samples:u64 = 0, rows:Vec<Vec<Correspondence>> = [] }
+
+priv fn check_epoch(cal:CameraCalibration,samples:[Vec<Correspondence>]) -> EpochCheck {
+    let check = EpochCheck{frames:samples.len()}
+    let camera = cal.prepare() ?? return move check
+    for need in [3u64,2] {
+        let best = std.f64.INFINITY
+        for row in samples {
+            let (error,n) = camera.tag_alignment_error(row)
+            if n < need || !error.is_finite() { continue }
+            check.frames_used += 1
+            if error > best || (error == best && n >= check.n_tags) { continue }
+            best = error
+            check.n_tags = n
+        }
+        if check.frames_used > 0 {
+            check.min_tags_used = .Some(need)
+            check.best_m = rounded_number(best,1000.0)
+            break
+        }
+    }
+    check
+}
+
+// One ordered decode pass serves every corner camera, the sparse movement
+// scan and six epoch verification frames. Both endpoints are inclusive.
+pub fn inspect_cameras(path:str,lo:u64,hi:u64,views:[CameraView],mirrors:[CameraLayout],field:FieldModel,
+                       motion:bool=true,cfg:MotionConfig=MotionConfig{}) -> Map<str,Inspection>
+        needs {Media} fails {Error} {
+    let out:Map<str,Inspection> = Map.new()
+    if views.is_empty() || hi < lo { return move out }
+    let reader = Reader.open(path)?
+    defer Reader.close(move reader)
+    let info = reader.info
+    if info.frames == 0 || info.fps <= 0.0 || lo >= info.frames { fail .Decode }
+    let last = std.num.min(hi,info.frames-1)
+    let step = std.num.max(1u64,(cfg.stride_sec*info.fps).round_ties_even().to_u64())
+    let ids:Vec<u64> = []
+    let checks:Vec<u64> = []
+    if motion {
+        let index = lo
+        while index <= last { ids.push(index); index += step }
+    }
+    for i in 0..6u64 {
+        let index = lo+((last-lo).to_f64()*(i.to_f64()+0.5)/6.0).to_u64()
+        if !ids.contains(index) { ids.push(index) }
+        checks.push(index)
+    }
+    ids.sort()
+    let data = Vec.filled<Observations>(views.len(),Observations{})
+    for index in ids {
+        let frame = reader.at(index) ?? continue
+        for layout in mirrors { frame.orient(layout)? }
+        for i in 0..views.len() {
+            let crop = frame.crop(views[i].crop) ?? continue
+            let hits = crop.detect_tags(field.tag_family)?
+            if motion && (index-lo)%step == 0 {
+                collect_motion(mut data[i].tracks,index.to_f64()/info.fps,hits)
+                data[i].samples += 1
+            }
+            if checks.contains(index) {
+                let rows = field.correspondences(hits)?
+                for id in checks { if id == index { data[i].rows.push(rows.clone()) } }
+            }
+        }
+    }
+    for i in 0..views.len() {
+        let shifts = analyze_tracks(data[i].tracks,cfg)
+        shifts.samples = data[i].samples
+        let check = if views[i].calibration is .Some(cal) { check_epoch(cal,data[i].rows) } else { EpochCheck{} }
+        out.insert(views[i].name.clone(),Inspection{motion:move shifts,check:move check})
+    }
+    out
+}
+
+// The main camera uses inclusive evenly-spaced samples and its view masks.
+// Keep the field correspondences to validate a replacement pose against
+// exactly the same evidence before publishing a corrected epoch.
+pub fn alignment_samples(path:str,panel:CameraView,mirrors:[CameraLayout],field:FieldModel,
+                         lo:u64,hi:u64,count:u64) -> Vec<Vec<Correspondence>> needs {Media} fails {Error} {
+    if hi < lo || count == 0 || count > 1_000_000 { fail .Dimensions }
+    let reader = Reader.open(path)?
+    defer Reader.close(move reader)
+    let samples:Vec<Vec<Correspondence>> = []
+    for i in 0..count {
+        let t = (hi-lo).to_f64()*i.to_f64()/std.num.max(1u64,count-1).to_f64()
+        let frame = reader.at(lo+t.to_u64()) ?? continue
+        for mirror in mirrors { frame.orient(mirror)? }
+        let image = panel.extract(frame)?
+        let hits = image.detect_tags(field.tag_family)?
+        samples.push(field.correspondences(hits)?)
+    }
+    samples
+}
+
+pub fn Camera.alignment(camera:Camera,samples:[Vec<Correspondence>],min_tags:u64) -> EpochCheck {
+    let result = EpochCheck{frames:samples.len(),min_tags_used:.Some(min_tags)}
+    for rows in samples {
+        let (error,count) = camera.tag_alignment_error(rows)
+        if count < min_tags || !error.is_finite() { continue }
+        result.frames_used += 1
+        if error >= (result.best_m ?? std.f64.INFINITY) { continue }
+        result.best_m = .Some(error)
+        result.n_tags = count
+    }
+    result
+}

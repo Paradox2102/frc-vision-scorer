@@ -1,0 +1,103 @@
+namespace judge
+
+priv fn allowed(raw:str,extra:str) -> bool {
+    let host = std.text.lower(raw.trim())
+    if host.starts_with("[") {
+        let end = host.find("]") ?? return false
+        if end+1 < host.len() && host.byte(end+1) != ':' {return false}
+        host = host[1..end].clone()
+    } else if host.split(":").len() == 2 {
+        host = host[0..host.find(":") ?? host.len()].clone()
+    }
+    if host.is_empty() {return false}
+    if host == "127.0.0.1" || host == "localhost" || host == "::1" {return true}
+    for name in extra.split(",") { if host == std.text.lower(name.trim()) {return true} }
+    false
+}
+
+priv fn timing(start:u64) -> std.json.Value needs {std.sys.Clock} {
+    let now = std.sys.Clock.now()
+    let obj = std.json.object()
+    obj.push("model_s",real(round_to((now-std.num.min(start,now)).to_f64()/1e9,10000.0)))
+    std.json.ObjectBuilder.finish(move obj)
+}
+
+priv fn usage(input:u64,output:u64) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("input_tokens",number(input))
+    obj.push("output_tokens",number(output))
+    std.json.ObjectBuilder.finish(move obj)
+}
+
+priv fn generate_limit(raw:std.json.Value) -> u64 fails {Error} {
+    if raw.is_null() {return 1500}
+    if raw.as_f64() is .Some(n) {return std.num.clamp(n,1.0,4096.0).to_u64()}
+    let value = std.num.parse_i64((raw.as_str() ?? "").trim()) ?? fail bad("max_new_tokens must be an integer")
+    std.num.clamp(value,1i64,4096i64).to_u64()
+}
+
+priv fn generate(mut child:std.sys.IoChild,cfg:Config,req:std.json.Value,start:u64)
+        -> std.json.Value needs {std.sys.Clock} fails {Error} {
+    let prompt = text(req,"prompt")
+    if prompt.trim().is_empty() {fail bad("prompt (non-empty string) is required")}
+    let limit = generate_limit(field(req,"max_new_tokens"))?
+    let args = std.json.object()
+    let content = std.buf.new<std.json.Value>()
+    content.push(part("text",.Str(prompt.clone())))
+    args.push("op",.Str("generate")); args.push("max_new_tokens",number(limit))
+    args.push("content",.List(move content))
+    header(mut child,std.json.ObjectBuilder.finish(move args).encode())?
+    let res = response(mut child)?
+    let out = std.json.object()
+    out.push("model",.Str(cfg.name.clone()))
+    out.push("text",field(res,"text"))
+    out.push("usage",usage(field(res,"input_tokens").as_u64() ?? 0,field(res,"output_tokens").as_u64() ?? 0))
+    out.push("timing",timing(start))
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn systemone(mut child:std.sys.IoChild,cfg:Config,req:std.json.Value,start:u64)
+        -> std.json.Value needs {vision.Media,std.sys.Clock} fails {Error} {
+    let state = field(req,"state")
+    let images = decode_images(req)?
+    let .Object {keys,values} = field(req,"questions") else {fail problem("KeyError: missing questions")}
+    let answers = std.json.object()
+    let tokens:u64 = 0
+    for i in 0..keys.len() {
+        let q = build_question(keys[i],values[i],state,images.refs)?
+        let (value,input) = answer(mut child,cfg,q,images)?
+        answers.push(q.name,value)
+        tokens += input
+    }
+    let out = std.json.object()
+    out.push("model",.Str(cfg.name.clone()))
+    out.push("answers",std.json.ObjectBuilder.finish(move answers))
+    out.push("usage",usage(tokens,0))
+    out.push("timing",timing(start))
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn dispatch(mut child:std.sys.IoChild,cfg:Config,route:u64,host:str,mime:str,body:[u8])
+    -> std.json.Value needs {std.sys.Clock,std.sys.Fs,std.sys.Process,vision.Media} fails {Error} {
+    if route == 1 || route == 2 {
+        let obj = std.json.object()
+        obj.push("ok",.Bool(true));obj.push("model",.Str(cfg.name.clone()))
+        return std.json.ObjectBuilder.finish(move obj)
+    }
+    if route == 4 || route == 5 {
+        if !allowed(host,cfg.extra_hosts) {fail Error {status:403,message:"Host not allowed"}}
+        let head = mime.find(";") ?? mime.len()
+        if std.text.lower(mime[0..head].trim()) != "application/json" {
+            fail Error {status:415,message:"Content-Type must be application/json"}
+        }
+    }
+    let payload = std.json.Value.parse_bytes(body) ?? fail bad("invalid JSON body")
+    if !payload.is_object() {fail bad("body must be a JSON object")}
+    let start = std.sys.Clock.now()
+    match route {
+        3 => systemone(mut child,cfg,payload,start)?,
+        4 => generate(mut child,cfg,payload,start)?,
+        5 => transcribe(mut child,cfg,payload,start)?,
+        _ => fail Error {status:404,message:"not found"}
+    }
+}

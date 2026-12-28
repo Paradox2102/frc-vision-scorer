@@ -44,7 +44,7 @@ priv struct LiveRow {
 }
 @derive(std.Json)
 priv struct DrawBox {
-    slot:str,slot_id:u64,alliance:str,box:Vec<f64>,score:i64,ghost:bool=false
+    slot:str,slot_id:u64,alliance:str,box:Vec<f64>,score:i64,ghost:bool=false,mask_poly:Vec<Vec<i64>>=[]
 }
 @derive(std.Json)
 priv struct RadarPoint {
@@ -124,8 +124,14 @@ priv fn draw_list(tr:inference.Tracker,fused:Vec<inference.Fused>,scene:inferenc
             state:if t.missed>0 {"coasting"}else{"visible"},corner_only:t.corner,trail:move trail})
         let score=points.get(slot) ?? 0
         if t.box is .Some(b) {
+            let mask:Vec<Vec<i64>>=[]
+            if t.detection is .Some(k) {
+                for hit in fused[k].members {
+                    if !hit.outline.is_empty() && vision.is_main_camera(hit.camera) {mask=hit.outline.clone();break}
+                }
+            }
             draw.main.push(DrawBox{slot:slot.clone(),slot_id:t.id,alliance:t.alliance.clone(),
-                box:b.coords(),score:score,ghost:t.missed>0})
+                box:b.coords(),score:score,ghost:t.missed>0,mask_poly:move mask})
         }
         let col=t.detection ?? continue
         for item in fused[col].members {

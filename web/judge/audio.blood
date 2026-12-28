@@ -1,0 +1,73 @@
+namespace judge
+
+priv struct Word {start:f64,end:Option<f64>,text:str}
+
+priv fn word_times(chunks:std.json.Value) -> std.json.Value {
+    let words:Vec<Word> = []
+    let previous = 0.0
+    for i in 0..chunks.len() {
+        let .Some(c) = chunks.at_view(i) else {continue}
+        let word = text(c,"text").trim()
+        if word.is_empty() {continue}
+        let times = field(c,"timestamp")
+        let start = (times.at(0) ?? .Null).as_f64() ?? previous
+        let end = (times.at(1) ?? .Null).as_f64()
+        previous = end ?? start
+        words.push(Word {start:start,end:end,text:move word})
+    }
+    let last = 0.0
+    let rows = std.buf.new<std.json.Value>()
+    for i in 0..words.len() {
+        let start = std.num.max(last,words[i].start)
+        let finish = words[i].end ?? if i+1 < words.len() {words[i+1].start} else {words[i].start}
+        let row = std.buf.new<std.json.Value>()
+        row.push(real(round_to(start,100.0)))
+        row.push(real(round_to(std.num.max(start,finish),100.0)))
+        row.push(.Str(words[i].text.clone()))
+        rows.push(.List(move row))
+        last = start
+    }
+    .List(move rows)
+}
+
+priv fn audio_data(path:str) -> Vec<u8> needs {std.sys.Fs,std.sys.Process} fails {Error} {
+    if path.trim().is_empty() {fail bad("media_path (string) is required")}
+    let info = std.sys.Fs.stat(path) ?? fail bad("media_path not found")
+    if info.kind != .File {fail bad("media_path not found")}
+    let cmd = std.sys.argv_command(["ffmpeg","-nostdin","-v","error","-protocol_whitelist","file",
+        "-i",path.clone(),"-vn","-ac","1","-ar","16000","-f","s16le","-"])
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    let result = std.sys.run_bytes(cmd,536870912) ?? fail problem("cannot run FFmpeg")
+    if result.status != .Code(0) || result.truncated || result.timed_out || result.stdout.len()%2 != 0 {
+        fail problem("FFmpeg could not decode audio")
+    }
+    result.stdout.clone()
+}
+
+priv fn transcribe(mut child:std.sys.IoChild,cfg:Config,req:std.json.Value,start:u64) -> std.json.Value
+        needs {std.sys.Fs,std.sys.Process,std.sys.Clock} fails {Error} {
+    let path = text(req,"media_path")
+    for key in ["prompt","language"] {
+        let val = field(req,key)
+        if !val.is_null() && val.as_str().is_none() { fail bad("$key must be a string or null") }
+    }
+    let pcm = audio_data(path)?
+    let chunks = std.json.Value.Null
+    if !pcm.is_empty() {
+        let data = std.json.object()
+        data.push("op",.Str("transcribe"))
+        data.push("bytes",number(pcm.len()))
+        data.push("prompt",field(req,"prompt"))
+        data.push("language",req.get("language") ?? .Str("en"))
+        header(mut child,std.json.ObjectBuilder.finish(move data).encode())?
+        child.write_all(pcm) ?? fail problem("model audio transfer failed")
+        chunks = field(response(mut child)?,"chunks")
+    }
+    let out = std.json.object()
+    out.push("model",.Str(cfg.model.asr_name.clone()))
+    out.push("duration_s",real(round_to(pcm.len().to_f64()/32000.0,100.0)))
+    out.push("words",word_times(chunks))
+    out.push("timing",timing(start))
+    std.json.ObjectBuilder.finish(move out)
+}

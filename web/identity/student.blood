@@ -1,5 +1,6 @@
 namespace identity
 
+@derive(Copy)
 priv struct NearBumper {distance:f64,index:u64}
 
 // Preserve detector order for equal distances. A second bumper can veto a read.
@@ -56,6 +57,7 @@ priv fn sample_call(reads:[inference.Read],teams:[str],mut stats:Map<str,std.jso
     .Some(move probs)
 }
 
+@derive(Copy)
 priv struct Request {wid:u64,k:u64,target:Target,crop:vision.Rect}
 priv struct Batch {crops:Vec<vision.Frame> = [],colours:Vec<Option<str>> = []}
 
@@ -129,7 +131,7 @@ priv fn harvest(mut st:Stage,mut batch:Batch,img:vision.Frame,request:Request,bo
 priv fn read_student(mut worker:inference.Worker,mut st:Stage,batch:Batch,roster:Roster)
         needs {vision.Media,std.sys.Fs,std.sys.Env,std.sys.Clock} fails {Abort} {
     let start = std.sys.Clock.now()
-    let reads = inference.student_read(mut worker,batch.crops,roster.red.clone(),roster.blue.clone(),batch.colours) catch {
+    let reads = inference.student_read(mut worker,batch.crops,roster.red,roster.blue,batch.colours) catch {
         inference.Error {message} => fail abort(message)
     }
     if reads.len() != batch.crops.len() { fail abort("S1 returned invalid crop count") }

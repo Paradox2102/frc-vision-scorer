@@ -1,0 +1,152 @@
+namespace host
+
+priv fn cross_weights() -> Option<str> needs {std.sys.Env,std.sys.Fs} {
+    let root = inference.model_root()
+    let paths:Vec<str> = [std.sys.Env.var("FRC_BUMPER_MODEL") ?? "",
+        std.path.join(root,"runs/train/frc_bumpers_equipment_hardneg/weights/best.pt"),
+        std.path.join(root,"runs/train/frc_bumpers/weights/best.pt")]
+    for path in paths {
+        if path.is_empty() { continue }
+        let f = std.sys.Fs.open(path,.Read) ?? continue
+        defer std.sys.Fs.close_quiet(move f)
+        let info = std.sys.Fs.stat_fd(f) ?? continue
+        if info.len > 1024 { return .Some(path.clone()) }
+    }
+    .None
+}
+
+priv fn bumper_points(data:inference.Prediction) -> Vec<vision.Bumper> {
+    let points:Vec<vision.Bumper> = []
+    for box in data.boxes {
+        if box.len() < 6 || box[5] < 0.0 { continue }
+        let label = std.text.lower(data.names.get("${box[5].to_u64()}") ?? continue)
+        let blue = label.contains("blue")
+        if !blue && !label.contains("red") { continue }
+        let center = vision.xy((box[0]+box[2])*0.5,box[3])
+        points.push(vision.Bumper{blue:blue,point:center})
+    }
+    points
+}
+
+priv fn corner_epoch(event:str,key:str,camera:str) -> Option<vision.CameraCalibration> needs {std.sys.Fs} {
+    let record = c_read(auto_path(event,camera))
+    let status = text_field(record,"status")
+    if status == "ready" || status == "verified" || status == "confirmed" {
+        if (try vision.CameraCalibration.from_json(c_item(record,"calibration").encode())) is .Ok(cal) { return .Some(move cal) }
+    }
+    let .Some(version) = vision.select_epoch(c_versions(event,camera),key,false) else { return .None }
+    .Some(version.calibration.clone())
+}
+
+priv fn cross_metrics(fit:vision.CrossFit,n:u64) -> Map<str,std.json.Value> {
+    let metrics:Map<str,std.json.Value> = Map.new()
+    cp_field(mut metrics,"n_tags",0u64)
+    cp_field(mut metrics,"rms_px",(fit.rms_px*100.0).round_ties_even()/100.0)
+    let ground = (fit.median_ground_m*1000.0).round_ties_even()/1000.0
+    cp_field(mut metrics,"val_best_m",ground)
+    cp_field(mut metrics,"val_median_m",ground)
+    cp_field(mut metrics,"val_frames",n)
+    cp_field(mut metrics,"crossview_inliers",fit.n_inliers)
+    cp_field(mut metrics,"crossview_matched",fit.n_matched)
+    cp_field(mut metrics,"crossview_median_px",(fit.median_px*100.0).round_ties_even()/100.0)
+    cp_field(mut metrics,"crossview_x_span_m",(fit.x_span_m*100.0).round_ties_even()/100.0)
+    cp_field(mut metrics,"crossview_y_span_m",(fit.y_span_m*100.0).round_ties_even()/100.0)
+    cp_field(mut metrics,"crossview_corners",fit.corners_used)
+    metrics
+}
+
+priv fn synchronized_calibration(video:CalVideo,event:str,field:vision.FieldModel,frames:[vision.Frame],
+                                mut record:Map<str,std.json.Value>)
+        needs {std.sys.Fs,std.sys.Env,std.sys.Process,vision.Media,hud.Draw} fails {inference.Error} {
+    let panels = vision.load_layout(CAL_LAYOUT,CAL_UPLOADS,event) ?? return
+    if panels.is_empty() || panels[0].name != "main" { return }
+    let main = panels[0].clone()
+    let inputs:Vec<vision.BumperTrack> = []
+    let crops:Vec<vision.Rect> = []
+    let orientation:Map<str,vision.Orientation> = Map.new()
+    for camera in panels {
+        if (try vision.inspect_frames(frames,camera,field)) is .Ok(votes) { orientation.insert(camera.name.clone(),move votes) }
+        let track = vision.BumperTrack{name:camera.name.clone(),masks:camera.masks.clone(),frames:[]}
+        if camera.name != "main" {
+            let .Some(cal) = corner_epoch(event,video.key,camera.name) else { continue }
+            if cal.mode == "homography" { continue }
+            track.calibration = .Some(move cal)
+        }
+        crops.push(camera.crop)
+        inputs.push(move track)
+    }
+    if inputs.len() < 2 { return }
+    let .Some(weights) = cross_weights() else { fail inference.Error{message:"No trained bumper checkpoint is available."} }
+    let mirrors = hud.mirrored_layouts(cj(orientation))
+    let reader = vision.Reader.open(video.path) ?? fail inference.Error{message:"No reference video."}
+    defer vision.Reader.close(move reader)
+    let worker = inference.Worker.open()?
+    defer inference.Worker.close(move worker)
+    let info = reader.info
+    let cfg = c_auto_cfg("main")
+    let start = std.num.max(0.0,cfg.t_lo)
+    let season = event_season(event)
+    let end = if season.endgame_layout_switch { endgame_estimate(season) } else { cfg.t_hi }
+    end = std.num.min(end,std.num.max(start+5.0,info.frames.to_f64()/info.fps-4.0))
+    let indices:Vec<u64> = []
+    for i in 0..90u64 {
+        let index = ((start+(end-start)*i.to_f64()/89.0)*info.fps).round_ties_even().to_u64()
+        let image = reader.at(index) ?? continue
+        orient_job(mut image,mirrors)?
+        for j in 0..inputs.len() {
+            let part = image.crop(crops[j]) ?? fail inference.Error{message:"The camera layout does not fit this video."}
+            let result = worker.detect(part,weights,0.45,.None)?
+            inputs[j].frames.push(bumper_points(result))
+        }
+        indices.push(index)
+    }
+    if indices.len() < 10 { fail inference.Error{message:"Too few synchronized frames."} }
+    let target = vision.Target{width:main.crop.width,height:main.crop.height,field:.Some(field.clone()),field_season:field.season.clone()}
+    let fit = vision.solve_main_from_detections(inputs[0],inputs[1..inputs.len()],target) ??
+        fail inference.Error{message:"No plausible overhead pose matched the synchronized bumper detections."}
+    if !fit.accepted() {
+        fail inference.Error{message:"Insufficient coverage or accuracy (${fit.n_inliers}/${fit.n_matched} matched bumpers, ${fit.median_ground_m} m median error)."}
+    }
+    let preview = reader.at(indices[indices.len()/2]) ?? fail inference.Error{message:"Cannot decode the matched preview."}
+    orient_job(mut preview,mirrors)?
+    let background = preview.crop(main.crop) ?? fail inference.Error{message:"Cannot crop the matched preview."}
+    let camera = fit.calibration.prepare() ?? fail inference.Error{message:"No usable overhead calibration."}
+    let overlay = vision.overlay(field,.Some(move camera),[],[],[],main.masks) ?? fail inference.Error{message:"Cannot project the field."}
+    let .Some(jpg) = corner_preview(background,overlay) else { fail inference.Error{message:"Cannot draw the field."} }
+    let raw = background.jpeg(90) ?? fail inference.Error{message:"Cannot encode the matched preview."}
+    let prefix = auto_prefix(event,"main")
+    let filename = "${prefix}_frame.jpg"
+    std.sys.Fs.write_atomic("web/uploads/$filename",raw) ?? fail inference.Error{message:"Cannot store the matched frame."}
+    std.sys.Fs.write_atomic("web/uploads/$prefix.jpg",jpg) ?? fail inference.Error{message:"Cannot store the matched preview."}
+    let cameras = std.text.join(fit.corners_used,", ")
+    let reason = "Cross-view calibration from $cameras using ${fit.n_inliers}/${fit.n_matched} synchronized bumpers (${fit.y_side} side). Check the overlay, then confirm."
+    let next:Map<str,std.json.Value> = Map.new()
+    for k in ["created_at","match_key","endgame_cutoff"] { next.insert(k.clone(),c_item(record,k)) }
+    next.insert("own_status",c_item(record,"status"))
+    next.insert("own_reason",c_item(record,"reason"))
+    next.insert("status",.Str("ready"))
+    next.insert("reason",.Str(move reason))
+    next.insert("method",.Str("crossview_robots"))
+    next.insert("preview",.Str("$prefix.jpg"))
+    next.insert("frame",.Str(move filename))
+    cp_field(mut next,"crop",main.crop.as_vec())
+    cp_field(mut next,"orientation",orientation.lookup("main"))
+    cp_field(mut next,"calibration",fit.calibration)
+    cp_field(mut next,"metrics",cross_metrics(fit,indices.len()))
+    for k in ["auto_tags","per_tag"] { cp_field(mut next,k,Map.new<str,str>()) }
+    record = move next
+}
+
+priv fn cross_fallback(video:CalVideo,event:str,field:vision.FieldModel,frames:[vision.Frame])
+        needs {std.sys.Fs,std.sys.Env,std.sys.Process,vision.Media,hud.Draw} {
+    let path = auto_path(event,"main")
+    let record = c_read(path)
+    if text_field(record,"status") != "failed" { return }
+    synchronized_calibration(video,event,field,frames,mut record) catch {
+        inference.Error{message} => {
+            let prior = text_field(record,"reason")
+            record.insert("reason",.Str("$prior [cross-view fallback failed: $message]"))
+        }
+    }
+    c_save(path,record) ?? ()
+}

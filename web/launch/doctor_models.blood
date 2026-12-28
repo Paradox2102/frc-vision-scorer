@@ -1,0 +1,183 @@
+namespace launch
+
+priv fn doctor_item(mut report:Report,name:str,status:str,detail:str) {
+    report.checks.push(Check {name:name.clone(),status:status.clone(),detail:detail.clone()})
+    if status == "fail" {report.ok = false}
+}
+
+priv fn doctor_result(mut report:Report,name:str,ok:bool,success:str,advice:str) {
+    doctor_item(mut report,name,if ok {"pass"} else {"fail"},if ok {success.clone()} else {advice.clone()})
+}
+
+priv fn doctor_isa(value:str) -> bool {
+    if value.len() < 4 || !value.starts_with("gfx") {return false}
+    for i in 3..value.len() {
+        let c = value.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {return false}
+    }
+    true
+}
+
+priv fn doctor_target(actual:str,arches:[str]) -> str {
+    let name = actual.split(":")[0].clone()
+    if !doctor_isa(name) || arches.is_empty() {return ""}
+    for arch in arches {
+        let target = arch.split(":")[0].clone()
+        if !doctor_isa(target) || name == target {return ""}
+    }
+    "PyTorch has no ROCm kernels for $name. Select a supported GPU with ROCR_VISIBLE_DEVICES or install a compatible PyTorch build."
+}
+
+priv fn doctor_key(name:str) -> str {
+    std.text.lower(name).replace("_","-").replace(".","-")
+}
+
+priv fn doctor_packages(backend:str,arch:str,docker:bool,installed:std.json.Value) -> Vec<str> needs {std.sys.Fs} {
+    let found = Map.new<str,str>()
+    if installed is .Object {keys,values} {
+        for i in 0..keys.len() {
+            let key = doctor_key(keys[i])
+            if !found.contains(key) {found.insert(move key,values[i].as_str() ?? "missing")}
+        }
+    }
+    let expected = Map.new<str,str>()
+    for path in setup_requirements(SETUP_APP,backend) {
+        let raw = std.sys.Fs.read_text(path) ?? {return ["Missing $path"]}
+        for row in raw.lines() {
+            let line = row.split("#")[0].trim()
+            let parts = line.split("==")
+            if parts.len() != 2 {continue}
+            let name = parts[0].trim()
+            if name == "opencv-python" || name == "py-spy" {continue}
+            if docker && backend == "CUDA" && (name == "torch" || name == "torchvision") {continue}
+            expected.insert(name.clone(),parts[1].trim().replace("cu128",setup_wheels(backend,arch)))
+        }
+    }
+    let changed:Vec<str> = []
+    for name in expected.keys_view() {
+        let version = found.get(doctor_key(name)) ?? "missing"
+        let pin = expected.get(name) ?? continue
+        if std.text.lower(version) != std.text.lower(pin) {changed.push("$name $version (expected $pin)")}
+    }
+    changed
+}
+
+priv fn doctor_py(op:str) -> std.json.Value needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+    let python = std.sys.Env.var_non_empty("PARALLAX_MODEL_PYTHON") ?? "python3"
+    if op == "gemma" {
+        let env = std.sys.Env.var_non_empty("FRC_JUDGE_VENV") ?? std.path.join(model_root(),".venv-gemma4")
+        python = std.sys.Env.var_non_empty("FRC_JUDGE_PYTHON") ?? "$env/bin/python"
+    }
+    let cmd = std.sys.argv_command([move python,"-B","-m","web.launch.model_probe",op.clone()])
+    cmd.stdout = .Capture
+    cmd.stderr = .Inherit
+    std.sys.timeout(mut cmd,180000000000)
+    let result = std.sys.Process.run(cmd) ?? return .Null
+    std.json.Value.parse(result.stdout) ?? .Null
+}
+
+priv fn doctor_string(obj:std.json.Value,key:str) -> str {(obj.get(key) ?? .Null).as_str() ?? ""}
+priv fn doctor_memory(data:std.json.Value,k:str) -> str {
+    let value = (data.get(k) ?? .Null).as_f64() ?? 0.0
+    let scaled = (value*10.0/1073741824.0).round_ties_even().to_u64()
+    "${scaled/10}.${scaled%10}"
+}
+
+priv fn doctor_accelerator(mut out:Report,backend:str,arch:str,docker:bool) -> bool
+        needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+    let metadata = doctor_py("inspect")
+    if !metadata.is_object() {
+        doctor_item(mut out,"Scorer imports","fail","Install or repair the tracking dependencies.")
+        return false
+    }
+    let py = doctor_string(metadata,"python")
+    let torch = doctor_string(metadata,"torch")
+    let opencv = doctor_string(metadata,"opencv")
+    doctor_item(mut out,"Scorer imports","pass","Python $py, torch $torch, OpenCV $opencv")
+    let packages = doctor_packages(backend,arch,docker,metadata.get("packages") ?? .Null)
+    doctor_item(mut out,"Package versions",if packages.is_empty() {"pass"} else {"warn"},
+        if packages.is_empty() {"Matches the runtime pins"} else {std.text.join(packages,", ")})
+    if doctor_string(metadata,"backend") != backend {
+        doctor_item(mut out,backend,"fail","Check driver access and the installed torch build.")
+        return false
+    }
+    if backend == "ROCm" {
+        let arches = std.json.decode<Vec<str>>((metadata.get("arches") ?? .Null).encode()) ?? []
+        let issue = doctor_target(doctor_string(metadata,"target"),arches)
+        if !issue.is_empty() {doctor_item(mut out,backend,"fail",issue);return false}
+    }
+    let tested = doctor_py("test")
+    let ok = (tested.get("arithmetic") ?? .Null).as_f64() == .Some(16.0) && (tested.get("kept") ?? .Null).encode() == "[0]"
+    let name = doctor_string(metadata,"device")
+    let free = doctor_memory(tested,"free")
+    let total = doctor_memory(tested,"total")
+    doctor_result(mut out,backend,ok,"$backend · $name · $free of $total GiB free","Check driver access and the installed torch build.")
+    ok
+}
+
+priv fn doctor_image() -> vision.Frame fails {vision.Error} {
+    let image = vision.Frame.black(256,256)?
+    for y in 64..192u64 {
+        let start = (y*256+64)*3
+        for i in start..start+384 {image.bgr[i] = 255}
+    }
+    image
+}
+
+priv fn doctor_sam() -> bool needs {std.sys.Env,std.sys.Process,std.sys.Fs,vision.Media} {
+    let model = inference.Worker.open() ?? return false
+    defer inference.Worker.close(move model)
+    let cfg = Map.new<str,std.json.Value>()
+    cfg.insert("sam3_multiplex",.Bool((std.sys.Env.var("SAM3_MULTIPLEX") ?? "") == "1"))
+    inference.sam_load(mut model,cfg) ?? return false
+    let (pid,seed) = std.sys.Fs.temp_seed("parallax-sam")
+    let path = std.path.join(std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp","parallax-sam-$pid-$seed")
+    std.sys.Fs.create_dir_mode(path,448) ?? return false
+    defer {std.sys.Fs.remove_tree(path) ?? ()}
+    let image = doctor_image() ?? return false
+    for file in ["00000.jpg","00001.jpg"] {inference.export_image(image,1.0,"$path/$file") ?? return false}
+    inference.sam_open(mut model,path) ?? return false
+    defer {inference.sam_close(mut model) ?? ()}
+    let box = inference.Box {x1:64.0,y1:64.0,x2:192.0,y2:192.0}
+    if !(inference.sam_prompt(mut model,0,1,box,256,256,false,[]) ?? false) {return false}
+    inference.sam_propagate(mut model,0,2,false) ?? return false
+    let seen = Set.new<u64>()
+    loop {
+        let .Some(next) = inference.sam_next(mut model) ?? return false else {break}
+        if !next.masks.is_empty() {let _ = seen.insert(next.index)}
+    }
+    seen.contains(0) && seen.contains(1)
+}
+
+priv fn doctor_digits() -> bool needs {std.sys.Env,std.sys.Process,std.sys.Fs,vision.Media} {
+    let model = inference.Worker.open() ?? return false
+    defer inference.Worker.close(move model)
+    let image = doctor_image() ?? return false
+    let boxes = inference.student_detect(mut model,[image.clone()]) ?? return false
+    let reads = inference.student_read(mut model,[image.clone()],["2102","3128"],[],[.None]) ?? return false
+    boxes.len() == 1 && reads.len() == 1
+}
+
+priv fn doctor_runtime(backend:str,arch:str,docker:bool,models:bool,local:bool) -> Report
+    needs {std.sys.Env,std.sys.Process,std.sys.Fs,vision.Media} {
+    let out = Report {}
+    let missing:Vec<str> = []
+    for program in ["ffmpeg","tesseract","deno"] {
+        if std.sys.which(program,.AllowScripts).is_none() {missing.push(program.clone())}
+    }
+    doctor_item(mut out,"System tools",if missing.is_empty() {"pass"} else {"warn"},
+        if missing.is_empty() {"FFmpeg, Tesseract and Deno found"} else {"Missing ${std.text.join(missing,", ")}"})
+    if !doctor_accelerator(mut out,backend,arch,docker) {return out}
+    if models {
+        let valid = missing_weights(model_root(),local).is_empty()
+        doctor_result(mut out,"Model files",valid,"Passed","Fetch missing weights with Install.")
+        if !valid {return out}
+        doctor_result(mut out,"SAM 3",doctor_sam(),"Tracked a test object across two frames","Check SAM 3 access, checkpoint and GPU memory.")
+        doctor_result(mut out,"PARSeq",doctor_digits(),"Bumper detector and PARSeq inference passed","Check the detector and digit weights.")
+    }
+    if local {
+        let ok = if models {judge.probe_local()} else {doctor_py("gemma").is_object()}
+        doctor_result(mut out,if models {"Local Gemma"} else {"Gemma imports"},ok,"Passed","Check the judge environment, model access and available GPU memory.")
+    }
+    out
+}

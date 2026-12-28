@@ -1,0 +1,75 @@
+namespace launch
+
+pub fn tuning_context(p:Plan) -> std.json.Value needs {std.sys.Fs} {
+    let context=Map.new<str,std.json.Value>()
+    let hw=as_map(p.hardware)
+    for name in ["free_vram","unified_memory","colab","reason"] {hw.remove(name)}
+    context.insert("hardware",json(hw))
+    context.insert("version",.Str(version()))
+    context.insert("dependencies",.Str(fingerprint(".",".venv/bin/python",p.backend,p.hardware.arch)))
+    context.insert("profile",.Str(p.profile.clone()))
+    context.insert("runtime",.Str(p.runtime.clone()))
+    context.insert("reader",.Str(p.reader.clone()))
+    context.insert("jobs",json(std.num.parse_i64(p.env.get("MAX_CONCURRENT_JOBS") ?? "1") ?? 1))
+    context.insert("cameras",json(std.num.parse_i64(p.env.get("SAM3_PARALLEL_MAX") ?? "1") ?? 1))
+    json(context)
+}
+
+priv fn same_object(value:std.json.Value,target:std.json.Value) -> bool {
+    if !target.is_object() {return value==target}
+    if !value.is_object() || value.len()!=target.len() {return false}
+    let fields=as_map(target)
+    for key in fields.keys_view() {
+        let v=value.get(key) ?? return false
+        if !same_object(v,fields.get(key) ?? .Null) {return false}
+    }
+    true
+}
+
+pub fn tuned(record:std.json.Value,context:std.json.Value) -> std.json.Value {
+    if !same_object(record.get("context") ?? .Null,context) {return .Null}
+    let settings=record.get("result") ?? return .Null
+    let parallel=(settings.get("parallel_analysis") ?? .Null).as_bool() ?? return .Null
+    let n=(settings.get("frame_workers") ?? .Null).as_i64() ?? return .Null
+    let hw=context.get("hardware") ?? return .Null
+    let cpus=(hw.get("cpus") ?? .Null).as_i64() ?? return .Null
+    let cameras=(context.get("cameras") ?? .Null).as_i64() ?? return .Null
+    let jobs=(context.get("jobs") ?? .Null).as_i64() ?? return .Null
+    if cameras<1 || jobs<1 || (parallel && cpus<4*jobs) {return .Null}
+    if n<1 || n>std.num.max(1i64,std.num.min(16i64,cpus/cameras)) {return .Null}
+    settings
+}
+
+pub fn plan_for(hw:Hardware,cfg:Config,secrets:Map<str,str>,candidate:std.json.Value) -> Plan
+    needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock} {
+    let plan=launch_plan(hw,cfg,secrets)
+    installation(mut plan,secrets)
+    let record=read_map(std.path.join(config_dir(),"benchmark.json")) ?? {
+        plan.notes.push("Could not read the saved benchmark. Run it again to replace it.")
+        Map.new<str,std.json.Value>()
+    }
+    let context=tuning_context(plan)
+    let active=tuned(json(record),context)
+    let state=Map.new<str,std.json.Value>()
+    state.insert("active",active.clone())
+    state.insert("candidate",tuned(candidate,context))
+    state.insert("saved",.Bool(!record.is_empty()))
+    plan.tuning=json(state)
+    if !active.is_null() {
+        let parallel=(active.get("parallel_analysis") ?? .Null).as_bool() ?? false
+        plan.recommendations.parallel_analysis=parallel
+        if cfg.parallel_analysis=="auto" {plan.env.insert("PARALLEL_ANALYSIS",flag(parallel))}
+        if cfg.frame_workers==0 {plan.env.insert("SAM3_FRAME_LOAD_WORKERS",(active.get("frame_workers") ?? .Null).encode())}
+    }
+    plan
+}
+
+pub fn apply_tuning(plan:Plan,candidate:std.json.Value) needs {std.sys.Env,std.sys.Fs} fails {Error} {
+    if tuned(candidate,tuning_context(plan)).is_null() {fail problem("Run the benchmark for these hardware and launch settings first.")}
+    write_private(std.path.join(config_dir(),"benchmark.json"),candidate)?
+}
+
+pub fn clear_tuning() needs {std.sys.Env,std.sys.Fs} fails {Error} {
+    let path=std.path.join(config_dir(),"benchmark.json")
+    if std.sys.Fs.exists(path) ?? false {std.sys.Fs.remove(path) ?? fail problem("Cannot reset saved benchmark")}
+}

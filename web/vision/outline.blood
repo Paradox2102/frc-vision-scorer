@@ -1,0 +1,36 @@
+namespace vision
+
+/// Largest external mask component in crop-local pixels. Preserve the HUD
+/// draw-list format, including its uniform thinning to at most 64 vertices.
+pub fn mask_outline(pixels:[u8],width:u32,height:u32) -> Vec<XY> needs {Media} {
+    if pixels.is_empty() || pixels.len() != width.to_u64()*height.to_u64() { return [] }
+    let pairs = Vec.filled<i32>(512,0)
+    for _ in 0..2u64 {
+        let size = Media.contour(pixels,width,height,1.5,mut pairs)
+        if size <= 0 { return [] }
+        let n = size.to_u64()
+        if n*2 > pairs.len() { pairs = Vec.filled<i32>(n*2,0); continue }
+        let out:Vec<XY> = []
+        let step = (n+63)/64
+        let i:u64 = 0
+        while i < n {
+            out.push(xy(pairs[i*2].to_f64(),pairs[i*2+1].to_f64()))
+            i += step
+        }
+        return move out
+    }
+    []
+}
+
+test "mask outlines select the largest connected component" {
+    provide {Media} {
+        let mask = Vec.filled<u8>(600,0)
+        assert mask_outline(mask,30,20).is_empty()
+        mask[0] = 1
+        for y in 4..18u64 { for x in 3..25u64 { mask[y*30+x] = 1 } }
+        let pts = mask_outline(mask,30,20)
+        assert pts.len() == 4 && pts[0].x == 3.0 && pts[0].y == 4.0
+        assert pts[2].x == 24.0 && pts[2].y == 17.0
+        assert mask_outline(mask,30,19).is_empty()
+    }
+}

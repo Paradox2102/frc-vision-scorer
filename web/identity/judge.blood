@@ -42,7 +42,7 @@ priv fn open_judge() -> Judge needs {std.sys.Env,std.sys.Fs} {
         judge.health = "http://$host:$port/healthz"
     } else {
         if !url.starts_with("https://") { judge.disabled = "remote Jev requires HTTPS"; return judge }
-        judge.token = (std.sys.Env.var("JEV_TYPESAFE_API_TOKEN") ?? "").trim()
+        judge.token = events.get_jev_key()
         if judge.token.is_empty() { judge.disabled = "JEV_TYPESAFE_API_TOKEN not set" }
         for c in judge.token.chars() {
             if c <= 32 || c == 127 { judge.disabled = "invalid Jev token"; break }
@@ -61,18 +61,19 @@ priv fn health(j:Judge) -> bool needs {std.sys.Process} {
     result.status == .Code(0) && result.stdout == "200"
 }
 
-priv fn judge_script(port:u64,action:str) -> bool needs {std.sys.Process} {
+priv fn judge_script(port:u64,action:str) -> Option<str> needs {std.sys.Process} {
     let cmd = std.sys.argv_command(["env","FRC_JUDGE_PORT=$port","bash","web/${action}_judge.sh"])
-    let result = std.sys.Process.run_status(cmd) ?? return false
-    result.status == .Code(0)
+    cmd.stdout = .Capture
+    let result = std.sys.Process.run_status(cmd) ?? return .None
+    if result.status == .Code(0) { .Some(result.stdout.clone()) } else { .None }
 }
 
 priv fn ensure_judge(mut j:Judge) needs {std.sys.Process,std.sys.Env,std.sys.Clock} fails {Abort} {
     if !j.disabled.is_empty() { fail abort("reader unavailable: ${j.disabled}") }
     if j.ready { return }
     if health(j) {j.ready = true; return}
-    if judge_script(j.port,"start") {
-        j.started = true
+    if judge_script(j.port,"start") is .Some(message) {
+        j.started = message.starts_with("Started FRC Judge")
         let start = std.sys.Clock.now()
         let timeout = env_number("FRC_JUDGE_START_TIMEOUT",180.0)
         while !health(j) {
@@ -174,4 +175,58 @@ priv fn ask(mut j:Judge,mut stats:Map<str,std.json.Value>,bodies:[str],question:
         first = stop
     }
     out
+}
+
+// Calibration shares the configured System One endpoint and the same
+// credential handling. Starting or stopping the judge belongs to the main
+// job lifecycle. An absent local judge leaves tag-only calibration usable.
+pub fn tag_judge_available() -> bool needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+    let judge = open_judge()
+    if !judge.disabled.is_empty() { return false }
+    if judge.port == 0 { return judge.ready }
+    health(judge)
+}
+
+pub fn tag_judge(body:str) -> Option<Map<str,f64>> needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+    let judge = open_judge()
+    if !judge.disabled.is_empty() { return .None }
+    send(judge,body,"kind",judge.timeout).probs
+}
+
+// A scorer job keeps a single judge across visual reading and speech. Keep
+// credentials and the launch token private to the identity package.
+pub struct ReaderSession {priv judge:Judge}
+
+pub fn reader_session() -> ReaderSession needs {std.sys.Env,std.sys.Fs} {
+    ReaderSession {judge:open_judge()}
+}
+
+pub fn ReaderSession.local(session:ReaderSession) -> bool {session.judge.port!=0}
+
+pub fn ReaderSession.close(move session:ReaderSession) needs {std.sys.Process,std.sys.Env,std.sys.Clock} {
+    release_judge(session.judge)
+}
+
+// Transcription takes an absolute local filesystem path. Never send media
+// paths, audio or an announcer prompt to hosted Jev, redirects, or a proxy.
+pub fn ReaderSession.speech(mut session:ReaderSession,operation:str,body:str) -> std.json.Value
+        needs {std.sys.Process,std.sys.Env,std.sys.Clock} fails {inference.Error} {
+    if !session.local() || (operation!="transcribe" && operation!="generate") {
+        fail inference.Error{message:"Announcer requires a local judge"}
+    }
+    ensure_judge(mut session.judge) ?? fail inference.Error{message:"The local FRC Judge did not start"}
+    let port=session.judge.port
+    let cmd=std.sys.argv_command([session.judge.curl.clone(),"--disable","--silent","--fail","--globoff","--noproxy","*",
+        "--proto","=http","--max-time","600","--header","Content-Type: application/json","--data-binary","@-",
+        "--url","http://127.0.0.1:$port/v1/$operation"])
+    std.sys.timeout(mut cmd,601000000000)
+    let result=events.pipe_input(cmd,body) ?? fail inference.Error{message:"Local $operation transport unavailable"}
+    if result.status!=.Code(0) || result.timed_out {
+        fail inference.Error{message:"Local judge $operation request failed"}
+    }
+    let value=std.json.Value.parse(result.stdout) ?? fail inference.Error{message:"Invalid $operation response"}
+    if !value.is_object() || !(value.get("error") ?? .Null).is_null() {
+        fail inference.Error{message:"Local judge $operation failed"}
+    }
+    value
 }

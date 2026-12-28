@@ -1,0 +1,119 @@
+namespace scoring
+
+pub struct ReefPose {
+    t:f64,xy:vision.XY,team:str,state:str,slot:str,confirmed:bool,trust:f64
+}
+
+pub struct ReefTrack {slot:str,side:str,rows:Vec<ReefPose> = []}
+
+priv fn pose_trust(state:str) -> f64 {
+    if state == "visible" {return 1.0}
+    if state == "coasting" {return 0.35}
+    if state == "estimated" {return 0.6}
+    if state == "missing" || state == "empty" {return 0.0}
+    0.8
+}
+
+priv fn reef_tracks(frames:std.json.Value,fps:f64) -> Vec<ReefTrack> {
+    let names:Vec<str> = []
+    let tracks:Vec<ReefTrack> = []
+    for i in 0..frames.len() {
+        let .Some(f) = frames.at_view(i) else {continue}
+        let t = jnum(f,"frame_num")/std.num.max(fps,1.0)
+        if !t.is_finite() {continue}
+        let .Some(robots) = f.get_view("robots") else {continue}
+        for j in 0..robots.len() {
+            let .Some(r) = robots.at_view(j) else {continue}
+            let .Some(pos) = r.get_view("field_pos") else {continue}
+            let x = index_number(pos,0)
+            let y = index_number(pos,1)
+            if !x.is_finite() || !y.is_finite() {continue}
+            let slot = text(r.get("slot") ?? .Null)
+            let idx = add_id(mut names,slot)
+            if idx == tracks.len() {tracks.push(ReefTrack {slot:slot.clone(),side:jstr(r,"alliance")})}
+            let state = jstr(r,"state")
+            let team = norm_team(r.get("team_number") ?? .Null)
+            tracks[idx].rows.push(ReefPose {slot:slot.clone(),t:t,xy:vision.xy(x,y),team:team,state:state.clone(),
+                          confirmed:jbool(r,"confirmed"),trust:pose_trust(state)})
+        }
+    }
+    tracks
+}
+
+priv fn lower_pose(rows:Vec<ReefPose>,t:f64) -> u64 {
+    let lo:u64 = 0
+    let hi = rows.len()
+    while lo < hi {
+        let k = (lo+hi)/2
+        if rows[k].t < t {lo = k+1} else {hi = k}
+    }
+    lo
+}
+
+priv fn robot_at(rows:Vec<ReefPose>,t:f64) -> Option<vision.XY> {
+    if rows.is_empty() {return .None}
+    let k = lower_pose(rows,t)
+    if k < rows.len() && t == rows[k].t {return .Some(rows[k].xy)}
+    if k > 0 && k < rows.len() && rows[k].t-rows[k-1].t <= 0.7 {
+        let a = rows[k-1].xy
+        let b = rows[k].xy
+        let f = (t-rows[k-1].t)/(rows[k].t-rows[k-1].t)
+        return .Some(vision.xy(a.x+f*(b.x-a.x),a.y+f*(b.y-a.y)))
+    }
+    let i = std.num.min(k,rows.len()-1)
+    if k > 0 && (rows[k-1].t-t).abs() < (rows[i].t-t).abs() {i = k-1}
+    if (rows[i].t-t).abs() <= 0.35 {.Some(rows[i].xy)} else {.None}
+}
+
+priv struct Hull {points:Vec<vision.XY>,depth:f64,left:f64,right:f64,top:f64,bottom:f64}
+
+priv fn robot_hulls(cam:vision.Camera,t:f64,tracks:Vec<ReefTrack>) -> Vec<Hull> {
+    let eye = cam.center ?? return []
+    let out:Vec<Hull> = []
+    for tr in tracks {
+        let pos = robot_at(tr.rows,t) ?? continue
+        let corners:Vec<vision.XYZ> = []
+        for dx in [-0.45f64,0.45] {
+            for dy in [-0.45f64,0.45] {
+                for z in [0.0f64,1.0] {corners.push(vision.xyz(pos.x+dx,pos.y+dy,z))}
+            }
+        }
+        let polygon = project_hull(cam,corners)
+        if polygon.len() < 3 {continue}
+        let h = Hull {points:polygon.clone(),depth:(pos.x-eye.x).hypot(pos.y-eye.y),
+                      left:1e9,right:-1e9,top:1e9,bottom:-1e9}
+        for q in polygon {
+            h.left = std.num.min(h.left,q.x); h.right = std.num.max(h.right,q.x)
+            h.top = std.num.min(h.top,q.y); h.bottom = std.num.max(h.bottom,q.y)
+        }
+        out.push(h)
+    }
+    out
+}
+
+priv fn obstructed(samples:Vec<vision.XY>,depth:f64,hulls:Vec<Hull>,threshold:f64) -> bool {
+    if samples.is_empty() {return false}
+    for h in hulls {
+        if h.depth >= depth-0.2 {continue}
+        let count:u64 = 0
+        for q in samples {
+            if q.x < h.left || q.x > h.right || q.y < h.top || q.y > h.bottom {continue}
+            if vision.point_in_polygon(q,h.points) {count += 1}
+        }
+        if count.to_f64() >= threshold*samples.len().to_f64() {return true}
+    }
+    false
+}
+
+priv fn occluded_rows(mut panel:ReefPanel,tracks:Vec<ReefTrack>) {
+    for i in 0..panel.times.len() {
+        let hulls = robot_hulls(panel.cam,panel.times[i],tracks)
+        for j in 0..panel.slots.len() {
+            let back = panel.slots[j].back
+            let depth = if back {1e9} else {panel.slots[j].depth}
+            let blocked = obstructed(panel.slots[j].samples,depth,hulls,0.25)
+            if back {panel.slots[j].flags.push(if blocked {2u8} else {0u8})}
+            else if blocked {panel.slots[j].flags[i] = 2}
+        }
+    }
+}

@@ -30,6 +30,7 @@ pub struct Source {
 
 @derive(std.Json)
 pub struct Request {
+    announcer_dir: str = "data/announcer"
     event_key: str
     year: i64
     operation: str

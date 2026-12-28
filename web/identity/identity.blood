@@ -45,7 +45,7 @@ priv fn decisions(mut st:Stage,p:Params,frames:[Frame]) -> Labels {
     lab
 }
 
-priv fn run_windows(mut worker:inference.Worker,mut st:Stage,mut p:Params,video:str,views:[inference.View],
+priv fn run_windows(mut worker:inference.Worker,mut judge:Judge,mut st:Stage,mut p:Params,video:str,views:[inference.View],
                     frames:[Frame],summary:Map<str,std.json.Value>) -> Labels
         needs {vision.Media,hud.Draw,std.sys.Clock,std.sys.Fs,std.sys.Env,std.sys.Process,storage.SQLite,std.tasks.Tasks} fails {Abort} {
     if p.reader != "jev" {
@@ -55,8 +55,6 @@ priv fn run_windows(mut worker:inference.Worker,mut st:Stage,mut p:Params,video:
         } else if !student_ready(mut st) { p.reader = "jev" }
     }
     if p.model != "jev-1.14.0" && p.model != "jev-latest" {fail abort("unsupported Jev model")}
-    let judge = open_judge()
-    defer {release_judge(judge)}
     st.windows = build_windows(frames,p.fps)
     st.stats.insert("windows",num(st.windows.len()))
     if st.windows.is_empty() { fail abort("no windows") }
@@ -69,6 +67,7 @@ priv fn run_windows(mut worker:inference.Worker,mut st:Stage,mut p:Params,video:
     let cache = summary.get("window_labels_digit_calls") ?? .Null
     digits(mut st,mut judge,p,frames,cache)?
     lineup(mut st,mut judge,p,frames)?
+    if p.event_lineup {elimination_anchors(mut st,p,frames)?}
     decisions(mut st,p,frames)
 }
 
@@ -103,6 +102,15 @@ pub fn run(mut worker:inference.Worker,mut replay:vision.Replay,video_path:str,v
            roster:Roster,settings:Map<str,std.json.Value>,fps:f64,db_path:str,id:str) -> Map<str,std.json.Value>
         needs {vision.Media,hud.Draw,std.sys.Clock,std.sys.Fs,std.sys.Env,std.sys.Process,storage.SQLite,std.tasks.Tasks}
         fails {inference.Error} {
+    let session=reader_session()
+    defer ReaderSession.close(move session)
+    run_with_session(mut session,mut worker,mut replay,video_path,views,roster,settings,fps,db_path,id)?
+}
+
+pub fn run_with_session(mut session:ReaderSession,mut worker:inference.Worker,mut replay:vision.Replay,video_path:str,views:Vec<inference.View>,
+           roster:Roster,settings:Map<str,std.json.Value>,fps:f64,db_path:str,id:str) -> Map<str,std.json.Value>
+        needs {vision.Media,hud.Draw,std.sys.Clock,std.sys.Fs,std.sys.Env,std.sys.Process,storage.SQLite,std.tasks.Tasks}
+        fails {inference.Error} {
     let result = Map.new<str,std.json.Value>()
     let summary = replay.metadata.summary.clone()
     if (summary.get("stopped") ?? .Null).as_bool() ?? false {return result}
@@ -116,7 +124,7 @@ pub fn run(mut worker:inference.Worker,mut replay:vision.Replay,video_path:str,v
     if enabled {
         let p = parameters(settings,summary,roster,fps,db_path,id)
         let st = stage(p)
-        let status = try run_windows(mut worker,mut st,mut p,video_path,views,frames,summary)
+        let status = try run_windows(mut worker,mut session.judge,mut st,mut p,video_path,views,frames,summary)
         match move status {
             .Ok(lab) => {
                 apply_labels(mut frames,lab,p.roster)

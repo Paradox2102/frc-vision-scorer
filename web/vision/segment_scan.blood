@@ -1,0 +1,323 @@
+namespace vision
+
+@derive(Copy)
+pub struct SegmentConfig {
+    coarse_stride_s:f64 = 2.0, fine_step_s:f64 = 0.2, move_px:f64 = 8.0
+    settle_px:f64 = 1.5, settle_s:f64 = 1.0, min_segment_s:f64 = 4.0
+    confirm_samples:u64 = 1, work_width:u32 = 640, min_tags_for_tag_shift:u64 = 2
+    ref_samples:u64 = 3, transient_fail_s:f64 = 2.0, orb_features:u32 = 2000
+    orb_mask_pad:u64 = 6, gap_pad_s:f64 = 0.4, coincident_s:f64 = 0.5
+    reg:RegistrationConfig = RegistrationConfig{}
+}
+
+priv struct SegmentContext {
+    panel:CameraView, w:u32, h:u32, scale:f64, valid:Vec<u8>, family:str
+    fps:f64, fine:u64, settle:u64, hi:u64, config:SegmentConfig
+}
+
+priv struct SegmentImage {
+    index:u64, gray:Vec<u8>, tags:Map<u32,XY>, features:Option<Features> = .None
+}
+
+priv struct SegmentTracker {
+    base:Option<SegmentImage> = .None
+    stack:Vec<SegmentImage> = []
+    last:u64 = 0
+    shift:f64 = 0.0
+    resolved:Option<u64> = .None
+    pending:u64 = 0
+    off:bool = false
+    rebase:bool = false
+    tagless:bool = false
+    samples:u64 = 0
+    moves:Vec<CameraMove> = []
+}
+
+priv fn frame_step(seconds:f64,fps:f64) -> u64 {
+    std.num.max(1u64,(seconds*fps).round_ties_even().to_u64())
+}
+
+priv fn segment_context(view:CameraView,hi:u64,fps:f64,family:str,cfg:SegmentConfig) -> SegmentContext {
+    let scale = std.num.max(1.0,view.crop.width.to_f64()/cfg.work_width.to_f64())
+    let w = std.num.max(1u32,(view.crop.width.to_f64()/scale).round_ties_even().to_u32())
+    let h = std.num.max(1u32,(view.crop.height.to_f64()/scale).round_ties_even().to_u32())
+    let valid:Vec<u8> = []
+    if !view.masks.is_empty() {
+        valid = Vec.filled<u8>(w.to_u64()*h.to_u64(),255)
+        let pad = cfg.orb_mask_pad
+        for mask in view.masks {
+            let x = (mask.x.to_f64()/scale).to_u64()
+            let y = (mask.y.to_f64()/scale).to_u64()
+            let u = std.num.min(w.to_u64(),((mask.x.to_f64()+mask.width.to_f64())/scale).to_u64()+pad)
+            let v = std.num.min(h.to_u64(),((mask.y.to_f64()+mask.height.to_f64())/scale).to_u64()+pad)
+            for row in (y-std.num.min(y,pad))..v {
+                for i in (x-std.num.min(x,pad))..u { valid[row*w.to_u64()+i] = 0 }
+            }
+        }
+    }
+    SegmentContext{panel:view.clone(),w:w,h:h,scale:scale,valid:move valid,family:family.clone(),fps:fps,
+        fine:frame_step(cfg.fine_step_s,fps),settle:frame_step(cfg.settle_s,fps),hi:hi,config:cfg}
+}
+
+priv fn segment_image(ctx:SegmentContext,frame:Frame,index:u64,skip_tags:bool) -> SegmentImage
+        needs {Media} fails {Error} {
+    let crop = frame.extract(ctx.panel.crop,ctx.panel.masks)?
+    let gray = crop.gray()?
+    if ctx.scale > 1.0 { gray = resized_gray(gray,crop.width,crop.height,ctx.w,ctx.h,0)? }
+    let tags:Map<u32,XY> = Map.new()
+    if !skip_tags && !ctx.family.is_empty() {
+        let hits = crop.detect_tags(ctx.family) ?? []
+        for hit in hits { tags.insert(hit.id,hit.center()) }
+    }
+    SegmentImage{index:index,gray:move gray,tags:move tags}
+}
+
+priv fn reference_image(ctx:SegmentContext,stack:[SegmentImage]) -> SegmentImage needs {Media} {
+    let image = stack[0].clone()
+    if stack.len() > 1 {
+        let values = Vec.filled<u8>(stack.len(),0)
+        for i in 0..image.gray.len() {
+            for j in 0..stack.len() { values[j] = stack[j].gray[i] }
+            image.gray[i] = upper_middle(mut values)
+        }
+        for frame in stack {
+            for id in frame.tags.keys_view() {
+                let xs:Vec<f64> = []
+                let ys:Vec<f64> = []
+                for other in stack {
+                    let center = other.tags.get(id) ?? continue
+                    xs.push(center.x)
+                    ys.push(center.y)
+                }
+                image.tags.insert(id,xy(median_number(mut xs),median_number(mut ys)))
+            }
+        }
+    }
+    if image.tags.len() < ctx.config.min_tags_for_tag_shift {
+        image.features = .Some(orb(image.gray,ctx.w,ctx.h,ctx.valid,ctx.config.orb_features))
+    }
+    image
+}
+
+priv fn update_reference(ctx:SegmentContext,mut state:SegmentTracker,move image:SegmentImage,reset:bool) needs {Media} {
+    if reset {
+        state.stack = []
+        state.shift = 0.0
+        state.tagless = ctx.family.is_empty()
+    }
+    state.stack.push(move image)
+    let base = reference_image(ctx,state.stack)
+    if state.stack.len() >= ctx.config.ref_samples { state.tagless = base.tags.len() < ctx.config.min_tags_for_tag_shift }
+    state.base = .Some(move base)
+}
+
+priv struct Measure { delta:Option<f64> = .None, method:str = "orb" }
+
+priv fn displacement(ctx:SegmentContext,a:SegmentImage,b:SegmentImage,loose:bool=false) -> Measure needs {Media} {
+    let offsets:Vec<f64> = []
+    for id in a.tags.keys_view() {
+        let pa = a.tags.get(id) ?? continue
+        let pb = b.tags.get(id) ?? continue
+        offsets.push(pa.distance(pb))
+    }
+    if !offsets.is_empty() && (loose || offsets.len() >= ctx.config.min_tags_for_tag_shift) {
+        return Measure{delta:.Some(median_number(mut offsets)),method:"tags"}
+    }
+    let settings = ctx.config.reg
+    if loose {
+        settings.min_matches = 30
+        settings.min_inliers = 25
+        settings.min_inlier_ratio = 0.1
+        settings.min_inlier_spread = 0.05
+    }
+    let fa = a.features.clone() ?? orb(a.gray,ctx.w,ctx.h,ctx.valid,ctx.config.orb_features)
+    let fb = b.features.clone() ?? orb(b.gray,ctx.w,ctx.h,ctx.valid,ctx.config.orb_features)
+    let result = registration(fa,fb,ctx.w,ctx.h,settings,true)
+    if !result.ok { return Measure{} }
+    let amount = result.disp_px ?? return Measure{}
+    Measure{delta:.Some(amount*ctx.scale)}
+}
+
+priv fn movement(ctx:SegmentContext,mut state:SegmentTracker,lo:u64,hi:u64,shift:Option<f64>,method:str,
+                 returned:bool=false,settled:bool=true) {
+    let px:Option<f64> = if shift is .Some(s) { rounded_number(s,10.0) } else { .None }
+    let time = lo.to_f64()/ctx.fps
+    let duration = (hi-lo).to_f64()/ctx.fps
+    state.moves.push(CameraMove{f_move_start:lo,f_move_end:hi,shift_px:px,method:method.clone(),returned:returned,
+        settled:settled,t_s:(time*100.0).round_ties_even()/100.0,dur_s:(duration*100.0).round_ties_even()/100.0})
+}
+
+// Bracket the first unsettled frame against the reference. Require a full
+// settle interval against one new anchor, so a continuous pan stays one gap.
+priv fn resolve_once(ctx:SegmentContext,mut state:SegmentTracker,mut reader:Reader,mirrors:[CameraLayout],
+                     stop:Option<u64>,coarse_off:bool) -> bool needs {Media} fails {Error} {
+    let .Some(base) = state.base.clone() else { return false }
+    let cfg = ctx.config
+    let threshold = std.num.max(cfg.move_px/2.0,std.num.min(cfg.move_px-1.0,state.shift+2.0*cfg.settle_px))
+    let prev = state.last
+    let start:Option<u64> = .None
+    let anchor:Option<SegmentImage> = .None
+    let max_shift:f64 = 0.0
+    let failures:u64 = 0
+    let worst:u64 = 0
+    let settled:Option<SegmentImage> = .None
+    let last = prev
+    let method = "orb"
+    let end = stop ?? ctx.hi
+    while last < end {
+        let index = std.num.min(end,last+ctx.fine)
+        let frame = reader.at(index) ?? break
+        state.samples += 1
+        for panel in mirrors { frame.orient(panel)? }
+        let image = segment_image(ctx,frame,index,state.tagless)?
+        last = index
+        let motion = displacement(ctx,base,image)
+        if motion.delta is .Some(px) {
+            method = motion.method.clone()
+            max_shift = std.num.max(max_shift,px)
+            failures = 0
+        } else {
+            failures += 1
+            worst = std.num.max(worst,failures)
+        }
+        if start.is_none() {
+            if (motion.delta ?? std.f64.INFINITY) <= threshold { prev = index; continue }
+            start = .Some(prev)
+            anchor = .Some(move image)
+            continue
+        }
+        if anchor is .Some(a) {
+            let check = displacement(ctx,a,image)
+            if (check.delta ?? std.f64.INFINITY) < cfg.settle_px {
+                if index-a.index >= ctx.settle { settled = .Some(a.clone()); break }
+                continue
+            }
+        }
+        anchor = .Some(move image)
+    }
+    state.last = last
+    state.resolved = .Some(last)
+    let .Some(lo) = start else { return false }
+    let transient = max_shift >= cfg.move_px || (worst*ctx.fine).to_f64()/ctx.fps >= cfg.transient_fail_s
+    let .Some(still) = settled else {
+        if stop is .Some(frame) {
+            if transient && frame > lo { movement(ctx,mut state,lo,frame-1,.Some(max_shift),method,true) }
+            state.last = frame
+            state.resolved = .Some(frame)
+            return false
+        }
+        let delta:Option<f64> = if max_shift >= cfg.move_px { .Some(max_shift) } else { .None }
+        movement(ctx,mut state,lo,ctx.hi,delta,method,false,false)
+        state.resolved = .Some(ctx.hi)
+        return true
+    }
+    let shift = displacement(ctx,base,still)
+    let floor = if coarse_off { cfg.move_px/2.0 } else { cfg.move_px }
+    let back = (shift.delta ?? std.f64.INFINITY) < floor
+    if shift.delta.is_none() {
+        shift = displacement(ctx,base,still,true)
+        back = (shift.delta ?? std.f64.INFINITY) < cfg.move_px/2.0
+    }
+    if back {
+        if transient { movement(ctx,mut state,lo,still.index,.Some(max_shift),shift.method,true) }
+        return false
+    }
+    movement(ctx,mut state,lo,still.index,shift.delta,shift.method)
+    update_reference(ctx,mut state,move still,true)
+    state.rebase = true
+    true
+}
+
+priv fn resolve_interval(ctx:SegmentContext,mut state:SegmentTracker,mut reader:Reader,mirrors:[CameraLayout],
+                         target:u64,stop:Option<u64>) needs {Media} fails {Error} {
+    let off = state.off
+    state.pending = 0
+    state.off = false
+    while state.last < target {
+        let old = state.last
+        if resolve_once(ctx,mut state,mut reader,mirrors,stop,off)? { return }
+        if state.last <= old || state.last >= ctx.hi { return }
+    }
+}
+
+priv fn coarse_scan(ctx:SegmentContext,mut state:SegmentTracker,mut fine:Reader,frame:Frame,
+                    mirrors:[CameraLayout],index:u64) needs {Media} fails {Error} {
+    if state.resolved is .Some(done) { if index <= done { return } }
+    let image = segment_image(ctx,frame,index,state.tagless)?
+    state.samples += 1
+    let .Some(base) = state.base else {
+        update_reference(ctx,mut state,move image,true)
+        state.last = index
+        return
+    }
+    let shift = displacement(ctx,base,image)
+    let delta = shift.delta ?? std.f64.INFINITY
+    if delta < ctx.config.move_px {
+        if state.pending > 0 && state.off { resolve_interval(ctx,mut state,mut fine,mirrors,index,.Some(index))?; return }
+        state.pending = 0
+        state.last = index
+        state.shift = delta
+        if state.rebase {
+            state.rebase = false
+            update_reference(ctx,mut state,move image,true)
+        } else if state.stack.len() < ctx.config.ref_samples && delta <= ctx.config.move_px/2.0 {
+            update_reference(ctx,mut state,move image,false)
+        }
+        return
+    }
+    state.off = state.off || shift.delta.is_some()
+    state.pending += 1
+    if state.pending > ctx.config.confirm_samples { resolve_interval(ctx,mut state,mut fine,mirrors,index,.None)? }
+}
+
+pub fn find_camera_segments(path:str,panels:[CameraView],mirrors:[CameraLayout],lo:u64,hi:u64,
+                            family:str="tag36h11",cfg:SegmentConfig=SegmentConfig{})
+        -> Map<str,CameraSegments> needs {Media,std.sys.Clock} fails {Error} {
+    let out:Map<str,CameraSegments> = Map.new()
+    if panels.is_empty() || hi < lo { return move out }
+    if cfg.work_width == 0 || cfg.fine_step_s <= 0.0 || cfg.move_px <= 0.0 { fail .Dimensions }
+    let start = std.sys.Clock.now()
+    let reader = Reader.open(path)?
+    defer Reader.close(move reader)
+    let fine = Reader.open(path)?
+    defer Reader.close(move fine)
+    let fps = reader.info.fps
+    if reader.info.frames == 0 || fps <= 0.0 || lo >= reader.info.frames { fail .Decode }
+    let last = std.num.min(hi,reader.info.frames-1)
+    let contexts:Vec<SegmentContext> = []
+    let states = Vec.filled<SegmentTracker>(panels.len(),SegmentTracker{})
+    for panel in panels { contexts.push(segment_context(panel,last,fps,family,cfg)) }
+    let stride = frame_step(cfg.fine_step_s,fps)*frame_step(cfg.coarse_stride_s,1.0/cfg.fine_step_s)
+    let target = lo
+    let decoded = lo
+    while true {
+        let frame = reader.at(target) ?? break
+        for mirror in mirrors { frame.orient(mirror)? }
+        for i in 0..states.len() { coarse_scan(contexts[i],mut states[i],mut fine,frame,mirrors,target)? }
+        decoded = target
+        if target >= last { break }
+        target = std.num.min(last,target+stride)
+    }
+    let end = if last-decoded > stride { decoded } else { last }
+    let reports:Vec<CameraSegments> = []
+    let min_len = frame_step(cfg.min_segment_s,fps)
+    let pad = std.num.max(0.0,cfg.gap_pad_s*fps).round_ties_even().to_u64()
+    for i in 0..states.len() {
+        if states[i].pending > 0 {
+            contexts[i].hi = end
+            resolve_interval(contexts[i],mut states[i],mut fine,mirrors,end,.None)?
+        }
+        let report = build_segments(states[i].moves.clone(),lo,end,min_len,pad)
+        report.samples = states[i].samples
+        reports.push(move report)
+    }
+    let tol = std.num.max(0.0,cfg.coincident_s*fps).round_ties_even().to_u64()
+    let elapsed = (std.sys.Clock.now()-start).to_f64()*1e-9
+    for i in 0..panels.len() {
+        let report = reports[i].clone()
+        report.moves = coincident(report.moves,reports,i,panels,tol)
+        report.seconds = (elapsed*100.0).round_ties_even()/100.0
+        out.insert(panels[i].name.clone(),move report)
+    }
+    out
+}

@@ -1,0 +1,144 @@
+namespace judge
+
+priv const LETTERS:str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+priv struct Error {status:u16 = 500,message:str}
+priv fn bad(reason:str) -> Error {Error {status:400,message:reason.clone()}}
+priv fn problem(reason:str) -> Error {Error {message:reason.clone()}}
+priv fn field(v:std.json.Value,k:str) -> std.json.Value {v.get(k) ?? .Null}
+priv fn text(v:std.json.Value,k:str) -> str {field(v,k).as_str() ?? ""}
+priv fn number(x:u64) -> std.json.Value {std.json.Value.from_u64(x)}
+priv fn real(x:f64) -> std.json.Value {std.json.Value.from_f64(x)}
+priv fn round_to(x:f64,scale:f64) -> f64 {(scale*x).round_ties_even()/scale}
+
+priv struct Images {
+    refs:Vec<str> = [],frames:Vec<vision.Frame> = [],max_side:u32 = 0
+}
+priv struct Question {name:str,kind:str,keys:Vec<str>,content:std.json.Value}
+
+priv fn decode_images(req:std.json.Value) -> Images needs {vision.Media} fails {Error} {
+    let images = Images {}
+    let .Some(assets) = req.get_view("assets") else {return images}
+    if assets.is_null() {return images}
+    let .Object {keys,values} = assets else {fail problem("assets must be an object")}
+    for i in 0..keys.len() {
+        if text(values[i],"type") != "image" {fail problem("only images are supported")}
+        let raw = std.enc.base64_decode_vec(text(values[i],"data_base64"),.Standard) ?? fail problem("invalid base64 image")
+        let image = vision.Frame.decode(raw) ?? fail problem("invalid image data")
+        images.refs.push(keys[i].clone())
+        images.max_side = std.num.max(images.max_side,std.num.max(image.width,image.height))
+        images.frames.push(move image)
+    }
+    images
+}
+
+// Python's measured prompt included sorted JSON with spaces for extra state.
+priv fn sorted_json(value:std.json.Value) -> str {
+    if value is .Object {keys,..} {
+        let order:Vec<str> = []
+        for i in 0..keys.len() {order.push(keys[i].clone())}
+        order.sort()
+        let parts:Vec<str> = []
+        for key in order {
+            let raw = sorted_json(field(value,key))
+            parts.push("${std.json.encode(key)}: $raw")
+        }
+        let joined = std.text.join(parts,", ")
+        return "{$joined}"
+    }
+    if value.is_array() {
+        let parts:Vec<str> = []
+        for i in 0..value.len() {parts.push(sorted_json(value.at(i) ?? .Null))}
+        return "[${std.text.join(parts,", ")}]"
+    }
+    value.encode()
+}
+
+priv fn state_context(state:std.json.Value,refs:Vec<str>) -> (Map<str,str>,str) {
+    let labels = Map.new<str,str>()
+    if state.as_str() is .Some(s) {return (move labels,s.trim())}
+    let .Object {keys,values} = state else {return (move labels,if state.is_null() {"None"} else {state.encode()})}
+    let context = ""
+    let extra = std.json.object()
+    for i in 0..keys.len() {
+        if values[i].as_str() is .Some(s) {
+            if keys[i] == "context" {context = s.trim();continue}
+            if refs.contains(s) {labels.insert(s.clone(),keys[i].clone());continue}
+        }
+        extra.push(keys[i],values[i])
+    }
+    let rest = std.json.ObjectBuilder.finish(move extra)
+    if rest.len() > 0 {
+        if !context.is_empty() {context.push("\n")}
+        context.push("State: ${sorted_json(rest)}")
+    }
+    (move labels,move context)
+}
+
+priv fn part(kind:str,v:std.json.Value) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("type",.Str(kind.clone()))
+    obj.push(kind,v)
+    std.json.ObjectBuilder.finish(move obj)
+}
+
+priv fn build_question(name:str,q:std.json.Value,state:std.json.Value,refs:Vec<str>) -> Question fails {Error} {
+    let .Object {keys,values} = field(q,"criteria") else { fail problem("choice question has empty criteria") }
+    if keys.len() == 0 {fail problem("choice question has empty criteria")}
+    if keys.len() > 26 {fail problem("too many options")}
+    let (labels,context) = state_context(state,refs)
+    let content = std.buf.new<std.json.Value>()
+    for i in 0..refs.len() {
+        let label = labels.get(refs[i]) ?? refs[i].clone()
+        if refs.len() > 1 || label != "crop" {content.push(part("text",.Str("`$label`:")))}
+        content.push(part("image",number(i)))
+    }
+    let blocks:Vec<str> = []
+    if !context.is_empty() {blocks.push(context.clone())}
+    let instructions = text(q,"instructions").trim()
+    if !instructions.is_empty() {blocks.push("Question: $instructions")}
+    let options = "Options:"
+    let names:Vec<str> = []
+    for i in 0..keys.len() {
+        let letter = LETTERS[i..i+1].clone()
+        let description = values[i].as_str() ?? values[i].encode()
+        names.push(keys[i].clone())
+        options.push("\n$letter) $description")
+    }
+    blocks.push(move options)
+    let end = keys.len()
+    let last = LETTERS[end-1..end].clone()
+    blocks.push("Answer with ONLY a single letter from A to $last.")
+    content.push(part("text",.Str(std.text.join(blocks,"\n\n"))))
+    Question {name:name.clone(),kind:field(q,"type").as_str() ?? "choice",keys:move names,content:.List(move content)}
+}
+
+priv fn normalise(q:Question,logits:[f64],log_z:f64,temperature:f64) -> std.json.Value fails {Error} {
+    if logits.len() != q.keys.len() || logits.is_empty() {fail problem("incomplete model output")}
+    let best:u64 = 0
+    for i in 0..logits.len() {
+        if !logits[i].is_finite() {fail problem("invalid logit")}
+        if logits[i] > logits[best] {best = i}
+    }
+    let mass = 0.0
+    let total = 0.0
+    let scores:Vec<f64> = []
+    for logit in logits {
+        mass += (logit-log_z).exp()
+        let weight = ((logit-logits[best])/std.num.max(0.0001,temperature)).exp()
+        scores.push(weight)
+        total += weight
+    }
+    let probabilities = std.json.object()
+    let out = std.json.object()
+    out.push("type",.Str(q.kind.clone()))
+    out.push("choice",.Str(q.keys[best].clone()))
+    for i in 0..scores.len() {
+        let value = real(scores[i]/total)
+        probabilities.push(q.keys[i],value)
+        if q.kind == "noul" && q.keys[i] == "true" {out.push("noul",value)}
+    }
+    out.push("probabilities",std.json.ObjectBuilder.finish(move probabilities))
+    out.push("confidence",real(scores[best]/total))
+    out.push("letter_mass",real(round_to(mass,10000.0)))
+    std.json.ObjectBuilder.finish(move out)
+}

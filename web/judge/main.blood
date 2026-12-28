@@ -1,0 +1,66 @@
+namespace judge
+
+priv fn shared(move s:std.sync.Shared<std.sync.Mutex<std.sys.IoChild>>) -> std.sync.Shared<std.sync.Mutex<std.sys.IoChild>> {move s}
+
+priv fn release(move state:std.sync.Shared<std.sync.Mutex<std.sys.IoChild>>) needs {std.sys.Process} { state.release_mutex_with {move w => std.sys.IoChild.abort(move w)} }
+
+priv fn take(move cfg:Config) -> Config {move cfg}
+
+priv layer Server(move initial:Config,move handle:std.sync.Shared<std.sync.Mutex<std.sys.IoChild>>): http.App
+    needs { std.sys.Fs,std.sys.Process,std.sys.Clock,vision.Media } {
+    let worker:std.sync.Shared<std.sync.Mutex<std.sys.IoChild>> = shared(move handle)
+    defer release(move worker)
+    let cfg:Config = take(move initial)
+    fn routes(mut b:http.RouterBuilder) fails {http.RouteConflict} {
+        b.add(.Get,"/health",1)?
+        b.add(.Get,"/healthz",2)?
+        b.add(.Post,"/v1/systemone",3,http.RoutePolicy {max_body:.Some(67108864)})?
+        b.add(.Post,"/v1/generate",4)?
+        b.add(.Post,"/v1/transcribe",5)?
+    }
+    fn handle(mut req:http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) {
+            if response.status != 404 {return response}
+            let err = std.json.object()
+            err.push("error",.Str("not found"))
+            return http.Response.json(404,std.json.ObjectBuilder.finish(move err))
+        }
+        let host = req.header("host") ?? ""
+        let mime = req.header("content-type") ?? ""
+        let route = req.route_id().to_u64()
+        worker.with_mutex {mut child =>
+            let result = dispatch(mut child,cfg,route,host,mime,req.body_bytes()) catch {
+                Error {status,message} => {
+                    let error = std.json.object()
+                    error.push("error",.Str(message.clone()))
+                    return http.Response.json(status,std.json.ObjectBuilder.finish(move error))
+                }
+            }
+            http.Response.json(200,result)
+        }
+    }
+}
+
+pub fn main() -> u8 fails {std.sys.IoError,http.RouteConflict} {
+    provide {std.sys.Host,vision.Media} {
+        let signals = std.sys.Signals.open([.Int,.Term])?
+        defer signals.close() ?? ()
+        let cfg = config(true) catch {
+            Error {message,..} => {std.sys.Stdio.write_err_bytes("Judge configuration: $message\n")?; return 2}
+        }
+        let ip = std.sys.Ipv4Addr.parse(cfg.host) ?? return 2
+        let port = cfg.port.to_u16()
+        let child = open_worker(cfg) catch {
+            Error {message,..} => {std.sys.Stdio.write_err_bytes("Judge startup: $message\n")?; return 1}
+        }
+        let data = std.sync.Shared.new_mutex<std.sys.IoChild>(move child)
+        defer data.release_mutex_with {move worker => std.sys.IoChild.abort(move worker)}
+        let api = data.share()
+        provide { Server(move cfg,move api),http.Exchange.FromApp,http.Ticker.None,http.SseHub.None,http.WorkerLane.None,http.PipeLane.None } {
+            let (server,handle) = http.BoundServer.bind(http.ServerConfig {addr:ip.bits(),port:port})?
+            defer handle.release()
+            server.run_on_signals(signals)?
+        }
+        0
+    }
+}

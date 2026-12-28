@@ -1,6 +1,7 @@
 namespace host
 
 priv struct Analysis {
+    evidence:Evidence=Evidence{}
     camera_report:Map<str,std.json.Value>=Map.new(),mirrors:Vec<vision.CameraLayout>=[]
     ids:inference.Registry=inference.Registry{},gallery:Gallery=Gallery{},labels:Map<str,std.json.Value>=Map.new()
     capture:inference.CapturePlan, tr:inference.Tracker, views:Vec<inference.View>, game:scoring.Game
@@ -67,7 +68,7 @@ priv fn analyze(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Analys
         let n=raw.to_u64()
         let index=n.to_i64()
         if !job_control(queue,job.id,index) {a.stopped=true;break}
-        if a.done>0 && n-previous<=2*a.stride && inference.enabled(job.input.config,"floor_fuel_track",true) {
+        if a.done>0 && n-previous<=2*a.stride && (field.season.starts_with("2025") || inference.enabled(job.input.config,"floor_fuel_track",true)) {
             for between in (previous+1)..n {
                 let image=source.at(between) ?? fail inference.Error{message:"Video decode failed at frame $between"}
                 orient_job(mut image,a.mirrors)?
@@ -99,6 +100,7 @@ priv fn analyze(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Analys
             }
         }
         read_robots(mut a,mut worker,job,scene,crops,fused,index,info.fps)?
+        record_evidence(mut a,index,scene,fused)
         if a.done%audit==0 {diagnostic(queue,job,a,index)}
         let robots=robot_rows(a.tr,a.ids)
         let input=score_input(a,index,info.fps,scene,robots,frame)
@@ -155,7 +157,7 @@ priv fn frame_pass(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut a:Ana
 }
 
 priv fn run_video(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,db_path:str)
-    needs {std.sys.Clock,std.sys.Process,std.sys.Env,std.sys.Fs,vision.Media,storage.SQLite,hud.Draw,scoring.ImageOps,std.tasks.Tasks}
+    needs {std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Env,std.sys.Fs,vision.Media,storage.SQLite,hud.Draw,scoring.ImageOps,std.tasks.Tasks}
     fails {inference.Error} {
     let start=std.sys.Clock.now()
     if !job_control(queue,job.id,0) {fail inference.Error{message:"Job stopped"}}
@@ -175,6 +177,8 @@ priv fn run_video(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,db_path:st
     let cameras=job_views(job,info,plan,field)?
     let views=cameras.views.clone()
     let layout=hud_layout(event,views,roi,frame.height)
+    layout.field_wireframe_overlay=inference.enabled(job.input.config,"field_wireframe_overlay",false)
+        && (for v in views {if v.view.physical_camera()=="main" && v.calibration.is_some() {break true}}else{false})
     let ctx=hud.new_context(field,cj(layout),frame.height) ?? fail inference.Error{message:"Cannot initialize replay HUD"}
     let flags=job.input.config.clone()
     let capture=inference.camera_plan(views,field,flags)
@@ -191,6 +195,7 @@ priv fn run_video(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,db_path:st
         event:event.clone(),stride:inference.stride(info.fps,flags),
         post:inference.enabled(flags,"hud_post_render",true) || inference.enabled(flags,"robot_orientation",false)}
     if !cfg.calibrations.contains("main") {a.messages.push("No main camera calibration. Field positions require a calibrated camera.")}
+    a.evidence.overlap=env_decimal("PERSON_OVERLAP_IOS",0.3)
     a.gallery=image_gallery(job,event,db_path)?
     track_cameras(queue,job,mut source,mut a,field)?
     a.times.insert("clock_scan",scan_s)
@@ -205,6 +210,7 @@ priv fn run_video(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,db_path:st
     update_progress(queue,job.id,"Resolving team identities",98.0)
     cp_field(mut replay.metadata.summary,"match_key",job.input.key)
     cp_field(mut replay.metadata.summary,"event_key",a.event)
+    backward_confirm(mut a,mut replay,job,info.fps)
     let db=storage.open(db_path) ?? fail inference.Error{message:"Cannot open identity database"}
     let stored=try store_identities(a,job,db)
     storage.close(move db)

@@ -38,7 +38,7 @@ priv fn save_row(job:Job,a:Analysis,files:vision.ReplayResult,db_path:str)
     let row=c_map(cj(files))
     row.insert("id",.Str(job.id.clone()))
     row.insert("created_at",.Str(now()))
-    let file=std.path.file_name(job.input.video) ?? job.input.key.clone()
+    let file=video_stem(job)
     row.insert("label",.Str(file.clone()))
     row.insert("event_key",.Str(a.event.clone()))
     row.insert("match_key",.Str(job.input.key.clone()))
@@ -70,10 +70,16 @@ priv fn save_results(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut rep
     cp_field(mut metadata,"frames",replay.metadata.frames)
     let summary=c_map(scoring.finish(mut a.game,cj(metadata)))
     camera_summary(mut summary,a.camera_report)
-    let label=std.path.file_name(job.input.video) ?? job.input.key.clone()
+    let label=video_stem(job)
     let config=job_config(job.input.config)
     let spans:Vec<Vec<u64>>=[]
     for r in a.plan.ranges {spans.push([r.first,r.last])}
+    let target=inference.number(job.input.config,"output_center_push_m",0.35)
+    let applied=inference.number(job.input.config,"ground_center_offset_m",0.0)
+    if centre_positions(mut replay.metadata.frames,a.views,target,applied) is .Some(record) {
+        cp_field(mut summary,"output_center_push",record)
+    }
+    if !a.evidence.scores.is_empty() {cp_field(mut summary,"slot_labels",review_labels(a))}
     let paths=auto_paths(replay,a.plan,info.fps)
     a.times.insert("total",precision(elapsed_s(start)))
     let warnings:Vec<Map<str,str>>=[]
@@ -87,6 +93,7 @@ priv fn save_results(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut rep
     engine.insert("name","blood")
     for key in a.labels.keys_view() {summary.insert(key.clone(),a.labels.get(key) ?? continue)}
     cp_field(mut summary,"identity_churn",a.ids.stats)
+    cp_field(mut summary,"reresolve_slot_verdicts",a.evidence.verdicts)
     cp_field(mut summary,"match_key",job.input.key)
     cp_field(mut summary,"event_key",a.event)
     cp_field(mut summary,"engine",engine)
@@ -109,15 +116,23 @@ priv fn save_results(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut rep
     cp_field(mut summary,"autonomous_paths",paths)
     if a.post {
         let layout=c_map(cj(a.layout))
+        replay_orientation(mut layout,a.views,job.input.config)
         layout.insert("field_season",.Str(cal_season(a.event)))
+        for key in ["calibration_version","calibration_segments","camera_gaps","endgame_cutoff"] {
+            if a.camera_report.contains(key) { layout.insert(key.clone(),c_item(a.camera_report,key)) }
+        }
         cp_field(mut summary,"hud_static",layout)
     }
     let files=replay.finalize(status,move summary,.None) ?? fail inference.Error{message:"Failed to write replay metadata"}
     scoring.write_sidecars(a.game,replay.dir)
     save_row(job,a,files,db_path)?
+    queue.with_mutex {mut jobs =>
+        queue_exports(mut jobs,job.id,a.event,job.input.key,status,job.input.config,a.post,files.video_path)
+    }
     if a.post {
         update_progress(queue,job.id,"Rendering replay",99.5)
         let (code,stats)=hud.run_with_status(job.id,db_path,.None)
+        finish_render_upload(queue,db_path,job.id,code==0,false)
         if code!=0 {fail inference.Error{message:"Replay saved but rendering failed: ${stats.encode()}"}}
     }
     let complete:Map<str,std.json.Value>=Map.new()

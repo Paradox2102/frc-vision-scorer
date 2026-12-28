@@ -1,0 +1,200 @@
+namespace scoring
+
+@derive(std.Json)
+priv struct Addition {
+    t:f64,period:str,face:str,cam:str,view:str,needs_main:bool
+    xy:Vec<i64>,pixels:u64,step:f64,cams:Vec<str> = []
+}
+
+@derive(Copy)
+priv struct Onset {t:f64,k:u64}
+
+priv fn lower_time(t:Vec<f64>,x:f64) -> u64 {
+    let lo:u64 = 0
+    let hi = t.len()
+    while lo < hi {
+        let k = (lo+hi)/2
+        if t[k] < x {lo = k+1} else {hi = k}
+    }
+    lo
+}
+
+// Each sampled pixel casts one vote. Repeated reveals after occlusion
+// cannot increase the count of pieces in the trough.
+priv fn pixel_votes(m:TroughMask,t:Vec<f64>,indices:Vec<u64>,mut area:Vec<f64>) -> Vec<Onset> {
+    let out:Vec<Onset> = []
+    let n = t.len()
+    if n < 2 {return out}
+    let count = zeros(n+1)
+    for j in 0..m.pixels.len() {
+        let split:u64 = 0
+        let best:f64 = 0.0
+        for i in 0..n {
+            let white = m.history[indices[i]][j].to_f64()
+            area[i] += white
+            count[i+1] = count[i]+white
+            let value = 2.0*count[i+1]-(i+1).to_f64()
+            if value < best {best = value; split = i+1}
+        }
+        if split == 0 || split >= n {continue}
+        let at = t[split]
+        if at-t[0] < 0.8 || at-t[split-1] >= 0.6 {continue}
+        let right = lower_time(t,at+4.0)
+        if t[right-1]-at < 1.2 || count[split] > 0.2*split.to_f64() {continue}
+        if count[right]-count[split] < 0.67*(right-split).to_f64() {continue}
+        if count[n]-count[split] < 0.57*(n-split).to_f64() {continue}
+        out.push(Onset {t:at,k:m.pixels[j]})
+    }
+    out
+}
+
+priv fn reef_period(t:f64,p:Periods) -> str {
+    if t < p.auto_start_s {return "pre"}
+    if t <= p.auto_end_s+3.0 && t < p.teleop_start_s {return "auto"}
+    if t <= p.match_end_s+1.0 {"teleop"} else {"post"}
+}
+
+priv fn additions(m:TroughMask,panel:ReefPanel,p:Periods,f:ReefFace,needs_main:bool) -> Vec<Addition> {
+    let out:Vec<Addition> = []
+    let t:Vec<f64> = []
+    let indices:Vec<u64> = []
+    for i in 0..panel.times.len() {
+        let ts = panel.times[i]
+        if ts >= p.auto_start_s-3.0 && ts <= p.match_end_s+3.0 {t.push(ts);indices.push(i)}
+    }
+    let area = zeros(t.len())
+    let votes = pixel_votes(m,t,indices,mut area)
+    let width = panel.cam.width.to_u64()
+    let min_pixels = if panel.id == "main" {26u64} else {75u64}
+    while votes.len() >= min_pixels {
+        let acc = Vec.filled<u64>(t.len()+1,0)
+        for v in votes {acc[lower_time(t,v.t)+1] += 1}
+        for i in 0..t.len() {let x = acc[i]; acc[i+1] += x}
+        let peak:u64 = 0
+        let most:u64 = 0
+        for i in 0..t.len() {
+            let n = acc[lower_time(t,t[i]+0.6)]-acc[lower_time(t,t[i]-0.6)]
+            if n > most {peak = i; most = n}
+        }
+        let values:Vec<f64> = []
+        let x:f64 = 0.0
+        let y:f64 = 0.0
+        for v in votes {
+            if (v.t-t[peak]).abs() > 1.0 {continue}
+            values.push(v.t)
+            x += (v.k%width).to_f64()
+            y += (v.k/width).to_f64()
+        }
+        if values.is_empty() {break}
+        let ts = median(values)
+        let next:Vec<Onset> = []
+        for v in votes {if (v.t-ts).abs() > 2.0 {next.push(v)}}
+        votes = next
+        if values.len() < min_pixels {continue}
+        let before:Vec<f64> = []
+        let after:Vec<f64> = []
+        for i in 0..t.len() {
+            if t[i] >= ts-4.0 && t[i] < ts-0.3 {before.push(area[i])}
+            if t[i] > ts+0.3 && t[i] <= ts+4.0 {after.push(area[i])}
+        }
+        let n = values.len().to_f64()
+        if before.is_empty() || after.is_empty() || median(after)-median(before) < 0.20*n {continue}
+        let period = reef_period(ts,p)
+        if period == "pre" || period == "post" {continue}
+        out.push(Addition {t:ts,period:period,face:"${f.side}_${f.letters}",cam:panel.id.clone(),view:panel.id.clone(),
+            needs_main:needs_main,xy:[(x/n).round_ties_even().to_i64(),(y/n).round_ties_even().to_i64()],
+            pixels:values.len()*4,step:n/m.pixels.len().to_f64()})
+    }
+    out
+}
+
+priv fn patch_size(a:Addition) -> f64 {a.pixels.to_f64()/(if a.cam == "main" {1.0} else {2.5})}
+priv fn by_size(a:Addition,b:Addition) -> std.Ordering {compare_float(patch_size(b),patch_size(a))}
+priv fn by_onset(a:Addition,b:Addition) -> std.Ordering {compare_float(a.t,b.t)}
+
+priv fn face_index(key:str) -> i64 {
+    let labels = ["AB","CD","EF","GH","IJ","KL"]
+    for i in 0..6u64 {if key.ends_with(labels[i]) {return i.to_i64()}}
+    -1
+}
+
+priv fn same_addition(a:Addition,b:Addition) -> bool {
+    let dt = (a.t-b.t).abs()
+    if a.face == b.face {return dt <= 2.0}
+    if dt > 0.8 {return false}
+    let diff = (face_index(a.face)-face_index(b.face)).abs()
+    if diff != 1 && diff != 5 {return false}
+    a.view != b.view || (a.xy[0]-b.xy[0]).to_f64().hypot((a.xy[1]-b.xy[1]).to_f64()) <= 70.0
+}
+
+priv fn merge_additions(move observations:Vec<Addition>) -> Vec<Addition> {
+    observations.sort_by(by_size)
+    let steps:Vec<Addition> = []
+    for a in observations {
+        let i = for j in 0..steps.len() {if same_addition(steps[j],a) {break j}} else {steps.len()}
+        if i == steps.len() {steps.push(a.clone())}
+        let _ = add_id(mut steps[i].cams,a.cam)
+        if a.t < steps[i].t {steps[i].t = a.t; steps[i].period = a.period.clone()}
+    }
+    steps.sort_by(by_onset)
+    steps
+}
+
+priv struct TroughResult {doc:std.json.Value,timed:Vec<Addition>}
+
+priv fn trough_summary(r:Reef,faces:Vec<ReefFace>) -> TroughResult {
+    let main:Vec<u64> = []
+    for p in r.panels {if p.id == "main" {for m in p.troughs {main.push(m.face)}}}
+    let readings:Map<str,Vec<Vec<std.json.Value>>> = Map.new()
+    let sides:Map<str,std.json.Value> = Map.new()
+    let all:Vec<Addition> = []
+    for side in ["blue","red"] {
+        let obs:Vec<Addition> = []
+        for p in r.panels {
+            for m in p.troughs {
+                let f = faces[m.face]
+                if f.side != side {continue}
+                for a in additions(m,p,r.periods,f,p.id != "main" && main.contains(m.face)) {
+                    let list = readings.get(a.face) ?? []
+                    list.push([json(rounded(a.t,2)),json(rounded(a.step,3)),json(a.cam)])
+                    readings.insert(a.face.clone(),list)
+                    obs.push(a.clone())
+                }
+            }
+        }
+        let gt = r.official.get(side) ?? continue
+        let steps = merge_additions(move obs)
+        let row:Map<str,std.json.Value> = Map.new()
+        put(mut row,"steps",steps)
+        let timed:Vec<Addition> = []
+        let clean = true
+        for period in ["auto","teleop"] {
+            let total = if period == "auto" {gt.auto.trough} else {gt.final.trough}
+            let n:i64 = 0
+            let hits:Vec<Addition> = []
+            let agreed:Vec<Addition> = []
+            for s in steps {
+                if s.period != period {continue}
+                n += 1
+                if s.needs_main && !s.cams.contains("main") {continue}
+                hits.push(s.clone())
+                if s.cams.len() > 1 {agreed.push(s.clone())}
+            }
+            put(mut row,"tba_${period}",total)
+            put(mut row,"steps_${period}",n)
+            put(mut row,"candidates_${period}",hits.len())
+            if hits.len().to_i64() > total {hits = agreed}
+            if hits.len().to_i64() > total {hits.clear()}
+            if hits.len().to_i64() != total || n != total {clean = false}
+            put(mut row,"untimed_${period}",total-hits.len().to_i64())
+            for hit in hits {timed.push(hit.clone()); all.push(hit.clone())}
+        }
+        put(mut row,"timed",timed)
+        put(mut row,"clean",clean)
+        put(mut sides,side,row)
+    }
+    let doc:Map<str,std.json.Value> = Map.new()
+    put(mut doc,"faces",readings)
+    put(mut doc,"by_alliance",sides)
+    TroughResult {doc:json(doc),timed:all}
+}

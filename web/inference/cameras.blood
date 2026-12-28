@@ -86,7 +86,7 @@ pub fn seed_frame(mut worker:Worker,mut inputs:TrackingInputs,s:Map<str,std.json
     prev=move gray
 }
 
-pub fn CapturePlan.record(mut plan:CapturePlan,inputs:TrackingInputs,output:TrackingOutput,s:Map<str,std.json.Value>) {
+pub fn CapturePlan.record(mut plan:CapturePlan,inputs:TrackingInputs,output:TrackingOutput,s:Map<str,std.json.Value>) needs {vision.Media} {
     let v=inputs.view.clone()
     let name=v.view.name.clone()
     let cam=v.calibration ?? return
@@ -115,7 +115,18 @@ pub fn CapturePlan.record(mut plan:CapturePlan,inputs:TrackingInputs,output:Trac
                     if overlap>best {best=overlap;vector=d.emb.clone()}
                 }
             }
-            obs.push(Observation{point:p,camera:name.clone(),box:.Some(b),color:move color,
+            let outline:Vec<Vec<i64>>=[]
+            if vision.is_main_camera(name) && inputs.scale>0.0 {
+                if hit.mask is .Some(mask) {
+                    let polygon=vision.mask_outline(mask.pixels,mask.width,mask.height)
+                    for corner in polygon {
+                        let x=(corner.x+mask.x.to_f64())/inputs.scale
+                        let y=(corner.y+mask.y.to_f64())/inputs.scale+inputs.top
+                        outline.push([x.round_ties_even().to_i64(),y.round_ties_even().to_i64()])
+                    }
+                }
+            }
+            obs.push(Observation{point:p,camera:name.clone(),box:.Some(b),color:move color,outline:move outline,
                 appearance:move vector,confidence:hit.evidence.det_conf ?? 1.0,tracking:hit.evidence.tracker_prob,
                 weight:weight,center:cam.center,object:.Some(id.to_i64()),
                 occluded:vision.main_shadow(cam,plan.prisms,p)})

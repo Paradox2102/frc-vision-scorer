@@ -3,7 +3,7 @@ namespace vision
 pub fn CameraCalibration.lens(cal:CameraCalibration) -> Lens fails { Error } {
     let .Some(k) = cal.k else { fail .InvalidCalibration }
     let .Some(d) = cal.d else { fail .InvalidCalibration }
-    Lens.new(Matrix.from_rows(k)?, d, cal.mode == "camera")?
+    Lens.new(Matrix.from_rows(k)?, d, cal.mode == "camera" || cal.mode == "fisheye")?
 }
 
 pub fn CameraCalibration.pose(cal:CameraCalibration) -> Option<Pose> {

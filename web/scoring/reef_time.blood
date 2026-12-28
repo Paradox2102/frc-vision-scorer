@@ -1,0 +1,109 @@
+namespace scoring
+
+@derive(std.Json,Copy)
+pub struct Periods {
+    auto_start_s:f64 = 0.0,auto_end_s:f64 = 15.0,teleop_start_s:f64 = 18.0,match_end_s:f64 = 153.0
+}
+
+priv fn reef_times(c:Config) -> Periods {
+    let p = Periods {}
+    let fps = std.num.max(1.0,c.fps)
+    for i in 0..c.periods.len() {
+        let .Some(r) = c.periods.at_view(i) else {continue}
+        let start = otherwise(jnum(r,"true_start_frame"),jnum(r,"start_frame"))/fps
+        let end = jnum(r,"end_frame")/fps
+        if !start.is_finite() {continue}
+        if jstr(r,"label") == "auto" {
+            p.auto_start_s = start; p.auto_end_s = otherwise(end,start+15.0)
+            p.teleop_start_s = p.auto_end_s+3.0; p.match_end_s = p.teleop_start_s+135.0
+        } else if jstr(r,"label") == "teleop" {
+            p.teleop_start_s = start; p.match_end_s = otherwise(end,start+135.0)
+        }
+    }
+    p
+}
+
+priv fn reef_clock(t:f64,p:Periods) -> str {
+    let tele = t >= p.teleop_start_s
+    let start = if tele {p.teleop_start_s} else {p.auto_start_s}
+    let total:f64 = if tele {135.0} else {15.0}
+    let sec = (std.num.max(0.0,std.num.min(total,total-t+start))-1e-6).ceil().to_u64()
+    let code = if tele {"T"} else {"A"}
+    let zero = if sec%60 < 10 {"0"} else {""}
+    "${code} ${sec/60}:${zero}${sec%60}"
+}
+
+@derive(Copy)
+priv struct Jump {at:f64,margin:f64,gain:f64,removed:Option<f64> = .None,margin_end:f64 = 0.0}
+
+priv fn change_point(t:Vec<f64>,x:Vec<f64>,lo:f64,hi:f64,guard:f64) -> Option<Jump> {
+    let n = t.len()
+    let suffix = zeros(n+1)
+    let best = n
+    let after = n
+    let k = n
+    while k > 0 {
+        k -= 1
+        suffix[k] = suffix[k+1]+x[k]
+        if t[k] > hi {after = k; continue}
+        if t[k] < lo {break}
+        if best == n || suffix[k] >= suffix[best] {best = k}
+    }
+    if best == n {return .None}
+    let alt = suffix[after]
+    for i in 0..after {
+        if t[i] >= lo && (t[i]-t[best]).abs() > guard {alt = std.num.max(alt,suffix[i])}
+    }
+    .Some(Jump {at:t[best],margin:std.num.max(0.0,suffix[best]-alt),gain:suffix[best]})
+}
+
+priv fn removed_branch(t:Vec<f64>,x:Vec<f64>,p:Periods) -> Option<Jump> {
+    let n = t.len()
+    let pre = zeros(n+1)
+    let fills:Vec<u64> = []
+    let removals:Vec<u64> = []
+    for i in 0..n {
+        pre[i+1] = pre[i]+x[i]
+        if t[i] >= p.auto_start_s && t[i] <= p.auto_end_s+3.0 {fills.push(i)}
+        if t[i] >= p.auto_end_s && t[i] <= p.match_end_s+1.0 {removals.push(i)}
+    }
+    let best:f64 = -1e20
+    let start = n
+    let end = n
+    for i in fills {
+        for j in removals {
+            let gain = pre[j]-pre[i]
+            if i < j && gain > best {start = i; end = j; best = gain}
+        }
+    }
+    if start == n {return .None}
+    let m1:f64 = 1e20
+    let m2:f64 = 1e20
+    for i in fills {
+        if i < end && (t[i]-t[start]).abs() > 2.0 {m1 = std.num.min(m1,best-(pre[end]-pre[i]))}
+    }
+    for j in removals {
+        if j > start && (t[j]-t[end]).abs() > 2.0 {m2 = std.num.min(m2,best-(pre[j]-pre[start]))}
+    }
+    if m1 == 1e20 {m1 = best}
+    if m2 == 1e20 {m2 = best}
+    .Some(Jump {at:t[start],removed:.Some(t[end]),gain:best,margin:std.num.max(0.0,m1),margin_end:std.num.max(0.0,m2)})
+}
+
+@derive(Copy)
+priv struct Support {before:u64=0,after:u64=0,confidence:f64=0.0}
+
+priv fn side_counts(t:Vec<f64>,w:Vec<f64>,tc:f64,margin:f64) -> Support {
+    let count = Support {}
+    for i in 0..t.len() {
+        if w[i] <= 0.1 || t[i] < tc-8.0 || t[i] > tc+8.0 {continue}
+        if t[i] < tc {count.before += 1} else {count.after += 1}
+    }
+    let balance = std.num.min(5u64,count.before)*std.num.min(5u64,count.after)
+    count.confidence = (1.0-(-std.num.max(margin,0.0)/4.0).exp())*balance.to_f64()/25.0
+    count
+}
+
+priv fn confidence_level(c:f64) -> str {
+    if c >= 0.6 {"high"} else if c >= 0.15 {"low"} else {"none"}
+}

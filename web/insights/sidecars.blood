@@ -61,7 +61,9 @@ priv fn sidecars(mut md:Match,req:Request) needs {std.sys.Fs} {
     let all = req.operation == "export" || req.operation == "match"
     let metric = req.metric
     if all || metric == "announcer" || parse_flag(req.query.get("exclude_dead") ?? "").unwrap_or(false) {
-        let doc = read_json("data/announcer/$event/$key.json")
+        let dir = req.announcer_dir.trim()
+        let base = if dir.is_empty() {"data/announcer"} else {dir}
+        let doc = read_json("$base/$event/$key.json")
         if jint(doc,"version") == 1 {md.announcer = move doc}
     }
     if all || metric == "archetype" {md.height = read_json("data/robot_height/$event/$key.json")}

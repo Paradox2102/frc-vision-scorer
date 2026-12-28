@@ -1,0 +1,206 @@
+namespace scoring
+
+priv fn measured_step(t:Vec<f64>,b:BranchTrace,at:f64) -> f64 {
+    let left:f64 = 0.0;let right:f64 = 0.0
+    let lw:f64 = 0.0;let rw:f64 = 0.0
+    for i in 0..t.len() {
+        if b.weight[i] <= 0.0 {continue}
+        let value = b.score[i]*b.weight[i]
+        if t[i] >= at-3.0 && t[i] < at-0.3 {left += value;lw += b.weight[i]}
+        if t[i] > at+0.3 && t[i] <= at+3.0 {right += value;rw += b.weight[i]}
+    }
+    if lw == 0.0 || rw == 0.0 {return std.f64.NAN}
+    rounded(right/rw-left/lw,3)
+}
+
+priv fn placement_order(a:Placement,b:Placement) -> std.Ordering {
+    if !a.t.is_finite() && !b.t.is_finite() {return .Equal}
+    if !a.t.is_finite() {return .Greater}
+    if !b.t.is_finite() {return .Less}
+    compare_float(a.t,b.t)
+}
+
+priv fn placements(r:Reef,faces:Vec<ReefFace>,solved:Solved,steps:Vec<Addition>) -> Vec<Placement> {
+    let out:Vec<Placement> = []
+    let main = for p in r.panels {if p.id == "main" {break p.cam.center}} else {.None}
+    for i in 0..solved.solutions.len() {
+        let s = solved.solutions[i]
+        if s.kind == "empty" {continue}
+        let f = faces[r.slots[i].face]
+        let hidden = if main is .Some(eye) {face_angle(f.center,f.normal,eye) < 0.0} else {false}
+        let t = s.fill_t ?? std.f64.NAN
+        let front = for name in s.cams {if !name.ends_with("(back)") {break true}} else {false}
+        out.push(Placement {slot:s.key.clone(),side:s.alliance.clone(),branch:s.branch.clone(),level:s.level.clone(),
+            period:if s.in_auto {"auto"} else {"teleop"},kind:s.kind.clone(),face:r.slots[i].face,
+            t:rounded(t,2),conf:s.conf ?? std.f64.NAN,quality:s.conf_level.clone(),step:measured_step(r.times,solved.traces[i],t),
+            note:s.note.clone(),cams:s.cams.clone(),back:!front && s.level != "L4",hidden:hidden,removed:s.remove_t})
+    }
+    for a in steps {
+        for i in 0..faces.len() {
+            let f = faces[i]
+            if a.face != "${f.side}_${f.letters}" {continue}
+            let hidden = if main is .Some(eye) {face_angle(f.center,f.normal,eye) < 0.0} else {false}
+            out.push(Placement {slot:"${a.face}_L1",side:f.side.clone(),branch:f.letters.clone(),level:"L1",
+                period:a.period.clone(),kind:a.period.clone(),face:i,t:rounded(a.t,2),conf:std.f64.NAN,
+                quality:"low",step:std.f64.NAN,note:"L1 trough addition (first visible, face-level only)",
+                cams:a.cams.clone(),back:false,hidden:hidden})
+        }
+    }
+    out.sort_by(placement_order)
+    out
+}
+
+priv fn event_row(e:Placement,p:Periods,fps:f64) -> Map<str,std.json.Value> {
+    let row:Map<str,std.json.Value> = Map.new()
+    put(mut row,"slot",e.slot)
+    put(mut row,"alliance",e.side)
+    put(mut row,"level",e.level)
+    put(mut row,"branch",e.branch)
+    put(mut row,"period",e.period)
+    put(mut row,"case",e.kind)
+    put(mut row,"note",e.note)
+    put(mut row,"cams",e.cams)
+    put(mut row,"points",coral_points(e.level,e.kind))
+    num(mut row,"conf",e.conf,3)
+    put(mut row,"conf_level",e.quality)
+    num(mut row,"t",e.t,2)
+    if e.t.is_finite() {
+        put(mut row,"frame",(e.t*fps).round_ties_even().to_i64())
+        put(mut row,"clock",reef_clock(e.t,p))
+        if e.level != "L1" {num(mut row,"read_step",e.step,3)}
+    } else {
+        row.insert("frame",.Null);row.insert("clock",.Null)
+    }
+    if e.removed is .Some(t) {
+        num(mut row,"remove_t",t,2)
+        put(mut row,"remove_clock",reef_clock(t,p))
+    }
+    for key in ["team","attr_guess","attr_conf","runner_up","runner_up_conf","attr_track"] {
+        row.insert(key.clone(),.Null)
+    }
+    put(mut row,"attr_status","unknown")
+    row
+}
+
+priv fn assigned_event(mut row:Map<str,std.json.Value>,a:Assigned,e:ChoiceRow,teams:Vec<TeamPath>) {
+    let team = teams[a.best]
+    if a.status == "confident" {put(mut row,"team",team.id)}
+    if a.status != "unknown" {
+        put(mut row,"attr_guess",team.id)
+        if nearby(team,a.tau,1.0,0.0) is .Some(j) {put(mut row,"attr_track",team.rows[j].slot)}
+    }
+    if a.second < teams.len() {
+        put(mut row,"runner_up",teams[a.second].id)
+        put(mut row,"runner_up_conf",a.posterior[a.second])
+    }
+    put(mut row,"attr_conf",a.conf)
+    put(mut row,"attr_status",a.status)
+    put(mut row,"attr_tau",a.tau)
+    let post:Map<str,std.json.Value> = Map.new()
+    let data:Map<str,std.json.Value> = Map.new()
+    for j in 0..teams.len() {
+        put(mut post,teams[j].id,a.posterior[j])
+        data.insert(teams[j].id.clone(),evidence_row(e.evidence[j]))
+    }
+    put(mut post,"unknown",a.posterior[teams.len()])
+    put(mut row,"attr_posterior",post)
+    put(mut row,"attr_evidence",data)
+    row.insert("attr_cycle",a.cycle.clone())
+    if a.note != "" {put(mut row,"attr_note",a.note);put(mut row,"attr_cap","guess")}
+    else {row.insert("attr_note",.Null);row.insert("attr_cap",.Null)}
+}
+
+priv fn coral_events(events:Vec<Placement>,paths:Paths,c:Config,p:Periods,threshold:f64) -> Vec<Map<str,std.json.Value>> {
+    let rows:Vec<Map<str,std.json.Value>> = []
+    for e in events {rows.push(event_row(e,p,c.fps))}
+    let faces = c.reef_faces.faces
+    for side in ["blue","red"] {
+        let teams = paths.sides.get(side) ?? continue
+        if teams.is_empty() {continue}
+        let idx:Vec<u64> = []
+        let chosen:Vec<Placement> = []
+        for i in 0..events.len() {
+            if events[i].side != side || !events[i].t.is_finite() {continue}
+            idx.push(i)
+            chosen.push(events[i].clone())
+        }
+        let obstacle = reef_obstacle(faces,side)
+        let info = choices(chosen,faces,teams,obstacle)
+        let result = solve_cycles(chosen,faces,teams,obstacle,info,threshold)
+        for j in 0..result.len() {assigned_event(mut rows[idx[j]],result[j],info[j],teams)}
+    }
+    rows
+}
+
+priv fn finish_reef(mut r:Reef,c:Config,frames:std.json.Value,mut summary:Map<str,std.json.Value>) {
+    if c.year != 2025 || r.slots.is_empty() {return}
+    if r.summary.len() > 0 {
+        summary.insert("reefscape",r.summary.get("summary") ?? .Null)
+        return
+    }
+    let tracks = reef_tracks(frames,c.fps)
+    for i in 0..r.panels.len() {
+        flush_layers(mut r.panels[i])
+        occluded_rows(mut r.panels[i],tracks)
+    }
+    let doc:Map<str,std.json.Value> = Map.new()
+    put(mut doc,"match",c.match_key)
+    put(mut doc,"replay_id",c.replay_id)
+    put(mut doc,"fps",c.fps)
+    put(mut doc,"periods",r.periods)
+    let tba:Map<str,std.json.Value> = Map.new()
+    tba.insert("teams",c.alliances.clone())
+    put(mut tba,"reef",r.official)
+    put(mut doc,"tba",tba)
+    let paths = team_paths(c,tracks)
+    let validation:Map<str,std.json.Value> = Map.new()
+    put(mut validation,"samples",r.times.len())
+    put(mut validation,"cameras",r.panels.len())
+    put(mut validation,"has_breakdown",r.official.len() == 2)
+    if r.official.len() == 2 {
+        let faces = c.reef_faces.faces
+        let solved = solve_branches(r,faces)
+        let slots_out:Vec<std.json.Value> = []
+        for s in solved.solutions {slots_out.push(slot_record(s))}
+        put(mut doc,"slots",slots_out)
+        let trough = trough_summary(r,faces)
+        doc.insert("l1_trough",trough.doc.clone())
+        let entries = placements(r,faces,solved,trough.timed)
+        let threshold = otherwise(jnum(c.settings,"reef_attr_min_conf"),0.6)
+        let events = coral_events(entries,paths,c,r.periods,threshold)
+        let stats:Map<str,std.json.Value> = Map.new()
+        put(mut stats,"method","reef_identity + reef_attribution joint (follow robots; cycles)")
+        put(mut stats,"attr_min_conf",threshold)
+        stats.insert("identity",paths.identity.clone())
+        put(mut doc,"attribution",stats)
+        put(mut doc,"events",events)
+        let named:u64 = 0
+        let timed:u64 = 0
+        let points:Map<str,i64> = Map.new()
+        for event in events {
+            let team = text(event.get("team") ?? .Null)
+            if (event.get("t") ?? .Null).as_f64() is .Some(_) {timed += 1}
+            if !team.is_empty() {
+                named += 1
+                let prev = points.get(team) ?? 0
+                points.insert(team,prev+jint(json(event),"points"))
+            }
+        }
+        put(mut validation,"coral_events",events.len())
+        put(mut validation,"timed",timed)
+        put(mut validation,"confident",named)
+        put(mut validation,"coral_points_by_team",points)
+    }
+    put(mut doc,"summary",validation)
+    put(mut summary,"reefscape",validation)
+    r.summary = json(doc)
+}
+
+pub fn reef_document(game:Game) -> std.json.Value {game.reef.summary.clone()}
+
+priv fn save_reef(game:Game,dir:str) needs {std.sys.Fs} {
+    if game.reef.summary.len() == 0 {return}
+    let name = std.path.join(dir,"reef_events.json")
+    let data = std.bytes.of_str(std.json.encode(game.reef.summary))
+    std.sys.Fs.write_atomic(name,data) ?? return
+}

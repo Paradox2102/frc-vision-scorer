@@ -1,0 +1,133 @@
+namespace host
+
+// Committing the replay and identity rows happens before this transition.
+// Each destination has its own opt-in. A failed upload never fails scoring.
+priv fn queue_exports(mut jobs:Jobs,id:str,event:str,key:str,status:str,config:Map<str,std.json.Value>,
+                      post:bool,video:str) needs {std.sys.Env,std.sys.Fs} {
+    if jobs.closing || status!="complete" || key.is_empty() || event.is_empty() {return}
+    let _=events.schedule_push(mut jobs.push,event)
+    if !inference.enabled(config,"gdrive_upload",false) {return}
+    if !events.schedule_match(mut jobs.drive,event,key) {return}
+    if !inference.enabled(config,"gdrive_upload_video",false) {return}
+    if post {
+        events.expect_video_after_render(mut jobs.drive,id,event,key)
+    } else {
+        let _=events.schedule_video(mut jobs.drive,event,key,video)
+    }
+}
+
+priv fn rendered_row(db_path:str,id:str) -> Map<str,std.json.Value> needs {storage.SQLite} {
+    let db=storage.open(db_path) ?? return Map.new()
+    defer storage.close(move db)
+    (storage.get_replay(db,id) ?? return Map.new()) ?? Map.new()
+}
+
+// A restart loses the in-memory intent. Recover it only for a successful
+// render of a complete, explicitly opted-in replay. Read the (large) metadata
+// without holding a lock shared with the websocket and dispatcher.
+priv fn finish_render_upload(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,db_path:str,id:str,ok:bool,restore:bool)
+        needs {std.sys.Fs,std.sys.Env,storage.SQLite} {
+    let row=if ok {rendered_row(db_path,id)} else {Map.new<str,std.json.Value>()}
+    let status=if ok {text_field(row,"render_status")}else{"render_failed"}
+    let video=text_field(row,"video_path")
+    if restore {
+        if status!="rendered" || text_field(row,"status")!="complete" || !events.gdrive_config().enabled {return}
+        if !events.wants_video(events.replay_knobs(text_field(row,"meta_path"))) {return}
+    }
+    queue.with_mutex {mut jobs =>
+        if restore {
+            events.expect_video_after_render(mut jobs.drive,id,text_field(row,"event_key"),text_field(row,"match_key"))
+        }
+        let _=events.on_render_done(mut jobs.drive,id,status,video,Map.new())
+    }
+}
+
+priv fn outbound_sources(db_path:str,key:str,segments:bool) -> Vec<insights.Source>
+        needs {storage.SQLite} fails {storage.Error} {
+    let db=storage.open(db_path)?
+    defer storage.close(move db)
+    report_sources(db,key,segments)?
+}
+
+priv fn push_failed(job:events.PushJob,message:str) -> std.json.Value needs {std.sys.Clock} {
+    let status=Map.new<str,std.json.Value>()
+    cp_field(mut status,"at",now())
+    cp_field(mut status,"ok",false)
+    cp_field(mut status,"metrics",job.metrics)
+    cp_field(mut status,"error",message)
+    cj(status)
+}
+
+priv fn push_automatic(job:events.PushJob,db_path:str) -> std.json.Value
+        needs {storage.SQLite,std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Process} {
+    if !events.push_config().enabled {return push_failed(job,"Automatic push disabled")}
+    let sources=outbound_sources(db_path,job.event_key,false) ?? return push_failed(job,"Replay database unavailable")
+    let year=event_season(job.event_key).year
+    let rows:Vec<std.json.Value>=[]
+    for metric in job.metrics {
+        let response=insights.handle(insights.Request {
+            event_key:job.event_key.clone(),year:year,announcer_dir:announce_dir(),operation:"metric",sources:sources.clone(),
+            metric:metric.clone(),generated_at:now()
+        })
+        if response.status!=200 {return push_failed(job,"Scouting metric unavailable ($year)")}
+        rows.push(std.json.Value.parse(response.body) ?? return push_failed(job,"Invalid scouting metric result"))
+    }
+    events.run_push(job,rows)
+}
+
+priv fn upload_reports(job:events.DriveJob,db_path:str) -> std.json.Value
+        needs {storage.SQLite,std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Process} {
+    let rows=Map.new<str,std.json.Value>()
+    if !events.gdrive_config().enabled {return events.upload_batch(job,rows,"")}
+    let sources=outbound_sources(db_path,job.event_key,true) ?? return events.upload_batch(job,rows,"")
+    let year=event_season(job.event_key).year
+    for key in job.matches {
+        let response=insights.handle(insights.Request {
+            event_key:job.event_key.clone(),year:year,announcer_dir:announce_dir(),operation:"match",sources:sources.clone(),
+            match_key:key.clone(),generated_at:now()
+        })
+        if response.status==200 {rows.insert(key.clone(),std.json.Value.parse(response.body) ?? continue)}
+    }
+    let request=insights.Request {
+        event_key:job.event_key.clone(),year:year,announcer_dir:announce_dir(),operation:"export",sources:move sources,generated_at:now()
+    }
+    request.query.insert("paths","true")
+    let report=insights.handle(request)
+    if report.status!=200 {return events.upload_batch(job,rows,"")}
+    events.upload_batch(job,rows,report.body)
+}
+
+// Take one item per lane per turn so frequent match completions cannot
+// indefinitely postpone the video queue. All disk and network transfers
+// run outside the shared Jobs lock.
+priv fn drain_exports(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,db_path:str) -> bool
+        needs {storage.SQLite,std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Process} {
+    let did_work=false
+    let push=queue.with_mutex {mut jobs => events.take_push(mut jobs.push)}
+    if push is .Some(job) {
+        let result=push_automatic(job,db_path)
+        queue.with_mutex {mut jobs => events.finish_push(mut jobs.push,job,result)}
+        did_work=true
+    }
+    let batch=queue.with_mutex {mut jobs => events.take_drive(mut jobs.drive)}
+    if batch is .Some(job) {
+        let result=upload_reports(job,db_path)
+        queue.with_mutex {mut jobs => events.finish_drive(mut jobs.drive,job,result)}
+        did_work=true
+    }
+    let video=queue.with_mutex {mut jobs => events.take_video(mut jobs.drive)}
+    if video is .Some(job) {
+        let result=events.run_video(job)
+        queue.with_mutex {mut jobs => events.finish_video(mut jobs.drive,result)}
+        did_work=true
+    }
+    did_work
+}
+
+priv fn outbound_worker(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,db_path:str)
+        needs {storage.SQLite,std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Process} {
+    loop {
+        if (queue.with_mutex {mut jobs => jobs.closing}) {return}
+        if !drain_exports(queue,db_path) {std.sys.Clock.sleep(std.time.millis(150))}
+    }
+}

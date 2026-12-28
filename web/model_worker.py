@@ -21,6 +21,25 @@ class Models:
         self.sam = None
         self.embedders = {}
         self.launch_net = None
+        self.field_detectors = {}
+
+    def field_keypoints(self, header, frame):
+        from web.students.field_keypoints import FieldKeypointDetector
+
+        weights = header["weights"]
+        if weights not in self.field_detectors:
+            self.field_detectors[weights] = FieldKeypointDetector(weights)
+        detector = self.field_detectors[weights]
+        if header["op"] == "field_spec":
+            return {"field_spec": {
+                "season": detector.season,
+                "names": detector.keypoint_names,
+                "count": detector.num_keypoints,
+                "height": detector.input_hw[0],
+                "width": detector.input_hw[1],
+            }}
+        coords, scores, _ = detector.predict_canvas(frame)
+        return {"vectors": coords.tolist(), "probabilities": scores.tolist()}
 
     def digits(self, header, frame):
         import torch
@@ -142,12 +161,21 @@ class Models:
         op = header["op"]
         if op in {"embed_spec", "embed"}:
             return self.embeddings(header, frame)
+        if op in {"field_spec", "field_keypoints"}:
+            return self.field_keypoints(header, frame)
         if op == "launch":
             return self.launch(header, frame)
         if op == "sam_load":
             from web.mask_model import MaskModel
 
             self.sam = MaskModel(header["weights"], header["options"])
+            if self.sam.device == "cuda":
+                import torch
+
+                try:
+                    return {"free_bytes": int(torch.cuda.mem_get_info(0)[0])}
+                except RuntimeError:
+                    pass
             return {}
         if op.startswith("sam_"):
             if self.sam is None:

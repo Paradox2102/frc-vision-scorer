@@ -1,0 +1,193 @@
+namespace scoring
+
+priv struct Tracklet {
+    src:str,side:str,rows:Vec<ReefPose>,t0:f64,t1:f64,duration:f64,weight:f64
+    head:u64 = 0,tail:u64 = 0,dup:f64 = 0.0,votes:Map<str,f64> = Map.new()
+    wrong:Map<str,f64> = Map.new(),post:Vec<f64> = []
+}
+
+priv fn team_list(cfg:Config,side:str) -> Vec<str> {
+    let rows = cfg.alliances.get(side) ?? .Null
+    let out:Vec<str> = []
+    for i in 0..rows.len() {
+        let key = norm_team(rows.at(i) ?? .Null)
+        if key.is_empty() {continue}
+        let team = if key.starts_with("frc") {key[3..key.len()].clone()} else {key.clone()}
+        let _ = add_id(mut out,team)
+        if out.len() >= 3 {break}
+    }
+    out
+}
+
+priv fn near_pose(rows:Vec<ReefPose>,t:f64) -> u64 {
+    if rows.is_empty() {return 0}
+    let i = std.num.min(lower_pose(rows,t),rows.len()-1)
+    if i > 0 && (rows[i-1].t-t).abs() < (rows[i].t-t).abs() {return i-1}
+    i
+}
+
+priv fn crossing_cuts(a:Vec<ReefPose>,b:Vec<ReefPose>,mut ac:Vec<bool>,mut bc:Vec<bool>) {
+    let n = a.len()
+    if n == 0 || b.is_empty() || a[n-1].t < b[0].t || b[b.len()-1].t < a[0].t {return}
+    let start = n
+    let close = n
+    let dist:f64 = 0.8
+    for i in 0..(n+1) {
+        if i < n {
+            let j = near_pose(b,a[i].t)
+            let d = a[i].xy.distance(b[j].xy)
+            if d < 0.8 && (a[i].t-b[j].t).abs() <= 0.11 {
+                if start == n {start = i}
+                if d < dist {close = i; dist = d}
+                continue
+            }
+        }
+        if start == n {continue}
+        if a[i-1].t-a[start].t >= 1.5 {
+            let end = std.num.min(i,n-1)
+            ac[start] = true; ac[end] = true
+            bc[near_pose(b,a[start].t)] = true
+            bc[near_pose(b,a[end].t)] = true
+        } else {
+            ac[close] = true
+            bc[near_pose(b,a[close].t)] = true
+        }
+        start = n
+        dist = 0.8
+    }
+}
+
+priv fn split_track(rows:Vec<ReefPose>) -> Vec<bool> {
+    let cuts = Vec.filled<bool>(rows.len()+1,false)
+    let prev = rows.len()
+    for i in 0..rows.len() {
+        if i > 0 {
+            let dt = rows[i].t-rows[i-1].t
+            if dt > 1.2 || rows[i].xy.distance(rows[i-1].xy) > 4.5*dt+0.7 {cuts[i] = true}
+        }
+        if rows[i].team.is_empty() {continue}
+        if prev < rows.len() && rows[i].team != rows[prev].team {cuts[prev+1] = true}
+        prev = i
+    }
+    cuts[rows.len()] = true
+    cuts
+}
+
+priv fn label_votes(mut tk:Tracklet,teams:Vec<str>,other:Vec<str>,dt:f64) {
+    let n = tk.rows.len()
+    let i:u64 = 0
+    let seen = false
+    while i < n {
+        let team = tk.rows[i].team.clone()
+        let start = i
+        let count:f64 = 0.0
+        while i < n && tk.rows[i].team == team {
+            if tk.rows[i].state != "coasting" {
+                if !seen {tk.head = i;seen = true}
+                tk.tail = i
+            }
+            if tk.rows[i].confirmed {count += 1.0}
+            i += 1
+        }
+        if team.is_empty() {continue}
+        let duration = tk.rows[i-1].t-tk.rows[start].t+dt
+        let weight = (0.4+0.6*count/(i-start).to_f64())*std.num.min(8.0,(duration/0.3).sqrt())
+        if teams.contains(team) {bump(mut tk.votes,team,weight)}
+        else if other.contains(team) {bump(mut tk.wrong,team,weight)}
+    }
+}
+
+priv fn tracklet_order(a:Tracklet,b:Tracklet) -> std.Ordering {
+    if a.t0 == b.t0 {compare_float(a.t1,b.t1)} else {compare_float(a.t0,b.t0)}
+}
+
+priv fn duplicates(t:Tracklet,all:Vec<Tracklet>) -> f64 {
+    let hit = Vec.filled<bool>(t.rows.len(),false)
+    let count:u64 = 0
+    for other in all {
+        if other.src == t.src || other.t0 > t.t1 || other.t1 < t.t0 {continue}
+        for i in 0..t.rows.len() {
+            if hit[i] {continue}
+            let r = t.rows[i]
+            let j = std.num.min(lower_pose(other.rows,r.t),other.rows.len()-1)
+            if (other.rows[j].t-r.t).abs() <= 0.11 && r.xy.distance(other.rows[j].xy) < 0.8 {
+                count += 1; hit[i] = true
+            }
+        }
+    }
+    count.to_f64()/t.rows.len().to_f64()
+}
+
+priv fn tracklets(tracks:Vec<ReefTrack>,side:str,teams:Vec<str>,others:Vec<str>) -> Vec<Tracklet> {
+    let cuts:Vec<Vec<bool>> = []
+    for a in tracks {cuts.push(split_track(a.rows))}
+    for i in 0..tracks.len() {
+        if tracks[i].side != side {continue}
+        for j in (i+1)..tracks.len() {
+            if tracks[j].side != side {continue}
+            let a = cuts[i].clone()
+            crossing_cuts(tracks[i].rows,tracks[j].rows,mut a,mut cuts[j])
+            cuts[i] = a
+        }
+    }
+    let out:Vec<Tracklet> = []
+    for i in 0..tracks.len() {
+        let tr = tracks[i]
+        if tr.side != side {continue}
+        let start:u64 = 0
+        for j in 1..cuts[i].len() {
+            if !cuts[i][j] {continue}
+            let rows = tr.rows.slice(start,j)
+            let a = tr.rows[start].t
+            let b = tr.rows[j-1].t
+            let ds:Vec<f64> = []
+            for k in 1..rows.len() {ds.push(rows[k].t-rows[k-1].t)}
+            let dt = if ds.is_empty() {0.2} else {median(ds)}
+            let wt = std.num.min(1.0,b-a+(if ds.is_empty() {0.1} else {dt}))
+            let piece = Tracklet {src:tr.slot.clone(),side:side.clone(),rows:rows,t0:a,t1:b,duration:b-a+dt,weight:wt}
+            label_votes(mut piece,teams,others,dt)
+            out.push(piece)
+            start = j
+        }
+    }
+    for i in 0..out.len() {let d = duplicates(out[i],out);out[i].dup = d}
+    out.sort_by(tracklet_order)
+    out
+}
+
+priv fn link_score(a:Tracklet,b:Tracklet) -> Option<f64> {
+    let gap = b.t0-a.t1
+    let d:f64 = 0.0
+    if gap < -0.25 {
+        if gap < -1.0 {return .None}
+        let i = std.num.min(lower_pose(a.rows,b.t0),a.rows.len()-1)
+        d = b.rows[0].xy.distance(a.rows[i].xy)
+        if d > 1.2 {return .None}
+        gap = 0.0
+    } else {
+        let old = a.rows[a.tail]
+        let next = b.rows[b.head]
+        gap = std.num.max(next.t-old.t,0.0)
+        d = old.xy.distance(next.xy)
+    }
+    if d > 4.5*gap+4.0 {return .None}
+    let s = 0.45+1.5*gap
+    let rel = (-0.5*(d/s)*(d/s)).exp()/(2.0*3.141592653589793*s*s)*(17.55*8.05)
+    rel = std.num.max(rel,std.num.min(1.0,std.num.max(0.0,gap-2.0)/8.0))
+    .Some((0.97*rel+0.03).ln())
+}
+
+priv fn label_scores(piece:Tracklet,teams:Vec<str>) -> Vec<f64> {
+    let total:f64 = 0.0
+    let wrong:f64 = 0.0
+    for id in teams {total += piece.votes.get(id) ?? 0.0}
+    for id in piece.wrong.keys() {wrong += piece.wrong.get(id) ?? 0.0}
+    let out:Vec<f64> = []
+    for id in teams {
+        let v = piece.votes.get(id) ?? 0.0
+        out.push(1.6*v-0.6*(total-v))
+    }
+    let cost:f64 = if piece.dup >= 0.6 {0.5} else {3.0}
+    out.push(-0.6*total+0.8*wrong-cost*piece.weight)
+    out
+}

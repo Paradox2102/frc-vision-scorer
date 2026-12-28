@@ -1,0 +1,6 @@
+namespace host
+
+priv fn announce_dir() -> str needs {std.sys.Env} {
+    let root=(std.sys.Env.var("ANNOUNCER_DATA_DIR") ?? "").trim()
+    if root.is_empty() {"data/announcer"}else{root.clone()}
+}

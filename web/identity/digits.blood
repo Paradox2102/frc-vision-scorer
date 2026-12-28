@@ -53,7 +53,7 @@ priv fn cache_json(st:Stage,p:Params) -> std.json.Value {
         let shot = st.shots[wid]
         if shot.ks.is_empty() { continue }
         calls.push("$wid",std.json.Value.parse(std.json.encode(shot.calls)) ?? .Null)
-        if !shot.fingerprint.is_null() { fingerprints.push("$wid",shot.fingerprint.clone()) }
+        if !shot.fingerprint.is_null() { fingerprints.push("$wid",shot.fingerprint) }
         if student {
             sources.push("$wid",opt(shot.source))
             s1.push("$wid",std.json.Value.parse(std.json.encode(shot.student)) ?? .Null)

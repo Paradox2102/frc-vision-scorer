@@ -253,3 +253,30 @@ extern "C" int pxcv_external(uint8_t *src,size_t n,uint32_t w,uint32_t h,
         return int(contours.size());
     } catch (...) { return -1; }
 }
+
+extern "C" int pxcv_contour(const uint8_t *src,size_t n,uint32_t w,uint32_t h,
+                            double eps,int32_t *xy,size_t cap) noexcept {
+    try {
+        if (!w || !h || w > 32768 || h > 32768 || n != size_t(w)*h) return -1;
+        cv::Mat img(h,w,CV_8U,const_cast<uint8_t *>(src));
+        std::vector<std::vector<cv::Point>> contours;
+        cv::findContours(img,contours,cv::RETR_EXTERNAL,cv::CHAIN_APPROX_SIMPLE);
+        if (contours.empty()) return 0;
+        size_t best=0;
+        double area=cv::contourArea(contours.front());
+        for (size_t i=1;i<contours.size();++i) {
+            const double a=cv::contourArea(contours[i]);
+            if (a>area) { best=i; area=a; }
+        }
+        std::vector<cv::Point> points;
+        cv::approxPolyDP(contours[best],points,eps,true);
+        if (points.size() > INT_MAX) return -1;
+        if (points.size() <= cap/2) {
+            for (size_t i=0;i<points.size();++i) {
+                xy[2*i]=points[i].x;
+                xy[2*i+1]=points[i].y;
+            }
+        }
+        return int(points.size());
+    } catch (...) { return -1; }
+}

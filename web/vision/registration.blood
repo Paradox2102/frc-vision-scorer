@@ -1,0 +1,135 @@
+namespace vision
+
+@derive(Copy)
+pub struct RegistrationConfig {
+    n_features:u32 = 4000
+    ransac_px:f64 = 3.0
+    min_matches:u64 = 60
+    min_inliers:u64 = 60
+    min_inlier_ratio:f64 = 0.25
+    min_inlier_spread:f64 = 0.2
+}
+
+pub struct Registration {
+    ok:bool = false
+    reason:str = ""
+    disp_px:Option<f64> = .None
+    corner_disp_px:Option<f64> = .None
+    inliers:u64 = 0
+    matches:u64 = 0
+    spread:Option<f64> = .None
+    h:Option<Matrix> = .None
+    src:Vec<XY> = []
+    dst:Vec<XY> = []
+    mask:Vec<u8> = []
+}
+
+priv struct Features { xy:Vec<f32>, descriptors:Vec<u8> }
+
+priv fn orb(gray:[u8],w:u32,h:u32,valid:[u8],limit:u32) -> Features needs {Media} {
+    if limit > 65536 || limit == 0 { return Features{xy:[],descriptors:[]} }
+    let size = (limit.to_u64()+64)*2
+    let points = Vec.filled<f32>(size*2,0.0)
+    let descriptors = Vec.filled<u8>(size*32,0)
+    let n = Media.orb(gray,w,h,valid,limit,mut points,mut descriptors)
+    if n < 4 { return Features{xy:[],descriptors:[]} }
+    points.truncate(n.to_u64()*2)
+    descriptors.truncate(n.to_u64()*32)
+    Features{xy:move points,descriptors:move descriptors}
+}
+
+priv fn percentile90(mut values:Vec<f64>) -> f64 {
+    if values.is_empty() { return std.f64.NAN }
+    values.sort()
+    let index = (values.len()-1)*9
+    let a = values[index/10]
+    if index%10 == 0 { return a }
+    a+(values[index/10+1]-a)*(index%10).to_f64()/10.0
+}
+
+priv fn reg_failure(move result:Registration,reason:str) -> Registration {
+    result.reason = reason.clone()
+    result
+}
+
+priv fn registration(a:Features,b:Features,w:u32,h:u32,cfg:RegistrationConfig,project:bool)
+        -> Registration needs {Media} {
+    let out = Registration{}
+    if a.xy.is_empty() || b.xy.is_empty() { return reg_failure(move out,"too few features") }
+    let ids = Vec.filled<i32>(a.xy.len(),0)
+    let count = Media.hamming(a.descriptors,b.descriptors,mut ids)
+    if count < 0 { return reg_failure(move out,"matching failed") }
+    out.matches = count.to_u64()
+    if count.to_u64() < std.num.max(4u64,cfg.min_matches) {
+        return reg_failure(move out,"too few matches ($count < ${cfg.min_matches})")
+    }
+    let src:Vec<f32> = []
+    let dst:Vec<f32> = []
+    for i in 0..out.matches {
+        let s = ids[i*2].to_u64()*2
+        let d = ids[i*2+1].to_u64()*2
+        src.push(a.xy[s]); src.push(a.xy[s+1])
+        dst.push(b.xy[d]); dst.push(b.xy[d+1])
+    }
+    let flat = Vec.filled<f64>(9,0.0)
+    out.mask = Vec.filled<u8>(out.matches,0)
+    if Media.homography_ransac(src,dst,cfg.ransac_px,mut flat,mut out.mask) == 0 {
+        return reg_failure(move out,"no homography")
+    }
+    let matrix = Matrix.from_flat(flat) ?? return reg_failure(move out,"degenerate homography")
+    out.h = .Some(matrix.clone())
+    let shifts:Vec<f64> = []
+    let xmin = w.to_f64()
+    let ymin = h.to_f64()
+    let xmax:f64 = 0.0
+    let ymax:f64 = 0.0
+    for i in 0..out.matches {
+        let p = xy(src[i*2].to_f64(),src[i*2+1].to_f64())
+        let q = xy(dst[i*2].to_f64(),dst[i*2+1].to_f64())
+        out.src.push(p)
+        out.dst.push(q)
+        if out.mask[i] == 0 { continue }
+        xmin = std.num.min(xmin,p.x); ymin = std.num.min(ymin,p.y)
+        xmax = std.num.max(xmax,p.x); ymax = std.num.max(ymax,p.y)
+        let shift = if project { matrix.transform(p).distance(p) } else { p.distance(q) }
+        if !shift.is_finite() { return reg_failure(move out,"degenerate homography") }
+        shifts.push(shift)
+    }
+    let n = shifts.len()
+    out.inliers = n
+    if n > 0 {
+        let area = (xmax-xmin)*(ymax-ymin)/(w.to_f64()*h.to_f64())
+        let p90 = percentile90(mut shifts)
+        out.spread = if project { .Some(area) } else { rounded_number(area,1000.0) }
+        out.disp_px = if project { .Some(p90) } else { rounded_number(p90,100.0) }
+    }
+    let u = w.to_f64()-1.0
+    let v = h.to_f64()-1.0
+    let max_delta:f64 = 0.0
+    for p in [xy(0.0,0.0),xy(u,0.0),xy(u,v),xy(0.0,v),xy(u/2.0,v/2.0)] {
+        max_delta = std.num.max(max_delta,matrix.transform(p).distance(p))
+    }
+    out.corner_disp_px = rounded_number(max_delta,100.0)
+    let ratio = n.to_f64()/out.matches.to_f64()
+    let spread = out.spread ?? 0.0
+    if n < cfg.min_inliers { return reg_failure(move out,"too few inliers ($n < ${cfg.min_inliers})") }
+    if ratio < cfg.min_inlier_ratio { return reg_failure(move out,"inlier ratio $ratio < ${cfg.min_inlier_ratio}") }
+    if spread < cfg.min_inlier_spread { return reg_failure(move out,"inlier spread $spread < ${cfg.min_inlier_spread}") }
+    if out.disp_px.is_none() { return reg_failure(move out,"degenerate homography") }
+    out.ok = true
+    out
+}
+
+pub fn register_views(ref:Frame,image:Frame,cfg:RegistrationConfig=RegistrationConfig{}) -> Registration needs {Media} {
+    if !ref.valid() || !image.valid() { return Registration{reason:"missing image"} }
+    if ref.width != image.width || ref.height != image.height { return Registration{reason:"shape mismatch"} }
+    let gray = ref.gray() ?? return Registration{reason:"missing image"}
+    let target = image.gray() ?? return Registration{reason:"missing image"}
+    let a = orb(gray,ref.width,ref.height,[],cfg.n_features)
+    let b = orb(target,image.width,image.height,[],cfg.n_features)
+    registration(a,b,ref.width,ref.height,cfg,false)
+}
+
+pub fn Registration.same(r:Registration,max_px:f64) -> bool {
+    r.ok && (r.disp_px ?? std.f64.INFINITY) <= max_px
+}

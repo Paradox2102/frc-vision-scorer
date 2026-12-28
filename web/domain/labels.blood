@@ -4,19 +4,19 @@ namespace domain
 // orderings for assignments, contested slots and existing slot metadata so
 // the change log stays stable across replays.
 @derive(std.Json, Copy)
-priv struct Vote { team:u64, score:f64 }
+pub struct Vote { team:u64, score:f64 }
 @derive(std.Json)
-priv struct Proposal { slot:i64, team:u64, old:u64, votes:Vec<Vote> }
+pub struct Proposal { slot:i64, team:u64, old:u64, votes:Vec<Vote> }
 @derive(std.Json)
-priv struct Merge { threshold:f64, rows:Vec<Proposal>, contested:Vec<i64>, existing:Vec<i64> }
+pub struct Merge { threshold:f64, rows:Vec<Proposal>, contested:Vec<i64>, existing:Vec<i64> }
 @derive(std.Json, Copy)
-priv struct Change { slot_id:i64, score:f64, margin:f64, confirmed:bool, tie:bool }
+pub struct Change { slot_id:i64, score:f64, margin:f64, confirmed:bool, tie:bool }
 
 priv fn clear_label(slot:i64, tie:bool) -> Change {
     Change {slot_id:slot,score:0.0,margin:0.0,confirmed:false,tie:tie}
 }
 
-priv fn changes(req:Merge) -> Vec<Change> {
+pub fn changes(req:Merge) -> Vec<Change> {
     let result:Vec<Change> = []
     let taken:Vec<u64> = []
     for row in req.rows {

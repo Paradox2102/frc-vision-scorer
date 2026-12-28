@@ -50,11 +50,18 @@ priv fn queue_render(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,db_path:str,id:
     let accepted=queue.with_mutex {mut jobs =>
         let busy=jobs.render_active==.Some(id.clone()) || jobs.renders.contains(id)
         if locate(jobs,id) is .Some(i) {busy=busy || jobs.items[i].running}
-        if !busy {jobs.renders.push(id.clone())}
-        !busy
+        let failure:Option<storage.Error>=.None
+        if !busy {
+            match try storage.set_render_status(db,id,"queued",.None,Map.new()) {
+                .Ok(_) => jobs.renders.push(id.clone())
+                .Err(e) => failure=.Some(e.clone())
+            }
+        }
+        (!busy,move failure)
     }
-    if !accepted {return conflict}
-    storage.set_render_status(db,id,"queued",.None,Map.new())?
+    let (ok,err)=move accepted
+    if err is .Some(e) {fail e}
+    if !ok {return conflict}
     http.Response.json(200,RenderReply{id:id.clone()})
 }
 
@@ -72,7 +79,7 @@ priv fn pending_renders(db_path:str) -> Vec<str> needs {storage.SQLite} fails {s
 }
 
 priv fn take_render(mut jobs:Jobs) -> Option<str> {
-    if jobs.closing || jobs.renders.is_empty() {return .None}
+    if jobs.closing || jobs.render_active.is_some() || jobs.renders.is_empty() {return .None}
     let id=jobs.renders.remove(0) ?? return .None
     jobs.render_active=.Some(id.clone())
     .Some(move id)

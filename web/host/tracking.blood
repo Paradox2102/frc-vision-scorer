@@ -22,7 +22,7 @@ priv fn export_cameras(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut s
 
 priv fn track_cameras(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut source:vision.Reader,
                       mut a:Analysis,field:vision.FieldModel)
-        needs {std.sys.Clock,std.sys.Fs,std.sys.Process,std.sys.Env,vision.Media} fails {inference.Error} {
+        needs {std.sys.Clock,std.sys.Fs,std.sys.Process,std.sys.Env,vision.Media,std.tasks.Tasks} fails {inference.Error} {
     let s=job.input.config.clone()
     let temp=std.path.join("web/uploads","tracking-${job.id}")
     if std.sys.Fs.exists(temp) ?? true {fail inference.Error{message:"Cannot reserve temporary tracking directory"}}
@@ -41,6 +41,28 @@ priv fn track_cameras(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut so
     let export_start=std.sys.Clock.now()
     export_cameras(queue,job,mut source,cameras,frames,a.mirrors)?
     a.times.insert("export",elapsed_s(export_start))
+    // Decode before admission so a second match can prepare frames during SAM.
+    let exclusive=std.sys.Env.var("SAM_PHASE_EXCLUSIVE")!=.Some("0")
+    let path=(std.sys.Env.var("SAM_PHASE_LOCK_FILE") ?? "").trim()
+    if !exclusive || (path.is_empty() && job_limit()==1) {
+        return track_export(queue,job,mut cameras,mut a,s)?
+    }
+    if path.is_empty() {path="web/uploads/.sam-phase.lock"}
+    update_progress(queue,job.id,"Waiting for the tracking GPU",15.0)
+    loop {
+        if !job_control(queue,job.id,0) {fail inference.Error{message:"Stopped while waiting for tracking"}}
+        let lock=std.sys.Fs.try_lock_path(path) ?? fail inference.Error{message:"Cannot lock the SAM tracking phase"}
+        match move lock { .None => (), .Some(guard) => {
+            defer std.sys.Fs.Lock.release(move guard)
+            return track_export(queue,job,mut cameras,mut a,s)?
+        } }
+        std.sys.Clock.sleep(std.time.millis(125))
+    }
+}
+
+priv fn track_export(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut cameras:Vec<inference.TrackingInputs>,
+                     mut a:Analysis,s:Map<str,std.json.Value>)
+        needs {std.sys.Clock,std.sys.Fs,std.sys.Process,std.sys.Env,vision.Media,std.tasks.Tasks} fails {inference.Error} {
     let worker=inference.Worker.open()?
     defer inference.Worker.close(move worker)
     let model:Option<inference.Appearance>=.None
@@ -52,30 +74,94 @@ priv fn track_cameras(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,job:Job,mut so
         }
     }
     update_progress(queue,job.id,"Loading ${a.backend}",15.0)
-    inference.sam_load(mut worker,s)?
-    for i in 0..cameras.len() {
-        let name=cameras[i].view.view.name.clone()
-        let start=std.sys.Clock.now()
-        let prev:Vec<u8>=[]
-        let n=cameras[i].frames.len()
-        for index in 0..n {
-            let source_id=cameras[i].frames[index]
-            if !job_control(queue,job.id,source_id.to_i64()) {fail inference.Error{message:"Stopped by user"}}
-            if index%25==0 {
-                let progress=15.0+45.0*(i.to_f64()+0.7*index.to_f64()/n.to_f64())/cameras.len().to_f64()
-                update_progress(queue,job.id,"Detecting robots in $name",progress)
+    let free=inference.sam_capacity(mut worker,s)?
+    let simultaneous=view_count(s,cameras.len(),free)
+    let base:u64=0
+    while base<cameras.len() {
+        let count=std.num.min(simultaneous,cameras.len()-base)
+        let batch=try camera_batch(queue,job.id,mut worker,cameras,s,model,base,count)
+        let rows=match move batch {
+            .Ok(data)=>data
+            .Err(err)=>{
+                if count==1 || !job_control(queue,job.id,0) {fail err}
+                // Drop every extra process before retrying a failed batch.
+                a.messages.push("Parallel camera tracking unavailable: ${err.message}. Retrying sequentially.")
+                simultaneous=1
+                continue
             }
-            inference.seed_frame(mut worker,mut cameras[i],s,index,mut prev,model)?
         }
-        a.times.insert("detect.$name",elapsed_s(start))
-        let track_start=std.sys.Clock.now()
-        let pct=15.0+45.0*(i.to_f64()+0.7)/cameras.len().to_f64()
-        update_progress(queue,job.id,"Propagating masks in $name",pct)
-        let result=propagate(queue,job.id,name,pct,mut worker,cameras[i],s)?
-        a.capture.record(cameras[i],result,s)
-        a.times.insert("tracking.$name",elapsed_s(track_start))
-        cameras[i].seeds=[]
+        for row in rows {
+            let name=row.camera.view.view.name
+            a.capture.record(row.camera,row.output,s)
+            a.times.insert("detect.$name",row.detected)
+            a.times.insert("tracking.$name",row.tracked)
+        }
+        base+=count
     }
+}
+
+priv struct CameraResult {camera:inference.TrackingInputs,output:inference.TrackingOutput,detected:f64,tracked:f64}
+
+priv fn one_camera(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,id:str,mut worker:inference.Worker,
+                   input:inference.TrackingInputs,s:Map<str,std.json.Value>,model:Option<inference.Appearance>,i:u64,total:u64)
+        -> CameraResult needs {std.sys.Clock,std.sys.Fs,std.sys.Env,vision.Media} fails {inference.Error} {
+    let camera=input.clone()
+    let name=camera.view.view.name.clone()
+    let start=std.sys.Clock.now()
+    let prev:Vec<u8>=[]
+    let n=camera.frames.len()
+    for index in 0..n {
+        let source_id=camera.frames[index]
+        if !job_control(queue,id,source_id.to_i64()) {fail inference.Error{message:"Stopped by user"}}
+        if index%25==0 {
+            let progress=15.0+45.0*(i.to_f64()+0.7*index.to_f64()/n.to_f64())/total.to_f64()
+            update_progress(queue,id,"Detecting robots in $name",progress)
+        }
+        inference.seed_frame(mut worker,mut camera,s,index,mut prev,model)?
+    }
+    let detected=elapsed_s(start)
+    let track_start=std.sys.Clock.now()
+    let pct=15.0+45.0*(i.to_f64()+0.7)/total.to_f64()
+    update_progress(queue,id,"Propagating masks in $name",pct)
+    let result=propagate(queue,id,name,pct,mut worker,camera,s)?
+    CameraResult{camera:move camera,output:move result,detected:detected,tracked:elapsed_s(track_start)}
+}
+
+priv fn private_camera(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,id:str,cameras:Vec<inference.TrackingInputs>,
+                       s:Map<str,std.json.Value>,model:Option<inference.Appearance>,i:u64)
+        -> CameraResult needs {std.sys.Clock,std.sys.Fs,std.sys.Env,std.sys.Process,vision.Media} fails {inference.Error} {
+    let worker=inference.Worker.open()?
+    defer inference.Worker.close(move worker)
+    if model.is_some() {let _=inference.appearance(mut worker,s)?}
+    inference.sam_load(mut worker,s)?
+    one_camera(queue,id,mut worker,cameras[i],s,model,i,cameras.len())?
+}
+
+// Always join before returning errors or releasing the tracking directory.
+// Append in source order to keep association deterministic across devices.
+priv fn camera_batch(queue:std.sync.Shared<std.sync.Mutex<Jobs>>,id:str,mut worker:inference.Worker,
+                     cameras:Vec<inference.TrackingInputs>,s:Map<str,std.json.Value>,model:Option<inference.Appearance>,
+                     base:u64,count:u64) -> Vec<CameraResult>
+        needs {std.sys.Clock,std.sys.Fs,std.sys.Env,std.sys.Process,vision.Media,std.tasks.Tasks} fails {inference.Error} {
+    if count==1 {return [one_camera(queue,id,mut worker,cameras[base],s,model,base,cameras.len())?]}
+    let results:Vec<CameraResult>=[]
+    scope {
+        let env=std.sys.Env.snapshot()
+        let i=base+count-1
+        let task=fork {
+            let local=env.clone()
+            provide {std.sys.Env.Fixed(move local)} {try private_camera(queue,id,cameras,s,model,i)}
+        }
+        let primary=try camera_batch(queue,id,mut worker,cameras,s,model,base,count-1)
+        let joined=std.tasks.Task.join<std.Result<CameraResult,inference.Error>,std.tasks.NoError>(move task)
+        let extra=match move joined {
+            .Ok(output)=>output
+            .Err(_)=>fail inference.Error{message:"Camera worker cancelled"}
+        }
+        results=match move primary {.Ok(rows)=>rows, .Err(err)=>fail err}
+        match move extra {.Ok(row)=>results.push(move row), .Err(err)=>fail err}
+    }
+    results
 }
 
 priv fn launch_model(mut worker:inference.Worker,weights:str,inputs:Vec<scoring.LaunchInput>) -> Map<str,f64>

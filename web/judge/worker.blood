@@ -1,0 +1,122 @@
+namespace judge
+
+@derive(std.Json)
+priv struct Model {
+    model:str = "google/gemma-4-E4B-it",adapter:str = "",asr_name:str = "openai/whisper-large-v3-turbo",
+    device:str = "cuda",quantized:bool = false
+}
+
+priv struct Config {
+    model:Model = Model {},name:str = "",python:str = "",soft_tokens:u64 = 280,temperature:f64 = 1.0,
+    host:str = "127.0.0.1",port:u64 = 8105,extra_hosts:str = ""
+}
+
+priv fn config(parse_args:bool) -> Config needs {std.sys.Env,std.sys.Fs,std.sys.Process} fails {Error} {
+    let root = std.sys.Env.var_non_empty("PARALLAX_MODEL_ROOT") ?? "."
+    let venv = std.sys.Env.var_non_empty("FRC_JUDGE_VENV") ?? "$root/.venv-gemma4"
+    let four = std.sys.Env.var("FRC_JUDGE_4BIT") ?? ""
+    let cfg = Config {}
+    cfg.model.model = std.sys.Env.var_non_empty("FRC_JUDGE_MODEL") ?? cfg.model.model.clone()
+    cfg.model.asr_name = std.sys.Env.var_non_empty("FRC_JUDGE_ASR_MODEL") ?? cfg.model.asr_name.clone()
+    cfg.model.quantized = four == "1" || four == "true" || four == "yes"
+    cfg.model.adapter = std.sys.Env.var("FRC_JUDGE_ADAPTER") ?? ""
+    cfg.python = std.sys.Env.var_non_empty("FRC_JUDGE_PYTHON") ?? "$venv/bin/python"
+    cfg.extra_hosts = std.sys.Env.var("FRC_JUDGE_ALLOWED_HOSTS") ?? ""
+    cfg.port = std.num.parse_u64(std.sys.Env.var("FRC_JUDGE_PORT") ?? "8105") ?? fail bad("invalid port")
+    let i:u64 = 0
+    while parse_args && std.sys.Env.arg(i) is .Some(flag) {
+        i += 1
+        if flag == "--4bit" || flag == "--load-in-4bit" {cfg.model.quantized = true;continue}
+        let value = std.sys.Env.arg(i) ?? fail bad("missing argument value")
+        i += 1
+        match flag {
+            "--host" => cfg.host = value.clone(),
+            "--port" => cfg.port = std.num.parse_u64(value) ?? fail bad("invalid port"),
+            "--model" => cfg.model.model = value.clone(),
+            "--adapter" => cfg.model.adapter = value.clone(),
+            "--device" => cfg.model.device = value.clone(),
+            "--max-soft-tokens" => cfg.soft_tokens = std.num.parse_u64(value) ?? fail bad("invalid token count"),
+            "--temperature" => cfg.temperature = std.num.parse_f64(value) ?? fail bad("invalid temperature"),
+            _ => fail bad("unknown judge argument")
+        }
+    }
+    if cfg.port == 0 || cfg.port > 65535 || !cfg.temperature.is_finite() {fail bad("invalid judge parameters")}
+    cfg.model.adapter = resolve_adapter(root,cfg.model.adapter)?
+    cfg.name = std.text.lower(std.path.file_name(cfg.model.model) ?? cfg.model.model.clone())
+    if !cfg.model.adapter.is_empty() {
+        let suffix = std.text.lower(std.path.file_name(cfg.model.adapter) ?? "adapter")
+        cfg.name.push("+$suffix")
+    }
+    cfg
+}
+
+priv fn response(mut child:std.sys.IoChild) -> std.json.Value fails {Error} {
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < 33554432 {
+        let got = child.read_stdout_within(mut bytes,600000000000) ?? fail problem("model worker timed out")
+        if got == 0 {fail problem("model worker stopped")}
+        if bytes.byte(bytes.len()-1) == 10 {
+            let value = std.json.Value.parse_bytes(bytes.view_of()) ?? fail problem("invalid model output")
+            if !field(value,"error").is_null() {fail problem("model inference failed")}
+            return value
+        }
+    }
+    fail problem("model response too large")
+}
+
+priv fn header(mut child:std.sys.IoChild,body:str) fails {Error} {
+    let line = body.clone()
+    line.push("\n")
+    child.write_all(line) ?? fail problem("model worker input failed")
+}
+
+priv fn open_worker(cfg:Config) -> std.sys.IoChild needs {std.sys.Process} fails {Error} {
+    let cmd = std.sys.argv_command([cfg.python.clone(),"-u","-B","-m","web.frc_judge.worker"])
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Inherit
+    let child = std.sys.spawn_io(cmd,options) ?? fail problem("cannot start judge model worker")
+    errdefer std.sys.IoChild.abort(move child)
+    header(mut child,std.json.encode(cfg.model))?
+    let ready = response(mut child)?
+    if field(ready,"ready").as_bool() != .Some(true) {fail problem("judge model failed to initialize")}
+    move child
+}
+
+priv fn answer(mut child:std.sys.IoChild,cfg:Config,q:Question,images:Images) -> (std.json.Value,u64) fails {Error} {
+    let payload = std.json.object()
+    payload.push("op",.Str("choice"))
+    payload.push("count",number(q.keys.len()))
+    payload.push("content",q.content)
+    let soft = if images.frames.len() >= 2 && images.max_side >= 1000 {std.num.max(cfg.soft_tokens,560u64)} else {cfg.soft_tokens}
+    payload.push("soft_tokens",number(soft))
+    let shapes = std.buf.new<std.json.Value>()
+    for frame in images.frames {
+        let shape = std.buf.new<std.json.Value>()
+        shape.push(number(frame.width.to_u64()))
+        shape.push(number(frame.height.to_u64()))
+        shapes.push(.List(move shape))
+    }
+    payload.push("shapes",.List(move shapes))
+    header(mut child,std.json.ObjectBuilder.finish(move payload).encode())?
+    for frame in images.frames {child.write_all(frame.bgr) ?? fail problem("model image transfer failed")}
+    let reply = response(mut child)?
+    let logits = std.json.decode<Vec<f64>>(field(reply,"logits").encode()) ?? fail problem("missing model logits")
+    let log_z = field(reply,"log_z").as_f64() ?? fail problem("missing model normalization")
+    let value = normalise(q,logits,log_z,cfg.temperature)?
+    (move value,field(reply,"input_tokens").as_u64() ?? 0)
+}
+
+// Run the same first-token inference as SystemOne without binding a port.
+pub fn probe_local() -> bool needs {std.sys.Env,std.sys.Process,std.sys.Fs} {
+    let cfg = config(false) ?? return false
+    if cfg.model.adapter.is_empty() {return false}
+    let worker = open_worker(cfg) ?? return false
+    defer std.sys.IoChild.abort(move worker)
+    let image = vision.Frame.black(128,64) ?? return false
+    let images = Images {frames:[move image],refs:["crop"],max_side:128}
+    let spec = std.json.Value.parse(r#"{"criteria":{"team":"2102","none":"unreadable"}}"#) ?? return false
+    let state = std.json.Value.parse("{}") ?? return false
+    let question = build_question("test",spec,state,images.refs) ?? return false
+    let (result,_) = answer(mut worker,cfg,question,images) ?? return false
+    !text(result,"choice").is_empty()
+}

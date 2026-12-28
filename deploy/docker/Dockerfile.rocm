@@ -5,9 +5,14 @@ FROM python:3.12-slim-bookworm
 COPY --from=uv /uv /usr/local/bin/uv
 COPY --from=deno /deno /usr/local/bin/deno
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        build-essential git ffmpeg tesseract-ocr tesseract-ocr-eng libgl1 libglib2.0-0 \
+        build-essential git ffmpeg curl ca-certificates util-linux pkg-config clang-16 \
+        libopencv-dev libsqlite3-dev libavformat-dev libavcodec-dev libavutil-dev libswscale-dev zlib1g-dev \
+        tesseract-ocr tesseract-ocr-eng libgl1 libglib2.0-0 \
         libnuma1 libdrm-amdgpu1 libelf1 libgomp1 libatomic1 \
     && rm -rf /var/lib/apt/lists/*
+COPY docker/install-blood.sh /tmp/install-blood.sh
+RUN sh /tmp/install-blood.sh && rm /tmp/install-blood.sh
+ENV PATH=/opt/blood:$PATH BLOOD_CC=clang-16 PARALLAX_CONTAINER_BACKEND=ROCm
 
 ENV VIRTUAL_ENV=/opt/parallax PATH=/opt/parallax/bin:${PATH} UV_NO_CACHE=1 \
     PYTORCH_MIOPEN_SUGGEST_NHWC=0
@@ -24,4 +29,4 @@ RUN mkdir -p /opt/amdgpu/share && ln -s /usr/share/libdrm /opt/amdgpu/share/libd
 WORKDIR /workspace/frc
 ENV HOME=/home/parallax USER=parallax HF_HOME=/home/parallax/.cache/huggingface PYTHONUNBUFFERED=1
 EXPOSE 8004
-CMD ["python", "web/app.py"]
+CMD ["bash", "deploy/docker/native.sh", "--serve-rocm"]

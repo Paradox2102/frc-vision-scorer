@@ -1,0 +1,147 @@
+namespace launch
+
+priv const UPDATE_REPO:str = "Paradox2102/frc-vision-scorer"
+priv const UPDATE_FAILED:str = "Git update failed. Check network access and Git LFS."
+priv const UPDATE_UNREACHABLE:str = "Cannot reach GitHub or read its response. Check your connection and retry."
+
+pub fn checkout_lock(updating:bool) -> std.os.Fd needs {std.sys.Fs} fails {Error} {
+    let fd = std.sys.Fs.open(".",.Read) ?? fail setup_error("Cannot open this checkout.")
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd,if updating {.ExclusiveNonBlocking} else {.SharedNonBlocking}) ??
+        fail setup_error("This checkout is in use. Stop other scorers or wait for the update to finish.")
+    move fd
+}
+
+pub fn unlock(move fd:std.os.Fd) needs {std.sys.Fs} {std.sys.Fs.close_quiet(move fd)}
+
+priv fn update_number(value:str) -> Vec<u64> fails {Error} {
+    let invalid = "Expected a YEAR.MAJOR.MINOR.PATCH release."
+    let parts = value.split(".")
+    if parts.len() != 4 || parts[0].len() != 4 || !parts[0].starts_with("20") || parts[1] == "0" {fail setup_error(invalid)}
+    let out:Vec<u64> = []
+    for part in parts {
+        if part.is_empty() || (part.len() > 1 && part.starts_with("0")) {fail setup_error(invalid)}
+        for i in 0..part.len() {if part.byte(i) < '0' || part.byte(i) > '9' {fail setup_error(invalid)}}
+        out.push(std.num.parse_u64(part) ?? fail setup_error(invalid))
+    }
+    out
+}
+
+priv fn update_newer(candidate:str,current:str) -> bool fails {Error} {
+    let a = update_number(candidate)?
+    let b = update_number(current)?
+    for i in 0..4u64 {if a[i] != b[i] {return a[i] > b[i]}}
+    false
+}
+
+priv fn update_release(data:std.json.Value,current:str) -> Option<str> fails {Error} {
+    if !data.is_object() {fail setup_error("Unexpected GitHub response.")}
+    if data.len() == 0 {return .None}
+    let tag = (data.get("tag_name") ?? .Null).as_str() ?? ""
+    if !tag.starts_with("v") || ((data.get("draft") ?? .Null).as_bool() ?? false) ||
+            ((data.get("prerelease") ?? .Null).as_bool() ?? false) {
+        fail setup_error("Expected a published stable release tag.")
+    }
+    let candidate = tag[1..tag.len()].clone()
+    if update_newer(candidate,current)? {.Some(move candidate)} else {.None}
+}
+
+priv fn update_reply(raw:str,release:bool) -> str fails {Error} {
+    if raw.len() < 4 || raw.byte(raw.len()-4) != '\n' {fail setup_error(UPDATE_UNREACHABLE)}
+    let code = std.num.parse_u64(raw[raw.len()-3..raw.len()]) ?? fail setup_error(UPDATE_UNREACHABLE)
+    if code == 404 && release {return "{}"}
+    if code != 200 {fail setup_error("GitHub returned HTTP $code. Try again later.")}
+    raw[0..raw.len()-4].trim()
+}
+
+priv fn update_github(path:str,current:str) -> str needs {std.sys.Process} fails {Error} {
+    let _ = update_number(current)?
+    let release = path == "/releases/latest"
+    let accept = if release {"application/vnd.github+json"} else {"application/vnd.github.sha"}
+    let cmd = std.sys.argv_command(["curl","--disable","--silent","--globoff","--proto","=https","--max-time","12",
+        "--max-filesize",if release {"1048576"} else {"64"},"--header","Accept: $accept","--user-agent","Parallax/$current",
+        "--write-out","\n%{http_code}","--url","https://api.github.com/repos/${UPDATE_REPO}$path"])
+    cmd.stdout = .Capture; cmd.stderr = .Null
+    std.sys.timeout(mut cmd,13000000000)
+    let reply = std.sys.Process.run(cmd) ?? fail setup_error(UPDATE_UNREACHABLE)
+    update_reply(reply.stdout,release)?
+}
+
+pub fn latest() -> Option<str> needs {std.sys.Process,std.sys.Fs} fails {Error} {
+    let current = version()
+    let raw = update_github("/releases/latest",current)?
+    update_release(std.json.Value.parse(raw) ?? fail setup_error(UPDATE_UNREACHABLE),current)?
+}
+
+priv fn update_git(args:[str],failure:str) -> str needs {std.sys.Process,std.sys.Env} fails {Error} {
+    let cmd = std.sys.argv_command(["git"])
+    for arg in args {std.sys.arg(mut cmd,arg)}
+    let env:Vec<str> = ["GIT_TERMINAL_PROMPT=0"]
+    for pair in std.sys.Env.vars() {
+        let (name,value) = pair
+        if name != "GIT_TERMINAL_PROMPT" {env.push("$name=$value")}
+    }
+    cmd.env = .Some(move env)
+    cmd.stdout = .Capture;cmd.stderr = .Null
+    std.sys.timeout(mut cmd,900000000000)
+    let result = std.sys.Process.run(cmd) ?? fail setup_error(failure)
+    result.stdout.trim()
+}
+
+priv fn update_origin(url:str) -> bool {
+    let text = std.text.lower(url)
+    if text.ends_with(".git") {text = text[0..text.len()-4].clone()}
+    let repo = std.text.lower(UPDATE_REPO)
+    text == "https://github.com/$repo" || text == "git@github.com:$repo"
+}
+
+priv fn update_checkout() -> (str,str) needs {std.sys.Env,std.sys.Process} fails {Error} {
+    let branch = update_git(["branch","--show-current"],UPDATE_FAILED)?
+    if !branch.is_empty() && branch != "main" {fail setup_error("Update from main or a checked-out release tag.")}
+    let status = update_git(["status","--porcelain","--untracked-files=no"],UPDATE_FAILED)?
+    if !status.is_empty() {fail setup_error("Save or commit your tracked changes before updating.")}
+    (move branch,update_git(["rev-parse","HEAD"],UPDATE_FAILED)?)
+}
+
+priv fn update_commit(sha:str) -> bool {
+    if sha.len() != 40 {return false}
+    for i in 0..sha.len() {
+        let c = sha.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {return false}
+    }
+    true
+}
+
+priv fn update_version_matches(metadata:str,requested:str) -> bool {
+    let parsed = toml.parse(metadata) ?? return false
+    let project = parsed.get("project") ?? return false
+    project.get_str("version") == .Some(requested.clone())
+}
+
+pub fn upgrade(requested:str) -> str needs {std.sys.Fs,std.sys.Process,std.sys.Env} fails {Error} {
+    let lock = checkout_lock(true)?
+    defer unlock(move lock)
+    let current = version()
+    if !update_newer(requested,current)? || latest()? != .Some(requested.clone()) {
+        fail setup_error("The available release changed. Check for updates again.")
+    }
+    let origin = update_git(["remote","get-url","origin"],"Update requires a Git clone with an origin remote.")?
+    if !update_origin(origin) {fail setup_error("Automatic updates require the official Parallax origin.")}
+    let (branch,head) = update_checkout()?
+    let _ = update_git(["lfs","version"],"Install Git LFS before updating.")?
+    let tag = "v$requested"
+    let sha = update_github("/commits/$tag",current)?
+    if !update_commit(sha) {fail setup_error("GitHub did not return a release commit.")}
+    let _ = update_git(["fetch","--no-tags","--no-recurse-submodules","https://github.com/${UPDATE_REPO}.git","refs/tags/$tag"],UPDATE_FAILED)?
+    if update_git(["rev-parse","FETCH_HEAD^{commit}"],UPDATE_FAILED)? != sha {
+        fail setup_error("Downloaded tag does not match the GitHub release commit.")
+    }
+    let project = update_git(["show","$sha:pyproject.toml"],UPDATE_FAILED)?
+    if !update_version_matches(project,requested) {fail setup_error("Downloaded version does not match its release tag.")}
+    let _ = update_git(["merge-base","--is-ancestor","HEAD",sha.clone()],"This checkout cannot fast-forward. Update it manually or use a fresh clone.")?
+    let _ = update_git(["lfs","fetch","origin",sha.clone()],"Could not download the release model weights. Check Git LFS.")?
+    let (same_branch,same_head) = update_checkout()?
+    if same_branch != branch || same_head != head {fail setup_error("The checkout changed during download. Check for updates again.")}
+    let _ = update_git(["merge","--ff-only","--no-overwrite-ignore",sha.clone()],"Git could not install this release. Check for conflicting files and local changes.")?
+    "Installed Parallax $requested. Reopen the launcher and run diagnostics."
+}

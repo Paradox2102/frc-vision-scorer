@@ -57,12 +57,12 @@ pub fn CameraCalibration.prepare(cal: CameraCalibration) -> Camera fails { Error
         let .Some(rows) = cal.h else { fail .InvalidCalibration }
         return Camera.ground(Matrix.from_rows(rows)?,w,h)?
     }
-    if cal.mode != "pinhole" && cal.mode != "camera" { fail .InvalidCalibration }
+    if cal.mode != "pinhole" && cal.mode != "camera" && cal.mode != "fisheye" { fail .InvalidCalibration }
     let .Some(k) = cal.k else { fail .InvalidCalibration }
     let .Some(d) = cal.d else { fail .InvalidCalibration }
     let .Some(rvec) = cal.rvec else { fail .InvalidCalibration }
     let .Some(tvec) = cal.tvec else { fail .InvalidCalibration }
-    let lens = Lens.new(Matrix.from_rows(k)?, d, cal.mode == "camera")?
+    let lens = Lens.new(Matrix.from_rows(k)?, d, cal.mode != "pinhole")?
     let pose = Pose { rvec:XYZ.from_vec(rvec)?, tvec:XYZ.from_vec(tvec)? }
     Camera.projective(lens,pose,w,h)?
 }

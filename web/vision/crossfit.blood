@@ -1,0 +1,195 @@
+namespace vision
+
+// A fixed-height bumper contact gives one field point with one image
+// observation. The overhead model shares fx and fy and fits one fisheye term.
+@derive(Copy)
+pub struct BumperPair { field:XY,image:XY }
+
+priv struct CrossCandidate {
+    calibration:CameraCalibration
+    inliers:Vec<BumperPair>
+    median_px:f64
+    side:str
+}
+
+priv fn overhead_guess(field:FieldModel,far:bool,width:f64,height:f64,factor:f64) -> Vec<f64> {
+    let angle = (3.7/(field.width_m*0.5+7.0)).atan()
+    let eye = xyz(field.length_m*0.5,if far { field.width_m+7.0 } else { -7.0 },4.0)
+    let half = (HALF_PI-angle)*0.5
+    let r = if far { xyz(0.0,2.0*HALF_PI*half.cos(),-2.0*HALF_PI*half.sin()) } else { xyz(HALF_PI+angle,0.0,0.0) }
+    let t = Matrix.rodrigues(r).apply(eye).scale(-1.0)
+    [r.x,r.y,r.z,t.x,t.y,t.z,(width*factor).ln(),width*0.5,height*0.62,0.08]
+}
+
+priv fn cross_errors(pairs:[BumperPair],p:[f64],z:f64) -> Vec<f64> {
+    let rotation = Matrix.rodrigues(xyz(p[0],p[1],p[2]))
+    let t = xyz(p[3],p[4],p[5])
+    let f = p[6].exp()
+    let errors:Vec<f64> = []
+    for pair in pairs {
+        let q = rotation.apply(xyz(pair.field.x,pair.field.y,z)).add(t)
+        let depth = if q.z.abs() < 1e-15 { 1.0 } else { q.z }
+        let x = q.x/depth
+        let y = q.y/depth
+        let r = x.hypot(y)
+        let angle = r.atan()
+        let scale = if r < 1e-10 { f } else { f*angle*(1.0+p[9]*angle*angle)/r }
+        errors.push(x*scale+p[7]-pair.image.x)
+        errors.push(y*scale+p[8]-pair.image.y)
+    }
+    errors
+}
+
+priv fn robust_cost(errors:[f64],cauchy:bool,scale:f64) -> f64 {
+    let value:f64 = 0.0
+    for e in errors {
+        let d = 1.0+e*e/(scale*scale)
+        value += if cauchy { d.ln() } else { 2.0*(d.sqrt()-1.0) }
+    }
+    value
+}
+
+// Bounded damped Gauss-Newton. The bootstrap uses Cauchy influence to
+// tolerate wrong matches. The second fit uses soft L1 on the inlier subset.
+priv fn robust_fit(pairs:[BumperPair],move p:Vec<f64>,z:f64,lo:[f64],hi:[f64],cauchy:bool) -> Vec<f64> {
+    let scale = if cauchy { 15.0f64 } else { 3.0 }
+    let steps = if cauchy { 600u64 } else { 900u64 }
+    let lambda = 0.001
+    let e = cross_errors(pairs,p,z)
+    let cost = robust_cost(e,cauchy,scale)
+    let jac = Vec.filled<f64>(e.len()*10,0.0)
+    for _ in 0..steps {
+        if cost < 1e-20 { break }
+        for j in 0..10u64 {
+            let prev = p[j]
+            let dx = 1e-7*std.num.max(1.0,prev.abs())
+            p[j] = prev+dx
+            let shifted = cross_errors(pairs,p,z)
+            p[j] = prev
+            for i in 0..e.len() { jac[i*10+j] = (shifted[i]-e[i])/dx }
+        }
+        let h = Vec.filled<f64>(100,0.0)
+        let g = Vec.filled<f64>(10,0.0)
+        for i in 0..e.len() {
+            let v = 1.0+e[i]*e[i]/(scale*scale)
+            let weight = if cauchy { 1.0/v } else { 1.0/v.sqrt() }
+            for j in 0..10u64 {
+                let a = weight*jac[i*10+j]
+                g[j] += a*e[i]
+                for k in 0..(j+1) { h[j*10+k] += a*jac[i*10+k] }
+            }
+        }
+        // Freeze active bounds with an outward-facing gradient.
+        for j in 0..10u64 {
+            if (p[j] <= lo[j] && g[j] > 0.0) || (p[j] >= hi[j] && g[j] < 0.0) {
+                for k in 0..10u64 { h[j*10+k] = 0.0; h[k*10+j] = 0.0 }
+                h[j*10+j] = 1.0
+                g[j] = 0.0
+            }
+        }
+        let before = cost
+        for _ in 0..12u64 {
+            let step = joint_step(h,g,lambda)
+            lambda *= 10.0
+            let .Some(delta) = step else { continue }
+            let trial = p.clone()
+            for j in 0..10u64 { trial[j] = (p[j]+delta[j]).clamp(lo[j],hi[j]) }
+            let next = cross_errors(pairs,trial,z)
+            let value = robust_cost(next,cauchy,scale)
+            if !value.is_finite() || value >= cost { continue }
+            p = move trial
+            e = move next
+            cost = value
+            lambda = std.num.max(1e-14,lambda/30.0)
+            break
+        }
+        if before-cost <= 1e-10*std.num.max(1.0,before) { break }
+    }
+    p
+}
+
+priv fn main_overhead(cam:Camera,target:Target,field:FieldModel) -> bool {
+    if cam.plausibility([],target).is_some() { return false }
+    let .Some(eye) = cam.center else { return false }
+    let l = field.length_m
+    let w = field.width_m
+    if eye.x < l*0.25 || eye.x > l*0.75 || (eye.y > -2.5 && eye.y < w+2.5) || eye.z < 1.8 { return false }
+    let count:u64 = 0
+    let low = std.f64.INFINITY
+    let high = -std.f64.INFINITY
+    for pt in [xyz(0.0,0.0,0.0),xyz(l,0.0,0.0),xyz(l,w,0.0),xyz(0.0,w,0.0)] {
+        let .Some(pixel) = cam.visible_point(pt,.Some(cam.width.to_f64()*0.15)) else { continue }
+        count += 1
+        low = std.num.min(low,pixel.x)
+        high = std.num.max(high,pixel.x)
+    }
+    count >= 3 && high-low >= cam.width.to_f64()*0.6
+}
+
+priv fn side_correlation(pairs:[BumperPair]) -> f64 {
+    let x:f64 = 0.0
+    let y:f64 = 0.0
+    for pair in pairs { x += pair.field.x; y += pair.image.x }
+    let n = pairs.len().to_f64()
+    x /= n; y /= n
+    let xy_sum:f64 = 0.0
+    let xx:f64 = 0.0
+    let yy:f64 = 0.0
+    for pair in pairs {
+        let u = pair.field.x-x
+        let v = pair.image.x-y
+        xy_sum += u*v; xx += u*u; yy += v*v
+    }
+    if std.num.min(xx,yy) <= 1e-12*n { 0.0 } else { xy_sum/(xx*yy).sqrt() }
+}
+
+priv fn fit_overhead(pairs:[BumperPair],target:Target,z:f64,strict:bool) -> Option<CrossCandidate> {
+    let .Some(field) = target.field else { return .None }
+    let minimum = if strict { 15u64 } else { 12u64 }
+    if pairs.len() < minimum { return .None }
+    let w = target.width.to_f64()
+    let h = target.height.to_f64()
+    let low:Vec<f64> = [-4.0,-4.0,-4.0,-40.0,-40.0,-40.0,(w*0.28).ln(),
+        w*(if strict { 0.48 } else { 0.42 }),h*(if strict { 0.3 } else { 0.15 }),if strict { 0.0 } else { -0.1 }]
+    let high:Vec<f64> = [4.0,4.0,4.0,40.0,40.0,40.0,(w*1.45).ln(),
+        w*(if strict { 0.52 } else { 0.58 }),h*(if strict { 0.88 } else { 0.9 }),if strict { 0.18 } else { 0.25 }]
+    let threshold = if strict { 18.0f64 } else { 22.0 }
+    let corr = side_correlation(pairs)
+    let best:Option<CrossCandidate> = .None
+    let count:u64 = 0
+    let score = std.f64.INFINITY
+    for far in [false,true] {
+        if corr.abs() >= 0.2 && far != (corr < 0.0) { continue }
+        for factor in [0.35f64,0.52,0.72,0.98] {
+            let initial = overhead_guess(field,far,w,h,factor)
+            let p = robust_fit(pairs,move initial,z,low,high,true)
+            let e = cross_errors(pairs,p,z)
+            let consensus:Vec<BumperPair> = []
+            for i in 0..pairs.len() { if e[2*i].hypot(e[2*i+1]) < threshold+6.0 { consensus.push(pairs[i]) } }
+            if consensus.len() < minimum { continue }
+            let fit = robust_fit(consensus,move p,z,low,high,false)
+            let raw = cross_errors(pairs,fit,z)
+            let kept:Vec<BumperPair> = []
+            let errors:Vec<f64> = []
+            let sum:f64 = 0.0
+            for i in 0..pairs.len() {
+                let error = raw[2*i].hypot(raw[2*i+1])
+                if error >= threshold { continue }
+                kept.push(pairs[i]); errors.push(error); sum += error*error
+            }
+            if kept.len() < minimum || kept.len() < count { continue }
+            let median = median_number(mut errors)
+            if kept.len() == count && median >= score { continue }
+            let f = fit[6].exp()
+            let k = Matrix.intrinsics(f,f,fit[7],fit[8])
+            let cal = CameraCalibration{image_size:[target.width,target.height],crop_region:.Some([0,0,target.width,target.height]),
+                mode:"fisheye",field_season:field.season.clone(),rms_error:(sum/kept.len().to_f64()).sqrt(),
+                k:.Some(k.rows()),d:.Some([fit[9],0.0,0.0,0.0]),rvec:.Some([fit[0],fit[1],fit[2]]),tvec:.Some([fit[3],fit[4],fit[5]])}
+            let cam = cal.prepare() ?? continue
+            if !main_overhead(cam,target,field) { continue }
+            score = median; count = kept.len()
+            best = .Some(CrossCandidate{calibration:move cal,inliers:move kept,median_px:median,side:if far { "far" } else { "near" }})
+        }
+    }
+    best
+}

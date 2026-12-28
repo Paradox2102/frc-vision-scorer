@@ -1,6 +1,9 @@
 namespace scoring
 
 pub shareable extern service ImageOps {
+    fn hsv(src:[u8],mut dst:[u8]) -> i32 = "pximage_hsv"
+    fn polygon(xy:[i32],w:u32,h:u32,shift:i32,mut mask:[u8]) -> i32 = "pximage_polygon"
+    fn morph(src:[u8],w:u32,h:u32,radius:i32,ellipse:i32,mut dst:[u8]) -> i32 = "pximage_morph"
     fn colors(src:[u8],mut hsv:[u8],mut lab:[u8]) -> i32 = "pximage_colors"
     fn blur(src:[f32],w:u32,h:u32,sigma:f64,mut dst:[f32]) -> i32 = "pximage_blur"
     fn labels(src:[u8],w:u32,h:u32,mut labels:[i32]) -> i32 = "pximage_labels"

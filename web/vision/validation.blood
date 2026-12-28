@@ -86,7 +86,7 @@ pub fn Camera.pose_change(base:Camera,candidate:Camera) -> PoseChange fails { Er
 
 pub fn CameraCalibration.resolve_pose(base:CameraCalibration,rows:[Correspondence],field:FieldModel)
         -> CameraCalibration needs { Media } fails { Error } {
-    if base.mode != "pinhole" && base.mode != "camera" || base.image_size.len() != 2 { fail .InvalidCalibration }
+    if base.mode != "pinhole" && base.mode != "camera" && base.mode != "fisheye" || base.image_size.len() != 2 { fail .InvalidCalibration }
     let target = Target{ width:base.image_size[0],height:base.image_size[1],field:.Some(field.clone()),
                          field_season:base.field_season.clone() }
     solve_pose(rows,base.lens()?,target,base.pose())?

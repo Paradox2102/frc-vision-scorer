@@ -1,0 +1,152 @@
+namespace launch
+
+@derive(std.Json)
+pub struct Profile {label:str,backend:str,max_views:i64=1,resident:bool=false}
+
+pub fn profile_names() -> Vec<str> {
+    ["nvidia-24gb","nvidia-32gb","nvidia-48gb","nvidia-80gb","nvidia-spark","amd-rocm","apple-silicon","colab","cpu"]
+}
+
+pub fn profile(name:str) -> Profile {
+    match name {
+        "nvidia-24gb"=>Profile{label:"NVIDIA · up to 24 GB",backend:"CUDA"}
+        "nvidia-32gb"=>Profile{label:"NVIDIA · 32 GB",backend:"CUDA",max_views:2}
+        "nvidia-48gb"=>Profile{label:"NVIDIA · 48 GB",backend:"CUDA",max_views:3,resident:true}
+        "nvidia-80gb"=>Profile{label:"NVIDIA · 80 GB and up",backend:"CUDA",max_views:3,resident:true}
+        "nvidia-spark"=>Profile{label:"DGX Spark · GB10",backend:"CUDA"}
+        "amd-rocm"=>Profile{label:"AMD · ROCm",backend:"ROCm"}
+        "apple-silicon"=>Profile{label:"Apple Silicon · Metal",backend:"MPS"}
+        "colab"=>Profile{label:"Colab · sequential",backend:"CUDA"}
+        _=>Profile{label:"CPU · diagnostics only",backend:"CPU"}
+    }
+}
+
+pub fn recommended(hw:Hardware) -> str {
+    if hw.system=="Darwin" && hw.arch=="arm64" {return "apple-silicon"}
+    if hw.system!="Linux" {return "cpu"}
+    if hw.arch=="aarch64" || hw.arch=="arm64" {
+        return if std.text.upper(hw.gpu).contains("GB10") {"nvidia-spark"}else{"cpu"}
+    }
+    if hw.arch!="x86_64" || hw.gpu.is_empty() {return "cpu"}
+    if hw.gpu.starts_with("AMD") {return "amd-rocm"}
+    if hw.colab {return "colab"}
+    if hw.vram>=64*1024 {return "nvidia-80gb"}
+    if hw.vram>=40*1024 {return "nvidia-48gb"}
+    if hw.vram>=29*1024 {return "nvidia-32gb"}
+    "nvidia-24gb"
+}
+
+priv fn reason(hw:Hardware,name:str) -> str {
+    if name=="cpu" {return "No supported GPU was detected for this operating system and architecture."}
+    if name=="colab" {return "Colab sessions start with one camera and one job."}
+    if hw.unified_memory {return "The CPU and GPU share system memory. Start with one camera and one job."}
+    if name=="amd-rocm" {return "AMD graphics detected on Linux. Use ROCm and a hosted reader."}
+    if hw.vram==0 {return "GPU memory is unknown. Start with one camera and one job."}
+    let gb=hw.vram.to_f64()/1024.0
+    let display=if hw.vram%1024==0 {"${hw.vram/1024}"}else{"$gb"}
+    "$display GiB dedicated GPU memory, ${hw.cpus} available CPUs and ${hw.ram} GiB system RAM."
+}
+
+pub fn probe(argv:Vec<str>) -> str needs {std.sys.Process} {
+    let cmd=std.sys.argv_command(argv.clone())
+    cmd.timeout_ns=5000000000
+    cmd.stderr=.Null
+    cmd.stdout=.Capture
+    let out=std.sys.Process.run(cmd) ?? return ""
+    out.stdout.trim()
+}
+
+priv fn sys_text(path:str) -> str needs {std.sys.Fs} {
+    (std.sys.Fs.read_text(path) ?? "").trim()
+}
+
+priv fn sys_int(path:str) -> i64 needs {std.sys.Fs} {
+    std.num.parse_i64(sys_text(path)) ?? 0
+}
+
+priv fn cpu_count() -> i64 needs {std.sys.Fs,std.sys.Process} {
+    let n=std.num.parse_i64(probe(["nproc"])) ?? std.num.parse_i64(probe(["getconf","_NPROCESSORS_ONLN"])) ?? 1
+    let quota=sys_int("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+    let period=sys_int("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+    let max_cpu=sys_text("/sys/fs/cgroup/cpu.max").split(" ")
+    if max_cpu.len()==2 {
+        quota=std.num.parse_i64(max_cpu[0]) ?? 0
+        period=std.num.parse_i64(max_cpu[1]) ?? 0
+    }
+    if quota>0 && period>0 {n=std.num.min(n,(quota-1)/period+1)}
+    std.num.max(n,1i64)
+}
+
+priv fn amd(mut hw:Hardware) needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+    let visible=std.sys.Env.var("ROCR_VISIBLE_DEVICES") ?? std.sys.Env.var("HIP_VISIBLE_DEVICES") ?? "0"
+    let index=std.num.parse_u64(visible.split(",")[0]) ?? return
+    let count:u64=0
+    for k in 0..64u64 {
+        let path="/sys/class/drm/card$k/device"
+        if sys_text("$path/vendor")!="0x1002" {continue}
+        if count!=index {count+=1;continue}
+        let name=sys_text("$path/product_name")
+        if name.is_empty() {name="Radeon"}
+        hw.gpu=if name.starts_with("AMD "){name.clone()}else{"AMD $name"}
+        let total=sys_int("$path/mem_info_vram_total")
+        hw.vram=total/1048576
+        let used=std.num.parse_i64(sys_text("$path/mem_info_vram_used")) ?? -1
+        if used>=0 {
+            hw.free_vram=.Some(std.num.max(0i64,total-used)/1048576)
+        }
+        hw.driver=sys_text("/sys/module/amdgpu/version")
+        if hw.driver.is_empty() {hw.driver=probe(["uname","-r"])}
+        return
+    }
+}
+
+pub fn detect() -> Hardware needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+    let hw=Hardware{system:probe(["uname","-s"]),arch:probe(["uname","-m"]),cpus:cpu_count(),
+        colab:std.sys.Env.var("COLAB_RELEASE_TAG").is_some()}
+    let ram:i64=0
+    if hw.system=="Darwin" {
+        hw.cpu=probe(["sysctl","-n","machdep.cpu.brand_string"])
+        hw.gpu=hw.cpu.clone()
+        ram=std.num.parse_i64(probe(["sysctl","-n","hw.memsize"])) ?? 0
+        hw.driver=probe(["sw_vers","-productVersion"])
+    } else if hw.system=="Linux" {
+        for line in sys_text("/proc/cpuinfo").lines() {
+            if !line.starts_with("model name") {continue}
+            let colon=line.find(":") ?? continue
+            hw.cpu=line[colon+1..line.len()].trim()
+            break
+        }
+        for line in sys_text("/proc/meminfo").lines() {
+            if line.starts_with("MemTotal:") {
+                let fields=line[9..line.len()].trim().split(" ")
+                ram=(std.num.parse_i64(fields[0]) ?? 0)*1024
+                break
+            }
+        }
+        for path in ["/sys/fs/cgroup/memory.max","/sys/fs/cgroup/memory/memory.limit_in_bytes"] {
+            let cap=sys_int(path)
+            if cap>0 {ram=std.num.min(ram,cap)}
+        }
+        let visible=(std.sys.Env.var("CUDA_VISIBLE_DEVICES") ?? "0").split(",")[0].trim()
+        if !visible.is_empty() && visible!="-1" {
+            let raw=probe(["nvidia-smi","-i",visible.clone(),"--query-gpu=name,memory.total,memory.free,driver_version",
+                "--format=csv,noheader,nounits"])
+            if !raw.is_empty() {
+                let fields=raw.split("\n")[0].split(",")
+                hw.gpu=fields[0].trim()
+                if fields.len()>1 {hw.vram=std.num.parse_i64(fields[1].trim()) ?? 0}
+                if fields.len()>2 {
+                    let free=std.num.parse_i64(fields[2].trim()) ?? -1
+                    if free>=0 {hw.free_vram=.Some(free)}
+                }
+                if fields.len()>3 {hw.driver=fields[3].trim()}
+            } else {hw.gpu=probe(["nvidia-smi","-i",visible.clone(),"--query-gpu=name","--format=csv,noheader"])}
+        }
+        if hw.gpu.is_empty() {amd(mut hw)}
+    }
+    hw.ram=(ram.to_f64()/1073741824.0).round_ties_even().to_i64()
+    let name=recommended(hw)
+    hw.unified_memory=name=="apple-silicon" || name=="nvidia-spark"
+    hw.reason=reason(hw,name)
+    hw
+}

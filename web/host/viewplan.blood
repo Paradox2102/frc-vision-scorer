@@ -84,7 +84,7 @@ priv fn layout_cutoff(season:domain.Season,video:str,info:vision.VideoInfo,plan:
 }
 
 priv fn job_views(job:Job,info:vision.VideoInfo,plan:inference.Windows,field:vision.FieldModel)
-        -> ViewPlan needs {std.sys.Fs,std.sys.Env,vision.Media} fails {inference.Error} {
+        -> ViewPlan needs {std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random,vision.Media,hud.Draw} fails {inference.Error} {
     let event = text_field(job.event.data,"event_key")
     let cameras = vision.load_layout(CAL_LAYOUT,CAL_UPLOADS,event) ?? []
     let selected:Map<str,str> = Map.new()
@@ -100,7 +100,6 @@ priv fn job_views(job:Job,info:vision.VideoInfo,plan:inference.Windows,field:vis
     let oriented = cj(states)
     let out = ViewPlan{views:move views,mirrors:hud.mirrored_layouts(oriented)}
     out.report.insert("camera_orientation",move oriented)
-    cp_field(mut out.report,"view_selection",selected)
     if selected.lookup("main") is .Some(id) { cp_field(mut out.report,"calibration_version",id) }
     let season = event_season(event)
     if layout_cutoff(season,job.input.video,info,plan) is .Some(endgame) {
@@ -111,5 +110,11 @@ priv fn job_views(job:Job,info:vision.VideoInfo,plan:inference.Windows,field:vis
             out.views[i].view.active_until_frame = .Some(std.num.min(prior,endgame.cutoff_frame))
         }
     }
+    provide {LocalTagJudge,ModelKeypoints} {
+        verify_alignment(job,info,plan,field,mut out,mut selected)?
+        segment_views(job,info,plan,field,mut out,mut selected)
+        corner_checks(job,info,plan,field,mut out,mut selected)
+    }
+    cp_field(mut out.report,"view_selection",selected)
     out
 }

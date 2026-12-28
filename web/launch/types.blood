@@ -1,0 +1,45 @@
+namespace launch
+
+@derive(std.Json)
+pub struct Config {
+    profile:str="auto",runtime:str="native",startup_updates:str="manual",
+    mode:str="balanced",reader:str="auto",parallel_analysis:str="auto"
+    port:i64=8004,workers:i64=0,frame_workers:i64=0,jobs:i64=0,chunk:i64=200
+}
+
+@derive(std.Json)
+pub struct Hardware {
+    system:str,arch:str,gpu:str="",vram:i64=0,cpus:i64=1,ram:i64=0,
+    colab:bool=false,free_vram:Option<i64>=.None,driver:str="",cpu:str="",
+    unified_memory:bool=false,reason:str=""
+}
+
+@derive(std.Json)
+pub struct Recommendations {workers:i64=1,jobs:i64=1,parallel_analysis:bool=false}
+
+@derive(std.Json)
+pub struct Plan {
+    hardware:Hardware,recommended:str,recommendations:Recommendations=Recommendations{}
+    profile:str,backend:str,runtime:str,reader:str,settings:Config
+    env:Map<str,str>=Map.new(),credentials:Map<str,bool>=Map.new()
+    install_issue:str="",issues:Vec<str>=[],notes:Vec<str>=[]
+    installation:std.json.Value=.Null,probe_issue:str="",benchmark_issue:str=""
+    disk:i64=0,missing:Vec<str>=[],tuning:std.json.Value=.Null,preset_reference:std.json.Value=.Null
+}
+
+@derive(std.Json)
+pub struct Check {name:str,status:str,detail:str}
+@derive(std.Json)
+pub struct Report {checks:Vec<Check>=[],message:str="",ok:bool=true}
+
+pub fn model_root() -> str needs {std.sys.Env,std.sys.Fs} {
+    let path=std.sys.Env.var_non_empty("PARALLAX_MODEL_ROOT") ?? "."
+    std.sys.Fs.resolve(path) ?? path.clone()
+}
+
+pub fn version() -> str needs {std.sys.Fs} {
+    let raw=std.sys.Fs.read_text("pyproject.toml") ?? return "unknown"
+    let doc=toml.parse(raw) ?? return "unknown"
+    let project=doc.get_table("project") ?? return "unknown"
+    project.get_str("version") ?? "unknown"
+}

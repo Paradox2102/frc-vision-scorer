@@ -1,0 +1,252 @@
+namespace host
+
+// One state per permutation of the three alliance stations. A transition
+// exchanges two stations only when their physical trajectories allow it.
+priv struct Exchange {step:u64,pair:u64}
+priv struct SwapGrid {
+    frames:Vec<i64>,reads:Vec<u64>,gates:Vec<Vec<bool>>,
+    states:Vec<Vec<u64>>=[[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]],
+    pairs:Vec<Vec<u64>>=[[0,1],[0,2],[1,2]]
+}
+
+priv fn cover(grid:Vec<i64>,mut mask:Vec<bool>,lo:i64,hi:i64,window:f64) {
+    let lower=lo.to_f64()-window
+    let upper=hi.to_f64()+window
+    let a:u64=0
+    let b=grid.len()
+    while a<b {
+        let m=a+(b-a)/2
+        if grid[m].to_f64()<lower {a=m+1}else{b=m}
+    }
+    while a<grid.len() && grid[a].to_f64()<=upper {mask[a]=true;a+=1}
+}
+
+priv fn lost_signal(points:Vec<inference.TrackPoint>,grid:Vec<i64>,fps:f64) -> Vec<bool> {
+    let n=grid.len()
+    let mask=Vec.filled<bool>(n,points.is_empty())
+    if points.is_empty() {return mask}
+    let last=grid[0]
+    for i in 0..points.len() {
+        let p=points[i]
+        if (p.n-last).to_f64()>=fps || (i>0 && p.p.distance(points[i-1].p)>3.0) {
+            cover(grid,mut mask,last,p.n,2.0*fps)
+        }
+        last=p.n
+    }
+    if (grid[n-1]-last).to_f64()>=fps {cover(grid,mut mask,last,grid[n-1],2.0*fps)}
+    mask
+}
+
+priv fn swap_grid(e:Evidence,grid:Vec<i64>,offset:u64,fps:f64,prox:f64) -> SwapGrid {
+    let result=SwapGrid{frames:grid.clone(),reads:Vec.filled<u64>(grid.len(),0),gates:[]}
+    let lost:Vec<Vec<bool>>=[]
+    let pos:Vec<Map<i64,vision.XY>>=[]
+    for i in 0..3u64 {
+        let samples=e.tracks.get(offset+i) ?? Vec.new<inference.TrackPoint>()
+        lost.push(lost_signal(samples,grid,fps))
+        let row:Map<i64,vision.XY>=Map.new()
+        for p in samples {row.insert(p.n,p.p)}
+        pos.push(move row)
+    }
+    for pair in result.pairs {
+        let a=pair[0]
+        let b=pair[1]
+        let gate=Vec.filled<bool>(grid.len(),false)
+        for k in 0..grid.len() {
+            if lost[a][k] && lost[b][k] {gate[k]=true}
+            let p=pos[a].get(grid[k]) ?? continue
+            let q=pos[b].get(grid[k]) ?? continue
+            if p.distance(q)<prox {cover(grid,mut gate,grid[k],grid[k],2.0*fps)}
+        }
+        result.gates.push(move gate)
+    }
+    result
+}
+
+priv fn touched(g:SwapGrid,pair:u64) -> u64 {
+    (1u64 << g.pairs[pair][0]) | (1u64 << g.pairs[pair][1])
+}
+
+priv fn exchanges(g:SwapGrid,path:Vec<u64>) -> Vec<Vec<Exchange>> {
+    let moves:Vec<Vec<Exchange>>=[]
+    for k in 1..path.len() {
+        if path[k]==path[k-1] {continue}
+        let a=g.states[path[k-1]]
+        let b=g.states[path[k]]
+        let pair=if a[0]==b[0] {2u64}else if a[1]==b[1] {1u64}else{0u64}
+        let event=Exchange{step:k,pair:pair}
+        if !moves.is_empty() {
+            let j=moves.len()-1
+            let prev=moves[j][moves[j].len()-1]
+            let occupied=touched(g,prev.pair) | touched(g,pair)
+            let read=for i in prev.step..k {if (g.reads[i] & occupied)!=0 {break true}}else{false}
+            if !read {moves[j].push(event);continue}
+        }
+        moves.push([event])
+    }
+    moves
+}
+
+// Two successive swaps with no intervening evidence may represent a single
+// three-way rotation. Move them together to the nearest legal midpoint.
+priv fn centre(g:SwapGrid,mut path:Vec<u64>) {
+    let moves=exchanges(g,path)
+    let events:Map<u64,u64>=Map.new()
+    let previous:u64=0
+    for i in 0..moves.len() {
+        let m=moves[i]
+        let bits:u64=0
+        for row in m {bits=bits | touched(g,row.pair)}
+        let lo=m[0].step
+        while lo>previous+1 && (g.reads[lo-1]&bits)==0 {lo-=1}
+        let hi=m[m.len()-1].step
+        let cap=if i+1<moves.len() {moves[i+1][0].step-1}else{path.len()-1}
+        while hi<cap && (g.reads[hi]&bits)==0 {hi+=1}
+        let mid=(g.frames[lo]+g.frames[hi]).to_f64()/2.0
+        let distance=1e30
+        let chosen:Option<u64>=.None
+        for k in lo..=hi {
+            let d=(g.frames[k].to_f64()-mid).abs()
+            if d>=distance {continue}
+            let blocked=for row in m {if !g.gates[row.pair][k] {break true}}else{false}
+            if !blocked {distance=d;chosen=.Some(k)}
+        }
+        for row in m {
+            previous=chosen ?? row.step
+            events.insert(previous,path[row.step])
+        }
+    }
+    for i in 1..path.len() {path[i]=events.get(i) ?? path[i-1]}
+}
+
+priv fn swap_path(mut g:SwapGrid,readings:Vec<SlotRead>,names:Vec<str>,offset:u64,
+                  indices:Map<i64,u64>,penalty:f64) -> Vec<u64> {
+    let n=g.frames.len()
+    let params:Vec<f64>=[6.0,3.0,penalty,1e-9]
+    for state in g.states {
+        for pair in g.pairs {
+            let swapped=state.clone()
+            swapped[pair[0]]=state[pair[1]]
+            swapped[pair[1]]=state[pair[0]]
+            for j in 0..6u64 {if g.states[j]==swapped {params.push(j.to_f64());break}}
+        }
+    }
+    for i in 0..n {
+        for gate in g.gates {params.push(flag(gate[i]))}
+    }
+    let base=params.len()
+    for _ in 0..n*6 {params.push(0.0)}
+    for r in readings {
+        if r.slot<offset || r.slot>=offset+3 {continue}
+        let k=indices.get(r.n) ?? continue
+        let j=r.slot-offset
+        let label=token_id(names,.Some(r.team.clone()))
+        if label==0 || label>3 {continue}
+        g.reads[k]=g.reads[k] | (1u64 << j)
+        for t in 0..6u64 {
+            if g.states[t][j]==label-1 {params[base+6*k+t]+=r.weight}
+        }
+    }
+    let path=Vec.filled<u64>(n,0)
+    let output=Vec.filled<f64>(n,0.0)
+    if scorer.viterbi(params,mut output)==1 {
+        for i in 0..n {path[i]=output[i].to_u64()}
+        centre(g,mut path)
+    }
+    path
+}
+
+priv fn remap(g:SwapGrid,path:Vec<u64>,k:u64,slot:u64,offset:u64) -> u64 {
+    let last=g.states[path[path.len()-1]]
+    let label=g.states[path[k]][slot-offset]
+    for i in 0..3u64 {if last[i]==label {return i+offset}}
+    slot
+}
+
+priv fn swap_segments(ids:inference.Registry,e:Evidence,roster:Roster,gallery:Gallery,fps:f64,
+                      prox:f64,penalty:f64) -> Vec<identity.Segment> {
+    let grid:Vec<i64>=[]
+    let idx:Map<i64,u64>=Map.new()
+    for row in e.tracks.values_view() {
+        for p in row {
+            if idx.contains(p.n) {continue}
+            idx.insert(p.n,0)
+            grid.push(p.n)
+        }
+    }
+    if grid.is_empty() {return []}
+    grid.sort()
+    for i in 0..grid.len() {idx.insert(grid[i],i)}
+    let rows:Vec<identity.Segment>=[]
+    let virtual=ids.clone()
+    for offset in [0u64,3u64] {
+        let names=if offset==0 {roster.blue.clone()}else{roster.red.clone()}
+        let g=swap_grid(e,grid,offset,fps,prox)
+        let path=swap_path(mut g,e.reads,names,offset,idx,penalty)
+        if for p in path {if p!=path[0] {break true}}else{false} {
+            let votes=Evidence{}
+            for r in e.reads {
+                if r.slot<offset || r.slot>=offset+3 {continue}
+                let k=idx.get(r.n) ?? continue
+                let hit=r.clone()
+                hit.slot=remap(g,path,k,r.slot,offset)
+                votes.reads.push(move hit)
+            }
+            for i in offset..offset+3 {
+                let j=virtual.canonical.get(i) ?? continue
+                slot_scores(mut votes,i,virtual.live[j],gallery)
+            }
+            resolve_alliance(mut virtual,votes,names,offset)
+        }
+        for slot in offset..offset+3 {
+            let start:u64=0
+            while start<grid.len() {
+                let dest=remap(g,path,start,slot,offset)
+                let end=start
+                while end+1<grid.len() && remap(g,path,end+1,slot,offset)==dest {end+=1}
+                let row=identity.Segment{slot:slot.to_i64(),start_frame:grid[start],end_frame:grid[end],source:"swap"}
+                if virtual.canonical.get_view(dest) is .Some(j) {
+                    row.team_number=virtual.live[j].team.clone() ?? ""
+                    row.confirmed=virtual.live[j].confirmed
+                }
+                let score:f64=0.0
+                for r in e.reads {
+                    if r.slot==slot && r.team==row.team_number && r.n>=grid[start] && r.n<=grid[end] {score+=r.weight}
+                }
+                row.score=.Some((score*1000.0).round_ties_even()/1000.0)
+                rows.push(move row)
+                start=end+1
+            }
+        }
+    }
+    rows
+}
+
+test "clear evidence can exchange names only at an open crossing, centred between reads" {
+    let e=Evidence{}
+    let grid:Vec<i64>=[]
+    let idx:Map<i64,u64>=Map.new()
+    for j in 0..3u64 {
+        let track:Vec<inference.TrackPoint>=[]
+        for k in 0..11u64 {
+            if j==0 {grid.push(k.to_i64());idx.insert(k.to_i64(),k)}
+            track.push(inference.TrackPoint{n:k.to_i64(),id:j,p:vision.xy(j.to_f64()*2.0,0.0)})
+        }
+        e.tracks.insert(j,move track)
+    }
+    for k in [0i64,1i64,9i64,10i64] {
+        for j in 0..2u64 {
+            e.reads.push(SlotRead{slot:j,n:k,team:if (j==0)==(k<5) {"A"}else{"B"},weight:2.0})
+        }
+    }
+    let labels:Vec<str>=["A","B","C"]
+    let g=swap_grid(e,grid,0,10.0,1.5)
+    let blocked=swap_path(mut g,e.reads,labels,0,idx,3.0)
+    assert blocked[0]==blocked[10]
+    g=swap_grid(e,grid,0,10.0,2.1)
+    let open=swap_path(mut g,e.reads,labels,0,idx,3.0)
+    assert open[0]!=open[10] && open[4]==open[0] && open[5]==open[10]
+    assert remap(g,open,0,0,0)==1 && remap(g,open,5,0,0)==0
+    let veto=swap_path(mut g,e.reads,labels,0,idx,30.0)
+    assert veto[0]==veto[10]
+}

@@ -1,0 +1,161 @@
+namespace launch
+
+pub fn problem(message:str) -> Error {Error{message:message.clone()}}
+pub fn json<T:std.Json>(value:T) -> std.json.Value {std.json.Value.parse(std.json.encode(value)) ?? .Null}
+pub fn as_map<T:std.Json>(value:T) -> Map<str,std.json.Value> {
+    std.json.decode<Map<str,std.json.Value>>(std.json.encode(value)) ?? Map.new()
+}
+pub fn keys() -> Vec<str> {["TBA_API_KEY","HF_TOKEN","JEV_TYPESAFE_API_TOKEN"]}
+
+pub fn read_map(path:str) -> Map<str,std.json.Value> needs {std.sys.Fs} fails {Error} {
+    if !(std.sys.Fs.exists(path) ?? fail problem("Cannot access $path")) {return Map.new()}
+    let raw=std.sys.Fs.read_text(path) ?? fail problem("Cannot read $path")
+    std.json.decode<Map<str,std.json.Value>>(raw) ?? fail problem("Invalid JSON in $path")
+}
+
+priv fn write_temp(path:str,text:str) needs {std.sys.Fs} fails {Error} {
+    let fd=std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,384) ?? fail problem("Cannot create private file")
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,std.bytes.of_str(text)) ?? fail problem("Cannot write private file")
+    std.sys.Fs.sync(fd,.Stable) ?? fail problem("Cannot flush private file")
+}
+
+pub fn write_private<T:std.Json>(path:str,value:T) needs {std.sys.Fs} fails {Error} {
+    let parent=std.path.parent(path) ?? "."
+    if !(std.sys.Fs.exists(parent) ?? true) {
+        let base=std.path.parent(parent) ?? "."
+        std.sys.Fs.make_dir_all(base) ?? fail problem("Cannot prepare configuration directory")
+        std.sys.Fs.create_dir_mode(parent,448) ?? fail problem("Cannot create configuration directory")
+    }
+    let (pid,seed)=std.sys.Fs.temp_seed("parallax")
+    let tmp="$path.$pid.$seed.tmp"
+    let text=std.json.encode(value)
+    text.push("\n")
+    write_temp(tmp,text)?
+    errdefer {std.sys.Fs.remove(tmp) ?? ()}
+    std.sys.Fs.rename(tmp,path) ?? fail problem("Cannot save $path")
+}
+
+pub fn valid_key(v:str) -> bool {
+    let s=v.trim()
+    !s.is_empty() && s!="..." && s!="hf_..." && s!="your-tba-read-key"
+}
+
+priv fn env_file() -> Map<str,str> needs {std.sys.Fs} {
+    let entries:Map<str,str>=Map.new()
+    let data=std.sys.Fs.read_text(".env") ?? return entries
+    for raw in data.lines() {
+        let row=raw.trim()
+        if row.starts_with("export ") {row=row[7..row.len()].trim()}
+        let eq=row.find("=") ?? continue
+        let name=row[0..eq].trim()
+        let value=row[eq+1..row.len()].trim()
+        if value.starts_with("'") || value.starts_with("\"") {
+            let stop=value.find_from(value[0..1],1) ?? continue
+            value=value[1..stop].clone()
+        } else {
+            let stop=value.find(" #") ?? value.len()
+            value=value[0..stop].trim()
+        }
+        entries.insert(move name,move value)
+    }
+    entries
+}
+
+pub fn inputs() -> Map<str,str> needs {std.sys.Fs,std.sys.Env} fails {Error} {
+    let saved=read_map(std.path.join(config_dir(),"credentials.json"))?
+    let dot=env_file()
+    let result:Map<str,str>=Map.new()
+    let names=keys()
+    names.append_cloned(["SAM3_CHECKPOINT","PARALLAX_GPU_ACCESS","PARALLAX_IMAGE","PARALLAX_ROCM_IMAGE",
+        "PARALLAX_RENDER_GID","PARALLAX_KFD_GID","PARALLAX_HOME"])
+    for name in names {
+        let value=std.sys.Env.var(name) ?? (saved.get(name) ?? .Null).as_str() ?? dot.get(name) ?? ""
+        result.insert(name.clone(),move value)
+    }
+    result
+}
+
+pub fn settings(values:Map<str,std.json.Value>) -> Config fails {Error} {
+    let cfg=as_map(Config{})
+    for key in values.keys_view() {
+        if !cfg.contains(key) {fail problem("Unknown launcher setting.")}
+        let v=values.get(key) ?? continue
+        if key=="port" || key=="workers" || key=="frame_workers" || key=="jobs" || key=="chunk" {
+            let (lo,hi)=match key {
+                "port"=>(1024i64,65535i64)
+                "workers"=>(0i64,3i64)
+                "frame_workers"=>(0i64,64i64)
+                "jobs"=>(0i64,4i64)
+                _=>(16i64,2000i64)
+            }
+            let n=v.as_i64() ?? -1
+            if n<lo || n>hi || v.encode()!="$n" {fail problem("$key must be an integer from $lo to $hi.")}
+        }else{
+            let s=v.as_str() ?? fail problem("Invalid $key.")
+            let ok=match key {
+                "profile"=>s=="auto" || profile_names().contains(s)
+                "mode"=>s=="speed" || s=="balanced" || s=="detail"
+                "reader"=>s=="auto" || s=="local" || s=="hosted"
+                "runtime"=>s=="native" || s=="docker"
+                "parallel_analysis"=>s=="auto" || s=="on" || s=="off"
+                _=>s=="manual" || s=="check" || s=="install"
+            }
+            if !ok {fail problem("Invalid $key.")}
+        }
+        cfg.insert(key.clone(),move v)
+    }
+    std.json.decode<Config>(std.json.encode(cfg)) ?? fail problem("Invalid launcher configuration")
+}
+
+pub fn load_config() -> Config needs {std.sys.Fs,std.sys.Env} fails {Error} {
+    let dir=config_dir()
+    let cfg=read_map("$dir/settings.json")?
+    let policies=read_map("$dir/updates.json")?
+    let root=std.sys.Fs.resolve(".") ?? fail problem("Missing checkout")
+    cfg.insert("startup_updates",policies.get(root) ?? .Str("manual"))
+    settings(cfg)?
+}
+
+pub fn save_config(cfg:Config,credentials:Map<str,str>) needs {std.sys.Fs,std.sys.Env} fails {Error} {
+    let dir=config_dir()
+    let root=std.sys.Fs.resolve(".") ?? fail problem("Missing checkout")
+    let policies=read_map("$dir/updates.json")?
+    let values=as_map(cfg)
+    let _=settings(values)?
+    values.remove("startup_updates")
+    if !credentials.is_empty() {
+        let saved=read_map("$dir/credentials.json")?
+        for key in credentials.keys_view() {
+            let value=credentials.get(key) ?? continue
+            if !keys().contains(key) || value.len()>4096 {fail problem("Invalid credential.")}
+            for i in 0..value.len() {
+                let b=value.byte(i)
+                if b==0 || b==13 || b==10 {fail problem("Invalid credential.")}
+            }
+            let text=value.trim()
+            if text.is_empty() {saved.remove(key)}else{saved.insert(key.clone(),.Str(move text))}
+        }
+        write_private("$dir/credentials.json",saved)?
+    }
+    write_private("$dir/settings.json",values)?
+    if ((policies.get(root) ?? .Null).as_str() ?? "manual")!=cfg.startup_updates {
+        if cfg.startup_updates=="manual" {policies.remove(root)}else{policies.insert(root.clone(),.Str(cfg.startup_updates.clone()))}
+        write_private("$dir/updates.json",policies)?
+    }
+}
+
+test "reject unexpected keys, fractional limits and invalid reader modes" {
+    let cfg=Map.new<str,std.json.Value>()
+    assert settings(cfg)?.port==8004
+    cfg.insert("workers",.Bool(true))
+    assert (try settings(cfg)).is_err()
+    cfg.insert("workers",std.json.Value.from_f64(1.5))
+    assert (try settings(cfg)).is_err()
+    cfg.insert("workers",std.json.Value.from_u64(2))
+    cfg.insert("reader",.Str("paid"))
+    assert (try settings(cfg)).is_err()
+    cfg.remove("reader")
+    cfg.insert("JEV_TYPESAFE_API_TOKEN",.Str("test"))
+    assert (try settings(cfg)).is_err()
+}

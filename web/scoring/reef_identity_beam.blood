@@ -1,0 +1,223 @@
+namespace scoring
+
+@derive(Copy)
+priv struct Reach {code:u64,score:f64,idx:u64}
+
+@derive(Copy)
+priv struct Edge {src:u64,dst:u64,choice:u64,cost:f64,prior:f64}
+
+priv struct Round {edges:Vec<Edge>,size:u64}
+
+priv fn log_sum(x:f64,y:f64) -> f64 {
+    if x < -1e25 {return y}
+    if y < -1e25 {return x}
+    std.num.max(x,y)+(1.0+(-(x-y).abs()).exp()).ln()
+}
+
+priv fn likely(a:Reach,b:Reach) -> std.Ordering {compare_float(b.score,a.score)}
+
+// State digits are the index of the team's latest piece plus one, with
+// zero reserved for a team that has no assigned observation yet.
+priv fn forward_step(beam:Vec<Reach>,tracks:Vec<Tracklet>,teams:Vec<str>,i:u64,mut rounds:Vec<Round>) -> Vec<Reach> {
+    let base = tracks.len()+1
+    let lab = label_scores(tracks[i],teams)
+    let next:Vec<Reach> = []
+    let where:Map<u64,u64> = Map.new()
+    let links:Map<u64,f64> = Map.new()
+    let edges:Vec<Edge> = []
+    for j in 0..beam.len() {
+        let old = beam[j]
+        let digit:u64 = 1
+        for k in 0..lab.len() {
+            let code = old.code
+            let score = lab[k]
+            if k < teams.len() {
+                let last = (code/digit)%base
+                code = code-last*digit+(i+1)*digit
+                digit *= base
+                if last != 0 {
+                    let ll = links.get(last) ?? (link_score(tracks[last-1],tracks[i]) ?? -1e30)
+                    links.insert(last,ll)
+                    if ll < -1e25 {continue}
+                    score += ll*tracks[i].weight
+                }
+            }
+            let index = where.get(code) ?? next.len()
+            if index == next.len() {
+                where.insert(code,index)
+                next.push(Reach {code:code,score:old.score+score,idx:index})
+            } else {next[index].score = log_sum(next[index].score,old.score+score)}
+            edges.push(Edge {src:j,dst:index,choice:k,cost:score,prior:old.score})
+        }
+    }
+    if next.len() > 600 {
+        let order = Vec.filled<u64>(next.len(),600)
+        next.sort_by(likely)
+        next = next.slice(0,600)
+        for j in 0..next.len() {order[next[j].idx] = j}
+        let retained:Vec<Edge> = []
+        for edge in edges {
+            if order[edge.dst] >= 600 {continue}
+            let e = edge
+            e.dst = order[edge.dst]
+            retained.push(e)
+        }
+        edges = retained
+    }
+    rounds.push(Round {edges:edges,size:beam.len()})
+    next
+}
+
+// Forward and backward log probabilities keep multiple plausible
+// identities for the same piece. Team tracks use the posterior as trust.
+priv fn resolve_identity(mut tracks:Vec<Tracklet>,teams:Vec<str>) {
+    let beam:Vec<Reach> = [Reach {code:0,score:0.0,idx:0}]
+    let rounds:Vec<Round> = []
+    for i in 0..tracks.len() {beam = forward_step(beam,tracks,teams,i,mut rounds)}
+    let beta = zeros(beam.len())
+    let i = rounds.len()
+    while i > 0 {
+        i -= 1
+        let acc = Vec.filled<f64>(teams.len()+1,-1e30)
+        let prev = Vec.filled<f64>(rounds[i].size,-1e30)
+        for e in rounds[i].edges {
+            if beta[e.dst] < -1e25 {continue}
+            let value = e.cost+beta[e.dst]
+            prev[e.src] = log_sum(prev[e.src],value)
+            acc[e.choice] = log_sum(acc[e.choice],e.prior+value)
+        }
+        let total:f64 = -1e30
+        for x in acc {total = log_sum(total,x)}
+        for x in acc {tracks[i].post.push((x-total).exp())}
+        beta = prev
+    }
+}
+
+priv struct TeamPath {id:str,rows:Vec<ReefPose> = [],speed:Vec<f64> = []}
+
+priv fn pose_order(a:ReefPose,b:ReefPose) -> std.Ordering {compare_float(a.t,b.t)}
+
+priv fn path_for(id:str,k:u64,parts:Vec<Tracklet>) -> TeamPath {
+    let claims:Map<i64,u64> = Map.new()
+    let path = TeamPath {id:id.clone()}
+    for part in parts {
+        let p = part.post[k]
+        if p < 0.05 {continue}
+        for r in part.rows {
+            let key = (r.t*1000.0).round_ties_even().to_i64()
+            let j = claims.get(key) ?? path.rows.len()
+            let sample = r.clone()
+            sample.trust *= p
+            if j == path.rows.len() {
+                claims.insert(key,j)
+                path.rows.push(sample)
+            } else if sample.trust > path.rows[j].trust {path.rows[j] = sample}
+        }
+    }
+    path.rows.sort_by(pose_order)
+    for r in path.rows {
+        let a = lower_pose(path.rows,r.t-0.6)
+        let b = lower_pose(path.rows,r.t+0.6+1e-9)-1
+        let dt = path.rows[b].t-path.rows[a].t
+        if b > a && dt >= 0.15 {path.speed.push(path.rows[a].xy.distance(path.rows[b].xy)/dt)}
+        else {path.speed.push(std.f64.NAN)}
+    }
+    path
+}
+
+@derive(Copy)
+priv struct TrackMetrics {
+    total:f64 = 0.0,resolved:f64 = 0.0,none:f64 = 0.0,raw:f64 = 0.0,n:u64 = 0
+}
+
+priv fn metrics_info(m:TrackMetrics) -> std.json.Value {
+    let row:Map<str,std.json.Value> = Map.new()
+    num(mut row,"track_s",m.total,1)
+    num(mut row,"resolved_s",m.resolved,1)
+    num(mut row,"resolved_frac",m.resolved/m.total,3)
+    num(mut row,"none_frac",m.none/m.total,3)
+    num(mut row,"raw_labelled_frac",m.raw/m.total,3)
+    put(mut row,"tracklets",m.n)
+    json(row)
+}
+
+priv fn describe_track(t:Tracklet,teams:Vec<str>,mut m:TrackMetrics) -> std.json.Value {
+    let best:u64 = 0
+    let post:Map<str,std.json.Value> = Map.new()
+    let votes:Map<str,std.json.Value> = Map.new()
+    let wrong:Map<str,std.json.Value> = Map.new()
+    for i in 0..t.post.len() {
+        if t.post[i] > t.post[best] {best = i}
+        if t.post[i] >= 0.01 {
+            let name = if i < teams.len() {teams[i].clone()} else {"none"}
+            num(mut post,name,t.post[i],3)
+        }
+    }
+    for id in t.votes.keys() {num(mut votes,id,t.votes.get(id) ?? 0.0,2)}
+    for id in t.wrong.keys() {num(mut wrong,id,t.wrong.get(id) ?? 0.0,2)}
+    let row:Map<str,std.json.Value> = Map.new()
+    put(mut row,"src",t.src)
+    put(mut row,"alliance",t.side)
+    num(mut row,"t0",t.t0,2); num(mut row,"t1",t.t1,2)
+    let team = if best < teams.len() {teams[best].clone()} else {"none"}
+    put(mut row,"team",team)
+    num(mut row,"p",t.post[best],3)
+    put(mut row,"posterior",post)
+    put(mut row,"votes",votes)
+    put(mut row,"wrong_labels",wrong)
+    m.n += 1
+    m.total += t.duration
+    if team == "none" {m.none += t.duration}
+    else if t.post[best] >= 0.8 {m.resolved += t.duration}
+    for r in t.rows {
+        if teams.contains(r.team) {m.raw += t.duration/t.rows.len().to_f64()}
+    }
+    json(row)
+}
+
+priv struct Paths {sides:Map<str,Vec<TeamPath>> = Map.new(),identity:std.json.Value = .Null}
+
+priv fn team_paths(c:Config,tracks:Vec<ReefTrack>) -> Paths {
+    let out = Paths {}
+    let metrics:Map<str,std.json.Value> = Map.new()
+    let all = TrackMetrics {}
+    let report:Vec<std.json.Value> = []
+    for side in ["blue","red"] {
+        let teams = team_list(c,side)
+        let other = team_list(c,if side == "blue" {"red"} else {"blue"})
+        let pieces = tracklets(tracks,side,teams,other)
+        resolve_identity(mut pieces,teams)
+        let m = TrackMetrics {}
+        for piece in pieces {report.push(describe_track(piece,teams,mut m))}
+        if m.n > 0 {
+            metrics.insert(side.clone(),metrics_info(m))
+            all.total += m.total; all.resolved += m.resolved
+            all.none += m.none; all.raw += m.raw; all.n += m.n
+        }
+        let paths:Vec<TeamPath> = []
+        for i in 0..teams.len() {paths.push(path_for(teams[i],i,pieces))}
+        out.sides.insert(side.clone(),paths)
+    }
+    metrics.insert("all",metrics_info(all))
+    let doc:Map<str,std.json.Value> = Map.new()
+    put(mut doc,"metrics",metrics)
+    put(mut doc,"tracklets",report)
+    out.identity = json(doc)
+    out
+}
+
+test "tracklet evidence resolves a missing label without assigning two simultaneous robots to one team" {
+    let rows:Vec<ReefPose> = []
+    for i in 0..16u64 {
+        rows.push(ReefPose {slot:"B1",t:i.to_f64()*0.2,xy:vision.xy(3.0,2.0),trust:1.0,state:"visible",
+                            team:if i < 10 {"42"} else {""},confirmed:true})
+    }
+    let tracks:Vec<ReefTrack> = [ReefTrack {slot:"B1",side:"blue",rows:rows.clone()},ReefTrack {slot:"B2",side:"blue",rows:rows}]
+    for i in 0..16u64 {tracks[1].rows[i].team = "78";tracks[1].rows[i].xy.y = 5.0}
+    let teams:Vec<str> = ["42","78","89"]
+    let parts = tracklets(tracks,"blue",teams,[])
+    resolve_identity(mut parts,teams)
+    assert parts.len() == 2 && parts[0].post[0] > 0.97 && parts[1].post[1] > 0.97
+    let path = path_for("42",0,parts)
+    assert path.rows.len() == 16 && path.rows[15].trust > 0.97
+}

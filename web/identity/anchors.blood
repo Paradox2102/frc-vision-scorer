@@ -1,6 +1,7 @@
 namespace identity
 
 priv struct Row { images:Vec<vision.Frame> = [],own:u64 = 0,borrowed:u64 = 0,elim:u64 = 0,keys:Vec<str> = [] }
+@derive(Copy)
 priv struct AnchorPick {wid:u64,frame:i64,k:u64,p:f64}
 
 priv fn earlier_anchor(a:AnchorPick,b:AnchorPick) -> Ordering {

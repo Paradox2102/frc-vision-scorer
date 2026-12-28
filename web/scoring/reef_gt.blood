@@ -1,0 +1,93 @@
+namespace scoring
+
+@derive(std.Json)
+pub struct ReefSnapshot {
+    branches:Map<str,str> = Map.new(), trough:i64 = 0
+}
+
+@derive(std.Json)
+pub struct AllianceReef {
+    auto:ReefSnapshot, final:ReefSnapshot
+    auto_coral:Map<str,i64> = Map.new(), teleop_coral:Map<str,i64> = Map.new()
+    knocked_off:Map<str,i64> = Map.new(), net_algae:i64, processor_algae:i64
+    leave:Vec<bool> = [], endgame:Vec<str> = [], coral_points_consistent:bool = true
+}
+
+priv fn coral_points(level:str,period:str) -> i64 {
+    let auto = period == "auto"
+    if !auto && period != "teleop" {return 0}
+    if level == "L4" {return if auto {7} else {5}}
+    if level == "L3" {return if auto {6} else {4}}
+    if level == "L2" {return if auto {4} else {3}}
+    if level == "L1" {return if auto {3} else {2}}
+    0
+}
+
+priv fn node_row(level:str) -> str {
+    if level == "L4" {"topRow"} else if level == "L3" {"midRow"} else {"botRow"}
+}
+
+priv fn reef_snapshot(row:std.json.Value) -> ReefSnapshot {
+    let s = ReefSnapshot {trough:jint(row,"trough")}
+    for level in ["L4","L3","L2"] {
+        let nodes = row.get(node_row(level)) ?? .Null
+        let letters = ""
+        for letter in ["A","B","C","D","E","F","G","H","I","J","K","L"] {
+            if jbool(nodes,"node${letter}") {letters.push(letter)}
+        }
+        s.branches.insert(level.clone(),letters)
+    }
+    s
+}
+
+/// Parse an alliance's official 2025 score_breakdown. The branch
+/// snapshots are cumulative. Teleoperated trough counts are incremental.
+pub fn reef_alliance(side:std.json.Value) -> AllianceReef {
+    let a = reef_snapshot(side.get("autoReef") ?? .Null)
+    let b = reef_snapshot(side.get("teleopReef") ?? .Null)
+    let gt = AllianceReef {auto:a.clone(),final:b.clone(),net_algae:jint(side,"netAlgaeCount"),
+                           processor_algae:jint(side,"wallAlgaeCount")}
+    let ap = 3*a.trough
+    let tp = 2*b.trough
+    gt.auto_coral.insert("L1",a.trough)
+    gt.teleop_coral.insert("L1",b.trough)
+    for level in ["L4","L3","L2"] {
+        let before = a.branches.get(level) ?? ""
+        let after = b.branches.get(level) ?? ""
+        let kept:i64 = 0
+        for i in 0..before.len() {if after.contains(before[i..(i+1)]) {kept += 1}}
+        let count = after.len().to_i64()-kept
+        gt.auto_coral.insert(level.clone(),before.len().to_i64())
+        gt.teleop_coral.insert(level.clone(),count)
+        gt.knocked_off.insert(level.clone(),before.len().to_i64()-kept)
+        ap += kept*coral_points(level,"auto")
+        tp += count*coral_points(level,"teleop")
+    }
+    let auto_official = jnum(side,"autoCoralPoints")
+    let tele_official = jnum(side,"teleopCoralPoints")
+    gt.coral_points_consistent = (!auto_official.is_finite() || auto_official == ap.to_f64()) &&
+                                 (!tele_official.is_finite() || tele_official == tp.to_f64())
+    for i in 1..4u64 {
+        gt.leave.push(jstr(side,"autoLineRobot${i}") == "Yes")
+        gt.endgame.push(fallback(jstr(side,"endGameRobot${i}"),"None"))
+    }
+    gt
+}
+
+pub fn reef_breakdown(score_breakdown:std.json.Value) -> Map<str,AllianceReef> {
+    let out:Map<str,AllianceReef> = Map.new()
+    for al in ["blue","red"] {
+        let row = score_breakdown.get(al) ?? .Null
+        if row.get_view("autoReef").is_none() {return Map.new()}
+        out.insert(al.clone(),reef_alliance(row))
+    }
+    out
+}
+
+test "removed auto coral loses its points and teleop trough counts remain incremental" {
+    let row = std.json.Value.parse(r#"{"autoReef":{"topRow":{"nodeE":true,"nodeA":true,"nodeJ":true},"trough":1},"teleopReef":{"topRow":{"nodeA":true,"nodeK":true},"trough":3},"autoCoralPoints":10,"teleopCoralPoints":11,"autoLineRobot1":"Yes","endGameRobot3":"Parked"}"#) ?? .Null
+    let a = reef_alliance(row)
+    assert a.coral_points_consistent && a.leave[0] && a.endgame[2] == "Parked"
+    assert (a.auto.branches.get("L4") ?? "") == "AEJ"
+    assert (a.knocked_off.get("L4") ?? 0) == 2 && (a.teleop_coral.get("L1") ?? 0) == 3
+}

@@ -1,27 +1,21 @@
 #!/bin/bash
-# Stop the local Gemma 4 E4B FRC Judge server and release its GPU memory.
-set -uo pipefail
+# Release a local model server started by this checkout.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source web/judge_process.sh
 
-LOG_DIR="${FRC_LOGS:-/tmp}"
-PIDF="${FRC_JUDGE_PID:-$LOG_DIR/frc-judge.pid}"
-
-if [ -f "$PIDF" ]; then
-  pid="$(cat "$PIDF" 2>/dev/null || true)"
-  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-    echo "Stopping FRC Judge pid $pid"
-    kill "$pid" 2>/dev/null || true
-    for _ in $(seq 1 15); do
-      kill -0 "$pid" 2>/dev/null || break
-      sleep 1
-    done
-    kill -9 "$pid" 2>/dev/null || true
-  fi
-  rm -f "$PIDF"
+if [[ -f "$PIDF" ]]; then
+    pid="$(cat "$PIDF" 2>/dev/null || true)"
+    if owns_judge "$pid"; then
+        echo "Stopping FRC Judge pid $pid"
+        kill -TERM "$pid" 2>/dev/null || true
+        for _ in $(seq 1 15); do
+            owns_judge "$pid" || break
+            sleep 1
+        done
+        if owns_judge "$pid"; then kill -KILL "$pid" 2>/dev/null || true; fi
+    fi
+    if ! kill -0 "$pid" 2>/dev/null || [[ ! -s "$PIDF" ]]; then
+        rm -f "$PIDF" "$PIDF.owner"
+    fi
 fi
-
-# A launcher with a private PID file owns only its own judge.
-if [ -n "${FRC_JUDGE_PID:-}" ]; then exit 0; fi
-
-# Clean up any stray server process started without a pid file.
-pkill -f "web\.frc_judge\.server" 2>/dev/null || true
-exit 0

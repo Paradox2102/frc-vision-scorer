@@ -1,0 +1,59 @@
+namespace judge
+
+test "SystemOne preserves prompt structure and roster order" {
+    let state = std.json.Value.parse(r#"{"crop":"img","context":" test ","meta":{"z":2,"a":"ok"}}"#)?
+    let criteria = std.json.Value.parse(r#"{"instructions":"Choose","criteria":{"254":"blue","7":"red"}}"#)?
+    let q = build_question("team",criteria,state,["img"])?
+    assert q.keys == ["254","7"].to_vec()
+    assert q.content.len() == 2
+    assert text(q.content.at(0) ?? .Null,"type") == "image"
+    assert text(q.content.at(1) ?? .Null,"text") == "test\nState: {\"meta\": {\"a\": \"ok\", \"z\": 2}}\n\nQuestion: Choose\n\nOptions:\nA) blue\nB) red\n\nAnswer with ONLY a single letter from A to B."
+    let value = normalise(q,[3.0f64.ln(),0.0],4.0f64.ln(),1.0)?
+    assert text(value,"choice") == "254"
+    assert ((field(value,"confidence").as_f64() ?? 0.0)-0.75).abs() < 1e-9
+    assert field(value,"letter_mass").as_f64() == .Some(1.0)
+    assert (try normalise(q,[0.0],0.0,1.0)).is_err()
+}
+
+test "generation rejects boolean counts and clamps integer requests" {
+    assert generate_limit(.Null)? == 1500
+    assert generate_limit(.Str("9000"))? == 4096
+    assert generate_limit(real(-50.0))? == 1
+    assert (try generate_limit(.Bool(true))).is_err()
+}
+
+test "file access uses loopback or explicitly allowed host names" {
+    for h in ["localhost:8105","127.0.0.1","[::1]:8105","::1","Extra:90"] {assert allowed(h,"example.net,extra")}
+    for h in ["","127.0.0.1.example.org","localhost.example.org","[::1]evil"] {assert !allowed(h,"")}
+}
+
+test "Whisper timestamp fallback strips blank words, fills gaps and clamps starts" {
+    let chunks = std.json.Value.parse(r#"[{"text":" first","timestamp":[null,0.5]},{"text":" "},{"text":"next","timestamp":[null,null]},{"text":"last","timestamp":[1.122,null]}]"#)?
+    let words = word_times(chunks)
+    assert words.len() == 3
+    assert (words.at(0)?.at(2)?.as_str() ?? "") == "first"
+    assert words.at(1)?.at(0)?.as_f64() == .Some(0.5)
+    assert words.at(1)?.at(1)?.as_f64() == .Some(1.12)
+    assert words.at(2)?.at(1)?.as_f64() == .Some(1.12)
+}
+
+test "adapter bundle installs only allowed members and reuses the stamped cache" {
+    provide {std.sys.Host} {
+        let scratch = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let dir = scratch.join("src")?
+        let archive = scratch.join("adapter.tar")?
+        std.sys.Fs.create_dir(dir)?
+        std.sys.write_text("$dir/adapter_config.json","{}")?
+        std.sys.write_text("$dir/adapter_model.safetensors","weights")?
+        std.sys.write_text("$dir/ignored","skip")?
+        let cmd = std.sys.argv_command(["tar","-cf",archive.clone(),"-C",dir.clone(),"adapter_config.json","adapter_model.safetensors","ignored"])
+        let _ = std.sys.Process.run(cmd)?
+        let path = adapter(archive)?
+        let first = std.sys.Fs.stat("$path/adapter_model.safetensors")?
+        assert !(std.sys.Fs.exists("$path/ignored")?)
+        assert std.sys.Fs.read_text("$path/adapter_model.safetensors")? == "weights"
+        assert adapter(archive)? == path
+        assert std.sys.Fs.stat("$path/adapter_model.safetensors")?.inode == first.inode
+    }
+}

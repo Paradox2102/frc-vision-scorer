@@ -1,0 +1,47 @@
+namespace host
+
+test "post-job exports require a complete named replay and independent destination opt-ins" {
+    provide {std.sys.Env.Test,std.sys.MemFs} {
+        let state=Jobs{}
+        let config=Map.new<str,std.json.Value>()
+        std.sys.Env.Test.set("ROBORECON_URL","https://example.invalid")
+        std.sys.Env.Test.set("ROBORECON_TOKEN","test")
+        queue_exports(mut state,"a","e","e_qm1","complete",config,false,"")
+        assert events.take_push(mut state.push).is_none()
+        std.sys.Env.Test.set("ROBORECON_AUTO_PUSH","true")
+        for status in ["partial","render_failed","error"] {
+            queue_exports(mut state,"a","e","e_qm1",status,config,false,"")
+        }
+        queue_exports(mut state,"a","e","","complete",config,true,"")
+        queue_exports(mut state,"a","../bad","e_qm1","complete",config,true,"")
+        assert events.take_push(mut state.push).is_none()
+        queue_exports(mut state,"a","e","e_qm1","complete",config,true,"")
+        assert events.take_push(mut state.push).is_some()
+        assert events.take_drive(mut state.drive).is_none()
+        cp_field(mut config,"gdrive_upload_video",true)
+        queue_exports(mut state,"b","e","e_qm2","complete",config,true,"")
+        assert events.gdrive_status(state.drive).get("videos_awaiting_render")?.as_i64()==.Some(0)
+    }
+}
+
+test "a database failure releases the export slot and preserves the scorer queue" {
+    provide {std.sys.Env.Test,std.sys.MemFs,std.sys.Process.Test,std.sys.Clock.Fixed,storage.SQLite} {
+        let state=Jobs{}
+        std.sys.Env.Test.set("ROBORECON_URL","https://example.invalid")
+        std.sys.Env.Test.set("ROBORECON_TOKEN","local-test-token")
+        std.sys.Env.Test.set("ROBORECON_AUTO_PUSH","true")
+        queue_exports(mut state,"r","2026test","2026test_qm1","complete",Map.new(),true,"")
+        let queue=std.sync.Shared.new_mutex<Jobs>(move state)
+        defer queue.release_mutex()
+        // Private in-memory connection without schema must never call a transport.
+        assert drain_exports(queue,":memory:")
+        assert !drain_exports(queue,":memory:")
+        let status=queue.with_mutex {mut jobs => jobs.push.clone()}
+        let result=events.roborecon_status(status).get("auto_push")?
+        assert result.get("in_flight")?.len()==0
+        let failure=result.get("last")?.get("2026test")?
+        assert failure.get("ok")?.as_bool()==.Some(false)
+        assert failure.get("metrics")?.at(0)?.as_str()==.Some("auto_paths")
+        assert !failure.encode().contains("local-test-token")
+    }
+}

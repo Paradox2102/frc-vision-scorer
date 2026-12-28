@@ -1,0 +1,102 @@
+namespace launch
+
+pub fn config_dir() -> str needs {std.sys.Env} {
+    std.sys.Env.var_non_empty("PARALLAX_CONFIG_DIR") ?? std.path.join(std.sys.Env.var("HOME") ?? ".",".config/parallax")
+}
+
+pub fn log_path() -> str needs {std.sys.Env} {std.path.join(config_dir(),"launcher.log")}
+
+priv fn gpu_access(hw:Hardware,inputs:Map<str,str>) -> str needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+    if recommended(hw)=="amd-rocm" {return "rocm"}
+    let access=inputs.get("PARALLAX_GPU_ACCESS") ?? ""
+    if !access.is_empty() {return access}
+    if hw.arch!="x86_64" || hw.system!="Linux" || !hw.gpu.starts_with("NVIDIA") ||
+       (std.sys.Env.var("CUDA_VISIBLE_DEVICES") ?? "0")!="0" || std.sys.Env.var_non_empty("DOCKER_HOST").is_some() ||
+       (std.sys.Fs.exists("/dev/nvidia1") ?? false) || std.sys.which("nvidia-container-runtime-hook",.BinaryOnly).is_some() {
+        return "toolkit"
+    }
+    for path in ["/dev/nvidia0","/dev/nvidiactl","/dev/nvidia-uvm","/dev/nvidia-uvm-tools","/usr/bin/nvidia-smi",
+        "/usr/lib/x86_64-linux-gnu/libcuda.so.1","/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1",
+        "/usr/lib/x86_64-linux-gnu/libnvidia-ptxjitcompiler.so.1"] {
+        if !(std.sys.Fs.exists(path) ?? false) {return "toolkit"}
+    }
+    if probe(["docker","context","show"])!="default" {return "toolkit"}
+    let names=probe(["docker","info","--format","{{json .Runtimes}}"])
+    if !names.is_empty() && !names.contains("nvidia") {"host"}else{"toolkit"}
+}
+
+pub fn docker_environment(hw:Hardware,inputs:Map<str,str>) -> Map<str,str> needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+    let env:Map<str,str>=Map.new()
+    let access=gpu_access(hw,inputs)
+    env.insert("PARALLAX_GPU_ACCESS",access.clone())
+    if access!="rocm" {return env}
+    let render=""
+    for i in 128..256u64 {
+        let path="/dev/dri/renderD$i"
+        if std.sys.Fs.exists(path) ?? false {render=move path;break}
+    }
+    for key in ["PARALLAX_RENDER_GID","PARALLAX_KFD_GID"] {
+        let id=inputs.get(key) ?? ""
+        let path=if key=="PARALLAX_KFD_GID" {"/dev/kfd"}else{render.clone()}
+        if id.is_empty() && !path.is_empty() {id=probe(["stat","-c","%g",path.clone()])}
+        if !id.is_empty() {env.insert(key.clone(),move id)}
+    }
+    if env.contains("PARALLAX_KFD_GID") {
+        let id=env.get("PARALLAX_KFD_GID") ?? ""
+        if !env.contains("PARALLAX_RENDER_GID") {env.insert("PARALLAX_RENDER_GID",id.clone())}
+        if (env.get("PARALLAX_RENDER_GID") ?? "")!=id {env.insert("PARALLAX_GPU_ACCESS","rocm-kfd")}
+    }
+    env
+}
+
+pub fn overrides(plan:Plan,inputs:Map<str,str>) -> Map<str,str> needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+    let env=plan.env.clone()
+    for name in ["TBA_API_KEY","HF_TOKEN","JEV_TYPESAFE_API_TOKEN","SAM3_CHECKPOINT"] {
+        if name=="JEV_TYPESAFE_API_TOKEN" && plan.reader!="hosted" {continue}
+        let value=inputs.get(name) ?? ""
+        if !value.is_empty() {env.insert(name.clone(),move value)}
+    }
+    if plan.runtime=="docker" {
+        let access=docker_environment(plan.hardware,inputs)
+        for k in access.keys_view() {env.insert(k.clone(),access.get(k) ?? continue)}
+        for key in ["PARALLAX_IMAGE","PARALLAX_ROCM_IMAGE","PARALLAX_HOME"] {
+            let s=inputs.get(key) ?? continue
+            if !s.is_empty() {env.insert(key.clone(),move s)}
+        }
+        for key in ["CUDA_VISIBLE_DEVICES","ROCR_VISIBLE_DEVICES","HIP_VISIBLE_DEVICES"] {
+            if std.sys.Env.var(key) is .Some(v) {env.insert(key.clone(),v.clone())}
+        }
+        env.insert("FRC_HOST","0.0.0.0")
+        env.insert("PARALLAX_UID",probe(["id","-u"]))
+        env.insert("PARALLAX_GID",probe(["id","-g"]))
+    } else {
+        let root=model_root()
+        env.insert("PARALLAX_MODEL_ROOT",root.clone())
+        env.insert("PARALLAX_MODEL_PYTHON",std.sys.Env.var_non_empty("PARALLAX_MODEL_PYTHON") ?? "$root/.venv/bin/python")
+        env.insert("FRC_JUDGE_VENV",std.sys.Env.var_non_empty("FRC_JUDGE_VENV") ?? "$root/.venv-gemma4")
+        env.insert("PYTHONDONTWRITEBYTECODE","1")
+        let adapter="$root/data/teacher/models/frc_judge_e4b_v3"
+        if (std.sys.Fs.exists("$adapter/adapter_model.safetensors") ?? false) && !std.sys.Env.var("FRC_JUDGE_ADAPTER").is_some() {
+            env.insert("FRC_JUDGE_ADAPTER",adapter.clone())
+        }
+        let lib="$root/.venv/lib/python3.12/site-packages/pupil_apriltags/lib64"
+        if std.sys.Fs.exists("$lib/libapriltag.so.3") ?? false {
+            let old=std.sys.Env.var("LD_LIBRARY_PATH") ?? ""
+            env.insert("LD_LIBRARY_PATH",if old.is_empty(){lib.clone()}else{"$lib:$old"})
+        }
+    }
+    env
+}
+
+pub fn child_env(plan:Plan,inputs:Map<str,str>) -> Vec<str> needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+    let custom=overrides(plan,inputs)
+    let env:Vec<str>=[]
+    for (k,v) in std.sys.Env.vars() {
+        if !custom.contains(k) && k!="JEV_TYPESAFE_API_TOKEN" {env.push("$k=$v")}
+    }
+    for key in custom.keys_view() {
+        let value=custom.get(key) ?? continue
+        env.push("$key=$value")
+    }
+    env
+}

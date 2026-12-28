@@ -1,0 +1,140 @@
+namespace scoring
+
+pub struct Reef {
+    initialized:bool = false
+    slots:Vec<ReefSlot> = [],panels:Vec<ReefPanel> = []
+    official:Map<str,AllianceReef> = Map.new()
+    times:Vec<f64> = [],periods:Periods = Periods {}
+    summary:std.json.Value = .Null
+}
+
+priv fn new_reef(c:Config) -> Reef {
+    if c.year != 2025 {return Reef {}}
+    Reef {slots:slots(c.reef_faces.faces),official:reef_breakdown(c.score_breakdown),periods:reef_times(c)}
+}
+
+priv fn init_panels(mut reef:Reef,c:Config) needs {ImageOps} {
+    if reef.initialized {return}
+    reef.initialized = true
+    for id in c.calibrations.keys() {
+        let cal = c.calibrations.get(id) ?? continue
+        let panel = build_panel(id,cal,c.reef_faces.faces,reef.slots) ?? continue
+        reef.panels.push(panel)
+    }
+}
+
+priv struct Colors {
+    hsv:Vec<u8>,white:Vec<u8>,algae:Vec<u8>,strict:Vec<u8>,usable:Vec<u8>
+}
+
+priv fn reef_colors(img:vision.Frame,corner:bool) -> Colors needs {ImageOps} {
+    let n = img.bgr.len()/3
+    let hsv = Vec.filled<u8>(n*3,0)
+    let _ = ImageOps.hsv(img.bgr,mut hsv)
+    let white = Vec.filled<u8>(n,0)
+    let algae = Vec.filled<u8>(n,0)
+    let strict = Vec.filled<u8>(n,0)
+    let usable = Vec.filled<u8>(n,1)
+    for i in 0..n {
+        let h = hsv[3*i]
+        let s = hsv[3*i+1]
+        let v = hsv[3*i+2]
+        if s <= 45 && v >= 190 {white[i] = 1}
+        if s <= 20 && v >= 220 {strict[i] = 1}
+        if h >= 82 && h <= 98 && s >= 70 && v >= 120 {algae[i] = 1; usable[i] = 0}
+        if h >= 130 && h <= 170 && s >= 40 && v >= 60 {usable[i] = 0}
+    }
+    if corner {
+        let m = morph(algae,img.width.to_u64(),15,true)
+        for i in 0..n {if m[i] > 0 {usable[i] = 0}}
+    }
+    Colors {hsv:hsv,white:white,algae:algae,strict:strict,usable:usable}
+}
+
+// A back-facing pixel votes only when it stays white during the following
+// second. The pending queue is bounded independently of match length.
+priv fn finish_layer(mut layer:Layer) {
+    if layer.history.is_empty() {return}
+    let first = layer.history.remove(0) ?? return
+    let n:u32 = 0
+    for i in 0..first.len() {
+        if first[i] != 3 {continue}
+        let stays = for pending in layer.history {if pending[i]%2 == 0 {break false}} else {true}
+        if stays {n += 1}
+    }
+    layer.white.push(n)
+}
+
+priv fn flush_layers(mut panel:ReefPanel) {
+    for i in 0..panel.slots.len() {
+        for j in 0..panel.slots[i].groups.len() {
+            while !panel.slots[i].groups[j].history.is_empty() {finish_layer(mut panel.slots[i].groups[j])}
+        }
+    }
+}
+
+priv fn read_layer(mut layer:Layer,c:Colors) {
+    let u:u32 = 0
+    let row:Vec<u8> = []
+    for k in layer.indices {
+        u += c.usable[k].to_u32()
+        row.push(2*c.usable[k]+c.strict[k])
+    }
+    layer.usable.push(u)
+    layer.history.push(row)
+    if layer.history.len() > 10 {finish_layer(mut layer)}
+}
+
+priv fn read_mask(mut m:CoralMask,c:Colors) {
+    if m.back {
+        for i in 0..m.groups.len() {read_layer(mut m.groups[i],c)}
+        return
+    }
+    let white:f64 = 0.0
+    let algae:f64 = 0.0
+    for i in 0..m.core.len() {
+        let k = m.core[i]
+        if c.white[k] != 0 {white += m.weights[i]}
+        if c.algae[k] != 0 {algae += m.weights[i]}
+    }
+    let ring:f64 = 0.0
+    for k in m.ring {ring += c.white[k].to_f64()}
+    let score = (white/m.total).to_f32().to_f64()-0.5*(ring/std.num.max(1.0,m.ring.len().to_f64())).to_f32().to_f64()
+    m.values.push(score)
+    m.flags.push(if algae/m.total >= 0.35 && score < 0.2 {1u8} else {0u8})
+}
+
+priv fn read_panel(mut panel:ReefPanel,img:vision.Frame,t:f64,idx:u64) needs {ImageOps} {
+    if panel.frames.len() > 0 && panel.frames[panel.frames.len()-1]+1 != idx.to_i64() {flush_layers(mut panel)}
+    let c = reef_colors(img,panel.id != "main")
+    for i in 0..panel.slots.len() {read_mask(mut panel.slots[i],c)}
+    for i in 0..panel.troughs.len() {
+        let row:Vec<u8> = []
+        for k in panel.troughs[i].pixels {row.push(c.strict[k])}
+        panel.troughs[i].history.push(row)
+    }
+    panel.times.push(t)
+    panel.frames.push(idx.to_i64())
+}
+
+priv fn reef_step(mut r:Reef,c:Config,frame:vision.Frame,n:i64,views:Map<str,vision.Frame>) needs {ImageOps,vision.Media} {
+    if c.year != 2025 || r.slots.is_empty() {return}
+    let fps = std.num.max(1.0,c.fps)
+    let t = n.to_f64()/fps
+    let stride = std.num.max(1.0,(fps/10.0).round_ties_even())
+    if !r.times.is_empty() && t-r.times[r.times.len()-1] < (stride-0.01)/fps {return}
+    if t < r.periods.auto_start_s-10.0 || t > r.periods.match_end_s+4.0 {return}
+    init_panels(mut r,c)
+    let active = false
+    for i in 0..r.panels.len() {
+        let id = r.panels[i].id.clone()
+        if views.get_view(id) is .Some(img) && img.valid() {
+            read_panel(mut r.panels[i],img,t,r.times.len())
+        } else if views.len() == 0 && frame.valid() {
+            let img = camera_frame(frame,id,c) ?? continue
+            read_panel(mut r.panels[i],img,t,r.times.len())
+        } else {continue}
+        active = true
+    }
+    if active {r.times.push(t)}
+}

@@ -1,0 +1,22 @@
+namespace host
+
+priv fn clock_period(label:str,start:i64,end:i64,seconds:i64) -> inference.Period {
+    inference.Period{label:label.clone(),start_frame:start,end_frame:end,start_seconds:seconds,end_seconds:0,
+        clock_first_frame:start,processing_start_frame:start,processing_end_frame:end}
+}
+
+test "camera cutoff uses the teleop clock consensus or the auto countdown" {
+    let season = domain.season(2025,false)
+    let samples:Vec<inference.Sample> = []
+    for i in 0..8u64 {
+        samples.push(inference.Sample{frame:3000+i*30,value:.Some(if i == 4 { 60i64 } else { 40-i.to_i64() })})
+    }
+    let tele = clock_period("teleop",200,5300,135)
+    let auto = clock_period("auto",90,500,14)
+    let .Some(pair) = clock_endgame(season,samples,30.0,[auto.clone(),tele]) else { assert false; return }
+    let (t,method) = pair
+    assert t == 140.0-season.endgame_s && method == "match_clock"
+    let .Some(estimate) = clock_endgame(season,samples,30.0,[auto]) else { assert false; return }
+    let (s,source) = estimate
+    assert s == 2.0 + season.auto_s+season.teleop_s-season.endgame_s && source == "match_clock_auto"
+}

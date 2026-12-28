@@ -44,3 +44,92 @@ test "lineup letters match the CRC seeded replay ordering" {
     assert std.text.join(shuffled("",teams),"") == "ECBAFD"
     assert std.text.join(shuffled("fake-id",teams),"") == "CDFAEB"
 }
+
+test "nearest padded bumper wins only on unanimous named reads" {
+    let found = [
+        inference.Bumper {box:[80.0,70.0,110.0,130.0],conf:0.4,colour:.Some("blue")},
+        inference.Bumper {box:[80.0,75.0,120.0,125.0],conf:0.7,colour:.Some("red")},
+        inference.Bumper {box:[70.0,90.0,84.0,110.0],conf:1.0,colour:.None}
+    ]
+    let ids = near_bumpers(found,Target {u:100.0,v:100.0,side:240})
+    assert ids == [1u64,0].to_vec()
+    let .Some(rect) = padded(found[0].box,112,180) else {assert false; return}
+    assert rect.x == 72 && rect.y == 55 && rect.width == 40 && rect.height == 90
+    let stats = Map.new<str,std.json.Value>()
+    let a = inference.Read {team:.Some("12"),probs:Map.new()}
+    a.probs.insert("12",0.93)
+    let b = inference.Read {team:.Some("34"),probs:Map.new()}
+    let teams = ["12","34"]
+    assert sample_call([],teams,mut stats).is_none()
+    let .Some(conflict) = sample_call([a.clone(),b.clone()],teams,mut stats) else {assert false;return}
+    assert conflict.get("other")? == 1.0 && count(stats,"conflict_samples") == 1
+    let .Some(read) = sample_call([a.clone(),a.clone()],teams,mut stats) else {assert false;return}
+    assert read.get("12")? == 0.93 && read.get("34")? == 0.0
+}
+
+test "window cache covers exact sample order and deinterlace policy" {
+    let frames = test_sequence(10)
+    let ws = build_windows(frames,60.0)
+    let specs = specs_for(0,[1u64,3])
+    let fp = fingerprint(frames,ws[0],specs,true)
+    let f = std.json.object()
+    f.push("0",fp)
+    let cache = std.json.object()
+    cache.push("fingerprints",std.json.ObjectBuilder.finish(move f))
+    cache.push("calls",std.json.Value.parse(r#"{"0":[{"254":0.95},null,{},null,null]}"#)?)
+    let obj = std.json.ObjectBuilder.finish(move cache)
+    assert from_cache(obj,0,fp,5).is_some()
+    assert from_cache(obj,0,fp,4).is_none()
+    assert from_cache(obj,0,fingerprint(frames,ws[0],specs,false),5).is_none()
+    assert from_cache(obj,0,fingerprint(frames,ws[0],specs_for(0,[1u64,4]),true),5).is_none()
+}
+
+test "judge probability and choice forms map to digits without forwarding error text" {
+    assert local_address("http://127.0.0.1.example.com/v1/systemone").is_none()
+    assert local_address("http://localhost:8105/v1/systemone").is_some()
+    let answer = parse_answer("{\"answers\":{\"team\":{\"choice\":\"254\",\"confidence\":0.91}},\"usage\":{\"input_tokens\":67}}\n200","team")
+    assert answer.tokens == 67
+    let .Some(d) = digit_decision([answer.probs.clone(),answer.probs.clone()],["254","12"]) else {assert false;return}
+    assert d.team == "254" && d.rank == 2
+    let failed = parse_answer("redacted\n401","team")
+    assert failed.probs.is_none() && failed.status == 401
+}
+
+test "event rows prefer digit anchors and cap borrowed photos per source match" {
+    let choices:Vec<storage.Anchor> = []
+    for key in ["a","a","a","b","c"] {
+        choices.push(storage.Anchor {team:"12",kind:if key == "c" {"elimination"} else {"digits"},
+            frame_num:20,p:0.9,tile:[],alliance_color:.Some("blue"),match_key:.Some(key.clone())})
+    }
+    assert selected(0,choices,"blue") == [0u64,1,3].to_vec()
+    assert selected(5,choices,"blue") == [0u64].to_vec()
+    assert selected(6,choices,"blue").is_empty()
+}
+
+test "slot segments include absent rows and restamp only valid processed indices" {
+    let seq = test_sequence(4)
+    seq[1].robots = []
+    let labels = Labels {}
+    for i in 0..4u64 {
+        let row = Map.new<str,Decision>()
+        if i != 1 { row.insert("B1",Decision {team:"12",rank:2,p:0.97655}) }
+        labels.rows.push(move row)
+    }
+    apply_labels(mut seq,labels,Roster {red:["12"]})
+    let rows = window_segments(seq,labels)
+    assert rows[1].slot == 0 && rows[1].start_frame == 12 && rows[1].source == "window_none"
+    assert rows[2].start_frame == 24 && rows[2].end_frame == 36
+    let events = std.json.decode<Vec<Map<str,std.json.Value>>>(r#"[{"frame_num":2,"slot":"B1"},{"frame_num":12,"slot":"B1"}]"#)?
+    assert restamp_events(mut events,seq) == 1
+    assert str_at(events[0],"robot_label") == "12" && !events[1].contains("robot_label")
+    assert seq[3].robots[0].alliance == "red"
+}
+
+test "canonical vote shares retain a runner up when unlabelled" {
+    let votes = Map.new<str,f64>()
+    votes.insert("254",3.0);votes.insert("12",1.0)
+    let data = label_share(votes,.Some("12"))
+    assert data.get("label_share")?.as_f64() == .Some(0.25)
+    assert str_at(data,"runner_up_team") == "254"
+    assert label_share(votes,.None).get("label_share")?.is_null()
+}

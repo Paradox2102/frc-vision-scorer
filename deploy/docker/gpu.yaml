@@ -1,6 +1,7 @@
 # Selected by compose.yaml. Never request the NVIDIA runtime and manual
 # passthrough together. Missing bind sources should fail without creating dirs.
 x-nvidia: &nvidia
+  command: ["bash", "deploy/docker/native.sh", "--serve"]
   image: "${PARALLAX_IMAGE:-parallax-runtime:local}"
   build:
     context: ..
@@ -11,7 +12,7 @@ x-nvidia: &nvidia
 
 x-rocm: &rocm
   image: "${PARALLAX_ROCM_IMAGE:-parallax-rocm:local}"
-  command: ["python", "-m", "deploy.docker.check", "--serve-rocm"]
+  command: ["bash", "deploy/docker/native.sh", "--serve-rocm"]
   build:
     context: ..
     dockerfile: docker/Dockerfile.rocm

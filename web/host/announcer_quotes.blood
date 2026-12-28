@@ -1,0 +1,123 @@
+namespace host
+
+// Token windows carry indices into the unmodified ASR words. Hyphenated
+// tokens can contribute more than one search term to a single timed word.
+priv struct QuoteToken {word:u64,first:u64,last:u64}
+priv struct QuoteIndex {text:Vec<u32>=[],tokens:Vec<QuoteToken>=[]}
+priv struct QuoteHit {ratio:f64=0.0,first:u64=0,last:u64=0}
+
+priv fn quote_chars(mut text:Vec<u32>,s:str) {
+    let i:u64=0
+    while i<s.len() {text.push(std.text.scalar_at(s,i));i+=std.text.decode_char(s,i).len}
+}
+
+priv fn quote_index(words:[Spoken]) -> QuoteIndex {
+    let out=QuoteIndex{}
+    for i in 0..words.len() {
+        for token in announce_tokens(words[i].text) {
+            if !out.text.is_empty() {out.text.push(32)}
+            let first=out.text.len()
+            quote_chars(mut out.text,token)
+            out.tokens.push(QuoteToken{word:i,first:first,last:out.text.len()})
+        }
+    }
+    out
+}
+
+// For each Unicode scalar, visit just the positions it may match in the
+// quote. The links point backwards so a dynamic-programming row can reuse
+// the previous row's storage. Hash collisions are checked before matching.
+priv struct QuoteNeedle {
+    text:Vec<u32>=[], heads:Vec<u64>=Vec.filled<u64>(256,0)
+    counts:Vec<u64>=Vec.filled<u64>(256,0), previous:Vec<u64>=[]
+}
+
+priv fn quote_needle(tokens:Vec<str>) -> QuoteNeedle {
+    let q=QuoteNeedle{}
+    quote_chars(mut q.text,std.text.join(tokens," "))
+    for i in 0..q.text.len() {
+        let key=q.text[i].to_u64()%256
+        q.previous.push(q.heads[key])
+        q.heads[key]=i+1
+        q.counts[key]+=1
+    }
+    q
+}
+
+priv struct QuoteRange {left:u64,right:u64,lo:u64,hi:u64}
+
+// Match the longest shared substring first, breaking ties by the earliest
+// transcript position, then the earliest quote position. Recursively compare
+// both remaining fragments. This is the SequenceMatcher ratio without junk
+// filtering. A stack keeps depth bounded by the supplied quote length.
+priv fn quote_shared(sample:[u32],q:QuoteNeedle) -> u64 {
+    let stack:Vec<QuoteRange>=[QuoteRange{left:0,right:sample.len(),lo:0,hi:q.text.len()}]
+    let ending=Vec.filled<u64>(q.text.len(),0)
+    let runs=Vec.filled<u64>(q.text.len(),0)
+    let shared:u64=0
+    while !stack.is_empty() {
+        let r=stack.pop() ?? break
+        let ai:u64=0
+        let bj:u64=0
+        let size:u64=0
+        for j in r.lo..r.hi {ending[j]=0;runs[j]=0}
+        for i in r.left..r.right {
+            let link=q.heads[sample[i].to_u64()%256]
+            while link>0 {
+                let j=link-1
+                if j<r.lo {break}
+                link=q.previous[j]
+                if j>=r.hi || q.text[j]!=sample[i] {continue}
+                let n=if j>r.lo && ending[j-1]==i {1+runs[j-1]}else{1u64}
+                runs[j]=n
+                ending[j]=i+1
+                let start=i+1-n
+                let offset=j+1-n
+                if n>size || (n==size && ai==start && offset<bj) {ai=start;bj=offset;size=n}
+            }
+        }
+        if size==0 {continue}
+        shared+=size
+        if r.left<ai && r.lo<bj {stack.push(QuoteRange{left:r.left,right:ai,lo:r.lo,hi:bj})}
+        if ai+size<r.right && bj+size<r.hi {stack.push(QuoteRange{left:ai+size,right:r.right,lo:bj+size,hi:r.hi})}
+    }
+    shared
+}
+
+priv fn quote_ratio(sample:[u32],q:QuoteNeedle,floor:f64) -> f64 {
+    let total=(sample.len()+q.text.len()).to_f64()
+    if total==0.0 || 2.0*std.num.min(sample.len(),q.text.len()).to_f64()<=floor*total {return 0.0}
+    // Counting buckets only overestimates the maximum when scalars collide.
+    let seen:[u64;256]=[0u64;256]
+    let cap:u64=0
+    for c in sample {
+        let k=c.to_u64()%256
+        if seen[k]<q.counts[k] {cap+=1;seen[k]+=1}
+    }
+    if 2.0*cap.to_f64()<=floor*total {return 0.0}
+    2.0*quote_shared(sample,q).to_f64()/total
+}
+
+priv fn best_quote(index:QuoteIndex,words:[Spoken],tokens:Vec<str>,model:Option<f64>) -> QuoteHit {
+    if tokens.is_empty() || index.tokens.is_empty() {return QuoteHit{}}
+    let lo=std.num.max(1u64,(tokens.len().to_f64()*0.7).round_ties_even().to_u64())
+    let hi=std.num.min(index.tokens.len(),std.num.max(lo,(tokens.len().to_f64()*1.3).round_ties_even().to_u64()))
+    let q=quote_needle(tokens)
+    let all=QuoteHit{}
+    let nearby=QuoteHit{}
+    for length in lo..(hi+1) {
+        for i in 0..(index.tokens.len()-length+1) {
+            let a=index.tokens[i]
+            let b=index.tokens[i+length-1]
+            let near=if model is .Some(t) {(words[a.word].t0-t).abs()<=20.0}else{false}
+            let floor=if near {nearby.ratio}else{all.ratio}
+            if floor==1.0 {continue}
+            let ratio=quote_ratio(index.text[a.first..b.last],q,floor)
+            if ratio>all.ratio {all=QuoteHit{ratio:ratio,first:a.word,last:b.word}}
+            if near && ratio>nearby.ratio {nearby=QuoteHit{ratio:ratio,first:a.word,last:b.word}}
+            if nearby.ratio==1.0 {return nearby}
+            if model.is_none() && all.ratio==1.0 {return all}
+        }
+    }
+    if nearby.ratio>=0.6 {nearby}else{all}
+}

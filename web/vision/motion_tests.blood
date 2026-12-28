@@ -1,0 +1,31 @@
+namespace vision
+
+priv fn step_track(id:u32,shift:f64) -> TagTrack {
+    let track = TagTrack{id:id,rows:[]}
+    for i in 0..54u64 {
+        let time = 18.0+3.0*i.to_f64()
+        let step = if time > 90.0 { shift } else { 0.0 }
+        track.rows.push(TagSample{time:time,center:xy(300.0+step+id.to_f64()*10.0,120.0)})
+    }
+    track
+}
+
+test "movement requires a common step over noise on both sides" {
+    let a = step_track(25,20.0)
+    let b = step_track(26,16.0)
+    let steady = step_track(27,0.0)
+    // With perfectly constant plateaus the legacy estimator picks the earliest tied split.
+    let out = analyze_tracks([a.clone(),b,steady.clone()])
+    assert out.moved && out.t_s == .Some(25.5) && out.shift_px == 18.0
+    assert out.stepping == [25u32,26] && out.two_sided == [25u32,26,27]
+    assert !analyze_tracks([a,step_track(26,0.0),steady.clone()]).moved
+    assert !analyze_tracks([step_track(25,2.0),step_track(26,2.0)]).moved
+    assert !analyze_tracks([steady]).moved
+}
+
+test "one-tag movement needs a larger jump and six reads" {
+    let few = TagTrack{id:22,rows:[TagSample{time:0.0,center:xy(20.0,40.0)}]}
+    assert !analyze_tracks([step_track(25,10.0),few.clone()]).moved
+    let out = analyze_tracks([step_track(25,16.0),few])
+    assert out.moved && out.per_tag.len() == 1 && out.stepping == [25u32]
+}

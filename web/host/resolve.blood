@@ -1,0 +1,186 @@
+namespace host
+
+priv struct SlotRead {n:i64,slot:u64,team:str,weight:f64}
+priv struct Evidence {
+    tracks:Map<u64,Vec<inference.TrackPoint>>=Map.new()
+    reads:Vec<SlotRead>=[]
+    scores:Map<u64,Map<str,f64>>=Map.new()
+    verdicts:Map<str,u64>=Map.new(),segments:Vec<identity.Segment>=[]
+    overlap:f64=0.3
+}
+
+priv fn env_decimal(key:str,base:f64) -> f64 needs {std.sys.Env} {
+    let v=std.num.parse_f64(std.sys.Env.var(key) ?? "") ?? return base
+    if v.is_finite() {v}else{base}
+}
+
+priv fn record_evidence(mut a:Analysis,index:i64,scene:inference.Scene,fused:Vec<inference.Fused>) {
+    for t in a.tr.slots {
+        let j=a.ids.canonical.get(t.id) ?? continue
+        let r=a.ids.live[j]
+        if r.slot!=.Some(t.id) {continue}
+        let samples=a.evidence.tracks.remove(t.id) ?? Vec.new<inference.TrackPoint>()
+        let boundary=t.hits==1
+        if r.born==index && !samples.is_empty() {
+            let prev=samples[samples.len()-1]
+            if prev.p.distance(r.pos)>2.0 {boundary=true}
+        }
+        samples.push(inference.TrackPoint{boundary:boundary,n:index,p:r.pos,id:r.id,tick:a.done,confirmed:r.confirmed,
+            overlap:inference.person_overlap(t,scene,fused,a.evidence.overlap)})
+        a.evidence.tracks.insert(t.id,move samples)
+    }
+}
+
+priv fn slot_scores(mut evidence:Evidence,slot:u64,r:inference.RobotIdentity,g:Gallery) {
+    let scores:Map<str,f64>=Map.new()
+    if evidence.reads.is_empty() {scores=r.votes.clone()}
+    else {
+        // Read attribution belongs to the slot held when the crop was taken.
+        for hit in evidence.reads {
+            if hit.slot!=slot {continue}
+            scores.insert(hit.team.clone(),(scores.get(hit.team) ?? 0.0)+hit.weight)
+        }
+    }
+    if r.appearances.get_view("") is .Some(m) {
+        let best:Map<str,f64>=Map.new()
+        for ref in g.entries {
+            if ref.side!=r.alliance {continue}
+            let sim=inference.similarity(m.average,ref.vector)
+            if sim>(best.get(ref.team) ?? -1.0) {best.insert(ref.team.clone(),sim)}
+        }
+        for key in best.keys_view() {
+            scores.insert(key.clone(),(scores.get(key) ?? 0.0)+0.4*(best.get(key) ?? 0.0))
+        }
+    }
+    evidence.scores.insert(slot,move scores)
+}
+
+priv fn token_id(names:Vec<str>,team:Option<str>) -> u64 {
+    let name=team ?? return 0
+    for i in 0..names.len() {if names[i]==name {return i+1}}
+    0
+}
+
+priv fn resolve_alliance(mut ids:inference.Registry,evidence:Evidence,names:Vec<str>,offset:u64) {
+    if names.is_empty() || names.len()>12 {return}
+    let params:Vec<f64>=[0.5,1e-9]
+    let req=domain.Merge{threshold:2.0,existing:[],contested:[],rows:[]}
+    for i in 0..3u64 {
+        let slot=i+offset
+        let old:Option<str>=.None
+        if ids.canonical.get_view(slot) is .Some(j) {old=ids.live[j].team.clone()}
+        let votes:Vec<domain.Vote>=[]
+        let row=evidence.scores.get(slot) ?? Map.new<str,f64>()
+        for t in 0..names.len() {
+            let v=row.get(names[t]) ?? 0.0
+            params.push(v)
+            votes.push(domain.Vote{team:t+1,score:v})
+        }
+        req.existing.push(slot.to_i64())
+        req.rows.push(domain.Proposal{slot:slot.to_i64(),team:0,old:token_id(names,old),votes:move votes})
+    }
+    let picks=Vec.filled<f64>(3,0.0)
+    if scorer.alliance(params,mut picks)!=1 {return}
+    for i in 0..3u64 {
+        if picks[i]<0.0 {req.contested.push((i+offset).to_i64())}
+        else {req.rows[i].team=picks[i].to_u64()}
+    }
+    for c in domain.changes(req) {
+        let slot=c.slot_id.to_u64()
+        let j=ids.canonical.get(slot) ?? continue
+        let team=req.rows[slot-offset].team
+        ids.live[j].team=if team==0 {.None}else{.Some(names[team-1].clone())}
+        ids.live[j].confirmed=c.confirmed
+        ids.live[j].source="global_resolve"
+    }
+}
+
+priv fn backward_confirm(mut a:Analysis,mut replay:vision.Replay,job:Job,fps:f64) needs {std.sys.Env} {
+    if (std.sys.Env.var("BACKWARD_CONFIRM_ENABLED") ?? "1")!="1" {return}
+    let cfg=job.input.config.clone()
+    let global=inference.enabled(cfg,"global_identity_resolve",true)
+    if global {
+        for k in 0..6u64 {
+            let i=a.ids.canonical.get(k) ?? continue
+            slot_scores(mut a.evidence,k,a.ids.live[i],a.gallery)
+        }
+        resolve_alliance(mut a.ids,a.evidence,job.roster.blue,0)
+        resolve_alliance(mut a.ids,a.evidence,job.roster.red,3)
+    }
+    let split=(std.sys.Env.var("SEGMENT_RESOLVE_ENABLED") ?? "1")=="1"
+    let threshold=env_decimal("MOTION_CONFIRM_M",0.75)
+    let overlap=env_decimal("PERSON_OVERLAP_FRAC",0.5)
+    let window=if inference.enabled(cfg,"frame_knobs_fps_relative",true) {
+        std.num.max(1.0,(fps/a.stride.to_f64()).round_ties_even()).to_u64()
+    }else{5u64}
+    if global && inference.enabled(cfg,"identity_segment_resolve",true) {
+        let overlap_frames=std.num.max(1.0,(window.to_f64()*0.4).round_ties_even()).to_u64()
+        a.evidence.segments=stitch(a.evidence,job.roster,fps,overlap_frames)
+    } else if global && inference.enabled(cfg,"identity_swap_resolve",false) {
+        a.evidence.segments=swap_segments(a.ids,a.evidence,job.roster,a.gallery,fps,
+            inference.number(cfg,"identity_swap_prox_m",1.5),inference.number(cfg,"identity_swap_lambda",3.0))
+    }
+    let verdicts:Map<str,inference.Verdict>=Map.new()
+    let total:u64=0
+    let kept:u64=0
+    for slot in 0..6u64 {
+        let samples=a.evidence.tracks.get_view(slot) ?? continue
+        let v=inference.track_verdict(samples,fps,window,threshold,overlap,split)
+        total+=samples.len()
+        for s in samples {if v.allows(s.n) {kept+=1}}
+        a.evidence.verdicts.insert(v.kind.clone(),(a.evidence.verdicts.get(v.kind) ?? 0)+1)
+        verdicts.insert(hud.slot_label(slot.to_i64()),move v)
+    }
+    if total==0 {return}
+    let prune=kept.to_f64()>=total.to_f64()*env_decimal("RERESOLVE_MIN_KEEP_FRAC",0.5)
+    let frames=identity.read_frames(replay.metadata.frames)
+    for i in 0..frames.len() {
+        let index=frames[i].number ?? continue
+        let rows:Vec<identity.Robot>=[]
+        for item in frames[i].robots {
+            let slot=hud.slot_id_from_label(item.slot) ?? continue
+            if prune {
+                if verdicts.get_view(item.slot) is .Some(v) {if !v.allows(index) {continue}}
+            }
+            let robot=item.clone()
+            if a.ids.canonical.get_view(slot.to_u64()) is .Some(j) {
+                let r=a.ids.live[j]
+                robot.team=r.team.clone() ?? ""
+                robot.confirmed=r.confirmed
+            }
+            for part in a.evidence.segments {
+                if part.slot!=slot || index<part.start_frame || index>part.end_frame {continue}
+                robot.team=part.team_number.clone()
+                robot.confirmed=part.confirmed
+                break
+            }
+            rows.push(move robot)
+        }
+        if rows.is_empty() {replay.metadata.frames[i].insert("robots",.List(std.buf.new<std.json.Value>()))}
+        frames[i].robots=move rows
+    }
+    identity.write_frames(mut replay.metadata.frames,frames)
+    let _=identity.restamp_events(mut replay.metadata.events,frames)
+}
+
+test "alliance matching considers every slot, retains ties as unknown and never duplicates a team" {
+    let ids=inference.Registry{}
+    let evidence=Evidence{}
+    let obs:Vec<inference.Sighting>=[]
+    for k in 0..3u64 {
+        obs.push(inference.Sighting{slot:k,alliance:"blue",point:vision.xy(k.to_f64(),1.0)})
+    }
+    ids.assign(obs,Map.new(),10.0,0)?
+    evidence.scores.insert(0,std.json.decode<Map<str,f64>>(r#"{"A": 4, "B": 3}"#)?)
+    evidence.scores.insert(1,std.json.decode<Map<str,f64>>(r#"{"A": 4}"#)?)
+    evidence.scores.insert(2,std.json.decode<Map<str,f64>>(r#"{"C": 1}"#)?)
+    resolve_alliance(mut ids,evidence,["A","B","C"],0)
+    assert ids.live[0].team==.Some("B") && !ids.live[0].confirmed
+    assert ids.live[1].team==.Some("A") && ids.live[1].confirmed
+    assert ids.live[2].team==.Some("C")
+    evidence.scores.insert(0,std.json.decode<Map<str,f64>>(r#"{"A": 1, "B": 1}"#)?)
+    evidence.scores.insert(1,std.json.decode<Map<str,f64>>(r#"{"A": 1, "B": 1}"#)?)
+    evidence.scores.insert(2,std.json.decode<Map<str,f64>>(r#"{"C": 1}"#)?)
+    resolve_alliance(mut ids,evidence,["A","B","C"],0)
+    assert ids.live[0].team.is_none() && ids.live[1].team.is_none() && ids.live[2].team==.Some("C")
+}

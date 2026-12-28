@@ -175,3 +175,18 @@ pub fn Prep.corners(prep:Prep,field:FieldModel,exclude:[u32]) -> Vec<Detection> 
     }
     hits
 }
+
+// Save only crops in the median stack. For a 1080p broadcast this keeps a
+// corner reference at its native resolution without retaining 31 full frames.
+pub fn median_crop(path:str,crop:Rect,config:AutoConfig) -> Frame needs {Media} fails {Error} {
+    let reader = Reader.open(path)?
+    defer Reader.close(move reader)
+    let stack:Vec<Frame> = []
+    for index in sample_indices(reader.info,config,true)? {
+        let frame = reader.at(index) ?? continue
+        if config.flip is .Some(panel) { frame.orient(panel)? }
+        stack.push(frame.crop(crop)?)
+    }
+    if stack.is_empty() { fail .Decode }
+    median_of_frames(stack)?
+}

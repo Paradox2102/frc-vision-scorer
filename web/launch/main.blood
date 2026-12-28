@@ -1,0 +1,136 @@
+namespace launch
+
+pub struct Error {message:str}
+
+priv fn emit(text:str) needs {std.sys.Stdio} {
+    std.sys.Stdio.write_out("$text\n") ?? ()
+}
+
+priv fn print_help() needs {std.sys.Stdio} {
+    emit("Usage: parallax [command] [options]")
+    emit("  profiles                     List hardware profiles")
+    emit("  config | setup               Inspect or save the launch plan")
+    emit("  install [--dry-run|--repair] Install missing dependencies and model files")
+    emit("  update [--install]           Check or install a stable release")
+    emit("  doctor [--json] [--models]   Check GPU, dependencies and optionally model inference")
+    emit("  start                        Run the scorer in the foreground")
+    emit("  --profile auto|NAME --runtime native|docker --mode speed|balanced|detail")
+    emit("  --reader auto|local|hosted --port PORT --workers N --frame-workers N")
+    emit("  --jobs N --parallel-analysis auto|on|off --chunk N")
+}
+
+priv fn read_credentials() -> Map<str,str> needs {std.sys.Stdio,std.sys.Process} fails {Error} {
+    if !std.sys.Stdio.is_tty(0) {fail problem("Enter credentials from a private terminal.")}
+    let result=Map.new<str,str>()
+    for key in keys() {
+        // The line is read without echo and travels through the pipe only.
+        std.sys.Stdio.write_err_bytes("$key (blank keeps, - clears): ") ?? ()
+        let cmd=std.sys.argv_command(["bash","-c",r#"IFS= read -r -s value </dev/tty && printf '%s' "$value""#])
+        cmd.stdout=.Capture
+        let out=std.sys.Process.run(cmd) ?? fail problem("Could not read credential")
+        std.sys.Stdio.write_err_bytes("\n") ?? ()
+        if !out.stdout.is_empty() {result.insert(key.clone(),if out.stdout=="-" {""}else{out.stdout.clone()})}
+    }
+    result
+}
+
+priv fn parse_config(args:Vec<str>,base:Config) -> Config fails {Error} {
+    let fields=as_map(base)
+    let action=args[0]
+    let i:u64=1
+    while i<args.len() {
+        let arg=args[i]
+        i+=1
+        if action=="install" && (arg=="--dry-run" || arg=="--repair") {continue}
+        if action=="setup" && (arg=="--reset" || arg=="--keys") {continue}
+        if action=="doctor" && (arg=="--json" || arg=="--models") {continue}
+        if !arg.starts_with("--") {fail problem("Unexpected positional argument")}
+        let eq=arg.find("=") ?? arg.len()
+        let key=arg[2..eq].clone().replace("-","_")
+        if !fields.contains(key) || (key=="startup_updates" && action!="setup") {fail problem("Unknown launcher option")}
+        let value=""
+        if eq<arg.len() {value=arg[eq+1..arg.len()].clone()}
+        else {
+            if i>=args.len() {fail problem("Missing value for $key")}
+            value=args[i].clone()
+            i+=1
+        }
+        if value=="auto" && (key=="workers" || key=="frame_workers" || key=="jobs") {value="0"}
+        if (fields.get(key) ?? .Null).as_i64().is_some() {
+            let n=std.num.parse_i64(value) ?? fail problem("Choose a whole number for $key")
+            fields.insert(key.clone(),std.json.Value.from_i64(n))
+        }else{fields.insert(key.clone(),.Str(move value))}
+    }
+    settings(fields)?
+}
+
+priv fn cli(args:Vec<str>) -> u8
+    needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Signals,std.sys.Net,std.sys.Random,std.sys.Stdio}
+    fails {Error} {
+    if args.is_empty() || args.contains("--help") || args.contains("-h") {print_help();return 0}
+    let action=args[0]
+    if action=="--version" {emit(version());return 0}
+    if action=="profiles" {
+        for name in profile_names() {
+            let line=name.clone()
+            while line.len()<19 {line.push(" ")}
+            line.push(profile(name).label)
+            emit(line)
+        }
+        return 0
+    }
+    if action=="update" {
+        if args.len()>2 || (args.len()>1 && args[1]!="--install") {fail problem("Use update [--install]")}
+        let release=latest()? ?? {emit("No newer stable GitHub release is available.");return 0}
+        if args.contains("--install") {emit(upgrade(release)?)}else{emit("Parallax $release is available.")}
+        return 0
+    }
+    let base=if action=="setup" && args.contains("--reset") {Config{}}else{load_config()?}
+    let cfg=parse_config(args,base)?
+    if action=="setup" {
+        let credentials=if args.contains("--keys") {read_credentials()?}else{Map.new<str,str>()}
+        save_config(cfg,credentials)?
+    }
+    let secrets=inputs()?
+    let plan=plan_for(detect(),cfg,secrets,.Null)
+    if action=="config" || action=="setup" {emit(std.json.encode(plan));return 0}
+    if action=="doctor" {
+        let report=doctor(plan,secrets,args.contains("--models"))
+        if args.contains("--json") {
+            let obj=as_map(report)
+            obj.insert("benchmark",.Null)
+            obj.insert("tracking",.Null)
+            emit(std.json.encode(obj))
+        }else{
+            for row in report.checks {emit("[${row.status}] ${row.name} · ${row.detail}")}
+            if report.ok {emit(report.message)}else{std.sys.Stdio.eprintln(report.message)}
+        }
+        return if report.ok {0}else{1}
+    }
+    if action=="start" {return foreground(plan,secrets)?}
+    if action=="install" {
+        let repair=args.contains("--repair")
+        if args.contains("--dry-run") {
+            let info=as_map(plan.installation)
+            let blocker=install_blocker(plan,repair)
+            info.insert("repair",.Bool(repair))
+            info.insert("blocked",.Str(blocker.clone()))
+            emit(std.json.encode(info))
+            return if blocker.is_empty() {0}else{1}
+        }
+        emit(install(plan,secrets,repair)?)
+        return 0
+    }
+    fail problem("Unknown launcher command. See parallax --help.")
+}
+
+pub fn main() -> u8 {
+    provide {std.sys.Host,vision.Media} {
+        if diagnostic_cli() is .Some(code) {return code}
+        let args=std.os.args()
+        match try cli(args) {
+            .Ok(code)=>code
+            .Err(e)=>{std.sys.Stdio.eprintln(e.message);2}
+        }
+    }
+}

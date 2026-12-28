@@ -1,0 +1,216 @@
+namespace scoring
+
+priv struct Penalty {score:f64,why:str}
+
+priv fn reload_penalty(r:Obstacle,a:vision.XY,b:vision.XY,dt:f64,why:str) -> Penalty {
+    let dist:f64 = 1e9
+    for s in r.stations {
+        dist = std.num.min(dist,std.num.max(0.0,drive(r,a,s)-1.6)+std.num.max(0.0,drive(r,s,b)-1.6))
+    }
+    if dt < dist/3.0+0.5 {
+        let time = std.text.fmt_f64_fixed_ties_even(dt,1)
+        return Penalty {score:-1.6,why:"${why}; ${time} s is too short for a station"}
+    }
+    Penalty {score:-0.6,why:why.clone()}
+}
+
+priv fn pair_penalty(r:Obstacle,tr:TeamPath,faces:Vec<ReefFace>,x:Placement,y:Placement,tx:f64,ty:f64) -> Penalty {
+    let dt = ty-tx
+    let hard:f64 = if reliable(x) && reliable(y) {-8.0} else {-3.0}
+    let time = std.text.fmt_f64_fixed_ties_even(dt,1)
+    if dt < 1.2 {return Penalty {score:hard,why:"${time} s apart"}}
+    let a = scoring_pose(faces[x.face])
+    let b = scoring_pose(faces[y.face])
+    let travel = if x.face == y.face {0.0} else {drive(r,a,b)}
+    if travel/4.5+0.5 > dt {
+        let d = std.text.fmt_f64_fixed_ties_even(travel,1)
+        return Penalty {score:hard,why:"${d} m in ${time} s"}
+    }
+    if tr.rows.is_empty() {return reload_penalty(r,a,b,dt,"unseen")}
+    let lo = tx+0.5
+    let hi = ty-0.5
+    let start:f64 = -1e9
+    let seen:Vec<f64> = []
+    for i in lower_pose(tr.rows,lo)..tr.rows.len() {
+        let row = tr.rows[i]
+        if row.t >= hi {break}
+        if row.t <= lo || row.trust < 0.5 {continue}
+        seen.push(row.t)
+        for p in r.stations {
+            if row.xy.distance(p) <= 1.6 {return Penalty {score:0.0,why:"station"}}
+        }
+        if row.xy.distance(r.center) > r.radius+1.6 && tr.speed[i] < 0.4 {
+            if start < -1e8 {start = row.t}
+            if row.t-start >= 0.4 {return Penalty {score:0.0,why:"stop away"}}
+        } else {start = -1e9}
+    }
+    let t = lo
+    let covered:f64 = 0.0
+    let n:f64 = 0.0
+    while t < hi {
+        let j = lower_time(seen,t)
+        if (j < seen.len() && (seen[j]-t).abs() <= 0.5) || (j > 0 && (seen[j-1]-t).abs() <= 0.5) {covered += 1.0}
+        t += 0.25;n += 1.0
+    }
+    if covered < n*0.5 {
+        let pct = (100.0*(1.0-covered/n)).round_ties_even().to_i64()
+        return reload_penalty(r,a,b,dt,"unseen ${pct}%")
+    }
+    Penalty {score:if dt < 10.0 {-1.6} else {-0.96},why:"no reload seen"}
+}
+
+priv struct ChoiceRow {evidence:Vec<ReefEvidence> = [],times:Vec<f64> = [],ll:Vec<f64> = []}
+priv struct Sequence {score:f64,last:Vec<u64>,choices:Vec<u64> = []}
+priv fn score_order(a:Sequence,b:Sequence) -> std.Ordering {compare_float(b.score,a.score)}
+
+priv fn choices(events:Vec<Placement>,faces:Vec<ReefFace>,teams:Vec<TeamPath>,r:Obstacle) -> Vec<ChoiceRow> {
+    let out:Vec<ChoiceRow> = []
+    for e in events {
+        let row = ChoiceRow {}
+        let w = timing(e)
+        for tr in teams {
+            let ev = evidence(e,faces[e.face],tr,r)
+            row.times.push(if ev.tau > -1e8 {ev.tau} else {e.t+0.5*(w.a+w.b)})
+            row.ll.push(2.0*(ev.value+0.03).ln())
+            row.evidence.push(ev)
+        }
+        out.push(row)
+    }
+    out
+}
+
+priv struct Assigned {
+    best:u64,second:u64,conf:f64,status:str,tau:f64,note:str = "",cycle:std.json.Value = .Null
+    posterior:Vec<f64>
+}
+
+priv fn rank_guess(post:Vec<f64>,row:ChoiceRow,threshold:f64) -> Assigned {
+    let n = row.evidence.len()
+    let best:u64 = 0
+    let second = n
+    for j in 1..n {
+        if post[j] > post[best] {second = best;best = j}
+        else if second == n || post[j] > post[second] {second = j}
+    }
+    let conf = post[best]
+    let status = "unknown"
+    let note = ""
+    let alone = true
+    for j in 0..n {if j != best && row.evidence[j].value >= 0.02 {alone = false}}
+    if conf >= threshold {
+        status = "confident"
+        if row.evidence[best].how == "unseen" {
+            status = "guess"
+            note = "not tracked near the placement; could have driven there"
+        }
+    } else if conf >= 0.25 && row.evidence[best].value > 0.05 && (conf >= post[n] || alone) {status = "guess"}
+    let rounded_post:Vec<f64> = []
+    for x in post {rounded_post.push(rounded(x,3))}
+    Assigned {best:best,second:second,conf:rounded(conf,3),status:status,note:note,tau:row.times[best],posterior:rounded_post}
+}
+
+priv fn adjacent(a:str,b:str) -> bool {
+    let labels = ["A","B","C","D","E","F","G","H","I","J","K","L"]
+    let x:i64 = -1
+    let y:i64 = -1
+    for i in 0..12u64 {
+        if labels[i] == a {x = i.to_i64()}
+        if labels[i] == b {y = i.to_i64()}
+    }
+    let d = (x-y).abs()
+    x >= 0 && y >= 0 && (d == 11 || d <= 1)
+}
+
+priv fn doubles(mut res:Vec<Assigned>,events:Vec<Placement>,faces:Vec<ReefFace>,teams:Vec<TeamPath>,rows:Vec<ChoiceRow>,threshold:f64) {
+    for i in 0..res.len() {
+        let e = events[i]
+        if res[i].status == "confident" || res[i].note != "" || e.level == "L1" {continue}
+        let w = timing(e)
+        let best = res.len()
+        for j in 0..res.len() {
+            if i == j || res[j].status == "unknown" || !adjacent(e.branch,events[j].branch) {continue}
+            let k = res[j].best
+            if res[i].status == "guess" && (k != res[i].best || (e.t-events[j].t).abs() > 1.2) {continue}
+            let t = res[j].tau
+            if t < e.t+w.lo-0.5 || t > e.t+w.hi+0.5 {continue}
+            let at = nearby(teams[k],t,1.0,0.5) ?? continue
+            if teams[k].rows[at].xy.distance(scoring_pose(faces[e.face])) > 2.2 {continue}
+            if res[i].status == "unknown" {
+                let rival = for h in 0..teams.len() {if h != k && rows[i].evidence[h].value >= 0.15 {break true}} else {false}
+                if rival {continue}
+            }
+            if best == res.len() || res[j].conf > res[best].conf {best = j}
+        }
+        if best == res.len() {continue}
+        let k = res[best].best
+        let dt = std.text.fmt_f64_fixed_ties_even((events[best].t-e.t).abs(),1)
+        res[i].note = "double with ${events[best].slot} (${dt} s apart, adjacent pipe): a real double or a double read"
+        if res[i].status == "guess" {continue}
+        res[i].best = k;res[i].status = "guess"
+        let t = res[best].tau
+        let c = std.num.max(res[i].posterior[k],0.5*res[best].conf)
+        res[i].tau = rounded(t,2)
+        res[i].conf = rounded(std.num.min(threshold-0.01,c),3)
+    }
+}
+
+priv fn solve_cycles(events:Vec<Placement>,faces:Vec<ReefFace>,teams:Vec<TeamPath>,r:Obstacle,rows:Vec<ChoiceRow>,threshold:f64) -> Vec<Assigned> {
+    let n = events.len()
+    let m = teams.len()
+    if m == 0 || n == 0 {return []}
+    let beam:Vec<Sequence> = [Sequence {score:0.0,last:Vec.filled<u64>(m,n)}]
+    let unknown = 2.0*0.08f64.ln()
+    for i in 0..n {
+        let cache = Vec.filled<f64>(m*n,1e9)
+        let next:Vec<Sequence> = []
+        for seq in beam {
+            let skip = seq.clone()
+            skip.score += unknown;skip.choices.push(m)
+            next.push(skip)
+            for k in 0..m {
+                let s = seq.clone()
+                s.score += rows[i].ll[k]
+                let j = s.last[k]
+                if j < n {
+                    let at = k*n+j
+                    if cache[at] > 1e8 {
+                        cache[at] = pair_penalty(r,teams[k],faces,events[j],events[i],rows[j].times[k],rows[i].times[k]).score
+                    }
+                    s.score += cache[at]
+                }
+                s.last[k] = i
+                s.choices.push(k)
+                next.push(s)
+            }
+        }
+        next.sort_by(score_order)
+        beam = if next.len() > 400 {next.slice(0,400)} else {next}
+    }
+    let total:f64 = 0.0
+    let weights:Vec<f64> = []
+    for seq in beam {let w = (seq.score-beam[0].score).exp(); weights.push(w); total += w}
+    let result:Vec<Assigned> = []
+    let prior_event = Vec.filled<u64>(m,n)
+    for i in 0..n {
+        let post = zeros(m+1)
+        for j in 0..beam.len() {post[beam[j].choices[i]] += weights[j]/total}
+        let a = rank_guess(post,rows[i],threshold)
+        let k = beam[0].choices[i]
+        if k < m {
+            let cycle:Map<str,std.json.Value> = Map.new()
+            let prev = prior_event[k]
+            let cost = Penalty {score:0.0,why:"first"}
+            if prev < n {
+                cost = pair_penalty(r,teams[k],faces,events[prev],events[i],rows[prev].times[k],rows[i].times[k])
+                put(mut cycle,"prev_t",events[prev].t)
+            } else {cycle.insert("prev_t",.Null)}
+            num(mut cycle,"penalty",cost.score,2)
+            put(mut cycle,"why",cost.why)
+            a.cycle = json(cycle)
+            prior_event[k] = i
+        }
+        result.push(a)
+    }
+    doubles(mut result,events,faces,teams,rows,threshold)
+    result
+}

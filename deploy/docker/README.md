@@ -9,12 +9,21 @@ including its `.env`, database and match videos. The direct Compose commands bel
 The [SSH launcher](../../launcher/README.md#ssh-and-headless-machines) also supports Docker.
 Choose Docker in the UI or run `./parallax setup --runtime docker`.
 
+Build the image from this checkout for the Blood scorer. Its entrypoint
+fetches the locked Blood packages on the first start and compiles the server
+and judge against the image's OpenCV and FFmpeg. Cached executables live
+under `$PARALLAX_HOME/.cache/parallax/blood` and rebuild when the source
+changes. To share weights from another checkout, set `PARALLAX_MODEL_ROOT`
+to its absolute host path before running Compose. This mounts the whole
+directory read-only at `/workspace/parallax-models`. Use a trusted model
+directory. Database, transcripts and replay writes stay in the active checkout.
+
 The NVIDIA image uses [NVIDIA PyTorch 25.12](https://docs.nvidia.com/deeplearning/frameworks/pytorch-release-notes/rel-25-12.html)
 with CUDA 13.1 and the host's native architecture. It keeps NVIDIA's torch,
 torchvision and Triton builds. Allow space for a large image (about 22 GB
-on x86_64), the Gemma base model (about 15 GB), SAM 3 and videos. The x86_64 image passed
+on x86_64), the Gemma base model (about 15 GB), SAM 3 and videos. The earlier Python x86_64 image passed
 [model checks and a short replay comparison](../../docs/testing.md#rtx-3090-deployment-comparison) on an RTX 3090.
-The [native GB10 measurements](../../benchmarks/RESULTS.md) cover tracking on ARM64. The ARM64 image still needs a GPU test.
+The [native GB10 measurements](../../benchmarks/RESULTS.md) cover tracking on ARM64. Both Blood images still need a GPU test.
 
 ## First run
 
@@ -37,10 +46,11 @@ the container writes files as your account. Fill in these keys in `.env`.
 ```bash
 # For a local build, leave PARALLAX_IMAGE unset.
 docker compose build
-docker compose run --rm parallax python -m deploy.docker.check
+docker compose run --rm parallax bash deploy/docker/native.sh launcher __doctor CUDA "$(uname -m)" docker models local
 docker compose up
 ```
 
+When using hosted Jev, replace the final `local` argument with `hosted`.
 The check tests CUDA or ROCm and torchvision, checks for missing Git LFS weights,
 tracks two synthetic frames with SAM 3 and runs the readers on synthetic
 images. It downloads the SAM 3 and Gemma weights on first use. Look for
@@ -78,7 +88,7 @@ if [ "$PARALLAX_RENDER_GID" != "$PARALLAX_KFD_GID" ]; then
 fi
 docker compose config --quiet
 docker compose build parallax
-docker compose run --rm parallax python -m deploy.docker.check
+docker compose run --rm parallax bash deploy/docker/native.sh launcher __doctor ROCm x86_64 docker models hosted
 ```
 
 Keep these variables in the shell or put their resolved values in `.env`. The launcher reads the numeric groups of the first render node and `/dev/kfd` unless you override them. If GPU detection fails, check access to both device nodes and the host driver. See [AMD setup](../../docs/installation.md#amd-gpus-rocm) for native installation and acceleration details.
@@ -89,7 +99,7 @@ The check can exercise tracking and PARSeq without sending any crops. For live b
 
 ## Published images and model cache
 
-After a [release](../../docs/releases.md) is published, set `PARALLAX_IMAGE=ghcr.io/paradox2102/frc-vision-scorer:2026.1.0.0` for NVIDIA or `PARALLAX_ROCM_IMAGE=ghcr.io/paradox2102/frc-vision-scorer:2026.1.0.0-rocm` for AMD in `.env`, using the exact checkout version. Run `docker compose pull parallax` in place of the build step. Use `docker compose up --no-build` to require the pulled image. The launcher also pulls that image when you choose **Pull image**.
+Once a [release](../../docs/releases.md) with Blood support is published, set `PARALLAX_IMAGE=ghcr.io/paradox2102/frc-vision-scorer:2026.1.0.0` for NVIDIA or `PARALLAX_ROCM_IMAGE=ghcr.io/paradox2102/frc-vision-scorer:2026.1.0.0-rocm` for AMD in `.env`, using the exact checkout version. Run `docker compose pull parallax` in place of the build step. Use `docker compose up --no-build` to require the pulled image. The launcher also pulls that image when you choose **Pull image**.
 
 Set `PARALLAX_HOME` to a writable absolute path to move the container's home from `~/.cache/parallax`. Hugging Face caches are under `.cache/huggingface` within it. Keep complete cache directories together because some snapshots link to shared blobs. Avoid mounting your whole home directory.
 

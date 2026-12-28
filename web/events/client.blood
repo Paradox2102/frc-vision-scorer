@@ -56,6 +56,7 @@ priv fn configured(name:str) -> str needs { std.sys.Env, std.sys.Fs } {
     ""
 }
 
+pub fn get_jev_key() -> str needs {std.sys.Env,std.sys.Fs} {configured("JEV_TYPESAFE_API_TOKEN")}
 pub fn get_api_key() -> str needs { std.sys.Env, std.sys.Fs } { configured("TBA_API_KEY") }
 pub fn match13_api_key() -> str needs { std.sys.Env, std.sys.Fs } { configured("MATCH13_API_KEY") }
 

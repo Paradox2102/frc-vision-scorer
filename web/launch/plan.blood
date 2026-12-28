@@ -1,0 +1,133 @@
+namespace launch
+
+priv fn flag(on:bool) -> str {if on {"1"}else{"0"}}
+
+pub fn launch_plan(hw:Hardware,cfg:Config,inputs:Map<str,str>) -> Plan {
+    let detected=recommended(hw)
+    let name=if cfg.profile=="auto" {detected.clone()}else{cfg.profile.clone()}
+    let p=profile(name)
+    let cuda=p.backend=="CUDA"
+    let large=p.resident && !hw.unified_memory && hw.vram>=40960
+    let dual=name=="nvidia-32gb" && !hw.unified_memory && hw.vram>=29696
+    let local=if cuda {"local"}else{"unselected"}
+    let reader=if cfg.reader=="auto" {local.clone()}else{cfg.reader.clone()}
+    let plan=Plan{hardware:hw.clone(),recommended:detected.clone(),profile:name.clone(),
+        backend:p.backend.clone(),runtime:cfg.runtime.clone(),reader:reader.clone(),settings:cfg.clone()}
+    if p.backend=="CPU" {plan.install_issue="CPU mode provides diagnostics only."}
+    else if p.backend!=profile(detected).backend {
+        plan.install_issue="This profile does not match the detected GPU or operating system."
+    }else if cfg.runtime=="docker" && (hw.system!="Linux" || (!cuda && p.backend!="ROCm")) {
+        plan.install_issue="Docker requires NVIDIA or AMD ROCm on Linux. Choose Native for this GPU."
+    }
+    if !plan.install_issue.is_empty() {plan.issues.push(plan.install_issue.clone())}
+    if cfg.runtime=="docker" && cuda {
+        let access=inputs.get("PARALLAX_GPU_ACCESS") ?? ""
+        if !access.is_empty() && access!="host" && access!="toolkit" {
+            plan.issues.push("NVIDIA requires PARALLAX_GPU_ACCESS=host or toolkit.")
+        }
+    }
+    if detected=="nvidia-spark" {plan.notes.push("Experimental DGX Spark support. Verify inference before scouting.")}
+    if p.backend=="ROCm" && std.text.upper(hw.gpu).contains("MI350") {
+        plan.notes.push("On MI350, SAM 3 uses CPU mask cleanup to avoid a GPU kernel stall. Test a complete match before using this GPU at an event.")
+    }
+    if cuda && !hw.unified_memory && hw.vram<22528 {
+        plan.notes.push("Below the 24 GB planning target. Check available memory before scouting.")
+    }
+    let rec=Recommendations{}
+    if large && hw.cpus>=8 && hw.ram>=44 {
+        rec.workers=2
+        if hw.cpus>=14 && hw.ram>=56 {
+            rec.jobs=2
+            if hw.cpus>=16 && (hw.vram>=57344 || cfg.reader=="hosted") {rec.workers=3}
+        }
+    }
+    rec.workers=std.num.min(rec.workers,p.max_views)
+    let jobs=if cfg.jobs==0 {rec.jobs}else{cfg.jobs}
+    let workers=if cfg.workers==0 {rec.workers}else{cfg.workers}
+    rec.parallel_analysis=cuda && name!="colab" && !hw.unified_memory && !hw.colab && hw.vram>=22528 &&
+        (large || !p.resident) && hw.ram>=28 && jobs<=2 && hw.cpus>=4*jobs
+    let parallel=if cfg.parallel_analysis=="auto" {rec.parallel_analysis}else{cfg.parallel_analysis=="on"}
+    let limit=if large || dual {p.max_views}else{1i64}
+    if p.resident && !large {
+        plan.notes.push("This profile needs at least 40 GiB of dedicated GPU memory for automatic parallel processing. This host defaults to one camera and one job.")
+    }else if large && rec.jobs==1 {
+        plan.notes.push("Auto uses one job here. Two jobs are recommended with at least 14 CPUs and 56 GiB of system RAM.")
+    }
+    if workers>limit {plan.issues.push("Choose Auto or set the camera limit to $limit or less on this GPU.")}
+    else if dual && workers==2 {plan.notes.push("Two views fit on the tested RTX 5090, with a small speedup. The scorer checks free memory again after loading SAM 3.")}
+    if parallel && hw.cpus<4 {plan.issues.push("Parallel analysis needs at least 4 available CPUs. Choose Auto or Off.")}
+    if cfg.chunk>200 {plan.notes.push("Larger chunks can exhaust GPU memory and change tracking results.")}
+    if reader=="unselected" && p.backend!="CPU" {plan.issues.push("Local Gemma is unavailable here. Select hosted Jev to opt in.")}
+    if reader=="local" && !cuda {plan.issues.push("Local Gemma requires NVIDIA. Choose a compatible reader.")}
+    if jobs>1 && reader=="local" && !large {
+        plan.issues.push("Tracking unloads local Gemma on this setup. Set Parallel jobs to Auto or 1. Overlapping matches here requires hosted Jev.")
+    }else if jobs>rec.jobs {plan.notes.push("More jobs than recommended can exhaust memory or slow down analysis.")}
+    for key in keys() {plan.credentials.insert(key.clone(),valid_key(inputs.get(key) ?? ""))}
+    if reader=="hosted" {
+        if !(plan.credentials.get("JEV_TYPESAFE_API_TOKEN") ?? false) {plan.issues.push("Add a hosted Jev token under Credentials.")}
+        plan.notes.push("Hosted Jev sends image crops to TypeSafe and may incur charges.")
+    }
+    if !(plan.credentials.get("TBA_API_KEY") ?? false) {plan.notes.push("Add a TBA read key before scouting an event.")}
+    if !(plan.credentials.get("HF_TOKEN") ?? false) && (inputs.get("SAM3_CHECKPOINT") ?? "").is_empty() {
+        plan.notes.push("SAM 3 needs an approved Hugging Face token or cached weights.")
+    }
+    let env:Map<str,str>=Map.new()
+    env.insert("FRC_HOST","127.0.0.1")
+    env.insert("FRC_PORT","${cfg.port}")
+    env.insert("TRACKING_BACKEND","sam3")
+    env.insert("SAM3_TRACK_FPS",if cfg.mode=="speed" {"5"}else if cfg.mode=="detail" {"15"}else{"10"})
+    env.insert("SAM3_CHUNK_FRAMES","${cfg.chunk}")
+    env.insert("CORNER_TRACK_STRIDE","2")
+    env.insert("SAM3_VIEW_PROCESSES",flag(workers>1))
+    env.insert("SAM3_PARALLEL_MAX","$workers")
+    env.insert("SAM3_PARALLEL_VIEWS","0")
+    env.insert("MAX_CONCURRENT_JOBS","$jobs")
+    env.insert("SAM_PHASE_EXCLUSIVE","1")
+    env.insert("PARALLEL_ANALYSIS",flag(parallel))
+    env.insert("SAM3_MULTIPLEX","0")
+    env.insert("SAM3_COMPILE","0")
+    env.insert("WINDOW_LABELS_READER","student_only")
+    env.insert("VLLM_PHASE_EXCLUSIVE","0")
+    env.insert("TEAM_READER","jev")
+    if reader=="local" {
+        env.insert("JEV_URL","http://127.0.0.1:8105/v1/systemone")
+        env.insert("JUDGE_PHASE_EXCLUSIVE",flag(!large))
+        env.insert("WINDOW_LABELS_LINEUP_MIN_P","0.90")
+    }else if reader=="hosted" {
+        env.insert("JEV_URL","")
+        env.insert("ANNOUNCER","0")
+    }
+    if cfg.frame_workers>0 {env.insert("SAM3_FRAME_LOAD_WORKERS","${cfg.frame_workers}")}
+    if p.backend=="MPS" {env.insert("PYTORCH_ENABLE_MPS_FALLBACK","1")}
+    if p.backend=="ROCm" {env.insert("PYTORCH_MIOPEN_SUGGEST_NHWC","0")}
+    plan.env=move env
+    plan.recommendations=move rec
+    plan
+}
+
+test "hardware tiers and job admission match dedicated and unified GPUs" {
+    let hw=Hardware{system:"Linux",arch:"x86_64",gpu:"NVIDIA",vram:24576,cpus:16,ram:64}
+    let p=launch_plan(hw,Config{},Map.new())
+    assert p.profile=="nvidia-24gb" && p.reader=="local" && p.issues.is_empty()
+    assert p.env.get("SAM3_PARALLEL_MAX")?=="1"
+    assert !launch_plan(hw,Config{jobs:2},Map.new()).issues.is_empty()
+    hw.vram=81920
+    let fast=launch_plan(hw,Config{},Map.new())
+    assert fast.recommendations.jobs==2 && fast.recommendations.workers==3
+    hw.arch="arm64"
+    hw.system="Darwin"
+    hw.unified_memory=true
+    let mac=launch_plan(hw,Config{},Map.new())
+    assert mac.profile=="apple-silicon" && mac.reader=="unselected" && !mac.issues.is_empty()
+}
+
+test "public plan exposes only credential presence and requires a real hosted key" {
+    let hw=Hardware{system:"Linux",arch:"x86_64",gpu:"AMD Radeon"}
+    let keys:Map<str,str>=Map.new()
+    keys.insert("JEV_TYPESAFE_API_TOKEN","...")
+    assert !launch_plan(hw,Config{reader:"hosted"},keys).issues.is_empty()
+    keys.insert("JEV_TYPESAFE_API_TOKEN","private-example")
+    let plan=launch_plan(hw,Config{reader:"hosted"},keys)
+    assert plan.issues.is_empty() && !std.json.encode(plan).contains("private-example")
+    assert plan.env.get("ANNOUNCER")?=="0"
+}

@@ -133,6 +133,7 @@ priv fn report_request(req:http.Request,path:str) -> http.Response
     }
     if op == "push" { return push_reports(db,key,season.year,param(req,"metrics"))? }
     let request = insights.Request {
+            announcer_dir:announce_dir(),
         event_key:key.clone(),year:season.year,operation:op.clone(),sources:report_sources(db,key,op=="match" || op=="export")?,match_key:req.param(1) ?? "",
         query:move query,team:team,metric:req.param(1) ?? "",generated_at:now()
     }
@@ -184,6 +185,7 @@ priv fn push_reports(db:storage.Database,key:str,year:i64,raw:str) -> http.Respo
     let envelopes:Vec<std.json.Value> = []
     for metric in keys {
         let reply = insights.handle(insights.Request {
+            announcer_dir:announce_dir(),
             event_key:key.clone(),year:year,operation:"metric",sources:sources.clone(),
             metric:metric.clone(),generated_at:now()
         })

@@ -1,0 +1,192 @@
+namespace vision
+
+@derive(Copy,std.Json)
+pub struct Bumper { blue:bool, point:XY }
+
+@derive(std.Json)
+pub struct BumperTrack {
+    name:str,frames:Vec<Vec<Bumper>>,masks:Vec<Rect> = []
+    calibration:Option<CameraCalibration> = .None
+}
+
+@derive(std.Json)
+pub struct CrossFit {
+    calibration:CameraCalibration
+    n_pass1:u64
+    n_matched:u64
+    n_inliers:u64
+    median_px:f64
+    rms_px:f64
+    median_ground_m:f64
+    x_span_m:f64
+    y_span_m:f64
+    corners_used:Vec<str>
+    y_side:str
+}
+
+pub fn CrossFit.accepted(fit:CrossFit) -> bool {
+    fit.n_inliers >= 20 && fit.median_px <= 12.0 && fit.median_ground_m <= 0.45 &&
+    fit.x_span_m >= 6.0 && fit.y_span_m >= 2.5
+}
+
+priv fn blocked_bumper(point:XY,masks:[Rect]) -> bool {
+    for mask in masks {
+        if point.x < mask.x.to_f64()-4.0 || point.y < mask.y.to_f64()-4.0 { continue }
+        if point.x <= mask.x.to_f64()+mask.width.to_f64()+4.0 &&
+           point.y <= mask.y.to_f64()+mask.height.to_f64()+4.0 { return true }
+    }
+    false
+}
+
+priv fn grid_id(hit:Bumper,dx:i64,dy:i64) -> str {
+    let a = (hit.point.x/10.0).round_ties_even().to_i64()+dx
+    let b = (hit.point.y/10.0).round_ties_even().to_i64()+dy
+    "${hit.blue}/$a/$b"
+}
+
+// Count occupied *frames*, suppressing static score graphics even when
+// the detector returned several overlapping boxes for one graphic.
+priv fn moving_bumpers(series:BumperTrack) -> Vec<Vec<Bumper>> {
+    let hits:Map<str,u64> = Map.new()
+    let frames:Vec<Vec<Bumper>> = []
+    for row in series.frames {
+        let visible:Vec<Bumper> = []
+        let seen:Set<str> = Set.new()
+        for hit in row {
+            if blocked_bumper(hit.point,series.masks) { continue }
+            visible.push(hit)
+            if series.frames.len() < 12 { continue }
+            for dx in [-1i64,0,1] {
+                for dy in [-1i64,0,1] {
+                    let id = grid_id(hit,dx,dy)
+                    if !seen.insert(id.clone()) { continue }
+                    let previous = hits.get(id) ?? 0
+                    hits.insert(move id,previous+1)
+                }
+            }
+        }
+        frames.push(move visible)
+    }
+    if series.frames.len() < 12 { return move frames }
+    let minimum = std.num.max(6u64,(series.frames.len()+3)/4)
+    let result:Vec<Vec<Bumper>> = []
+    for row in frames {
+        let moving:Vec<Bumper> = []
+        for hit in row {
+            if (hits.get(grid_id(hit,0,0)) ?? 0) < minimum { moving.push(hit) }
+        }
+        result.push(move moving)
+    }
+    result
+}
+
+priv fn to_ground(track:BumperTrack,model:FieldModel,z:f64) -> Vec<Vec<Bumper>> fails {Error} {
+    let .Some(cal) = track.calibration else { fail .InvalidCalibration }
+    let camera = cal.prepare()?
+    let .Some(eye) = camera.center else { fail .InvalidCalibration }
+    let result:Vec<Vec<Bumper>> = []
+    for row in moving_bumpers(track) {
+        let positions:Vec<Bumper> = []
+        for hit in row {
+            let .Some(point) = camera.image_to_field(hit.point,z) else { continue }
+            if point.x < 0.25 || point.x > model.length_m-0.25 || point.y < 0.25 || point.y > model.width_m-0.25 { continue }
+            let ray = eye.sub(xyz(point.x,point.y,z))
+            if ray.dot(ray) > 14.5*14.5 { continue }
+            positions.push(Bumper{blue:hit.blue,point:point})
+        }
+        result.push(move positions)
+    }
+    result
+}
+
+priv fn bootstrap_pairs(main:[Vec<Bumper>],corners:[Vec<Vec<Bumper>>],width:f64,length:f64,blue_left:bool)
+        -> Vec<BumperPair> {
+    let pairs:Vec<BumperPair> = []
+    for i in 0..main.len() {
+        for corner in corners {
+            for blue in [true,false] {
+                let n:u64 = 0
+                let pos = xy(0.0,0.0)
+                for hit in corner[i] { if hit.blue == blue { n += 1; pos = hit.point } }
+                if n != 1 { continue }
+                let left = (pos.x < length/2.0) == blue_left
+                n = 0
+                let pixel = xy(0.0,0.0)
+                for hit in main[i] {
+                    if hit.blue != blue { continue }
+                    if (left && hit.point.x > width*0.56) || (!left && hit.point.x < width*0.44) { continue }
+                    n += 1; pixel = hit.point
+                }
+                if n == 1 { pairs.push(BumperPair{field:pos,image:pixel}) }
+            }
+        }
+    }
+    pairs
+}
+
+priv fn refined_pairs(main:[Vec<Bumper>],corners:[Vec<Vec<Bumper>>],cam:Camera,z:f64) -> Vec<BumperPair> {
+    let pairs:Vec<BumperPair> = []
+    for i in 0..main.len() {
+        if main[i].is_empty() { continue }
+        for corner in corners {
+            for robot in corner[i] {
+                let pos = robot.point
+                let .Some(uv) = cam.visible_point(xyz(pos.x,pos.y,z),.Some(20.0)) else { continue }
+                let gate:f64 = 25.0
+                let pixel:Option<XY> = .None
+                for hit in main[i] {
+                    if hit.blue != robot.blue { continue }
+                    let distance = uv.distance(hit.point)
+                    if distance < gate { gate = distance; pixel = .Some(hit.point) }
+                }
+                if pixel is .Some(p) { pairs.push(BumperPair{field:pos,image:p}) }
+            }
+        }
+    }
+    pairs
+}
+
+pub fn solve_main_from_detections(main:BumperTrack,corners:[BumperTrack],target:Target,z:f64=0.05)
+        -> CrossFit fails {Error} {
+    let .Some(field) = target.field else { fail .InvalidCalibration }
+    if corners.is_empty() || main.frames.is_empty() { fail .NoSolution }
+    let clean = moving_bumpers(main)
+    let names:Vec<str> = []
+    let ground:Vec<Vec<Vec<Bumper>>> = []
+    for track in corners {
+        if track.frames.len() != main.frames.len() { fail .Dimensions }
+        names.push(track.name.clone())
+        ground.push(to_ground(track,field,z)?)
+    }
+    names.sort()
+    let best:Option<CrossCandidate> = .None
+    let pass1:u64 = 0
+    for left in [true,false] {
+        let pairs = bootstrap_pairs(clean,ground,target.width.to_f64(),field.length_m,left)
+        let .Some(fit) = fit_overhead(pairs,target,z,false) else { continue }
+        if best is .Some(old) {
+            if fit.inliers.len() < old.inliers.len() ||
+               (fit.inliers.len() == old.inliers.len() && fit.median_px >= old.median_px) { continue }
+        }
+        pass1 = pairs.len()
+        best = .Some(move fit)
+    }
+    let .Some(first) = best else { fail .NoSolution }
+    let matched = refined_pairs(clean,ground,first.calibration.prepare()?,z)
+    let .Some(fit) = fit_overhead(matched,target,z,true) else { fail .NoSolution }
+    let solved = fit.calibration.prepare()?
+    let errors:Vec<f64> = []
+    let x0 = std.f64.INFINITY
+    let y0 = std.f64.INFINITY
+    let x1 = -std.f64.INFINITY
+    let y1 = -std.f64.INFINITY
+    for pair in fit.inliers {
+        x0 = std.num.min(x0,pair.field.x); x1 = std.num.max(x1,pair.field.x)
+        y0 = std.num.min(y0,pair.field.y); y1 = std.num.max(y1,pair.field.y)
+        if solved.image_to_field(pair.image,z) is .Some(pt) { errors.push(pair.field.distance(pt)) }
+    }
+    if errors.is_empty() { fail .NoSolution }
+    CrossFit{calibration:fit.calibration.clone(),n_pass1:pass1,n_matched:matched.len(),n_inliers:fit.inliers.len(),
+        median_px:fit.median_px,rms_px:fit.calibration.rms_error,median_ground_m:median_number(mut errors),
+        x_span_m:x1-x0,y_span_m:y1-y0,corners_used:move names,y_side:fit.side.clone()}
+}

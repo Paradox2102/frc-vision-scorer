@@ -30,7 +30,7 @@ priv fn payload(model:str,state:std.json.Value,assets:std.json.Value,name:str,in
     question.push("instructions",.Str(instructions.clone()))
     question.push("criteria",criteria)
     let questions = std.json.object()
-    questions.push(name.clone(),std.json.ObjectBuilder.finish(move question))
+    questions.push(name,std.json.ObjectBuilder.finish(move question))
     let whole = std.json.object()
     whole.push("model",.Str(model.clone()))
     whole.push("state",state)
@@ -41,14 +41,14 @@ priv fn payload(model:str,state:std.json.Value,assets:std.json.Value,name:str,in
 
 pub fn window_payload(model:str,jpeg:[u8],kind:str,roster:Roster) -> str {
     let criteria = std.json.object()
-    for t in roster.red { criteria.push(t.clone(),.Str("Team $t (red bumper)")) }
-    for t in roster.blue { criteria.push(t.clone(),.Str("Team $t (blue bumper)")) }
+    for t in roster.red { criteria.push(t,.Str("Team $t (red bumper)")) }
+    for t in roster.blue { criteria.push(t,.Str("Team $t (blue bumper)")) }
     criteria.push("not_robot",.Str(WINDOW_NOT_ROBOT))
     criteria.push("unreadable",.Str(UNREADABLE_TEXT))
     criteria.push("printed",.Str(PRINTED_TEXT))
     criteria.push("other",.Str(OTHER_TEXT))
-    let red = std.text.join(roster.red.clone(),", ")
-    let blue = std.text.join(roster.blue.clone(),", ")
+    let red = std.text.join(roster.red,", ")
+    let blue = std.text.join(roster.blue,", ")
     let match_text = "Teams in this match: red alliance $red; blue alliance $blue. The team list is only for matching partially visible digits. Never pick a team unless you can see its digits on the bumper of the robot at the marked spot."
     let opening = if kind == "zoom" {ZOOM_OPENING} else {if kind == "grid" {GRID_OPENING} else {WIDE_OPENING}}
     let mark = if kind == "zoom" {""} else {WINDOW_MARK}
@@ -69,7 +69,7 @@ priv fn lineup_payload(model:str,card:std.json.Value,grid:[u8],n:u64,colours:boo
     if n < 2 || n > 6 {return ""}
     for i in 0..n {
         let key = alphabet[i..i+1].clone()
-        choices.push(key.clone(),.Str("The robot in lineup row $key"))
+        choices.push(key,.Str("The robot in lineup row $key"))
     }
     choices.push("none",.Str("No robot at the marked spot, or a robot that is not in the lineup"))
     choices.push("unsure",.Str("A lineup robot may be there but it is not clear which one"))
@@ -81,7 +81,7 @@ priv fn lineup_payload(model:str,card:std.json.Value,grid:[u8],n:u64,colours:boo
     state.push("crops",.Str("crops_image"))
     state.push("context",.Str("${opening}${WINDOW_MARK}${note}${BALL_NOTE_2026}"))
     let assets = std.json.object()
-    assets.push("lineup_image",card.clone())
+    assets.push("lineup_image",card)
     assets.push("crops_image",asset(grid))
     payload(model,std.json.ObjectBuilder.finish(state),std.json.ObjectBuilder.finish(assets),
         "who",LINEUP_QUESTION,std.json.ObjectBuilder.finish(move choices))

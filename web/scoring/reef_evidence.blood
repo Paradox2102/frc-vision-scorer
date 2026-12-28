@@ -1,0 +1,140 @@
+namespace scoring
+
+priv struct Placement {
+    slot:str,side:str,branch:str,level:str,period:str,kind:str,face:u64
+    t:f64,conf:f64,quality:str,step:f64,note:str,cams:Vec<str>
+    back:bool,hidden:bool,removed:Option<f64> = .None
+}
+
+priv struct ReefEvidence {
+    pose:f64 = 0.0,dwell:f64 = -1.0,approach:f64 = 0.0,bridge:f64 = 0.0
+    value:f64 = 0.0,tau:f64 = -1e9,how:str = "none"
+}
+
+@derive(Copy)
+priv struct Window {lo:f64,a:f64,b:f64,hi:f64}
+
+priv fn reliable(e:Placement) -> bool {e.quality == "high" && (!e.step.is_finite() || e.step >= 0.3)}
+
+priv fn timing(e:Placement) -> Window {
+    if e.back {return Window {lo:-6.5,a:-3.7,b:-0.5,hi:1.0}}
+    if reliable(e) {return Window {lo:-2.2,a:-1.2,b:0.6,hi:1.5}}
+    Window {lo:-5.0,a:-2.5,b:0.6,hi:1.5}
+}
+
+priv fn prior(dt:f64,w:Window) -> f64 {
+    if dt < w.lo || dt > w.hi {return 0.0}
+    if dt < w.a {return 0.35+0.65*(dt-w.lo)/(w.a-w.lo)}
+    if dt > w.b {return 0.35+0.65*(w.hi-dt)/(w.hi-w.b)}
+    1.0
+}
+
+priv fn evidence_row(e:ReefEvidence) -> std.json.Value {
+    let row:Map<str,std.json.Value> = Map.new()
+    put(mut row,"pose",e.pose)
+    if e.dwell < 0.0 {row.insert("dwell",.Null)} else {put(mut row,"dwell",e.dwell)}
+    put(mut row,"approach",e.approach)
+    put(mut row,"bridge",e.bridge)
+    put(mut row,"E",e.value)
+    if e.tau < -1e8 {row.insert("tau",.Null)} else {put(mut row,"tau",e.tau)}
+    put(mut row,"how",e.how)
+    if e.how == "unseen" {put(mut row,"unseen",e.value)}
+    json(row)
+}
+
+priv fn evidence(e:Placement,f:ReefFace,tr:TeamPath,r:Obstacle) -> ReefEvidence {
+    let out = ReefEvidence {}
+    let w = timing(e)
+    let lo = e.t+w.lo
+    let hi = e.t+w.hi
+    let target = scoring_pose(f)
+    let largest:f64 = 0.0
+    let distance:f64 = 0.0
+    for i in lower_pose(tr.rows,lo-0.3)..tr.rows.len() {
+        let row = tr.rows[i]
+        if row.t > hi+0.3 {break}
+        let dwell = if tr.speed[i].is_finite() {(-tr.speed[i]/0.8).exp()} else {0.5}
+        let v = prior(row.t-e.t,w)*row.trust*pose_fit(f,row.xy)*(0.55+0.45*dwell)
+        if v <= largest {continue}
+        largest = v
+        distance = row.xy.distance(target)
+        out.pose = rounded(v,3); out.dwell = rounded(dwell,2)
+        out.tau = row.t
+        out.how = if row.trust >= 0.5 {"seen"} else {"coasting"}
+    }
+    if out.pose > 0.05 {
+        let a:f64 = 0.0
+        for dt in [-2.5f64,2.0] {
+            let j = nearby(tr,out.tau+dt,0.7,0.5) ?? continue
+            a += 0.5*std.num.min(1.0,std.num.max(0.0,(tr.rows[j].xy.distance(target)-distance)/1.5))
+        }
+        out.approach = rounded(a,2)
+    }
+    let best:f64 = 0.0
+    let at:f64 = -1e9
+    let n = tr.rows.len()
+    let prev = n
+    let left = n
+    let right = n
+    let seen = false
+    for i in 0..n {
+        let b = tr.rows[i]
+        if b.trust < 0.5 {continue}
+        if b.t < lo {left = i}
+        else if b.t > hi {right = i}
+        else {seen = true}
+        if prev < n && b.t >= lo && tr.rows[prev].t <= hi && b.t-tr.rows[prev].t >= 0.6 {
+            let a = tr.rows[prev]
+            let start = std.num.max(a.t,lo)
+            let end = std.num.min(b.t,hi)
+            let overlap:f64 = 0.0
+            for k in 0..9u64 {overlap += prior(start+k.to_f64()*(end-start)/8.0-e.t,w)}
+            overlap *= (end-start)/(9.0*(hi-lo))
+            let din = drive(r,a.xy,target)
+            let dout = drive(r,target,b.xy)
+            let avail = b.t-a.t
+            let feasible = 1.0/(1.0+(((din+dout)/4.5+0.5-avail)/0.4).exp())
+            let extra = std.num.max(0.0,din+dout-drive(r,a.xy,b.xy))
+            let direction = 0.4+0.3*(heading(tr,prev,target,true)+heading(tr,i,target,false))
+            let time = (-std.num.max(0.0,avail-8.0)/10.0).exp()
+            let v = 0.65*feasible*(-extra/2.5).exp()*direction*std.num.min(1.0,2.5*overlap)*time*(if e.hidden {1.0} else {0.75})
+            if v > best {
+                best = v
+                at = std.num.max(lo,std.num.min(hi,a.t+avail*din/std.num.max(din+dout,1e-6)))
+            }
+        }
+        if b.t > hi {break}
+        prev = i
+    }
+    out.bridge = rounded(best,3)
+    let value = std.num.max(out.pose,out.bridge)
+    if value > 0.05 {value += 0.15*out.approach}
+    out.value = rounded(std.num.min(1.0,value),3)
+    if out.bridge > out.pose {out.tau = at;out.how = "bridged"}
+    if out.value < 0.1 && !seen {
+        let earliest = lo
+        let latest = hi
+        let a = lo-10.0
+        let b = hi+10.0
+        let detour:f64 = 0.0
+        if left < n {
+            a = tr.rows[left].t
+            earliest = std.num.max(earliest,a+drive(r,tr.rows[left].xy,target)/4.5+0.25)
+        }
+        if right < n {
+            b = tr.rows[right].t
+            latest = std.num.min(latest,b-drive(r,target,tr.rows[right].xy)/4.5-0.25)
+        }
+        if left < n && right < n {
+            let u = tr.rows[left].xy;let v = tr.rows[right].xy
+            detour = std.num.max(0.0,drive(r,u,target)+drive(r,target,v)-drive(r,u,v))
+        }
+        let hidden:f64 = if e.hidden {1.0} else {0.6}
+        let u = 0.1*hidden*(-std.num.max(0.0,b-a-15.0)/30.0).exp()*(-std.num.max(0.0,detour-3.0)/6.0).exp()
+        if earliest <= latest && u > out.value {
+            out.value = rounded(u,3);out.tau = 0.5*(earliest+latest);out.how = "unseen"
+        }
+    }
+    if out.tau > -1e8 {out.tau = rounded(out.tau,2)}
+    out
+}

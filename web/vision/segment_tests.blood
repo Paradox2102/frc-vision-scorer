@@ -1,0 +1,28 @@
+namespace vision
+
+priv fn pan_check() -> bool needs {Media,std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock}
+        fails {Error,std.sys.IoError} {
+    let temp = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let path = temp.join("pan.mp4")?
+    let original = textured_image(448,320)?
+    let shifted = Frame.black(448,320)?
+    shifted.paste(original,31,0)?
+    let writer = Writer.open(path,448,320,10.0)?
+    for t in 0..120u64 {
+        if t < 60 { writer.write(original) ?? { Writer.abort(move writer); fail .Write } }
+        else { writer.write(shifted) ?? { Writer.abort(move writer); fail .Write } }
+    }
+    Writer.close(move writer)?
+    let panel = CameraView{name:"main",crop:Rect{x:0,y:0,width:448,height:320},masks:[]}
+    let reports = find_camera_segments(path,[panel],[],0,119,"")?
+    let result = reports.get("main") ?? return false
+    assert result.moves.len() == 1
+    assert result.moves[0].f_move_start == 58 && result.moves[0].f_move_end == 60
+    assert (result.moves[0].shift_px ?? 0.0) > 30.0
+    result.segments == [[0u64,53],[65u64,119]] && result.gaps == [[54u64,64]]
+}
+
+test "coarse and fine camera scans retain two steady views around a large move" {
+    provide {std.sys.Host,Media} { assert pan_check() ?? false }
+}

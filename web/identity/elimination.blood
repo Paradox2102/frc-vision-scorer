@@ -1,0 +1,113 @@
+namespace identity
+
+// Event-store elimination is deliberately stricter than relabelling. An
+// inferred tile must not give the current replay a new team or vote.
+priv fn eligible(s:Shots,roster:Roster,side:str) -> bool {
+    if s.wide.len() < 3 {return false}
+    for k in s.wide.keys_view() {
+        let .Some(row) = s.wide.get_view(k) else {continue}
+        if (row.get("not_robot") ?? 0.0) >= 0.30 {return false}
+    }
+    let own = 0.0
+    let opposite = 0.0
+    for call in s.calls {
+        let .Some(probs) = call else {continue}
+        for team in roster.teams() {
+            let mass = probs.get(team) ?? 0.0
+            if mass >= 0.4 {return false}
+            if roster.side(team) == side {own += mass} else {opposite += mass}
+        }
+    }
+    own >= opposite
+}
+
+priv fn intersection(a:[u64],b:[u64]) -> Vec<u64> {
+    let i:u64 = 0
+    let j:u64 = 0
+    let common:Vec<u64> = []
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] { common.push(a[i]); i += 1; j += 1 }
+        else if a[i] < b[j] {i += 1} else {j += 1}
+    }
+    common
+}
+
+priv fn separated(frames:[Frame],indices:[u64],a:str,b:str) -> bool {
+    let gaps:Vec<f64> = []
+    for i in indices {
+        let x = slot_xy(frames[i],a) ?? continue
+        let y = slot_xy(frames[i],b) ?? continue
+        gaps.push(x.distance(y))
+    }
+    if gaps.is_empty() {return false}
+    gaps.sort_by {x,y => if x < y {.Less} else if x > y {.Greater} else {.Equal} }
+    let n = gaps.len()
+    gaps[n/2]+gaps[(n-1)/2] >= 3.0
+}
+
+priv fn anchor_team(w:Window,st:Stage,p:Params,frames:[Frame],period:f64) -> Option<Decision> {
+    let side = slot_side(w.slot)
+    if side.is_empty() || st.digits.contains(w.wid) {return .None}
+    let teams = if side == "red" {p.roster.red.clone()} else {p.roster.blue.clone()}
+    if teams.len() != 3 || !eligible(st.shots[w.wid],p.roster,side) {return .None}
+    let prefix = if side == "red" {"R"} else {"B"}
+    let named = Set.new<str>()
+    let strength = 1.0
+    for i in 1..4u64 {
+        let partner = "$prefix$i"
+        if partner == w.slot {continue}
+        let largest:Vec<u64> = []
+        let best:Option<u64> = .None
+        for candidate in st.windows {
+            if candidate.slot != partner {continue}
+            let .Some(d) = st.digits.get_view(candidate.wid) else {continue}
+            if d.p < 0.85 || !teams.contains(d.team) {continue}
+            let shared = intersection(w.idx,candidate.idx)
+            if shared.len().to_f64()*period >= 1.0-1e-9 && shared.len() > largest.len() {
+                largest = move shared
+                best = .Some(candidate.wid)
+            }
+        }
+        if !separated(frames,largest,w.slot,partner) {return .None}
+        let d = st.digits.get(best ?? return .None) ?? return .None
+        if !named.insert(d.team.clone()) {return .None}
+        strength = std.num.min(strength,d.p)
+    }
+    if named.len() != 2 {return .None}
+    let team = for t in teams {if !named.contains(t) {break t.clone()}} else {return .None}
+    for other in st.windows {
+        if other.slot == w.slot {continue}
+        let .Some(d) = st.digits.get_view(other.wid) else {continue}
+        if d.team == team && !intersection(w.idx,other.idx).is_empty() {return .None}
+    }
+    .Some(Decision {team:move team,p:strength,rank:-1})
+}
+
+priv fn elimination_anchors(mut st:Stage,p:Params,frames:[Frame]) needs {vision.Media} fails {Abort} {
+    let period = frame_period_s(frames,p.fps) ?? return
+    let found = Map.new<str,Vec<AnchorPick>>()
+    for w in st.windows {
+        let d = anchor_team(w,st,p,frames,period) ?? continue
+        let ks = st.shots[w.wid].wide.keys()
+        ks.sort()
+        for j in even_picks(ks.len(),3) {
+            let k = ks[j]
+            found.push_entry(d.team.clone(),AnchorPick {wid:w.wid,frame:w.samples[k-1].to_i64(),k:k,p:d.p})
+        }
+    }
+    for team in found.keys_view() {
+        let picks = found.get(team) ?? continue
+        picks.sort_by(earlier_anchor)
+        for j in even_picks(picks.len(),3) {
+            let a = picks[j]
+            let shot = st.shots[a.wid]
+            for i in 0..shot.ks.len() {
+                if shot.ks[i] == a.k {
+                    let anchor = store_anchor(frames,st.windows[a.wid],shot.images[i],a,storage.KIND_ELIM,team,p.roster.side(team))?
+                    st.anchors.push(move anchor)
+                    break
+                }
+            }
+        }
+    }
+}

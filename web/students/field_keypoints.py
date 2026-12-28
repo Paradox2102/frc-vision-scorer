@@ -27,7 +27,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from web.device import best_device
-from web.field.keypoints_2026 import NUM_KEYPOINTS_2026, SEASON_2026
+
+# Original checkpoint defaults. Blood validates the model metadata against
+# the selected field's actual landmarks before requesting predictions.
+SEASON_2026 = "2026-rebuilt-welded"
+NUM_KEYPOINTS_2026 = 55
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
@@ -205,9 +209,10 @@ class FieldKeypointDetector:
         self._std = torch.tensor(IMAGENET_STD, device=self.device).view(1, 3, 1, 1)
 
     @torch.inference_mode()
-    def predict(self, bgr: np.ndarray, *, tta_scale: bool = False) -> KeypointPrediction:
-        th, tw = self.input_hw
-        canvas, scale, (px, py) = letterbox_image(bgr, self.input_hw)
+    def predict_canvas(self, canvas: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return the model's normalized coordinates and scores on an RGB input."""
+        if canvas.shape != (*self.input_hw, 3):
+            raise ValueError("field model input dimensions do not match the checkpoint")
         x = torch.from_numpy(canvas).to(self.device, non_blocking=True).permute(2, 0, 1).float().div_(255.0).unsqueeze(0)
         x = (x - self._mean) / self._std
 
@@ -216,6 +221,13 @@ class FieldKeypointDetector:
         coords_norm = out["coords_norm"][0].float().cpu().numpy()
         vis_prob = torch.sigmoid(out["vis_logits"][0].float()).cpu().numpy()
         peak_prob = out["peak_prob"][0].float().cpu().numpy()
+
+        return coords_norm, vis_prob, peak_prob
+
+    def predict(self, bgr: np.ndarray, *, tta_scale: bool = False) -> KeypointPrediction:
+        th, tw = self.input_hw
+        canvas, scale, (px, py) = letterbox_image(bgr, self.input_hw)
+        coords_norm, vis_prob, peak_prob = self.predict_canvas(canvas)
 
         # Map back to original image coordinates
         u = (coords_norm[:, 0] * tw - px) / scale

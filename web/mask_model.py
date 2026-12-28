@@ -138,6 +138,19 @@ class MaskModel:
                     }
                 )
 
+    def _active_ids(self):
+        """Actual SAM 3 membership can change during propagation."""
+        lookup = getattr(self.model, "_get_session", None)
+        if lookup is None or self.session is None:
+            return None
+        state = lookup(self.session)["state"]
+        ids = (state.get("tracker_metadata") or {}).get("obj_ids_per_gpu")
+        return (
+            set()
+            if ids is None
+            else {int(i) for gpu in ids for i in _numpy(gpu).reshape(-1)}
+        )
+
     def dispatch(self, op, opts):
         if op == "sam_next":
             item = next(self.iterator, None)
@@ -203,10 +216,35 @@ class MaskModel:
                         }
                     )
                     return {"refused": result.get("outputs", {}) is None}
+            elif op == "sam_state":
+                current = self._active_ids()
+                model = getattr(self.model, "model", None)
+                if current is None or not hasattr(model, "add_action_history"):
+                    return {}
+                state = self.model._get_session(self.session)["state"]
+                actions = reversed(state.get("action_history") or [])
+                last = next(
+                    (a for a in actions if "propagation" in a.get("type", "")), {}
+                )
+                return {
+                    "active_ids": sorted(current),
+                    "propagated": [int(i) for i in (last.get("obj_ids") or [])],
+                }
+            elif op == "sam_refine":
+                state = self.model._get_session(self.session)["state"]
+                self.model.model.add_action_history(
+                    state,
+                    action_type="refine",
+                    frame_idx=opts["index"],
+                    obj_ids=[opts["id"]],
+                )
             elif op == "sam_retire":
                 if self.sam2:
                     self.model.remove_object(self.session, opts["id"])
                 else:
+                    active = self._active_ids()
+                    if active is not None and opts["id"] not in active:
+                        return {"refused": True}
                     self.model.handle_request(
                         {
                             "type": "remove_object",

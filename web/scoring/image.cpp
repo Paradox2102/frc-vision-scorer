@@ -63,3 +63,37 @@ extern "C" int pximage_contour(const uint8_t *src, size_t n, uint32_t w, uint32_
         return int(reduced.size());
     } catch (...) { return 0; }
 }
+
+extern "C" int pximage_hsv(const uint8_t *src, size_t n,
+    uint8_t *dst, size_t m) noexcept {
+    if (!n || n % 3 || n != m || n > 3ULL*32768*32768) return 0;
+    try {
+        cv::cvtColor(view(src,n/3,1,CV_8UC3),view(dst,n/3,1,CV_8UC3),cv::COLOR_BGR2HSV);
+        return 1;
+    } catch (...) { return 0; }
+}
+
+extern "C" int pximage_polygon(const int32_t *xy, size_t n,
+    uint32_t w, uint32_t h, int shift, uint8_t *mask, size_t m) noexcept {
+    if (!grid(m,w,h) || n < 6 || n % 2 || n > 65536 || shift < 0 || shift > 16) return 0;
+    try {
+        std::vector<cv::Point> pts;
+        for (size_t i=0; i<n; i+=2) pts.emplace_back(xy[i],xy[i+1]);
+        auto p = static_cast<const cv::Point*>(pts.data());
+        int count = int(pts.size());
+        cv::fillPoly(view(mask,w,h,CV_8UC1),&p,&count,1,cv::Scalar(1),cv::LINE_8,shift);
+        return 1;
+    } catch (...) { return 0; }
+}
+
+extern "C" int pximage_morph(const uint8_t *src, size_t n, uint32_t w,
+    uint32_t h, int radius, int ellipse, uint8_t *dst, size_t m) noexcept {
+    if (!grid(n,w,h) || n != m || radius < -256 || radius > 256) return 0;
+    try {
+        int k = 2*std::abs(radius)+1;
+        auto element = cv::getStructuringElement(ellipse ? cv::MORPH_ELLIPSE : cv::MORPH_RECT,{k,k});
+        cv::morphologyEx(view(src,w,h,CV_8UC1),view(dst,w,h,CV_8UC1),
+                         radius < 0 ? cv::MORPH_ERODE : cv::MORPH_DILATE, element);
+        return 1;
+    } catch (...) { return 0; }
+}

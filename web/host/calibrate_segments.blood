@@ -1,0 +1,196 @@
+namespace host
+
+priv fn inspect_segment(req:CornerRequest,panel:inference.View,field:vision.FieldModel,epoch:vision.Version,
+                        mirrors:[vision.CameraLayout],index:u64,returned:bool) -> CornerReview
+        needs {std.sys.Fs,std.sys.Clock,std.sys.Env,vision.Media,hud.Draw,vision.TagJudge,vision.KeypointDetector} {
+    if req.main {
+        if index == 0 { return CornerReview{status:"kept",reason:"The start-of-match drift check covers this segment."} }
+        let rows = vision.alignment_samples(req.video,panel.view,mirrors,field,req.lo,req.hi,alignment_count()) ?? []
+        return main_review(req,panel,field,epoch,rows,!req.retile && !returned)
+    }
+    let checked = vision.inspect_cameras(req.video,req.lo,req.hi,[panel.view.clone()],mirrors,field,false) ?? Map.new()
+    let .Some(check) = checked.lookup(panel.view.name) else {
+        return CornerReview{status:"dropped",reason:"No usable frames for the segment check."}
+    }
+    assess_corner(req,panel,field,epoch,check)
+}
+
+priv fn active_panel(view:inference.View,index:u64,window:[u64]) -> inference.View {
+    let next = view.clone()
+    let name = view.view.physical_camera()
+    next.view.name = vision.slice_name(name,index)
+    next.view.camera = .Some(move name)
+    next.view.active_from_frame = .Some(std.num.max(view.view.active_from_frame ?? 0,window[0]))
+    next.view.active_until_frame = .Some(std.num.min(view.view.active_until_frame ?? (window[1]+1),window[1]+1))
+    next
+}
+
+priv fn segment_log(event:str,camera:str,key:str,rows:[std.json.Value],gaps:Vec<Vec<u64>>,used:u64)
+        -> std.json.Value needs {std.sys.Fs} {
+    let file = "${per_prefix(event,camera)}.json"
+    let log = c_read(file)
+    let summary = c_map(c_item(log,key))
+    let compact:Vec<std.json.Value> = []
+    for row in rows {
+        let full = c_map(row)
+        let short:Map<str,std.json.Value> = Map.new()
+        for item in ["from_frame","until_frame","status","version_id","reason"] { short.insert(item.clone(),c_item(full,item)) }
+        compact.push(cj(short))
+    }
+    cp_field(mut summary,"segments",compact)
+    cp_field(mut summary,"gaps",gaps)
+    let prior = text_field(summary,"reason")
+    summary.insert("reason",.Str("Camera moved mid-match. $used of ${rows.len()} steady segments used. $prior"))
+    cp_field(mut log,key,summary)
+    c_save(file,log) ?? ()
+    summary.insert("status",c_item(summary,"job_outcome"))
+    cj(summary)
+}
+
+priv fn slice_views(job:Job,info:vision.VideoInfo,panel:inference.View,field:vision.FieldModel,
+                    mirrors:[vision.CameraLayout],report:vision.CameraSegments,mut selected:Map<str,str>,
+                    mut record:Map<str,std.json.Value>,mut metadata:Map<str,std.json.Value>) -> Vec<inference.View>
+        needs {std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Random,vision.Media,hud.Draw,vision.TagJudge,vision.KeypointDetector} {
+    let event = text_field(job.event.data,"event_key")
+    let key = job.input.key
+    let name = panel.view.name
+    let main = vision.is_main_camera(name)
+    if !report.moved() {
+        record.insert("status",.Str("steady"))
+        return [panel.clone()]
+    }
+    if report.segments.is_empty() {
+        record.insert("status",.Str("no_steady_segment"))
+        if main { return [panel.clone()] }
+        return []
+    }
+    if event.is_empty() || key.is_empty() || (!main && !inference.enabled(job.input.config,"corner_per_match_calib",true)) {
+        record.insert("status",.Str("not_calibrated"))
+        return [panel.clone()]
+    }
+    let versions = c_versions(event,name)
+    let chosen = vision.select_version(versions,selected.lookup(name))
+    let .Some(epoch) = chosen else { record.insert("status",.Str("unsliced")); return [panel.clone()] }
+    let retile:Vec<u64> = []
+    let last:u64 = 0
+    for i in 0..report.segments.len() {
+        if report.movement_after(i,false) { retile.push(i) } else { last = i }
+    }
+    if !retile.is_empty() { cp_field(mut record,"retile_segments",retile) }
+    let windows = report.windows(inference.number(job.input.config,"camera_segments_bridge_px",24.0))
+    if !windows.gaps.is_empty() {
+        let gaps = c_map(c_item(metadata,"camera_gaps"))
+        cp_field(mut gaps,name,windows.gaps)
+        cp_field(mut metadata,"camera_gaps",gaps)
+    }
+    if !windows.bridged.is_empty() { cp_field(mut record,"bridged_gaps",windows.bridged) }
+    let slices:Vec<inference.View> = []
+    let rows:Vec<std.json.Value> = []
+    let ids:Vec<std.json.Value> = []
+    let previous = panel.clone()
+    let prior = epoch.clone()
+    for i in 0..report.segments.len() {
+        let start = std.sys.Clock.now()
+        let seg = report.segments[i]
+        let window = windows.windows[i]
+        let request = camera_request(job,panel,mirrors,seg[0],seg[1],info.fps)
+        request.segment = true
+        request.last = i == last
+        request.retile = retile.contains(i)
+        let review = inspect_segment(request,previous,field,prior,mirrors,i,report.movement_after(i,true))
+        let candidate = previous.clone()
+        let endgame = if main { std.json.Value.Null } else { c_item(metadata,"endgame_cutoff") }
+        let result = store_corner(request,mut candidate,prior,mut review,mut selected,start,endgame)
+        let row = c_map(result)
+        cp_field(mut row,"from_frame",window[0])
+        cp_field(mut row,"until_frame",window[1]+1)
+        cp_field(mut row,"steady",seg)
+        rows.push(cj(row))
+        if review.status == "dropped" { continue }
+        slices.push(active_panel(candidate,i,window))
+        if main {
+            let interval:Map<str,std.json.Value> = Map.new()
+            for k in ["from_frame","until_frame","version_id"] { interval.insert(k.clone(),c_item(row,k)) }
+            ids.push(cj(interval))
+            previous = move candidate
+            if review.status == "adopted" {
+                if previous.view.calibration is .Some(changed) {
+                    prior.version_id = text_field(row,"version_id")
+                    prior.calibration = changed.clone()
+                }
+            }
+        }
+    }
+    let summary = segment_log(event,name,key,rows,report.gaps,slices.len())
+    if main { cp_field(mut metadata,"calibration_segments",ids) }
+    else {
+        let corners = c_map(c_item(metadata,"corner_calibration"))
+        corners.insert(name.clone(),move summary)
+        cp_field(mut metadata,"corner_calibration",corners)
+    }
+    record.insert("status",.Str("sliced"))
+    cp_field(mut record,"slices",rows)
+    slices
+}
+
+priv fn segment_views(job:Job,info:vision.VideoInfo,plan:inference.Windows,field:vision.FieldModel,
+                      mut views:ViewPlan,mut selected:Map<str,str>)
+        needs {std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Random,vision.Media,hud.Draw,vision.TagJudge,vision.KeypointDetector} {
+    if !inference.enabled(job.input.config,"camera_segments",false) || plan.ranges.is_empty() { return }
+    let config = vision.SegmentConfig{
+        move_px:inference.number(job.input.config,"camera_segments_move_px",8.0),
+        min_segment_s:inference.number(job.input.config,"camera_segments_min_segment_s",4.0)}
+    let first = plan.ranges[0].first
+    let last = plan.ranges[plan.ranges.len()-1].last
+    let cutoff = last
+    for v in views.views {
+        if vision.is_main_camera(v.view.name) { continue }
+        if v.view.active_until_frame is .Some(end) { if end > first+1 { cutoff = std.num.min(cutoff,end-1) } }
+    }
+    let groups:Vec<u64> = if cutoff == last { [last] } else { [last,cutoff] }
+    let found:Map<str,vision.CameraSegments> = Map.new()
+    let start = std.sys.Clock.now()
+    let errors:Vec<str> = []
+    for hi in groups {
+        let panels:Vec<vision.CameraView> = []
+        for v in views.views {
+            if v.calibration.is_none() { continue }
+            if cutoff != last && vision.is_main_camera(v.view.name) != (hi == last) { continue }
+            panels.push(v.view.clone())
+        }
+        let detections = vision.find_camera_segments(job.input.video,panels,views.mirrors,first,hi,field.tag_family,config) ?? {
+            errors.push("Could not inspect camera moves from frame $first through $hi.")
+            continue
+        }
+        for name in detections.keys_view() { found.insert(name.clone(),detections.get(name) ?? continue) }
+    }
+    let log:Map<str,std.json.Value> = Map.new()
+    let cameras:Map<str,std.json.Value> = Map.new()
+    let active:Vec<inference.View> = []
+    for panel in views.views {
+        let name = panel.view.name
+        let .Some(report) = found.lookup(name) else { active.push(panel.clone()); continue }
+        let record = c_map(cj(report))
+        let slices = slice_views(job,info,panel,field,views.mirrors,report,mut selected,mut record,mut views.report)
+        for item in slices { active.push(item.clone()) }
+        cp_field(mut cameras,name,record)
+    }
+    views.views = move active
+    cp_field(mut log,"cameras",cameras)
+    cp_field(mut log,"seconds",(elapsed_s(start)*10.0).round_ties_even()/10.0)
+    let range:Vec<u64> = [first,last]
+    cp_field(mut log,"frame_range",range)
+    let corner_range:Vec<u64> = [first,cutoff]
+    cp_field(mut log,"corner_frame_range",corner_range)
+    if views.report.contains("endgame_cutoff") { log.insert("endgame_cutoff",c_item(views.report,"endgame_cutoff")) }
+    if !errors.is_empty() { cp_field(mut log,"errors",errors) }
+    cp_field(mut views.report,"camera_segments",log)
+}
+
+test "camera slices preserve physical identity and intersect an endgame cutoff" {
+    let crop = vision.Rect{x:0,y:10,width:80,height:40}
+    let base = inference.View{view:vision.CameraView{name:"corner_left",crop:crop,masks:[],active_until_frame:.Some(95)},weights:""}
+    let slice = active_panel(base,2,[80,110])
+    assert slice.view.name == "corner_left~2" && slice.view.physical_camera() == "corner_left"
+    assert !slice.view.active_at(79) && slice.view.active_at(80) && slice.view.active_at(94) && !slice.view.active_at(95)
+}

@@ -1,7 +1,7 @@
 namespace scoring
 
 pub struct Game {
-    cfg:Config, floor:Floor, launch:LaunchState, air:Air
+    cfg:Config, floor:Floor, launch:LaunchState, air:Air, reef:Reef
     recent:Vec<RawFrame> = []
     blue:ScoreFilter = ScoreFilter {}, red:ScoreFilter = ScoreFilter {}
     points:Map<str,i64> = Map.new(), deferred:Vec<Deferred> = []
@@ -20,7 +20,7 @@ pub fn start(cfg:Config) -> Game {
                       alliances:cfg.alliances.clone()}
     let floor = begin_floor(cfg)
     let air = init_air(cfg,floor)
-    Game {cfg:cfg.clone(),timeline:t,floor:floor,launch:new_launch(),air:air}
+    Game {cfg:cfg.clone(),reef:new_reef(cfg),timeline:t,floor:floor,launch:new_launch(),air:air}
 }
 
 pub struct Hub {side:str,x:f64,y:f64,x0:f64,y0:f64,x1:f64,y1:f64}
@@ -184,6 +184,7 @@ priv fn award(mut game:Game,mut events:Vec<std.json.Value>,robots:Vec<Player>,in
 
 /// Feed skipped video frames to the adaptive high-frequency tracker.
 pub fn observe(mut game:Game,frame:vision.Frame,frame_num:i64) needs {ImageOps,vision.Media} {
+    if game.cfg.year == 2025 {reef_step(mut game.reef,game.cfg,frame,frame_num,Map.new()); return}
     if game.floor.views.is_empty() || !frame.valid() {return}
     let t = frame_num.to_f64()/game.air.fps
     if t <= game.air.until {raw_step(mut game.air,game.floor,game.launch,mut game.timeline,game.cfg,frame,frame_num,Map.new())}
@@ -209,6 +210,7 @@ pub fn step_views(mut game:Game,frame:vision.Frame,data:FrameData,views:Map<str,
 priv fn score_views(mut game:Game,frame:vision.Frame,data:FrameData,views:Map<str,vision.Frame>) -> Update needs {ImageOps,vision.Media} {
     let t = data.frame_num.to_f64()/std.num.max(1.0,game.cfg.fps)
     let input = data.clone()
+    reef_step(mut game.reef,game.cfg,frame,data.frame_num,views)
     if !game.floor.views.is_empty() {
         prepare(mut game,frame,data,views,false)
         if input.launches is .Null {input.launches = resolve_launch(mut game.launch,game.floor.field,t,data.launch_net)}
@@ -257,6 +259,7 @@ pub fn finish(mut game:Game,replay:std.json.Value) -> std.json.Value {
     game.complete = fallback(jstr(replay,"status"),"complete") == "complete"
     game.frames = replay.get("frames") ?? .Null
     let summary:Map<str,std.json.Value> = Map.new()
+    finish_reef(mut game.reef,game.cfg,game.frames,mut summary)
     let labels:Option<Vec<LabeledFrame>> = .None
     if game.frames.len() > 0 && enabled(game.cfg.settings,"fuel_final_labels",true) {
         labels = .Some(final_labels(game.frames,game.cfg))
@@ -282,6 +285,7 @@ pub fn finish(mut game:Game,replay:std.json.Value) -> std.json.Value {
 
 pub fn write_sidecars(game:Game,dir:str) needs {std.sys.Fs} {
     save_fuel(game,dir)
+    save_reef(game,dir)
     if !game.complete {return}
     let cfg = game.cfg
     if cfg.settings.get_view("robot_height_sidecar") is .Some(_) && !jbool(cfg.settings,"robot_height_sidecar") {return}

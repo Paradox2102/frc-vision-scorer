@@ -1,0 +1,166 @@
+namespace launch
+
+priv const SETUP_APP:str = ".venv/bin/python"
+priv const SETUP_JUDGE:str = ".venv-gemma4/bin/python"
+priv const SETUP_BUMPER:str = "runs/train/frc_bumpers_2026cur_v3/weights/best.pt"
+priv const SETUP_MARKER:str = ".parallax-installing"
+priv const SETUP_STAMP:str = ".parallax-requirements"
+
+priv fn setup_error(detail:str) -> Error {Error {message:detail.clone()}}
+priv fn setup_local(plan:Plan) -> bool {plan.reader == "local" && plan.backend == "CUDA"}
+
+priv fn setup_files(local:bool) -> Vec<str> {
+    let paths:Vec<str> = [
+        "runs/train/det_v5_yolo26l_1280/weights/best.pt",
+        "runs/train/det_v5_rtdetrl_1024/weights/best.pt",
+        SETUP_BUMPER,
+        "data/teacher/models/s1_digits.pt",
+        "data/teacher/models/s4_embedder.pt",
+        "data/teacher/models/field_keypoints_2026.pt"
+    ]
+    if local {paths.push("data/teacher/models/frc_judge_e4b_v3.tar")}
+    paths
+}
+
+pub fn missing_weights(root:str,local:bool) -> Vec<str> needs {std.sys.Fs} {
+    let missing:Vec<str> = []
+    for name in setup_files(local) {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(std.path.join(root,name))) ?? { missing.push(name.clone()); continue }
+        if st.kind != .File || st.len < 1024 {missing.push(name.clone())}
+    }
+    missing
+}
+
+priv fn setup_wheels(backend:str,arch:str) -> str {
+    if backend == "ROCm" {return "rocm7.1"}
+    if backend == "MPS" {return "Metal"}
+    if arch == "aarch64" || arch == "arm64" {"cu130"} else {"cu128"}
+}
+
+priv fn setup_requirements(python:str,backend:str) -> Vec<str> {
+    if python == SETUP_JUDGE { return ["deploy/runpod/requirements-gemma-judge.txt"] }
+    let paths:Vec<str> = ["deploy/runpod/requirements-runpod.txt","deploy/runpod/requirements-runpod-overrides.txt","deploy/runpod/requirements-runpod-git.txt"]
+    if backend == "MPS" { paths.push("deploy/mac/requirements-mac-overrides.txt") }
+    paths
+}
+
+pub fn fingerprint(root:str,python:str,backend:str,arch:str) -> str needs {std.sys.Fs} {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(setup_wheels(backend,arch))
+    if python == SETUP_APP {buf.push_str("wheel\npytest==8.4.2")}
+    for path in setup_requirements(python,backend) {
+        let pins = std.sys.Fs.read(std.path.join(root,path)) ?? continue
+        buf.push_bytes(pins)
+    }
+    std.enc.hex_32(std.crypto.sha256(buf.view_of()))
+}
+
+priv fn setup_dir(python:str) -> str {if python == SETUP_JUDGE {".venv-gemma4"} else {".venv"}}
+
+priv fn setup_state(root:str,python:str,backend:str,arch:str) -> str needs {std.sys.Fs} {
+    let directory = std.path.join(root,setup_dir(python))
+    if !(std.sys.Fs.exists(directory) ?? false) {return "missing"}
+    if std.sys.Fs.exists("$directory/$SETUP_MARKER") ?? false {return "interrupted"}
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(std.path.join(root,python))) ?? return "broken"
+    if st.kind != .File {return "broken"}
+    let path = "$directory/$SETUP_STAMP"
+    if !(std.sys.Fs.exists(path) ?? false) {return "existing"}
+    let actual = (std.sys.Fs.read_text(path) ?? "").trim()
+    if actual != fingerprint(".",python,backend,arch) {"outdated"} else {"current"}
+}
+
+priv fn setup_disk(root:str) -> i64 needs {std.sys.Process} {
+    let lines = probe(["df","-Pk",root.clone()]).lines()
+    if lines.len() < 2 {return 0}
+    let columns:Vec<str> = []
+    for word in lines[lines.len()-1].split(" ") {if !word.is_empty() {columns.push(word.clone())}}
+    if columns.len() < 4 {return 0}
+    (std.num.parse_i64(columns[3]) ?? 0)/1048576
+}
+
+priv fn setup_tool(plan:Plan,key:str,default_:bool) -> bool {
+    let tools = plan.installation.get("tools") ?? return default_
+    (tools.get(key) ?? .Null).as_bool() ?? default_
+}
+
+pub fn install_blocker(plan:Plan,repair:bool) -> str {
+    if !plan.install_issue.is_empty() {return plan.install_issue.clone()}
+    if plan.runtime == "docker" {
+        if repair {return "Use Install to rebuild the Docker image."}
+        if !setup_tool(plan,"docker",false) {return "Install Docker with Compose and GPU support."}
+    } else if !setup_tool(plan,"uv",false) {return "Install uv first. See the native setup guide."}
+    if !setup_tool(plan,"git-lfs",true) {return "Install Git LFS to download the missing model files."}
+    ""
+}
+
+priv fn setup_json<T:std.Json>(value:T) -> std.json.Value {std.json.Value.parse(std.json.encode(value)) ?? .Null}
+
+pub fn installation(mut plan:Plan,inputs:Map<str,str>) needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
+    let root = model_root()
+    let docker = plan.runtime == "docker"
+    let local = setup_local(plan)
+    let backend = plan.backend.clone()
+    let arch = plan.hardware.arch.clone()
+    let weights = missing_weights(root,local)
+    plan.missing = []
+    plan.disk = setup_disk(root)
+    plan.probe_issue = plan.install_issue.clone()
+    plan.benchmark_issue = plan.install_issue.clone()
+    let keys:Vec<str> = if docker {["docker"]} else {["uv","git","ffmpeg","tesseract","deno"]}
+    if !weights.is_empty() {keys.push("git-lfs")}
+    let tools = Map.new<str,bool>()
+    for tool in keys {tools.insert(tool.clone(),std.sys.which(tool,.AllowScripts).is_some())}
+    let source = "Diagnostics only"
+    let environments = Map.new<str,str>()
+    let sources:Vec<str> = []
+    let setup = Map.new<str,std.json.Value>()
+    let valid = plan.install_issue.is_empty()
+    if docker {
+        let recipe = if backend == "ROCm" {"Dockerfile.rocm"} else {"Dockerfile"}
+        source = "$backend Compose image"
+        sources = ["compose.yaml","deploy/docker/gpu.yaml","deploy/docker/$recipe"]
+        if valid {
+            let image = if backend == "ROCm" {"PARALLAX_ROCM_IMAGE"} else {"PARALLAX_IMAGE"}
+            let pull = !(inputs.get(image) ?? "").is_empty()
+            setup.insert("pull",.Bool(pull))
+            if pull {source = "Configured $backend image ($image)"}
+            if !(tools.get("docker") ?? false) {
+                plan.probe_issue = "Install Docker with Compose and GPU support."
+                plan.missing.push(plan.probe_issue.clone())
+            }
+        }
+    } else {
+        if backend != "CPU" {
+            source = "Python 3.12 · ${setup_wheels(backend,arch)}"
+            for python in [SETUP_APP,SETUP_JUDGE] {
+                if python == SETUP_JUDGE && !local {continue}
+                let directory = setup_dir(python)
+                let state = setup_state(root,python,backend,arch)
+                environments.insert(directory.clone(),state.clone())
+                sources.append_cloned(setup_requirements(python,backend))
+                if !valid {continue}
+                if state == "missing" || state == "interrupted" || state == "broken" {
+                    let issue = "Install the $directory environment ($state)."
+                    if python == SETUP_APP {plan.probe_issue = issue.clone()}
+                    plan.missing.push(move issue)
+                } else if state == "outdated" {plan.notes.push("Dependencies changed for $directory. Use Repair to apply the current pins.")}
+            }
+        }
+        if valid {
+            for program in ["ffmpeg","tesseract","deno"] {
+                if !(tools.get(program) ?? false) {plan.notes.push("Missing system tool: $program. See the installation guide.")}
+            }
+        }
+    }
+    setup.insert("source",.Str(move source))
+    setup.insert("environments",setup_json(environments))
+    setup.insert("requirements",setup_json(sources))
+    setup.insert("tools",setup_json(tools))
+    setup.insert("weights",setup_json(weights))
+    plan.installation = setup_json(setup)
+    setup.insert("blocked",.Str(install_blocker(plan,false)))
+    plan.installation = setup_json(setup)
+    if !valid {return}
+    plan.benchmark_issue = if weights.contains(SETUP_BUMPER) {"Install the bumper detector weights first."} else {plan.probe_issue.clone()}
+    if !weights.is_empty() {plan.missing.push("Install ${weights.len()} missing model file(s) with Git LFS.")}
+}

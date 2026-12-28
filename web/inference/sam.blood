@@ -23,6 +23,10 @@ priv fn sam_op<T:std.Json>(mut worker:Worker,op:str,model:str,value:T) -> Predic
 }
 
 pub fn sam_load(mut w:Worker,config:Map<str,std.json.Value>) needs {std.sys.Env,std.sys.Fs} fails {Error} {
+    let _=sam_capacity(mut w,config)?
+}
+
+pub fn sam_capacity(mut w:Worker,config:Map<str,std.json.Value>) -> u64 needs {std.sys.Env,std.sys.Fs} fails {Error} {
     let backend=(config.get("tracking_backend") ?? .Null).as_str() ?? "sam3"
     let multiplex=enabled(config,"sam3_multiplex",false)
     let path=""
@@ -46,7 +50,7 @@ pub fn sam_load(mut w:Worker,config:Map<str,std.json.Value>) needs {std.sys.Env,
         compile:enabled(config,"sam3_compile",false),capacity:if multiplex{64}else{20},
         skip_heads:enabled(config,"sam3_skip_detector_heads",true),
         workers:number(config,"sam3_frame_load_workers",0.0).to_u64()}
-    let _=sam_op(mut w,"sam_load",path,settings)?
+    sam_op(mut w,"sam_load",path,settings)?.free_bytes
 }
 
 pub fn sam_open(mut w:Worker,folder:str) fails {Error} {
@@ -64,6 +68,22 @@ pub fn sam_prompt(mut w:Worker,frame:u64,oid:u64,b:Box,width:u32,height:u32,sam2
 
 pub fn sam_propagate(mut w:Worker,start:u64,span:u64,reverse:bool) fails {Error} {
     let _=sam_op(mut w,"sam_stream","",Stream{start:start,span:span,reverse:reverse})?
+}
+
+// Resume interrupted propagation without a new conditioning frame. A fresh
+// prompt would reset the confidence and change every surviving object's mask.
+priv fn resume_mask_ids(mut w:Worker) -> Set<u64> fails {Error} {
+    let state=sam_op(mut w,"sam_state","",Map.new<str,u64>())?
+    let carry=Set.new<u64>()
+    for id in state.propagated {if state.active_ids.contains(id) {let _=carry.insert(id)}}
+    carry
+}
+
+priv fn refine_mask(mut w:Worker,oid:u64,index:u64) fails {Error} {
+    let data:Map<str,u64>=Map.new()
+    data.insert("index",index)
+    data.insert("id",oid)
+    let _=sam_op(mut w,"sam_refine","",data)?
 }
 
 pub fn sam_retire(mut w:Worker,oid:u64) fails {Error} {

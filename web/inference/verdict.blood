@@ -1,0 +1,98 @@
+namespace inference
+
+pub struct TrackPoint {
+    n:i64,p:vision.XY,id:u64,overlap:bool=false,confirmed:bool=false, tick:u64=0,boundary:bool=false
+}
+pub struct Verdict {
+    kind:str, removed:Vec<(i64,i64)>=[]
+}
+
+pub fn Verdict.allows(v:Verdict,n:i64) -> bool {
+    if v.kind!="robot" {return false}
+    for (lo,hi) in v.removed {if lo<=n && n<=hi {return false}}
+    true
+}
+
+pub fn person_overlap(t:Track,scene:Scene,fused:Vec<Fused>,threshold:f64) -> bool {
+    let idx=t.detection ?? return false
+    let main=fused[idx].box ?? return false
+    let cam=scene.cameras.get_view("main") ?? return false
+    for b in cam.persons {
+        if b.len()!=4 {continue}
+        if main.ios(Box{x1:b[0],y1:b[1],x2:b[2],y2:b[3]})>=threshold {return true}
+    }
+    false
+}
+
+priv fn median(mut data:Vec<f64>) -> f64 {
+    std.perf.stats.sort_f64(mut data)
+    (data[data.len()/2]+data[(data.len()-1)/2])*0.5
+}
+
+// Compare disjoint median windows: an out-and-back trip still counts as
+// motion, but a single noisy point cannot establish a moving robot.
+pub fn classify_track(rows:Vec<TrackPoint>,lo:u64,hi:u64,window:u64,min_motion:f64,person_frac:f64) -> str {
+    let count:u64=0
+    for i in lo..hi {
+        if rows[i].confirmed {return "robot"}
+        if rows[i].overlap {count+=1}
+    }
+    if count.to_f64()>=(hi-lo).to_f64()*person_frac {return "human"}
+    if window==0 || hi-lo<2*window {return "static"}
+    let centers:Vec<vision.XY>=[]
+    let xs:Vec<f64>=[]
+    let ys:Vec<f64>=[]
+    for i in lo..hi {
+        xs.push(rows[i].p.x)
+        ys.push(rows[i].p.y)
+        if xs.len()!=window {continue}
+        let center=vision.xy(median(mut xs),median(mut ys))
+        for before in centers {if before.distance(center)>min_motion {return "robot"}}
+        centers.push(center)
+        xs.clear()
+        ys.clear()
+    }
+    "static"
+}
+
+pub fn track_verdict(rows:Vec<TrackPoint>,fps:f64,window:u64,min_motion:f64,person_frac:f64,split:bool) -> Verdict {
+    let v=Verdict{kind:classify_track(rows,0,rows.len(),window,min_motion,person_frac)}
+    if !split || v.kind!="robot" || rows.is_empty() || fps<=0.0 {return v}
+    let start:u64=0
+    let keep=false
+    for i in 1..=rows.len() {
+        if i!=rows.len() {
+            let seconds=(rows[i].n-rows[i-1].n).to_f64()/fps
+            let distance=rows[i-1].p.distance(rows[i].p)
+            if distance<=2.5 || (seconds<=1.0 && distance<=8.0*seconds) {continue}
+        }
+        if classify_track(rows,start,i,window,min_motion,person_frac)=="robot" {keep=true}
+        else {v.removed.push((rows[start].n,rows[i-1].n))}
+        start=i
+    }
+    // A jump alone is never enough evidence to throw an entire slot away.
+    if !keep {v.removed=[]}
+    v
+}
+
+test "person overlap wins over movement but team confirmation wins over person overlap" {
+    let a:Vec<TrackPoint>=[]
+    for i in 0..12u64 {
+        a.push(TrackPoint{n:i.to_i64(),p:vision.xy(i.to_f64(),0.0),id:1,overlap:i%2==0})
+    }
+    assert classify_track(a,0,12,3,0.75,0.5)=="human"
+    a[3].confirmed=true
+    assert classify_track(a,0,12,3,0.75,0.5)=="robot"
+}
+
+test "reject the stationary fragment after a teleport but keep both when neither has motion" {
+    let a:Vec<TrackPoint>=[]
+    for i in 0..18u64 {
+        let x=if i<6 {0.0}else if i<12 {1.5}else{6.0}
+        a.push(TrackPoint{n:i.to_i64(),p:vision.xy(x,1.0),id:1})
+    }
+    let v=track_verdict(a,10.0,3,0.75,0.5,true)
+    assert v.allows(11) && !v.allows(12) && !v.allows(17)
+    for i in 0..6u64 {a[i].p=vision.xy(1.5,1.0)}
+    assert track_verdict(a,10.0,3,0.75,0.5,true).removed.is_empty()
+}

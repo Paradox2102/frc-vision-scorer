@@ -1,0 +1,239 @@
+namespace host
+
+// Track discontinuities are candidate changes of physical robot. A new ID
+// by itself is insufficient: appearance rejection also happens mid-track.
+priv struct TrackPart {
+    slot:u64, first:i64,last:i64, begin:vision.XY,end:vision.XY
+    points:Map<i64,vision.XY>=Map.new(), votes:Map<str,f64>=Map.new()
+    team:str="",source:str="none",support:f64=0.0,margin:f64=0.0
+}
+priv struct Prior {idx:u64,score:f64,size:u64=0}
+priv struct Link {to:u64,cost:f64}
+priv struct Spread {anchor:u64,hops:Vec<u64>=[],stopped:bool=false}
+
+priv fn priority(a:Prior,b:Prior) -> Ordering {
+    if a.score!=b.score {return if a.score>b.score {.Less}else{.Greater}}
+    if a.size!=b.size {return if a.size>b.size {.Less}else{.Greater}}
+    if a.idx!=b.idx {return if a.idx<b.idx {.Less}else{.Greater}}
+    .Equal
+}
+
+priv fn segments_for(e:Evidence,roster:Roster) -> Vec<TrackPart> {
+    let parts:Vec<TrackPart>=[]
+    for k in 0..6u64 {
+        let track=e.tracks.get_view(k) ?? continue
+        for i in 0..track.len() {
+            let t=track[i]
+            let split=i==0
+            if i>0 {
+                let prev=track[i-1]
+                let distance=t.p.distance(prev.p)
+                split=t.tick>prev.tick+1 || distance>2.5 || t.boundary
+            }
+            if split {
+                parts.push(TrackPart{slot:k,first:t.n,last:t.n,begin:t.p,end:t.p})
+            }
+            let j=parts.len()-1
+            parts[j].points.insert(t.n,t.p)
+            parts[j].last=t.n
+            parts[j].end=t.p
+        }
+    }
+    for read in e.reads {
+        if read.slot<3 && !roster.blue.contains(read.team) {continue}
+        if read.slot>=3 && !roster.red.contains(read.team) {continue}
+        for i in 0..parts.len() {
+            if parts[i].slot!=read.slot || !parts[i].points.contains(read.n) {continue}
+            let old=parts[i].votes.get(read.team) ?? 0.0
+            parts[i].votes.insert(read.team.clone(),old+read.weight)
+            break
+        }
+    }
+    parts
+}
+
+priv fn conflicting(a:TrackPart,b:TrackPart,minimum:u64) -> bool {
+    if b.last<a.first || a.last<b.first {return false}
+    let distances:Vec<f64>=[]
+    for n in a.points.keys_view() {
+        let p=b.points.get(n) ?? continue
+        let q=a.points.get(n) ?? continue
+        distances.push(q.distance(p))
+    }
+    let length=distances.len()
+    if length<minimum || length==0 {return false}
+    std.perf.stats.sort_f64(mut distances)
+    (distances[length/2]+distances[(length-1)/2])*0.5>1.0
+}
+
+priv fn consistent(parts:Vec<TrackPart>,idx:u64,team:str,minimum:u64) -> bool {
+    for j in 0..parts.len() {
+        if idx!=j && parts[j].team==team && conflicting(parts[idx],parts[j],minimum) {return false}
+    }
+    true
+}
+
+priv fn anchor_parts(mut parts:Vec<TrackPart>,minimum:u64) {
+    let order:Vec<Prior>=[]
+    for i in 0..parts.len() {
+        let top:f64=0.0
+        for score in parts[i].votes.values_view() {top=std.num.max(top,score)}
+        if top>=0.5-1e-9 {order.push(Prior{idx:i,score:top,size:parts[i].points.len()})}
+    }
+    order.sort_by(priority)
+    for item in order {
+        let j=item.idx
+        let names=parts[j].votes.keys()
+        names.sort()
+        let ranking:Vec<Prior>=[]
+        for i in 0..names.len() {ranking.push(Prior{idx:i,score:parts[j].votes.get(names[i]) ?? 0.0})}
+        ranking.sort_by(priority)
+        for i in 0..ranking.len() {
+            let score=ranking[i].score
+            if score<0.5-1e-9 || (i+1<ranking.len() && ranking[i+1].score>=score-1e-9) {break}
+            let team=names[ranking[i].idx]
+            if !consistent(parts,j,team,minimum) {continue}
+            parts[j].team=team.clone()
+            parts[j].source="read"
+            parts[j].support=score
+            parts[j].margin=score-if i>0 {ranking[0].score}else if ranking.len()>1 {ranking[1].score}else{0.0}
+            break
+        }
+    }
+}
+
+priv fn link_parts(parts:Vec<TrackPart>,roster:Roster,fps:f64) -> Map<u64,Link> {
+    let links:Map<u64,Link>=Map.new()
+    for side in 0..2u64 {
+        let args:Vec<f64>=[fps,2.0,5.0,1.5,1.0,1e6]
+        let ids:Vec<u64>=[]
+        for i in 0..parts.len() {
+            let t=parts[i]
+            if t.slot/3!=side {continue}
+            ids.push(i)
+            let token=token_id(roster.all,.Some(t.team.clone()))
+            args.append_copy([t.first.to_f64(),t.last.to_f64(),t.begin.x,t.begin.y,t.end.x,t.end.y,token.to_f64()])
+        }
+        let n=ids.len()
+        if n<2 || n>4096 {continue}
+        let costs=Vec.filled<f64>(n*n,0.0)
+        if scorer.links(args,mut costs)!=1 {continue}
+        let selected=inference.selective_assignment(costs,n,n) ?? continue
+        for (i,j) in selected {
+            let cost=costs[i*n+j]
+            if cost<5e5 {links.insert(ids[i],Link{to:ids[j],cost:cost})}
+        }
+    }
+    links
+}
+
+// Between incompatible anchors, cut the most expensive link. For tied
+// costs, each label stops on its own side of the ambiguous interval.
+priv fn trace_chain(parts:Vec<TrackPart>,chain:Vec<u64>,costs:Vec<f64>,mut runs:Vec<Spread>) {
+    for k in 0..chain.len() {
+        let root=chain[k]
+        if parts[root].source!="read" {continue}
+        let left=Spread{anchor:root}
+        let right=Spread{anchor:root}
+        let i=k
+        let high=std.f64.NEG_INFINITY
+        let limit=k
+        while i>0 {
+            i-=1
+            if costs[i]>high {high=costs[i];limit=i+1}
+            if !parts[chain[i]].team.is_empty() {
+                let stop=if parts[chain[i]].team==parts[root].team {i+1}else{limit}
+                left.hops.truncate(k-stop)
+                break
+            }
+            left.hops.push(chain[i])
+        }
+        high=std.f64.NEG_INFINITY
+        for j in (k+1)..chain.len() {
+            if costs[j-1]>high {high=costs[j-1];limit=j-1}
+            if !parts[chain[j]].team.is_empty() {
+                let stop=if parts[chain[j]].team==parts[root].team {j-1}else{limit}
+                right.hops.truncate(stop-k)
+                break
+            }
+            right.hops.push(chain[j])
+        }
+        if !left.hops.is_empty() {runs.push(move left)}
+        if !right.hops.is_empty() {runs.push(move right)}
+    }
+}
+
+priv fn spread_labels(mut parts:Vec<TrackPart>,links:Map<u64,Link>,minimum:u64) {
+    let prev=Set.new<u64>()
+    for l in links.values_view() {let _=prev.insert(l.to)}
+    let runs:Vec<Spread>=[]
+    for i in 0..parts.len() {
+        if prev.contains(i) {continue}
+        let chain:Vec<u64>=[i]
+        let costs:Vec<f64>=[]
+        let j=i
+        while chain.len()<parts.len() {
+            let link=links.get_view(j) ?? break
+            costs.push(link.cost)
+            chain.push(link.to)
+            j=link.to
+        }
+        trace_chain(parts,chain,costs,mut runs)
+    }
+    let order:Vec<Prior>=[]
+    let distance:u64=0
+    for i in 0..runs.len() {
+        order.push(Prior{idx:i,score:parts[runs[i].anchor].support})
+        distance=std.num.max(distance,runs[i].hops.len())
+    }
+    order.sort_by(priority)
+    for hop in 0..distance {
+        for entry in order {
+            let k=entry.idx
+            if runs[k].stopped || hop>=runs[k].hops.len() {continue}
+            let i=runs[k].hops[hop]
+            let team=parts[runs[k].anchor].team.clone()
+            if parts[i].team==team {continue}
+            let own=parts[i].votes.get(team) ?? 0.0
+            let opposed=for v in parts[i].votes.values_view() {if v>own+1e-9 {break true}}else{false}
+            if opposed || !parts[i].team.is_empty() || !consistent(parts,i,team,minimum) {
+                runs[k].stopped=true
+                continue
+            }
+            parts[i].team=move team
+            parts[i].source="stitched"
+            parts[i].support=entry.score
+            parts[i].margin=own
+        }
+    }
+}
+
+priv fn stitch(e:Evidence,roster:Roster,fps:f64,minimum:u64) -> Vec<identity.Segment> {
+    let parts=segments_for(e,roster)
+    anchor_parts(mut parts,minimum)
+    let links=link_parts(parts,roster,fps)
+    spread_labels(mut parts,links,minimum)
+    let rows:Vec<identity.Segment>=[]
+    for p in parts {
+        rows.push(identity.Segment{slot:p.slot.to_i64(),start_frame:p.first,end_frame:p.last,team_number:p.team.clone(),
+            confirmed:p.source=="read" && p.margin>=2.0,score:.Some(p.support),source:p.source.clone()})
+    }
+    rows
+}
+
+test "stitch a reading across a gap without labelling a simultaneous opposite side track" {
+    let e=Evidence{}
+    for slot in 0..2u64 {
+        let t:Vec<inference.TrackPoint>=[]
+        for i in 0..12u64 {
+            if slot==0 && i==5 {continue}
+            t.push(inference.TrackPoint{n:i.to_i64(),p:vision.xy(3.0+4.0*slot.to_f64(),1.0),tick:i,id:slot})
+        }
+        e.tracks.insert(slot,move t)
+        e.reads.push(SlotRead{slot:slot,n:2,team:"3128",weight:if slot==0 {3.0}else{1.0}})
+    }
+    let rows=stitch(e,Roster{all:["3128"],blue:["3128"]},10.0,2)
+    assert rows.len()==3 && rows[0].confirmed
+    assert rows[1].team_number=="3128" && rows[1].source=="stitched" && !rows[1].confirmed
+    assert rows[2].team_number.is_empty()
+}

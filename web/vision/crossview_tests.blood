@@ -1,0 +1,38 @@
+namespace vision
+
+priv fn test_cross_mapping(far:bool) -> bool fails {Error} {
+    let field = FieldModel{length_m:16.5,width_m:8.1,season:"synthetic",source_frame:"blue-corner",
+        tag_family:"tag36h11",tag_size_m:0.1651,tags:Map.new()}
+    let target = Target{width:1920,height:520,field:.Some(field.clone())}
+    let x = overhead_guess(field,far,1920.0,520.0,0.48)
+    let pairs:Vec<BumperPair> = []
+    for i in 0..8u64 {
+        for j in 0..5u64 {
+            pairs.push(BumperPair{field:xy(1.0+2.0*i.to_f64(),0.8+1.6*j.to_f64()),image:xy(0.0,0.0)})
+        }
+    }
+    let pixels = cross_errors(pairs,x,0.05)
+    for i in 0..pairs.len() { pairs[i].image = xy(pixels[i*2],pixels[i*2+1]) }
+    pairs.push(BumperPair{field:xy(2.0,1.5),image:xy(100.0,90.0)})
+    let .Some(fit) = fit_overhead(pairs,target,0.05,true) else { return false }
+    assert fit.inliers.len() == 40 && fit.median_px < 0.01 && (fit.side == "far") == far
+    let camera = fit.calibration.prepare()?
+    let .Some(eye) = camera.center else { return false }
+    (eye.x-8.25).abs() < 0.01 && (eye.z-4.0).abs() < 0.01
+}
+
+test "robust bumper fit recovers an overhead fisheye from either sideline" {
+    assert test_cross_mapping(false)?
+    assert test_cross_mapping(true)?
+}
+
+test "stationary graphics count distinct frames and never seed cross-camera matches" {
+    let track = BumperTrack{name:"main",frames:[],masks:[Rect{x:1,y:4,width:20,height:12}]}
+    for i in 0..15u64 {
+        let y = 40.0*i.to_f64()
+        let item = Bumper{point:xy(200.0,y),blue:false}
+        track.frames.push([Bumper{point:xy(21.0,12.0),blue:false},Bumper{point:xy(55.0,90.0),blue:true},item,item])
+    }
+    let rows = moving_bumpers(track)
+    for row in rows { assert row.len() == 2 && row[0].point.x == 200.0 }
+}

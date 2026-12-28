@@ -1,0 +1,79 @@
+namespace scoring
+
+priv fn face_fixture(side:str,x:f64) -> ReefFace {
+    ReefFace {side:side.clone(),letters:"AB",tag_id:18,center:vision.xyz(x,3.2,0.3),normal:vision.xyz(0.0,-1.0,0.0)}
+}
+
+priv fn reef_fixture() -> Config {
+    let cfg = side_config()
+    cfg.fps = 10.0
+    cfg.year = 2025
+    cfg.field_m = [17.55,8.05]
+    cfg.reef_faces = ReefLayout {faces:[face_fixture("blue",4.55),face_fixture("red",12.95)]}
+    cfg.alliances = std.json.Value.parse(r#"{"blue":[42,78,89],"red":[401,402,403]}"#) ?? .Null
+    cfg.score_breakdown = std.json.Value.parse(r#"{"blue":{"autoReef":{"topRow":{"nodeA":true}},"teleopReef":{"topRow":{"nodeA":true}}},"red":{"autoReef":{},"teleopReef":{}}}"#) ?? .Null
+    cfg
+}
+
+test "a projected placement becomes a team-attributed auto event through the 2025 job interface" {
+    provide {ImageOps,vision.Media} {
+        let cfg = reef_fixture()
+        let game = start(cfg)
+        let cal = side_camera()
+        let empty = vision.Frame {width:1280,height:720,bgr:Vec.filled<u8>(1280*720*3,60)}
+        let full = empty.clone()
+        let cam = cal.prepare()?
+        let hull = project_hull(cam,coral_cylinder(game.reef.slots[2]))
+        let .Some(mask) = silhouette(hull,1280,720,true) else {assert false;return}
+        for i in 0..mask.sil.len() {
+            if mask.sil[i] == 0 {continue}
+            let k = 3*index_of(mask,i,1280)
+            full.bgr[k] = 240;full.bgr[k+1] = 240;full.bgr[k+2] = 240
+        }
+        let robots = std.json.Value.parse(r#"[{"slot":"S1","team_number":42,"state":"visible","confirmed":true,"alliance":"blue","field_pos":[4.55,2.55]}]"#) ?? .Null
+        let frames:Vec<Map<str,std.json.Value>> = []
+        for i in 0..32u64 {
+            let input = FrameData {frame_num:i.to_i64(),period:"auto",robots:robots.clone()}
+            let row:Map<str,std.json.Value> = Map.new()
+            put(mut row,"frame_num",i)
+            row.insert("robots",robots.clone())
+            frames.push(row)
+            if i < 14 {let _ = step_views(mut game,empty,input,Map.new())}
+            else {let _ = step_views(mut game,full,input,Map.new())}
+        }
+        let replay:Map<str,std.json.Value> = Map.new()
+        put(mut replay,"frames",frames)
+        let summary = finish(mut game,json(replay))
+        let doc = reef_document(game)
+        assert jint(summary.get("reefscape") ?? .Null,"samples") == 32
+        let events = doc.get("events") ?? .Null
+        assert events.len() == 1
+        let e = events.at(0) ?? .Null
+        assert jstr(e,"slot") == "blue_AL4" && jnum(e,"t") == 1.4
+        assert jint(e,"points") == 7 && jstr(e,"team") == "42"
+        assert jstr(e,"attr_status") == "confident"
+    }
+}
+
+test "persistent L1 onsets merge across cameras and exclude brief reveals" {
+    let t:Vec<f64> = []
+    let indices:Vec<u64> = []
+    let m = TroughMask {face:0}
+    for j in 0..52u64 {m.pixels.push(2*j)}
+    for i in 0..80u64 {
+        let row = Vec.filled<u8>(52,0)
+        for j in 0..40u64 {if i >= 32 {row[j] = 1}}
+        for j in 40..52u64 {if i >= 25 && i <= 32 {row[j] = 1}}
+        t.push(i.to_f64()/10.0)
+        indices.push(i)
+        m.history.push(row)
+    }
+    let area = zeros(t.len())
+    let hits = pixel_votes(m,t,indices,mut area)
+    assert hits.len() == 40 && hits[0].t == 3.2
+    let a = Addition {t:3.2,period:"auto",face:"blue_AB",cam:"main",view:"main",needs_main:false,xy:[60,40],pixels:160,step:0.77}
+    let b = a.clone()
+    b.cam = "corner_left";b.view = "corner_left";b.t = 2.9;b.needs_main = true
+    let merged = merge_additions(move [a,b])
+    assert merged.len() == 1 && merged[0].t == 2.9 && merged[0].cams.len() == 2
+}

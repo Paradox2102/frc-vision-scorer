@@ -1,0 +1,146 @@
+namespace launch
+
+priv fn setup_log() -> str needs {std.sys.Fs,std.sys.Env} fails {Error} {
+    let root = config_dir()
+    if !(std.sys.Fs.exists(root) ?? true) {
+        let parent = std.path.parent(root) ?? "."
+        std.sys.Fs.make_dir_all(parent) ?? fail setup_error("Cannot create launcher directory.")
+        std.sys.Fs.create_dir_mode(root,448) ?? fail setup_error("Cannot create launcher directory.")
+    }
+    let path = log_path()
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.ReadWriteCreateNoFollow,384) ??
+        fail setup_error("Cannot open launcher log.")
+    std.sys.Fs.close_quiet(move fd)
+    path
+}
+
+priv fn setup_execute(label:str,args:Vec<str>,environment:Map<str,str>,log:str)
+        needs {std.sys.Process,std.sys.Env} fails {Error} {
+    let cmd = std.sys.argv_command(args)
+    let env:Vec<str> = []
+    for (key,value) in std.sys.Env.vars() { if !environment.contains(key) {env.push("$key=$value")} }
+    for key in environment.keys_view() {
+        let value = environment.get(key) ?? continue
+        env.push("$key=$value")
+    }
+    cmd.env = .Some(move env)
+    cmd.stdout = .File {path:log.clone(),append:true}
+    cmd.stderr = .MergeStdout
+    let result = std.sys.Process.run_status(cmd) ?? fail setup_error("$label failed. See $log.")
+    if result.status != .Code(0) || result.timed_out {fail setup_error("$label failed. See $log.")}
+}
+
+priv fn setup_check_env(root:str,python:str,status:str,repair:bool) -> bool needs {std.sys.Fs} fails {Error} {
+    let name = setup_dir(python)
+    let directory = std.path.join(root,name)
+    if status == "broken" { fail setup_error("Check the existing $name directory before installing.") }
+    if !repair && (status == "current" || status == "existing" || status == "outdated") {return false}
+    let refusal = "Refusing to modify $name outside a checkout-local virtual environment."
+    let info = std.sys.Fs.lstat(directory) ?? return status == "missing"
+    if info.kind != .Dir {fail setup_error(refusal)}
+    if repair || status == "interrupted" {
+        let file = std.sys.Fs.lstat("$directory/pyvenv.cfg") ?? fail setup_error(refusal)
+        if file.kind != .File {fail setup_error(refusal)}
+    }
+    true
+}
+
+priv fn setup_pins(folder:str,path:str,wheels:str) -> str needs {std.sys.Fs} fails {Error} {
+    if wheels == "cu128" || wheels == "Metal" {return path.clone()}
+    let file = "$folder/requirements-$wheels.txt"
+    let pins = std.sys.Fs.read_text(path) ?? fail setup_error("Cannot read required dependency list.")
+    let text = pins.replace("cu128",wheels)
+    std.sys.Fs.write_atomic(file,text) ?? fail setup_error("Cannot prepare host-specific requirements.")
+    file
+}
+
+priv fn setup_step(label:str,args:Vec<str>,env:Map<str,str>,log:str) needs {std.sys.Process,std.sys.Env} fails {Error} {
+    if args.is_empty() || args[0] != "uv" {fail setup_error("Invalid installation command.")}
+    setup_execute(label,args,env,log)?
+}
+
+priv fn setup_environment(plan:Plan,python:str,repair:bool,env:Map<str,str>,log:str)
+        needs {std.sys.Fs,std.sys.Env,std.sys.Process} fails {Error} {
+    let root = model_root()
+    let arch = plan.hardware.arch
+    let state = setup_state(root,python,plan.backend,arch)
+    if !setup_check_env(root,python,state,repair)? {return}
+    let name = setup_dir(python)
+    let directory = std.path.join(root,name)
+    let executable = std.path.join(root,python)
+    if state == "missing" {
+        setup_step("Create $name",["uv","venv","--python","3.12",directory.clone()],env,log)?
+        let _ = setup_check_env(root,python,"interrupted",true)?
+    }
+    let marker = "$directory/$SETUP_MARKER"
+    std.sys.Fs.write_atomic(marker,[]) ?? fail setup_error("Cannot mark installation in progress.")
+    let sources = setup_requirements(python,plan.backend)
+    let pins = setup_pins(directory,sources[0],setup_wheels(plan.backend,arch))?
+    let base:Vec<str> = ["uv","pip","install","--python",executable.clone(),"--index-strategy","unsafe-best-match"]
+    if python == SETUP_JUDGE {
+        base.push("-r");base.push(pins.clone())
+        setup_step("Install Gemma",base,env,log)?
+    } else {
+        base.push("--override");base.push(sources[1].clone())
+        if plan.backend == "MPS" {base.push("--override");base.push(sources[3].clone())}
+        for item in ["wheel","pytest==8.4.2","-r",pins.clone()] {base.push(item.clone())}
+        setup_step("Install tracking dependencies",base,env,log)?
+        setup_step("Remove GUI OpenCV",["uv","pip","uninstall","--python",executable.clone(),"opencv-python"],env,log)?
+        let file = std.sys.Fs.read_text(pins) ?? fail setup_error("Cannot read OpenCV requirements.")
+        let headless = for line in file.lines() {
+            if line.starts_with("opencv-python-headless==") {break line.trim()}
+        } else {fail setup_error("Missing headless OpenCV pin.")}
+        setup_step("Restore headless OpenCV",["uv","pip","install","--python",executable.clone(),"--reinstall","--no-deps",move headless],env,log)?
+        setup_step("Install SAM",["uv","pip","install","--python",executable.clone(),"--no-deps","--no-build-isolation","-r",sources[2].clone()],env,log)?
+    }
+    let digest = fingerprint(".",python,plan.backend,arch)
+    std.sys.Fs.write_atomic("$directory/$SETUP_STAMP",digest) ?? fail setup_error("Cannot write dependency stamp.")
+    std.sys.Fs.remove(marker) ?? fail setup_error("Cannot clear incomplete installation marker.")
+}
+
+priv fn setup_docker(plan:Plan,inputs:Map<str,str>) -> Map<str,str>
+        needs {std.sys.Env,std.sys.Fs,std.sys.Process} fails {Error} {
+    let env = docker_environment(plan.hardware,inputs)
+    let home = inputs.get("PARALLAX_HOME") ?? ""
+    if home.is_empty() {home = std.path.join(std.sys.Env.var("HOME") ?? "",".cache/parallax")}
+    if !std.path.is_abs(home) {fail setup_error("PARALLAX_HOME must be an absolute path.")}
+    std.sys.Fs.make_dir_all(home) ?? fail setup_error("Cannot create PARALLAX_HOME.")
+    env.insert("PARALLAX_HOME",move home)
+    for key in ["PARALLAX_IMAGE","PARALLAX_ROCM_IMAGE"] {
+        let value = inputs.get(key) ?? continue
+        if !value.is_empty() {env.insert(key.clone(),move value)}
+    }
+    env
+}
+
+pub fn install(plan:Plan,inputs:Map<str,str>,repair:bool) -> str needs {std.sys.Fs,std.sys.Process,std.sys.Env} fails {Error} {
+    let blocker = install_blocker(plan,repair)
+    if !blocker.is_empty() {fail setup_error(blocker)}
+    if plan.backend != "CUDA" && plan.backend != "ROCm" && plan.backend != "MPS" {
+        fail setup_error("Select a supported GPU before installing.")
+    }
+    let docker = plan.runtime == "docker"
+    let env = if docker {setup_docker(plan,inputs)?} else {Map.new<str,str>()}
+    env.insert("SAM2_BUILD_CUDA","0")
+    let log = setup_log()?
+    let root = model_root()
+    let local = setup_local(plan)
+    // Never trust the browser's path list for a git-lfs operation.
+    let weights = missing_weights(root,local)
+    if !weights.is_empty() {
+        let paths = std.text.join(weights,",")
+        setup_execute("Fetch model weights",["git","-C",root.clone(),"lfs","pull","--include=$paths","--exclude="],env,log)?
+        let left = missing_weights(root,local)
+        if !left.is_empty() {fail setup_error("Missing or Git LFS pointer: ${std.text.join(left,", ")}. Run git lfs pull on the host.")}
+    }
+    if docker {
+        let pull = (plan.installation.get("pull") ?? .Null).as_bool() ?? false
+        let action = if pull {"pull"} else {"build"}
+        let title = if pull {"Pull"} else {"Build"}
+        setup_execute("$title the ${plan.backend} image",["docker","compose","-f","compose.yaml",action,"parallax"],env,log)?
+    } else {
+        setup_environment(plan,SETUP_APP,repair,env,log)?
+        if local {setup_environment(plan,SETUP_JUDGE,repair,env,log)?}
+    }
+    "Installation finished. Run diagnostics to verify the environment."
+}

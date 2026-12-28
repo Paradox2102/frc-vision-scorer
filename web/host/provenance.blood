@@ -1,0 +1,146 @@
+namespace host
+
+@derive(std.Json)
+priv struct LabelReview {
+    slot:u64,slot_label:str,team_number:Option<str>
+    label_share:Option<f64>=.None,runner_up_team:Option<str>=.None,runner_up_share:Option<f64>=.None
+}
+
+priv fn review_slot(slot:u64,team:Option<str>,weights:Map<str,f64>) -> LabelReview {
+    let label=LabelReview{slot:slot,slot_label:hud.slot_label(slot.to_i64()),team_number:team.clone()}
+    let names:Vec<str>=[]
+    for name in weights.keys_view() {names.push(name.clone())}
+    if team is .Some(t) {if !names.contains(t) {names.push(t.clone())}}
+    names.sort()
+    let params:Vec<f64>=[1e-9,-1.0]
+    for i in 0..names.len() {
+        if team==.Some(names[i].clone()) {params[1]=i.to_f64()}
+        params.push(weights.get(names[i]) ?? 0.0)
+    }
+    let scores=Vec.filled<f64>(3,-1.0)
+    if scorer.label_share(params,mut scores)==1 {
+        if scores[0]>=0.0 {label.label_share=.Some(precision(scores[0]))}
+        if scores[1]>=0.0 {label.runner_up_team=.Some(names[scores[1].to_u64()].clone())}
+        if scores[2]>=0.0 {label.runner_up_share=.Some(precision(scores[2]))}
+    }
+    label
+}
+
+priv fn review_labels(a:Analysis) -> Vec<LabelReview> {
+    let rows:Vec<LabelReview>=[]
+    for slot in 0..6u64 {
+        let team:Option<str>=.None
+        if a.ids.canonical.get_view(slot) is .Some(j) {team=a.ids.live[j].team.clone()}
+        let scores=a.evidence.scores.get(slot) ?? Map.new<str,f64>()
+        rows.push(review_slot(slot,team,scores))
+    }
+    rows
+}
+
+priv fn video_stem(job:Job) -> str {
+    let filename=std.path.file_name(job.input.video) ?? job.input.key.clone()
+    let dot=std.text.rfind(filename,".") ?? return filename
+    if dot==0 {filename}else{filename[0..dot].clone()}
+}
+
+@derive(std.Json)
+priv struct OffsetRange {from_frame:i64,until_frame:i64,camera_xy:Vec<f64>}
+
+@derive(std.Json)
+priv struct OffsetReport {m:f64,target_m:f64,view:str="main",segments:Vec<OffsetRange>=[],n_positions:u64=0}
+
+priv fn main_axis(views:Vec<inference.View>,frame:i64) -> Option<Vec<f64>> {
+    if frame<0 {return .None}
+    for item in views {
+        if item.view.physical_camera()!="main" || !item.view.active_at(frame.to_u64()) {continue}
+        let cam=item.calibration ?? continue
+        let centre=cam.center ?? continue
+        return .Some([precision(centre.x),precision(centre.y)])
+    }
+    .None
+}
+
+// Apply only the residual near-bumper bias after identity and scoring. Keep
+// the unmodified position for any interval without a posed main camera.
+priv fn centre_positions(mut frames:Vec<Map<str,std.json.Value>>,views:Vec<inference.View>,target:f64,already:f64)
+        -> Option<OffsetReport> {
+    let distance=target-already
+    if target<=0.0 || distance<=0.0 {return .None}
+    let report=OffsetReport{m:precision(distance),target_m:precision(target)}
+    let gap=true
+    for i in 0..frames.len() {
+        let n=optional_int(frames[i],"frame_num") ?? continue
+        let origin=main_axis(views,n) ?? {gap=true;continue}
+        let count=report.segments.len()
+        if !gap && count>0 && report.segments[count-1].camera_xy==origin {
+            report.segments[count-1].until_frame=n
+        } else {
+            report.segments.push(OffsetRange{from_frame:n,until_frame:n,camera_xy:origin.clone()})
+        }
+        gap=false
+        let value=frames[i].get_view("robots") ?? continue
+        let robots=std.json.decode<Vec<Map<str,std.json.Value>>>(value.encode()) ?? continue
+        for j in 0..robots.len() {
+            let pos=c_item(robots[j],"field_pos")
+            let x=(pos.at(0) ?? .Null).as_f64() ?? continue
+            let y=(pos.at(1) ?? .Null).as_f64() ?? continue
+            let point=Vec.filled<f64>(2,0.0)
+            if scorer.project([x,y,origin[0],origin[1],distance,0.0],mut point)==1 {
+                cp_field(mut robots[j],"field_pos",point)
+                report.n_positions+=1
+            }
+        }
+        cp_field(mut frames[i],"robots",robots)
+    }
+    if report.segments.is_empty() {.None}else{.Some(move report)}
+}
+
+@derive(std.Json)
+priv struct PosedView {
+    name:str,calibration:vision.CameraCalibration,start:Option<u64>,end:Option<u64>
+}
+
+priv fn replay_orientation(mut layout:Map<str,std.json.Value>,views:Vec<inference.View>,cfg:Map<str,std.json.Value>) {
+    if !inference.enabled(cfg,"robot_orientation",false) {return}
+    let items:Vec<PosedView>=[]
+    for v in views {
+        let cal=v.view.calibration.clone() ?? continue
+        items.push(PosedView{name:v.view.physical_camera(),calibration:move cal,
+            start:v.view.active_from_frame,end:v.view.active_until_frame})
+    }
+    layout.insert("robot_orientation",.Bool(true))
+    cp_field(mut layout,"orientation_cameras",items)
+}
+
+test "review list keeps unlabelled suggestions and resolves tied runner-up names consistently" {
+    let votes=std.json.decode<Map<str,f64>>(r#"{"2":1,"1":1,"3":4}"#)?
+    let a=review_slot(0,.Some("3"),votes)
+    assert a.label_share==.Some(0.6667) && a.runner_up_team==.Some("1")
+    let b=review_slot(0,.None,votes)
+    assert b.label_share.is_none() && b.runner_up_team==.Some("3")
+    let empty=review_slot(1,.Some("4"),Map.new())
+    assert empty.label_share.is_none() && empty.runner_up_share.is_none()
+}
+
+test "final replay offset skips pose gaps, records segments and applies only residual displacement" {
+    let lens=vision.Lens.new(vision.Matrix.intrinsics(100.0,100.0,50.0,50.0),[0.0,0.0,0.0,0.0],false)?
+    let pose=vision.Pose{rvec:vision.xyz(0.0,0.0,0.0),tvec:vision.xyz(0.0,0.0,-6.0)}
+    let main=vision.Camera.projective(lens,pose,100,100)?
+    let view=vision.CameraView{name:"main",crop:vision.Rect{x:0,y:0,width:100,height:100},masks:[],active_until_frame:.Some(1)}
+    let a=inference.View{view:view.clone(),calibration:.Some(main.clone()),weights:""}
+    let b=a.clone()
+    b.view.active_until_frame=.None
+    b.view.active_from_frame=.Some(2)
+    let frames:Vec<Map<str,std.json.Value>>=[]
+    for n in 0..3u64 {
+        let row=std.json.decode<Map<str,std.json.Value>>(r#"{"robots":[{"slot":"B1","field_pos":[3,4]}]}"#)?
+        cp_field(mut row,"frame_num",n)
+        frames.push(move row)
+    }
+    let original=frames[1].clone()
+    let .Some(report)=centre_positions(mut frames,[a,b],0.35,0.10) else {assert false;return}
+    assert report.n_positions==2 && report.segments.len()==2 && report.m==0.25
+    assert c_item(frames[1],"robots")==c_item(original,"robots")
+    let r=(c_item(frames[0],"robots").at(0) ?? .Null).get("field_pos") ?? .Null
+    assert (r.at(0) ?? .Null).as_f64()==.Some(3.15) && (r.at(1) ?? .Null).as_f64()==.Some(4.2)
+}

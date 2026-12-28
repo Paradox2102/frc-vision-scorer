@@ -1,0 +1,116 @@
+namespace launch
+
+// Isolate accelerator libraries and model faults from the running launcher.
+// Only these fixed modes are accepted. No credentials occur in the command.
+pub fn diagnostic_cli() -> Option<u8>
+        needs {std.sys.Stdio,std.sys.Env,std.sys.Fs,std.sys.Process,vision.Media} {
+    let op = std.sys.Env.arg(0) ?? return .None
+    if op == "__judge" {
+        let ok = judge.probe_local()
+        std.sys.Stdio.write_out(if ok {"Local Gemma FRC Judge passed.\n"} else {"Local Gemma check failed.\n"}) ?? ()
+        return .Some(if ok {0u8} else {1u8})
+    }
+    if op == "__rocm_gate" {
+        let url = (std.sys.Env.var("JEV_URL") ?? "http://127.0.0.1:8105/v1/systemone").trim()
+        let env = inputs() ?? return .Some(2)
+        if (!url.is_empty() && !url.starts_with("https://")) || !valid_key(env.get("JEV_TYPESAFE_API_TOKEN") ?? "") {
+            std.sys.Stdio.eprintln("ROCm needs an explicitly configured hosted reader and token. Hosted reads may incur charges.")
+            return .Some(2)
+        }
+        let out = Report {}
+        if !doctor_accelerator(mut out,"ROCm","x86_64",true) {
+            for row in out.checks {if row.status == "fail" {std.sys.Stdio.eprintln(row.detail)}}
+            return .Some(1)
+        }
+        return .Some(0)
+    }
+    if op != "__doctor" {return .None}
+    let backend = std.sys.Env.arg(1) ?? return .Some(2)
+    if backend != "CUDA" && backend != "ROCm" && backend != "MPS" {return .Some(2)}
+    let arch = std.sys.Env.arg(2) ?? return .Some(2)
+    let docker = (std.sys.Env.arg(3) ?? "") == "docker"
+    let models = std.sys.Env.arg(4) == .Some("models")
+    let local = std.sys.Env.arg(5) == .Some("local")
+    let result = doctor_runtime(backend,arch,docker,models,local)
+    for check in result.checks {
+        let line = std.json.encode(check)
+        std.sys.Stdio.write_out("PARALLAX_RESULT $line\n") ?? return .Some(2)
+    }
+    .Some(if result.ok {0u8} else {1u8})
+}
+
+priv fn doctor_command(plan:Plan,inputs:Map<str,str>,models:bool)
+        -> std.sys.Command needs {std.sys.Env,std.sys.Fs,std.sys.Process} fails {Error} {
+    let args:Vec<str> = []
+    if plan.runtime == "docker" {
+        let (pid,seed) = std.sys.Fs.temp_seed("diagnostics")
+        args = ["docker","compose","-f","compose.yaml","run","--rm","-T","--name","parallax-check-$pid-$seed"]
+        let additions = overrides(plan,inputs)
+        for key in additions.keys_view() {
+            if key != "PARALLAX_UID" && key != "PARALLAX_GID" {
+                args.push("-e")
+                args.push(key.clone())
+            }
+        }
+        args.push("parallax")
+        args.push("bash"); args.push("deploy/docker/native.sh");args.push("launcher")
+    } else {
+        args.push(std.sys.Process.self_path() ?? fail setup_error("Cannot find the native launcher."))
+    }
+    for item in ["__doctor",plan.backend.clone(),plan.hardware.arch.clone(),plan.runtime.clone(),
+                 if models {"models"} else {"imports"},if setup_local(plan) {"local"} else {"hosted"}] {
+        args.push(item.clone())
+    }
+    let cmd = std.sys.argv_command(args)
+    cmd.env = .Some(child_env(plan,inputs))
+    cmd.stdout = .Capture
+    cmd.stderr = .File {path:setup_log()?,append:true}
+    cmd
+}
+
+priv fn doctor_collect(mut out:Report,data:str,success:bool) {
+    let previous = out.checks.len()
+    let failed = false
+    let prefix = "PARALLAX_RESULT "
+    for line in data.lines() {
+        if !line.starts_with(prefix) {continue}
+        let check = std.json.decode<Check>(line[prefix.len()..line.len()]) ?? continue
+        if check.status == "fail" {failed = true;out.ok = false}
+        out.checks.push(move check)
+    }
+    if (!success || previous == out.checks.len()) && !failed {
+        doctor_item(mut out,"Runtime","fail","Check the selected environment and launcher log.")
+    }
+}
+
+pub fn doctor(plan:Plan,inputs:Map<str,str>,models:bool) -> Report
+        needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+    let result = Report {}
+    doctor_item(mut result,"Hardware",if plan.install_issue.is_empty() {"pass"} else {"warn"},plan.hardware.reason)
+    let weights = missing_weights(model_root(),setup_local(plan))
+    if !weights.is_empty() {doctor_item(mut result,"Missing model files","fail",std.text.join(weights,", "))}
+    for note in plan.notes {doctor_item(mut result,"Setup","warn",note)}
+    for issue in plan.issues {doctor_item(mut result,"Launch","fail",issue)}
+    for issue in plan.missing {doctor_item(mut result,"Launch","fail",issue)}
+    if !plan.probe_issue.is_empty() {
+        result.ok = false
+        result.message = plan.probe_issue.clone()
+        return result
+    }
+    let command = doctor_command(plan,inputs,models) catch {
+        Error {message} => {
+            doctor_item(mut result,"Runtime","fail",message)
+            result.message = message.clone()
+            return result
+        }
+    }
+    let process = std.sys.Process.run_status(command) ?? {
+        doctor_item(mut result,"Runtime","fail","Check the selected environment and launcher log.")
+        result.message = "Unable to start runtime probes."
+        return result
+    }
+    doctor_collect(mut result,process.stdout,process.status == .Code(0))
+    if !result.ok {result.message = "Review launch requirements in the diagnostic report."}
+    else {result.message = if models {"Model inference passed."} else {"GPU and Python imports passed."}}
+    result
+}

@@ -6,8 +6,13 @@ FROM nvcr.io/nvidia/pytorch:25.12-py3
 COPY --from=uv /uv /usr/local/bin/uv
 COPY --from=deno /deno /usr/local/bin/deno
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        build-essential git ffmpeg tesseract-ocr tesseract-ocr-eng libgl1 libglib2.0-0t64 \
+        build-essential git ffmpeg curl ca-certificates util-linux pkg-config clang \
+        libopencv-dev libsqlite3-dev libavformat-dev libavcodec-dev libavutil-dev libswscale-dev zlib1g-dev \
+        tesseract-ocr tesseract-ocr-eng libgl1 libglib2.0-0t64 \
     && rm -rf /var/lib/apt/lists/*
+COPY docker/install-blood.sh /tmp/install-blood.sh
+RUN sh /tmp/install-blood.sh && rm /tmp/install-blood.sh
+ENV PATH=/opt/blood:$PATH BLOOD_CC=clang PARALLAX_CONTAINER_BACKEND=CUDA
 
 # Keep NVIDIA's matched torch, torchvision and Triton (including GB10 kernels).
 # Drop the RunPod CUDA index and direct pins, then exclude transitive replacements
@@ -37,4 +42,4 @@ RUN uv venv --python /usr/bin/python3 --system-site-packages "$FRC_JUDGE_VENV" \
 WORKDIR /workspace/frc
 ENV HOME=/home/parallax HF_HOME=/home/parallax/.cache/huggingface PYTHONUNBUFFERED=1
 EXPOSE 8004
-CMD ["python", "web/app.py"]
+CMD ["bash", "deploy/docker/native.sh", "--serve"]

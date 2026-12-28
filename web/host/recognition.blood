@@ -71,7 +71,7 @@ priv fn read_robots(mut a:Analysis,mut worker:inference.Worker,job:Job,scene:inf
         let locked=claimed(a.ids)
         gallery_vote(a.gallery,mut a.ids.live[j],locked)
         if a.ids.live[j].confirmed {continue}
-        if inference.enabled(job.input.config,"window_labels",true) || job.roster.all.is_empty() {
+        if job.roster.all.is_empty() {
             a.ids.live[j].next_read=index+std.num.max(1i64,fps.round().to_i64())
             continue
         }
@@ -92,7 +92,9 @@ priv fn read_robots(mut a:Analysis,mut worker:inference.Worker,job:Job,scene:inf
             let allowed=if a.ids.live[j].alliance=="blue" {job.roster.blue.contains(team)}else{job.roster.red.contains(team)}
             if !allowed {continue}
             let locked=claimed(a.ids)
-            vote_for(mut a.ids.live[j],team,rows[i].probs.get(team) ?? 1.0,true,"student",locked)
+            let weight=rows[i].probs.get(team) ?? 1.0
+            a.evidence.reads.push(SlotRead{n:index,slot:a.ids.live[j].slot ?? continue,team:team.clone(),weight:weight})
+            vote_for(mut a.ids.live[j],team,weight,true,"student",locked)
         }
     }else{
         for i in 0..digits.len() {
@@ -101,7 +103,9 @@ priv fn read_robots(mut a:Analysis,mut worker:inference.Worker,job:Job,scene:inf
             let teams=if a.ids.live[j].alliance=="blue" {job.roster.blue.clone()}else{job.roster.red.clone()}
             let (team,score)=inference.ocr_match(raw,teams)
             let locked=claimed(a.ids)
-            vote_for(mut a.ids.live[j],team ?? continue,score,score>=0.85,"ocr",locked)
+            let name=team ?? continue
+            a.evidence.reads.push(SlotRead{n:index,slot:a.ids.live[j].slot ?? continue,team:name.clone(),weight:score})
+            vote_for(mut a.ids.live[j],name,score,score>=0.85,"ocr",locked)
         }
     }
 }
@@ -123,7 +127,7 @@ priv fn store_identities(a:Analysis,job:Job,db:storage.Database) needs {storage.
         cp_field(mut row,"source",robot.source)
         if !robot.examples.is_empty() {cp_field(mut row,"confidence",robot.examples[0].quality)}
         if inference.enabled(job.input.config,"global_identity_resolve",true) {
-            let shares=identity.label_share(robot.votes,robot.team)
+            let shares=identity.label_share(a.evidence.scores.get(slot) ?? robot.votes.clone(),robot.team)
             for key in shares.keys_view() {row.insert(key.clone(),shares.get(key) ?? continue)}
         }
         rows.push(move row)
@@ -141,6 +145,7 @@ priv fn store_identities(a:Analysis,job:Job,db:storage.Database) needs {storage.
     }
     storage.upsert_match_robot_identities(db,rows)?
     storage.insert_match_robot_crops(db,crops)?
+    if !a.evidence.segments.is_empty() {identity.write_segments(db,job.id,a.evidence.segments)?}
     for binding in a.ids.history {
         let row:Map<str,std.json.Value>=Map.new()
         cp_field(mut row,"job_id",job.id)

@@ -1,0 +1,80 @@
+namespace host
+
+priv fn field_model_path(season:str) -> Option<str> needs {std.sys.Env,std.sys.Fs} {
+    if season.len() < 4 { return .None }
+    for i in 0..4u64 { if !std.text.is_ascii_digit(season.byte(i)) { return .None } }
+    let year = season[0..4].clone()
+    let path = std.path.join(inference.model_root(),"data/teacher/models/field_keypoints_$year.pt")
+    let file = std.sys.Fs.open(path,.Read) ?? return .None
+    defer std.sys.Fs.close_quiet(move file)
+    let st = std.sys.Fs.stat_fd(file) ?? return .None
+    if st.len <= 1024 { return .None }
+    .Some(move path)
+}
+
+priv layer ModelKeypoints:vision.KeypointDetector needs {std.sys.Env,std.sys.Fs,std.sys.Process,vision.Media} {
+    fn predict(image:vision.Frame,season:str,points:[vision.FieldKeypoint]) -> Option<vision.PredictionSet> {
+        let .Some(path) = field_model_path(season) else { return .None }
+        let worker = inference.Worker.open() ?? return .None
+        defer inference.Worker.close(move worker)
+        .Some(worker.field_keypoints(image,path,season,points) ?? return .None)
+    }
+}
+
+@derive(std.Json)
+priv struct TagAsset { type:str = "image",format:str = "jpg",data_base64:str }
+
+@derive(std.Json)
+priv struct TagChoices {
+    single_apriltag:str = "Exactly one AprilTag marker at the centre (a white-framed dark square)"
+    pair_of_apriltags:str = "Two AprilTag markers side by side at the centre, mounted together"
+    not_an_apriltag:str = "No AprilTag at the centre: a robot, ball, person, light, sign, bumper, field structure or empty background"
+    unclear:str = "Too blurry, dark or blocked to tell"
+}
+
+@derive(std.Json)
+priv struct TagQuestion {
+    type:str = "choice"
+    instructions:str = "What is at the centre of the image? Choose `unclear` unless you can actually see the marker shape."
+    criteria:TagChoices = TagChoices{}
+}
+
+@derive(std.Json)
+priv struct TagState {
+    crop:str = "crop_image"
+    context:str = "`crop` is cut from FRC (FIRST Robotics Competition) match video, centred on a spot where a camera-calibration tool predicts AprilTag fiducial markers are mounted on a field structure. An AprilTag is a square printed marker: a black square holding a pattern of black and white cells, printed with a white border. In low-resolution video it usually looks like a small bright white frame around a dark square, and the inner pattern is often unreadable. Some tags are mounted in pairs, side by side on the same panel. Consider only what is at the centre of the image; robots, balls, people, lights and other structures may be nearby."
+}
+
+@derive(std.Json)
+priv struct TagRequest {
+    model:str = "jev-1.14.0"
+    state:TagState = TagState{}
+    assets:Map<str,TagAsset> = Map.new()
+    questions:Map<str,TagQuestion> = Map.new()
+}
+
+priv fn tag_payload(image:[u8]) -> str {
+    let request = TagRequest{}
+    request.assets.insert("crop_image",TagAsset{data_base64:std.enc.base64_str(image,.Standard)})
+    request.questions.insert("kind",TagQuestion{})
+    std.json.encode(request)
+}
+
+priv layer LocalTagJudge:vision.TagJudge needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+    fn available() -> bool { identity.tag_judge_available() }
+    fn classify(jpeg:[u8]) -> Option<vision.TagVotes> {
+        let .Some(scores) = identity.tag_judge(tag_payload(jpeg)) else { return .None }
+        let single = scores.get("single_apriltag") ?? 0.0
+        let pair = scores.get("pair_of_apriltags") ?? 0.0
+        if !single.is_finite() || single < 0.0 || single > 1.0 || !pair.is_finite() || pair < 0.0 || pair > 1.0 { return .None }
+        .Some(vision.TagVotes{single_apriltag:single,pair_of_apriltags:pair})
+    }
+}
+
+test "tag judge references the image asset by name and asks for four classes" {
+    let request = std.json.decode<TagRequest>(tag_payload([255u8,216,255,217]))?
+    let asset = request.assets.get(request.state.crop)?
+    let question = request.questions.get("kind")?
+    assert asset.data_base64 == "/9j/2Q==" && question.type == "choice"
+    assert !question.criteria.pair_of_apriltags.is_empty()
+}

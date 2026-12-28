@@ -8,3 +8,4 @@ runpod/*
 docker/*
 !docker/Dockerfile
 !docker/Dockerfile.rocm
+!docker/install-blood.sh

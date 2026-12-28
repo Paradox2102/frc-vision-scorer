@@ -5,6 +5,10 @@ namespace vision
 priv struct Capture { priv raw: u64 }
 
 pub shareable extern service Media {
+    fn contour(image:[u8],w:u32,h:u32,eps:f64,mut points:[i32]) -> i32 = "pxcv_contour"
+    fn orb(gray:[u8],w:u32,h:u32,mask:[u8],limit:u32,mut points:[f32],mut descriptors:[u8]) -> i32 = "pxcv_orb"
+    fn hamming(a:[u8],b:[u8],mut matches:[i32]) -> i32 = "pxcv_hamming"
+    fn homography_ransac(src:[f32],dst:[f32],limit:f64,mut h:[f64],mut mask:[u8]) -> i32 = "pxcv_homography_ransac"
     fn resize_gray(src:[u8],w:u32,h:u32,mut dst:[u8],width:u32,height:u32,blur:i32) -> i32 = "pxcv_resize_gray"
     fn external(mut src:[u8],w:u32,h:u32,opening:i32,closing:i32,mut boxes:[i32]) -> i32 = "pxcv_external"
     fn align_fields(image:[u8],w:u32,h:u32,other:[u8],mut warp:[f32],mut output:[f32],mut valid:[u8],scale:f64) -> f64 = "pxcv_align_fields"

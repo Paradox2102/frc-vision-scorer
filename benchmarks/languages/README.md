@@ -14,9 +14,13 @@ bash web/blood/build.sh
 lib="$PWD/.parallax-dev/blood/scorer.so"
 (cd web/blood && blood show scorer.decide --callers)
 python -m benchmarks.languages.parity
+python -m benchmarks.languages.domain --time
+python -m benchmarks.languages.dependencies HEAD --files
 ```
 
-This checks the complete optimizer on 40 problems, 100 volley extractions and 100 smoother inputs. The [full-match instructions](../../docs/blood-pipeline.md#compare-two-runs) explain how to compare complete GPU jobs and run six scouting metrics on the same saved inputs.
+The domain comparison exercises match reports, live scoring, zones and constrained paths. Its optional timing covers only score attribution. The [dependency inventory](../../docs/blood-migration.md) counts overlapping library references in committed source.
+
+The parity check exercises the complete optimizer on 40 problems, 100 volley extractions and 100 smoother inputs. The [full-match instructions](../../docs/blood-pipeline.md#compare-two-runs) explain how to compare complete GPU jobs and run six scouting metrics on the same saved inputs.
 
 ### Rust
 

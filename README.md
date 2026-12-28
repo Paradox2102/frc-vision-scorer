@@ -1,6 +1,6 @@
 # Parallax
 
-> **Blood experiment** · This branch requires Blood 0.0.25 and Clang on Linux x86-64. See the [build instructions and full-match comparison](docs/blood-pipeline.md) before using the launcher.
+> **Blood experiment** · This branch requires Blood 0.0.25 and Clang on Linux x86-64. See the [build instructions and full-match comparison](docs/blood-pipeline.md) before using the launcher. The [Python dependency audit](docs/blood-migration.md) covers the later migration and its local regression tests.
 
 **Open-source vision scouting for FRC, built by Team 2102.** Pick an event on The Blue Alliance. Parallax follows all six robots in the broadcast, reads their bumper numbers and turns their paths into annotated replays, heatmaps and scouting data.
 

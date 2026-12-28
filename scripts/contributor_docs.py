@@ -13,7 +13,7 @@ def settings():
     lines = [
         "# Job settings",
         "",
-        "Generated from [the registry](../web/job_config.py) by `python -m scripts.contributor_docs`. Search for the JSON key or environment variable.",
+        "Generated from [the Blood registry](../web/domain/settings.blood) through [the Python adapter](../web/job_config.py) by `python -m scripts.contributor_docs`. Search for the JSON key or environment variable.",
         "",
         "A job takes its settings from per-job JSON, runtime settings, the environment and finally the code defaults below, in that order. The launcher sets environment values. Inspect `GET /api/settings` for the next job's effective values and sources.",
         "",

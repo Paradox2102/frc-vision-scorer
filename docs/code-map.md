@@ -22,7 +22,7 @@ Start with one row. Paths are relative to the checkout root. Use `.venv/bin/pyth
 
 ## Trace one job
 
-1. The launcher resolves machine settings before ML imports. `web/job_config.py` registers per-job controls. `GET /api/settings` returns effective values and sources. A Web UI override lasts until the scorer restarts.
+1. The launcher resolves machine settings before ML imports. The [Blood registry](../web/domain/settings.blood) defines per-job controls in the three `catalog_*.blood` files. [JobConfig](../web/job_config.py) reads the environment and runtime settings. Rebuild with `bash web/blood/build.sh` after changing a catalog. `GET /api/settings` returns effective values and sources. A Web UI override lasts until the scorer restarts.
 2. Search [web/app.py](../web/app.py) by symbol. `load_event` saves rosters and schedules calibration. A proposed pose waits for review. Confirmed versions apply by match order. Field coordinates are in metres from the blue end ([field reference](../data/field/FIELD_REFERENCE.md)).
 3. `infer` accepts the upload and validates settings. The WebSocket drives `InferenceJob.process_video`. `_run_view_tracking` and `_track_views_parallel` handle per-camera propagation. Camera workers and concurrent match jobs are separate limits. The latter share a single SAM phase.
 4. A fused ID, a tracker slot and a team number are different. Several view observations can describe one robot. Slots can change occupants. The reader sees a roster and can decline. The [SAM guide](SAM3.md) covers selective masks and fallback.

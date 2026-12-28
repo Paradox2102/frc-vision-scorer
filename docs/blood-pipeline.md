@@ -4,7 +4,9 @@
 
 **Keep this branch experimental.** The integrated scorer completed an entire match. It saved 11.4 seconds in one 14-minute run. That difference is small enough for run order, GPU workload or model responses to account for it. The replay had the same score at every frame and different robot labels on 185 frames.
 
-## What runs in Blood
+The [later migration](blood-migration.md) adds the domain library and moves more scoring, identity and field rules to Blood. The cloud timings below apply only to the revisions named here.
+
+## What ran in Blood at the first comparison
 
 The server requires the [Blood scorer](../web/blood). It has no Python replacement for the ported rules. The [Python adapter](../web/native.py) calls the shared library in process. The final replay records its SHA-256, per-function call counts and rejected calls in `summary.engine`. The measured run recorded 76,706 calls across 42 functions, with zero rejections. Counts cover calls in the recorded job context. They do not measure CPU time or the percentage of the application that moved.
 
@@ -19,7 +21,7 @@ The server requires the [Blood scorer](../web/blood). It has no Python replaceme
 
 The [scouting package](../web/scouting/blood) runs separately when reports are requested. It was tested locally from both cloud replays. It was added after the cloud scorer was built.
 
-**This is a partial application rewrite.** The two packages contain 2,214 lines of Blood including their package declarations and tests. The branch removes 1,776 lines of Python under `web/` and adds 857, including the adapters. Approximately 92,370 lines of Python remain there. The server, database, calibration tools, media stack, remaining algorithms and export layer could be ported independently. Keeping the Python integrations for SAM 3, YOLO, PARSeq, Gemma and Whisper preserves the working model stack. The browser client remains JavaScript.
+**At `e12f6525c`, this was a partial application rewrite.** The two packages contained 2,214 lines of Blood including their package declarations and tests. The branch removed 1,776 lines of Python under `web/` and added 857, including the adapters. At that revision 92,370 lines of Python remained there. The server, database, calibration tools, media stack, remaining algorithms and export layer could be ported independently. Keeping the Python integrations for SAM 3, YOLO, PARSeq, Gemma and Whisper preserves the working model stack. The browser client remains JavaScript.
 
 ## Full-match result
 
@@ -77,9 +79,9 @@ bash tests/cpu.sh
 python -m benchmarks.languages.parity
 ```
 
-The build runs Blood tests, type checks and lint before installing two libraries and their headers in the ignored `.parallax-dev/blood/` directory. The launcher builds missing or outdated libraries on startup. Rebuild explicitly after changing compilers or switching branches. Restart the scorer after rebuilding. The Linux GPU bundler compiles libraries from the chosen Git revision. Keep the build and runtime architectures and C libraries compatible. Other platforms and release installers have not been validated.
+The build runs Blood tests, type checks and lint before installing the scorer, domain and scouting libraries and their headers in the ignored `.parallax-dev/blood/` directory. The launcher builds missing or outdated libraries on startup. Rebuild explicitly after changing compilers or switching branches. Restart the scorer after rebuilding. The Linux GPU bundler compiles libraries from the chosen Git revision. Keep the build and runtime architectures and C libraries compatible. Other platforms and release installers have not been validated.
 
-The CPU suite passed 845 tests with one skipped replay smoke test and one standard deselection. All 16 Blood tests passed. The broader scouting suite passed 269 tests with two local-data skips. A separate focused suite passed 398 tests and failed `tests/test_fuel_launch.py::test_detector_classifies_shooting_vs_passing_and_extracts_volleys`. Its synthetic shooter was classified as idle in both the unchanged baseline and the new branch. The failure remains open. Counts overlap between suites.
+At the first comparison the CPU suite passed 845 tests with one skipped replay smoke test and one standard deselection. All 16 Blood tests passed. The broader scouting suite passed 269 tests with two local-data skips. A separate focused suite passed 398 tests and failed `tests/test_fuel_launch.py::test_detector_classifies_shooting_vs_passing_and_extracts_volleys`. Its synthetic shooter was classified as idle in both the unchanged baseline and the new branch. The failure remains open. Counts overlap between suites.
 
 The [comparison drivers](../benchmarks/languages/README.md) require the baseline Git object. The policy agreed on 93,312 cases. All 44 synthetic path graphs, 40 full optimization problems, 100 volley sequences and four archived path solves agreed. In 100 smoothing sequences the position and velocity differences were within 10⁻⁹.
 

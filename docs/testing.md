@@ -14,7 +14,7 @@
 | [Scouting import examples](scouting-export/README.md) | Missing teams, distance counted across tracking gaps or outdated example output |
 | Release and community data | A malformed version, invalid timing, unexpected report field, or stale comparison table |
 
-On the Blood branch, [build both native libraries](blood-pipeline.md#build-and-test) first. Run the same tests from the repository root. Use a Python 3.12 virtual environment with Git, Git LFS, Node and Docker Compose available.
+On the Blood branch, [build all three native libraries](blood-pipeline.md#build-and-test) first. Run the same tests from the repository root. Use a Python 3.12 virtual environment with Git, Git LFS, Node and Docker Compose available.
 
 ```bash
 uv venv --python 3.12 .venv-ci

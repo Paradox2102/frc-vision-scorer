@@ -39,6 +39,9 @@ def account():
 )
 def test_managed_guard_before_rental(result, monkeypatch, tmp_path):
     monkeypatch.setenv("PARALLAX_JARVIS_GUARD_ARN", ARN)
+    monkeypatch.setattr(
+        "deploy.runpod.jarvis_native.CONFIRMATION", tmp_path / "missing"
+    )
     monkeypatch.delenv("PARALLAX_JARVIS_GUARD_HOST", raising=False)
     assert jarvis_guard.guard_host() == ARN
     now = [100]

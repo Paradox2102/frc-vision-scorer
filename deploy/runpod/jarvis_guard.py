@@ -13,6 +13,10 @@ from pathlib import Path
 
 
 def guard_host():
+    from . import jarvis_native
+
+    if jarvis_native.CONFIRMATION.exists():
+        return "native"
     from . import jarvis_aws
 
     arn = jarvis_aws.configured()
@@ -21,7 +25,7 @@ def guard_host():
     host = os.environ.get("PARALLAX_JARVIS_GUARD_HOST", "")
     if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.@-]*", host):
         raise RuntimeError(
-            "Configure PARALLAX_JARVIS_GUARD_ARN or PARALLAX_JARVIS_GUARD_HOST before renting"
+            "Confirm Jarvis AutoPause or configure an independent guard before renting"
         )
     return host
 
@@ -33,6 +37,10 @@ def arm(host, name, deadline):
         and 60 < deadline - time.time() <= 7200
     ):
         raise ValueError("Invalid Jarvis rental name or deadline")
+    if host == "native":
+        from . import jarvis_native
+
+        return jarvis_native.arm(name, deadline)
     if host.startswith("arn:"):
         from . import jarvis_aws
 

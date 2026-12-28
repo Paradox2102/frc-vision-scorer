@@ -3,7 +3,7 @@
 import subprocess
 import time
 
-from . import jarvis_guard, lambda_cloud
+from . import jarvis_guard, jarvis_native, lambda_cloud
 from .jarvis import endpoint, jl, offers, remote_cmd
 
 
@@ -15,6 +15,7 @@ def quote(offer):
 class Dedicated:
     def __init__(self, job, directory):
         self.name = job["id"]
+        self.recovering = job.get("stage") not in (None, "Queued")
         self.deadline = job.get("deadline")
         self.offer = job["offer"]
         self.directory = directory
@@ -99,17 +100,28 @@ class Jarvis(Dedicated):
         return sorted(choices, key=lambda x: (x["rate"], x["gpu"] != "L4"))
 
     def create(self, update):
-        host_alias = jarvis_guard.guard_host()
+        guard = jarvis_guard.guard_host()
+        # Reject a different login or oversized job before registering a key.
+        native = None
+        if guard == "native":
+            native = jarvis_guard.arm(guard, self.name, self.deadline)
         self.generate_key(update)
         jl("ssh-key", "add", self.key.with_suffix(".pub"), "--name", self.name)
         o = self.offer
         if quote(o) not in [quote(rate) for rate in self.rates()]:
             raise ValueError("Offer expired")
-        jarvis_guard.arm(host_alias, self.name, self.deadline)
+        if guard != "native":
+            jarvis_guard.arm(guard, self.name, self.deadline)
+        elif not native or self.deadline - time.time() <= 60:
+            raise RuntimeError("Native Jarvis deadline unavailable")
         update(
             stage="Provisioning GPU",
             rental_start=time.time(),
-            guard_deadline=self.deadline,
+            **(
+                {"native_account": native, "autopause_minutes": 60}
+                if native
+                else {"guard_deadline": self.deadline}
+            ),
         )
         # Never retry a create, even if the response is lost. Cleanup looks up
         # the unique job name independently of whether we received a machine id.
@@ -139,6 +151,9 @@ class Jarvis(Dedicated):
         return self.connect(host)
 
     def release(self, job, update):
+        native = job.get("native_account")
+        if native and self.recovering and native != jarvis_native.account():
+            raise RuntimeError("Jarvis account changed")
         if job.get("rental_start") and not job.get("released"):
             # Do not trust an id alone, or a successful destroy response alone.
             empty = 0
@@ -148,16 +163,29 @@ class Jarvis(Dedicated):
                     if not isinstance(rows, list):
                         raise TypeError()
                     matches = [m for m in rows if m["name"] == self.name]
+                    if native and len(matches) > 1:
+                        raise RuntimeError("Ambiguous Jarvis machine")
                     if not matches:
                         if any(m["machine_id"] == job.get("machine") for m in rows):
                             raise ValueError()
                         empty += 1
                         if empty >= (2 if job.get("machine") else 6):
+                            if (
+                                native
+                                and not job.get("machine")
+                                and time.time() < job["rental_start"] + 480
+                            ):
+                                raise RuntimeError("Waiting for delayed provisioning")
                             update(released=time.time())
                             break
                     elif len(matches) == 1:
                         empty = 0
                         row = matches[0]
+                        if native:
+                            if not jarvis_native.owned(row, job, self.directory):
+                                raise RuntimeError("Jarvis rental identity changed")
+                            if self.recovering and row["status"] != "Paused":
+                                raise RuntimeError("Awaiting Jarvis AutoPause")
                         mid = int(row["machine_id"])
                         if mid == job.get("machine", mid):
                             if row.get("cost") and row["status"] == "Running":
@@ -171,15 +199,24 @@ class Jarvis(Dedicated):
                     ValueError,
                     OSError,
                 ):
+                    if native and self.recovering:
+                        raise
                     empty = 0
                 time.sleep(5)
             else:
                 update(cleanup_failed=True)
                 raise RuntimeError("Rental cleanup needs attention")
         if job.get("key_pending"):
-            for k in jl("ssh-key", "list"):
+            keys = jl("ssh-key", "list")
+            if native and sum(k["key_name"] == self.name for k in keys) > 1:
+                raise RuntimeError("Ambiguous Jarvis temporary key")
+            for k in keys:
                 if k["key_name"] == self.name:
                     jl("ssh-key", "remove", k["key_id"], "--yes")
+            if native and any(
+                k["key_name"] == self.name for k in jl("ssh-key", "list")
+            ):
+                raise RuntimeError("Jarvis key removal pending")
             self.key.unlink(missing_ok=True)
             self.key.with_suffix(".pub").unlink(missing_ok=True)
             update(key_pending=False)

@@ -14416,6 +14416,14 @@ async def _sweep_stale_renders() -> dict:
     return out
 
 
+@app.on_event("shutdown")
+async def stop_jarvis_recovery():
+    task = getattr(app.state, "jarvis_recovery", None)
+    if task:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 @app.on_event("startup")
 async def startup():
     """Initialize database on startup."""
@@ -14423,6 +14431,9 @@ async def startup():
     from web import judge_lifecycle
     judge_lifecycle.configure_app_reader()
     await init_db()
+    if sys.platform != "win32":
+        from deploy.runpod import jarvis_native
+        app.state.jarvis_recovery = asyncio.create_task(jarvis_native.monitor())
     _conflict = _staggering_reader_conflict()
     if _conflict:
         print(f"  [queue] WARNING: staggered jobs are on, but the bumper reader is {_conflict}: "

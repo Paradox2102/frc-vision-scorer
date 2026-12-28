@@ -10,14 +10,49 @@ Check each account with `./parallax dev gpu inference --provider jarvis`
 or `./parallax dev gpu inference --provider lambda`. These checks read live
 rates and capacity without creating an instance.
 
-## Independent Jarvis timeout
+## Native Jarvis AutoPause
 
-For automatic rentals choose the [serverless AWS guard](../jarvis_timeout/README.md)
-or the SSH guard below. Both must confirm the original job deadline before
-provisioning. The scorer keeps its normal early cleanup path for both.
-Set `PARALLAX_JARVIS_GUARD_ARN` to use AWS Step Functions and Lambda without
-maintaining a second host. This setting takes precedence over SSH. Failed
-arming blocks rental, with no automatic fallback to another backend.
+Use [Settings → AutoPause](https://jarvislabs.ai/dashboard?settings=autopause)
+on the same account as `jl`. Enable it, enter **1** custom hour, save, and
+reload to confirm. This affects **all instances**, even active training and
+manual rentals. Runtime starts on launch or resume. A pause stops compute
+billing but storage still costs money.
+
+After verifying the dashboard, record the confirmation locally once. The
+second command checks the current CLI account without changing anything.
+
+```bash
+python -m deploy.runpod.jarvis_native --confirm-one-hour
+python -m deploy.runpod.jarvis_native
+```
+
+The installed CLI cannot read the dashboard timer. The confirmation stores
+a hash of the account ID, the duration and the confirmation time in
+`~/.config/parallax/jarvis-autopause.json`, shared by worktrees. Recheck
+the dashboard if account settings change. Remove the confirmation before
+disabling or changing AutoPause. A different CLI identity blocks new rentals.
+Native mode takes precedence over AWS and SSH and needs neither service.
+
+Choose a job limit of at most 60 minutes. The scorer's deadline includes
+preparation. Jarvis starts its own one-hour clock at instance start, so the
+two deadlines may differ. The scorer still destroys the rental on completion,
+cancellation or timeout when online. Keep the originating checkout and its
+private job records until release is confirmed.
+
+On startup and every minute the scorer checks abandoned native jobs in
+that checkout. It skips locked workers, running instances and unrelated
+machines. It only retries destruction for a paused rental matching the
+recorded account, random job name, GPU, spot mode and machine ID. A lost
+create response additionally requires the original public key to adopt
+an ID. It verifies disappearance and temporary key removal. Manual rentals
+need manual cleanup. Restart the scorer when idle to load this monitor.
+
+### Optional independent guards
+
+Without a native confirmation, the [serverless AWS guard](../jarvis_timeout/README.md)
+or the SSH guard below can enforce a separate destruction deadline. Set
+`PARALLAX_JARVIS_GUARD_ARN` to use AWS instead of SSH. Failed arming blocks
+rental. Neither guard changes the Jarvis account's AutoPause setting.
 
 ### Optional SSH guard
 

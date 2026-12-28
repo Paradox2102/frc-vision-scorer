@@ -1,6 +1,8 @@
 # Parallax
 
-> **Native Blood branch** · The scorer, launcher and local judge run in Anomaly Blood. Install [Blood 0.0.25 and the native libraries](docs/blood-native.md) before running `./parallax`. Python is required for the models. The historical hardware results below describe earlier revisions.
+> **Experimental Blood branch.** Use `main` for regular scouting. The [full-match comparison](docs/blood-validation.md) showed a modest speed gain and differences in team scoring credit. We’re keeping Python as the default while the Blood toolchain matures.
+>
+> The scorer, launcher and local judge on this branch run in Anomaly Blood. Install [Blood 0.0.25 and the native libraries](docs/blood-native.md) before running `./parallax`. Python is required for the models. The historical hardware results below describe earlier revisions.
 
 **Open-source vision scouting for FRC, built by Team 2102.** Pick an event on The Blue Alliance. Parallax follows all six robots in the broadcast, reads their bumper numbers and turns their paths into annotated replays, heatmaps and scouting data.
 

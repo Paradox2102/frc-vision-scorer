@@ -5,6 +5,7 @@ Fetches event info, match schedules, team lists, and score breakdowns.
 
 import os
 import re
+from web.domain_api import call
 import json
 import httpx
 from pathlib import Path
@@ -99,25 +100,13 @@ async def get_match(match_key: str) -> Dict:
 
 
 def format_comp_level(comp_level: str) -> str:
-    """Human-readable comp level."""
-    return {
-        'qm': 'Quals',
-        'sf': 'Semis',
-        'f': 'Finals',
-        'ef': 'Eighths',
-        'qf': 'Quarters',
-    }.get(comp_level, comp_level.upper())
+    return call("match_label", {"level": comp_level, "number": "", "set_number": 1})
 
 
 def format_match_label(match: Dict) -> str:
-    """Generate a human-readable match label like 'Quals 1' or 'Finals 1-2'."""
-    level = format_comp_level(match.get('comp_level', ''))
-    num = match.get('match_number', 0)
-    set_num = match.get('set_number', 1)
-
-    if match.get('comp_level') in ('sf', 'f', 'qf', 'ef'):
-        return f"{level} {set_num}-{num}" if set_num > 1 else f"{level} {num}"
-    return f"{level} {num}"
+    return call("match_label", {"level": match.get("comp_level", ""),
+                                "number": str(match.get("match_number", 0)),
+                                "set_number": int(match.get("set_number") or 1)})
 
 
 def extract_hub_scores(score_breakdown: Dict, alliance: str) -> Dict:

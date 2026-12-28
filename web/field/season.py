@@ -23,7 +23,10 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass
+from functools import lru_cache
+
+from web.domain_api import call
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -84,53 +87,38 @@ class Season:
                 "has_andymark": bool(self.tag_layout_andymark)}
 
 
-SEASONS: dict = {
-    # 2026 endgame_s is not used by the pipeline yet — verify before relying on it.
-    2026: Season(2026, "2026 REBUILT", "2026-rebuilt-welded", None,
-                 "2026-rebuilt-welded", auto_s=20.0, teleop_s=140.0, endgame_s=30.0,
-                 structures=STRUCTURE_2026_HUB, field_m=(16.541, 8.069)),
-    2025: Season(2025, "2025 REEFSCAPE", "2025-reefscape-welded",
-                 "2025-reefscape-andymark", "2025-reefscape-welded",
-                 auto_s=15.0, teleop_s=135.0, endgame_s=20.0,
-                 structures=STRUCTURE_2025_REEF, field_m=(17.548, 8.052),
-                 endgame_layout_switch=True),
-    2024: Season(2024, "2024 CRESCENDO", "2024-crescendo", None, "2024-crescendo",
-                 auto_s=15.0, teleop_s=135.0, endgame_s=20.0, structures=None,
-                 field_m=(16.541, 8.211)),
-    2023: Season(2023, "2023 CHARGED UP", "2023-chargedup", None, "2023-chargedup",
-                 auto_s=15.0, teleop_s=135.0, endgame_s=30.0, structures=None,
-                 field_m=(16.54175, 8.0137), tag_family="tag16h5", tag_size_m=0.1524),
-}
+def _decode(item):
+    if item is None:
+        return None
+    if item["field_m"] is not None:
+        item["field_m"] = tuple(item["field_m"])
+    return Season(**item)
 
 
-def _unknown_season(year: int) -> Season:
-    """A year with no registry entry: no AprilTags (FRC fields carried none before
-    2023), no structures, the 15 s / 135 s clock every pre-2026 game used."""
-    why = "no AprilTags" if year <= 2022 else "unknown season"
-    return Season(year, f"{year} ({why})", None, None, None, auto_s=15.0,
-                  teleop_s=135.0, endgame_s=30.0, structures=None, field_m=None,
-                  known=False)
+SEASONS = {item["year"]: _decode(item) for item in call("seasons", {})}
+
+
+def _select(year=None, event="", layout=False, variant="welded", override=False):
+    return _resolve(tuple(SEASONS.values()), year, event, layout, variant, override)
+
+
+@lru_cache(maxsize=256)
+def _resolve(seasons, year, event, layout, variant, override):
+    return _decode(call("season", {"year": year, "event": event, "layout": layout,
+                                   "variant": variant, "override_set": override,
+                                   "seasons": [asdict(s) for s in seasons]}))
 
 
 def season_for_year(year: int, variant: str = "welded") -> Season:
-    year = int(year)
-    s = SEASONS.get(year) or _unknown_season(year)
-    if variant == "andymark" and s.tag_layout_andymark:
-        s = replace(s, tag_layout=s.tag_layout_andymark, variant="andymark")
-    return s
+    return _select(int(year), variant=str(variant))
 
 
 def default_season() -> Season:
-    return replace(SEASONS[DEFAULT_YEAR], source="default")
+    return _select()
 
 
 def event_year(event_key) -> Optional[int]:
-    """The year from a TBA event key ("2025hop" -> 2025), or None when the key does
-    not start with 4 digits."""
-    k = str(event_key or "")
-    if len(k) >= 4 and k[:4].isdigit():
-        return int(k[:4])
-    return None
+    return call("year", str(event_key or ""))
 
 
 # ----------------------------------------------------------------- per-event override
@@ -202,21 +190,12 @@ def clear_override(event_key: str) -> bool:
 def season_for_event(event_key) -> Season:
     """The season ``event_key`` is played on: its override, else its key's year,
     else (no event / no year in the key) the 2026 default."""
-    rec = load_override(event_key) if event_key else None
-    if rec:
-        variant = rec.get("variant") if rec.get("variant") in VARIANTS else "welded"
-        year = rec.get("year")
-        if year is None:
-            year = event_year(event_key)
-        if year is not None:
-            try:
-                return replace(season_for_year(int(year), variant), source="override")
-            except (TypeError, ValueError):
-                pass
-    year = event_year(event_key)
-    if year is None:
-        return default_season()
-    return season_for_year(year)
+    rec = (load_override(event_key) if event_key else None) or {}
+    try:
+        year = int(rec["year"]) if rec.get("year") is not None else None
+    except (TypeError, ValueError):
+        rec, year = {}, None
+    return _select(year, str(event_key or ""), variant=str(rec.get("variant")), override=bool(rec))
 
 
 def layout_for_event(event_key) -> Optional[str]:
@@ -231,15 +210,7 @@ def no_layout_reason(season: Season) -> str:
 def season_for_layout(stem) -> Optional[Season]:
     """The season a tag-layout stem belongs to (exact registry match first, then the
     stem's year prefix). ``""``/None -> None (a FieldModel built by hand)."""
-    if not stem:
-        return None
-    for s in SEASONS.values():
-        if stem == s.tag_layout:
-            return s
-        if stem == s.tag_layout_andymark:
-            return replace(s, tag_layout=stem, variant="andymark")
-    year = event_year(stem)
-    return season_for_year(year) if year is not None else None
+    return _select(event=str(stem or ""), layout=True)
 
 
 def structure_kind(field_model) -> Optional[str]:

@@ -1,0 +1,15 @@
+namespace domain
+
+// All policies are pure. A zero response length means invalid input. A length
+// greater than capacity requests a second call with a larger caller-owned buffer.
+pub fn write_json<T: std.Json>(value: T, mut buf: [u8]) -> u64 {
+    let data = std.json.encode(value)
+    if data.len() <= buf.len() {
+        for i in 0..data.len() { buf[i] = data.byte(i) }
+    }
+    data.len()
+}
+
+pub fn decode<T: std.Json>(data: [u8]) -> T fails { std.json.Bad, std.Malformed } {
+    std.json.decode<T>(std.text.from_utf8_slice(data)?)?
+}

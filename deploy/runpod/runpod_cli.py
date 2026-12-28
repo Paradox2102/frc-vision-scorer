@@ -363,6 +363,7 @@ def filtered_code_tar(ref: str, repo: Path = REPO) -> tuple[bytes, list]:
         elif m.isdir() or m.issym():
             dst.addfile(m)
     _bundle_native(src, dst, names, "web/blood", "scorer")
+    _bundle_native(src, dst, names, "web/domain", "domain")
     _bundle_native(src, dst, names, "web/scouting/blood", "scouting")
     dst.close()
     return buf.getvalue(), names

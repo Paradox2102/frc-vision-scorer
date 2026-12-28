@@ -1,0 +1,111 @@
+namespace domain
+
+// Use the suffix after the last underscore. Match order is independent of
+// wall-clock time, including for rescheduled qualification matches.
+priv fn rank(key: str) -> Vec<i64> {
+    let unknown: Vec<i64> = [99,0,0]
+    let parts = key.split("_")
+    if parts.len() < 2 { return unknown }
+    let s = parts[parts.len()-1]
+    let levels: Vec<str> = ["qm","ef","qf","sf","f"]
+    for i in 0..levels.len() {
+        if !s.starts_with(levels[i]) { continue }
+        let suffix = s[levels[i].len()..s.len()].clone()
+        let numbers = suffix.split("m")
+        if numbers.len() > 2 { return unknown }
+        for number in numbers {
+            for c in number.chars() { if c < '0' || c > '9' { return unknown } }
+        }
+        let first = std.num.parse_i64(numbers[0]) ?? return unknown
+        if numbers.len() == 1 { return [i.to_i64(),0,first] }
+        let second = std.num.parse_i64(numbers[1]) ?? return unknown
+        return [i.to_i64(),first,second]
+    }
+    unknown
+}
+
+@export("px_match_rank")
+pub fn match_rank(data: [u8], mut buf: [u8]) -> u64 {
+    let key = decode<str>(data) ?? return 0
+    write_json(rank(key),mut buf)
+}
+
+@derive(std.Json)
+priv struct Epoch {
+    start: Option<str>, created: str, version: str,
+    method: str, adopted: str
+}
+
+@derive(std.Json)
+priv struct SelectEpoch { epochs: Vec<Epoch>, key: Option<str>, at_start: bool }
+
+priv fn before(a: Vec<i64>, b: Vec<i64>) -> bool {
+    for i in 0..3u64 { if a[i] != b[i] { return a[i] < b[i] } }
+    false
+}
+
+// A calibration from a segment within this match is not a start-of-match
+// calibration. Try again without the start constraint only if necessary.
+priv fn choose(r: SelectEpoch, at_start: bool) -> u64 {
+    let target: Vec<i64> = if r.key is .Some(s) { rank(s) } else { [99i64,0,0] }
+    let n = r.epochs.len()
+    let winner = n
+    let best: Vec<i64> = []
+    let covered = false
+    for i in 0..n {
+        let v = r.epochs[i]
+        if v.method == "auto_segment" { continue }
+        if r.key is .Some(k) {
+            if at_start && k != "" && v.adopted == k { continue }
+        } else {
+            if winner == n || v.created > r.epochs[winner].created { winner = i }
+            continue
+        }
+        let candidate: Vec<i64> = if v.start is .Some(s) { rank(s) } else { [-1i64,0,0] }
+        let covers = !before(target,candidate)
+        if covered && !covers { continue }
+        if winner < n && covered == covers {
+            if before(candidate,best) { continue }
+            if !before(best,candidate) {
+                let previous = r.epochs[winner]
+                if v.created < previous.created ||
+                    (v.created == previous.created && v.version <= previous.version) { continue }
+            }
+        }
+        winner = i
+        best = move candidate
+        covered = covers
+    }
+    winner
+}
+
+@export("px_epoch")
+pub fn epoch(data: [u8], mut buf: [u8]) -> u64 {
+    let req = decode<SelectEpoch>(data) ?? return 0
+    let pos = choose(req,req.at_start)
+    if req.at_start && pos == req.epochs.len() { pos = choose(req,false) }
+    write_json(pos,mut buf)
+}
+
+@derive(std.Json)
+priv struct MatchLabel { level: str, number: str, set_number: i64 }
+
+@export("px_match_label")
+pub fn match_label(data: [u8], mut buf: [u8]) -> u64 {
+    let r = decode<MatchLabel>(data) ?? return 0
+    let level = match r.level {
+        "qm" => "Quals", "sf" => "Semis", "ef" => "Eighths",
+        "f" => "Finals", "qf" => "Quarters", _ => std.text.upper(r.level)
+    }
+    if r.number == "" { return write_json(level,mut buf) }
+    let playoff = r.level == "sf" || r.level == "f" || r.level == "qf" || r.level == "ef"
+    let desc = if playoff && r.set_number > 1 { "$level ${r.set_number}-${r.number}" }
+        else { "$level ${r.number}" }
+    write_json(desc,mut buf)
+}
+
+test "qualification and playoff order" {
+    assert before(rank("2026hop_qm19"),rank("2026hop_sf1m2"))
+    assert before(rank("2026hop_sf1m2"),rank("2026hop_sf2m1"))
+    assert rank("event_qm1x")[0] == 99
+}

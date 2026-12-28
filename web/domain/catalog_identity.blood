@@ -1,0 +1,632 @@
+namespace domain
+
+pub fn register_identity(mut entries: Vec<Setting>, models: ModelCatalog) {
+    // Misaligned-mask re-anchor: the common drift case between dark (total
+    // mask loss) and sliver (area collapse) re-anchor — a healthy-size,
+    // color-consistent mask that slid off its robot until detection overlap
+    // fell below the match threshold. When a partial-overlap claimant
+    // persists for misalign_boundaries CONSECUTIVE boundaries, re-prompt that
+    // SAME id at the detection box instead of churning a new id or hitting
+    // the roster cap. DEFAULT ON — validated 2026-07-08 (qm8/9/10 auto A/B):
+    // neutral on the easy matches, big qm10 win (aggNN 0.644->0.520), no
+    // regressions. Module env default (SAM3_MISALIGN_REANCHOR) stays off for
+    // direct/library callers; the pipeline passes this Knob value into track().
+    entries.push(Setting {
+        name: "misalign_reanchor", env: "SAM3_MISALIGN_REANCHOR", kind: "bool", initial: "True",
+        section: "Track hygiene", env_aliases: ["SAM2_MISALIGN_REANCHOR"]
+    })
+    entries.push(Setting {
+        name: "misalign_ios_min", env: "SAM3_MISALIGN_IOS_MIN", kind: "float", initial: "0.2",
+        section: "Track hygiene", lower: "0.05", upper: "0.5", env_aliases: ["SAM2_MISALIGN_IOS_MIN"]
+    })
+    entries.push(Setting {
+        name: "misalign_boundaries", env: "SAM3_MISALIGN_BOUNDARIES", kind: "int", initial: "2",
+        section: "Track hygiene", lower: "1", upper: "10", env_aliases: ["SAM2_MISALIGN_BOUNDARIES"]
+    })
+    // Seed-box plausibility gate: a detection box taller than this aspect
+    // (h/w) may not seed, re-anchor, or evict at SAM reprompt boundaries; 0
+    // disables. qm12 hub-face sliver (aspect 4.47) evicted a real track.
+    // DEFAULT ON (3.0) — validated 2026-07-06; blocked the sliver hijack with
+    // no cross-match regression (rejects only geometrically-impossible boxes).
+    entries.push(Setting {
+        name: "seed_box_max_aspect", env: "SEED_BOX_MAX_ASPECT", kind: "float", initial: "3.0",
+        section: "Track hygiene", lower: "0.0", upper: "20.0"
+    })
+    // Capped-roster eviction requires the candidate detection to prove pixel
+    // motion when a motion probe is available (motion_override); static
+    // candidates fall through to roster_cap rejection. No-op without
+    // motion_fn. qm12: a static hub-face sliver evicted a real robot.
+    // DEFAULT ON — validated 2026-07-06 (no-op unless motion_override is also on).
+    entries.push(Setting {
+        name: "evict_requires_motion", env: "EVICT_REQUIRES_MOTION", kind: "bool", initial: "True",
+        section: "Track hygiene"
+    })
+    // qm11/qm10/qm12 gated leak cleanup: a robot's SAM mask sometimes leaks onto
+    // an adjacent bump/ramp, so mask_to_box returns the union bbox spanning both
+    // and the projected field position lands between them. Drop a mask component
+    // only when it is BOTH small AND detached — a legitimate secondary component
+    // (a robot arm, or a robot split by hub/ball occlusion) is preserved.
+    // Unconditional largest-component regressed qm10/qm12 by dropping those
+    // halves. DEFAULT OFF pending re-validation.
+    entries.push(Setting {
+        name: "mask_leak_cleanup", env: "SAM3_MASK_LEAK_CLEANUP", kind: "bool", initial: "False",
+        section: "Track hygiene", status: "Experimental", env_aliases: ["SAM2_MASK_LEAK_CLEANUP"]
+    })
+    // Derive a robot's field position from the centroid of its SAM mask's
+    // carpet-contact band instead of the tracked box bottom-center. An extended
+    // intake/arm stretches the box, shifting the box bottom-center off the
+    // robot's actual carpet contact; the mask footprint is a truer ray origin.
+    // Falls back to the box bottom-center when no mask is available.
+    // DEFAULT OFF (byte-identical default path) pending A/B.
+    entries.push(Setting {
+        name: "mask_footprint_pos", env: "MASK_FOOTPRINT_POS", kind: "bool", initial: "False",
+        section: "Track hygiene", status: "Experimental"
+    })
+    // Ground-centre offset (m): a robot's lowest image point (box bottom-centre
+    // OR mask footprint) is its NEAR bumper edge as seen from an elevated
+    // camera, so every projected robot position lands ~half a robot too close
+    // to that camera (qm8 hand GT: ~0.5-0.6 m; post-hoc +0.475 m push took
+    // coverage 58->74%, median err 0.66->0.39 m). When > 0, every robot
+    // ground-point projection (detections, seeding, SAM tracklets, tracker
+    // project_fn) is pushed this far AWAY from its own view's camera centre
+    // along the horizontal ground ray. Pose-free (homography) views: no shift.
+    // DEFAULT 0.0 = OFF (byte-identical) pending A/B (ab_qm8 ground-offset).
+    entries.push(Setting {
+        name: "ground_center_offset_m", env: "GROUND_CENTER_OFFSET_M", kind: "float", initial: "0.0",
+        section: "Track hygiene", lower: "0.0", upper: "2.0"
+    })
+    // Output-only centre push (web/field/output_push.py): after tracking,
+    // identity and fuel attribution, push every FINAL robot position (replay
+    // frames + autonomous_paths) away from the main camera so it marks the
+    // robot centre, not its near bumper edge. Value = the total near-edge ->
+    // centre offset; minus ground_center_offset_m when that's also on.
+    // Exact-truth sim (10 matches): bias -0.36 m, median err 0.387 -> 0.099 m
+    // at 0.35; real hand GT 0.357 -> 0.279. Tracks/labels untouched.
+    // DEFAULT 0.35 (Nick, Dec 5 2026); 0 = OFF (byte-identical to before).
+    // GT err/coverage of replays made before this default aren't comparable
+    // with newer ones unless scored with score_shift_m=0.35.
+    entries.push(Setting {
+        name: "output_center_push_m", env: "OUTPUT_CENTER_PUSH_M", kind: "float", initial: "0.35",
+        section: "Track hygiene", lower: "0.0", upper: "1.0"
+    })
+    // Size-prior hijack cull: a tracked mask whose pixel width, at its
+    // projected field position, stays far wider (or narrower) than a robot
+    // could appear for size_prior_boundaries consecutive boundaries has latched
+    // onto structure/a pile. Equipment hijacks are YOLO-corroborated, so the
+    // absence cull can't catch them — geometry is the only clean signal.
+    // Independent of cull_hijack_enabled. DEFAULT OFF pending A/B.
+    entries.push(Setting {
+        name: "size_prior_cull", env: "SIZE_PRIOR_CULL_ENABLED", kind: "bool", initial: "False",
+        section: "Track hygiene", status: "Experimental"
+    })
+    entries.push(Setting {
+        name: "size_prior_hi", env: "SIZE_PRIOR_HI", kind: "float", initial: "3.0",
+        section: "Track hygiene", status: "Experimental", lower: "1.0"
+    })
+    entries.push(Setting {
+        name: "size_prior_lo", env: "SIZE_PRIOR_LO", kind: "float", initial: "0.25",
+        section: "Track hygiene", status: "Experimental", lower: "0.0", upper: "1.0"
+    })
+    entries.push(Setting {
+        name: "size_prior_boundaries", env: "SIZE_PRIOR_BOUNDARIES", kind: "int", initial: "3",
+        section: "Track hygiene", status: "Experimental", lower: "1"
+    })
+    // tracker_prob gates (SAM3 only — SAM2 emits no per-object confidence, so
+    // both stay inert there). cull_low_prob_max requires LOW mean tracker
+    // confidence before the absence cull may fire — the positive
+    // discriminator the qm24 false-cull failure lacked (absence+stationarity
+    // can't tell static junk from a robot parked in a corner blind spot).
+    // evict_prob_immune grants HIGH mean confidence immunity from the weak
+    // capped-roster eviction tiers. Both default 0.0 = OFF.
+    // SHELVED 2026-07-08: cull_low_prob_max is inert unless cull_hijack_enabled
+    // (itself off), so it was untestable standalone. evict_prob_immune A/B'd
+    // qm8/9/10 auto + qm11 full — tiny mixed deltas with small coverage
+    // regressions (qm8 2724 41->37, qm9 1024 81->72), no net benefit. Kept off.
+    entries.push(Setting {
+        name: "cull_low_prob_max", env: "SAM3_CULL_LOW_PROB_MAX", kind: "float", initial: "0.0",
+        section: "Track hygiene", status: "Experimental", lower: "0.0", upper: "1.0", env_aliases: ["SAM2_CULL_LOW_PROB_MAX"]
+    })
+    entries.push(Setting {
+        name: "evict_prob_immune", env: "SAM3_EVICT_PROB_IMMUNE", kind: "float", initial: "0.0",
+        section: "Track hygiene", status: "Deprecated", lower: "0.0", upper: "1.0", env_aliases: ["SAM2_EVICT_PROB_IMMUNE"]
+    })
+    // Per-boundary detection archive (pure telemetry, no behavior change):
+    // every re-prompt boundary's detections, all views, full-res view coords,
+    // to detections.jsonl beside diagnostics. Feeds det-gated VLM reads and
+    // hard-negative mining; ~KBs per match.
+    entries.push(Setting {
+        name: "detection_archive", env: "DETECTION_ARCHIVE", kind: "bool", initial: "True",
+        section: "Track hygiene"
+    })
+    // Detection-gated VLM reads: only read a bumper crop whose track box is
+    // backed by an archived detection (same view, IoS >= 0.3) within
+    // det_gate_max_age_s. A hijacked track YOLO no longer fires on stops
+    // earning reads — and stops casting misattributed votes. Fails open when
+    // the archive has no boundary coverage for that view/time.
+    // SHELVED 2026-07-08 (UNPROVEN + too narrow): on qm11 full it fired only
+    // 2 gate-skips of ~3950 scheduled reads — it currently gates only the
+    // one-shot early-OCR pass (_vision_identify_robots_impl), not the teleop
+    // VLM scheduler (_schedule_vlm_pass). Extend its scope to teleop reads and
+    // evaluate with a label-accuracy metric before enabling.
+    entries.push(Setting {
+        name: "det_gated_vlm_reads", env: "DET_GATED_VLM_READS", kind: "bool", initial: "False",
+        section: "Track hygiene", status: "Experimental"
+    })
+    entries.push(Setting {
+        name: "det_gate_max_age_s", env: "DET_GATE_MAX_AGE_S", kind: "float", initial: "4.0",
+        section: "Track hygiene", status: "Experimental", lower: "0.5", upper: "30.0"
+    })
+    // Hard-negative mining: post-job, decode the frames named by cull/reject
+    // diagnostics (size-prior, person-overlap, static-structure,
+    // implausible-seed-box) and export HardNegativeLogger artifacts for
+    // scripts/build_hardneg_dataset.py. Best-effort and non-fatal; OFF by
+    // default since it's a retrain-loop aid, not a runtime behavior change.
+    entries.push(Setting {
+        name: "hardneg_mine", env: "HARDNEG_MINE", kind: "bool", initial: "False",
+        section: "Track hygiene"
+    })
+    // Late-seed backward backfill: a robot first detected at a LATE reprompt
+    // boundary (e.g. +6s) was forward-only, permanently losing its earlier
+    // history even though SAM2/SAM3 can propagate backward from the seed
+    // frame just as well as forward. When True, after the forward tracking
+    // loop finishes, each surviving late-seeded object is re-prompted at its
+    // own seed frame and propagated backward a bounded span
+    // (backfill_seconds), merging recovered masks into the results dict
+    // (never clobbering a frame an earlier object already occupies).
+    // DEFAULT ON — validated 2026-07-18 (qm11 auto A/B, 3 runs/arm on the
+    // sprint stack): agg meanNN 1.105 -> 0.743/0.743/0.913 (baseline
+    // byte-identical across runs; the backfill arm has residual
+    // nondeterminism), red meanNN halved (0.972 -> ~0.45-0.50), late-seeded
+    // teams recovered (6800 21->85/85/58%, 1477 43->99%, 2992 7->100%,
+    // start-lags -> 0), ~+20% auto-job wall time. The apparent 4786 coverage
+    // drop is a Hungarian pairing flip in compare_manta over identical
+    // physical tracks, not lost tracking. Module env default
+    // (SAM3_LATE_SEED_BACKFILL) stays off for direct/library callers; the
+    // pipeline passes this Knob value into track().
+    entries.push(Setting {
+        name: "late_seed_backfill", env: "SAM3_LATE_SEED_BACKFILL", kind: "bool", initial: "True",
+        section: "Track hygiene", env_aliases: ["SAM2_LATE_SEED_BACKFILL"]
+    })
+    // How far back to recover, in wall-clock seconds (converted to frames the
+    // same way reprompt_seconds is, and rescaled for decimated corner views).
+    entries.push(Setting {
+        name: "backfill_seconds", env: "SAM3_BACKFILL_SECONDS", kind: "float", initial: "4.0",
+        section: "Track hygiene", lower: "0.5", upper: "20.0", env_aliases: ["SAM2_BACKFILL_SECONDS"]
+    })
+    // Offline RTS smoothing of exported 2D paths (web/field/smoother.py):
+    // re-filter each slot's recorded measurements forward (no coast decay)
+    // and smooth backward, then rewrite autonomous_paths field_pos and fill
+    // in-gap samples (flagged interpolated=true, tracker_prob null). Live
+    // HUD/radar and all tracking decisions stay causal. DEFAULT OFF —
+    // 2026-07-20 qm11+qm8 A/B (docs/default-on-ab-2026-07-20.md): measured
+    // samples improve on every robot, but insertions into LONG occlusion gaps
+    // regress the compare_manta gate (qm11 agg 0.816->0.890, qm8 0.414->0.477;
+    // qm11 R1 fills avg 2.9 m off). Re-A/B after adding a max-gap cap on
+    // insertion (short-gap fills measured excellent: 0.14-0.32 m).
+    entries.push(Setting {
+        name: "rts_smooth", env: "RTS_SMOOTH", kind: "bool", initial: "False",
+        section: "Track hygiene", status: "Experimental"
+    })
+    // --- identity / VLM ---
+    // "clef": Cloudflare Workers AI decision models (web/clef_reader.py) —
+    // a closed-set choice over the full 6-team roster + none/other escapes.
+    // No GPU: vLLM is never started for a clef job and there is no mid-job
+    // fallback to the in-process model (quota/auth failure disables reads).
+    // "jev" is the shared SystemOne client. The app points it at the local
+    // Gemma judge by default. An explicit JEV_URL="" selects hosted Jev.
+    entries.push(Setting {
+        name: "team_reader", env: "TEAM_READER", kind: "str", initial: "jev",
+        section: "Identity & votes", choices: ["local", "deepseek", "vllm", "clef", "jev"]
+    })
+    // Surface-aware vote gate: the bumper readers also report whether the
+    // digits sit on a robot bumper band ("bumper") or are PRINTED on
+    // equipment ("printed") — qm11's OVERFLOW crate base read "1477" at
+    // digit_prob 1.0, a perfect read of the wrong object. The surface value
+    // is always parsed and recorded in diagnostics; when this gate is ON a
+    // "printed" read's vote is dropped. Complements zone_blind_votes, which
+    // only acts inside explicitly mapped equipment zones (2026cur had none).
+    // DEFAULT OFF pending A/B (observe-only via diagnostics until then).
+    entries.push(Setting {
+        name: "surface_gate", env: "VLM_SURFACE_GATE", kind: "bool", initial: "False",
+        section: "Identity & votes", status: "Experimental"
+    })
+    // VLM equipment adjudication (observe-only): a track static for
+    // adjudicate_static_sec gets its whole-robot crop sent to the reader
+    // with an "is this a robot / equipment / person?" prompt. Verdicts and
+    // per-identity streaks are recorded to diagnostics ONLY — no eviction,
+    // no confidence change — so the signal can be graded against replays
+    // before any action is wired to it. Independent modality: equipment
+    // hijacks are YOLO-corroborated, so detector-based culls can't win
+    // (see size_prior_cull / cull_hijack_enabled notes above).
+    entries.push(Setting {
+        name: "equipment_adjudicate", env: "VLM_EQUIPMENT_ADJUDICATE", kind: "bool", initial: "False",
+        section: "VLM reader", status: "Experimental"
+    })
+    entries.push(Setting {
+        name: "adjudicate_static_sec", env: "VLM_ADJUDICATE_STATIC_SEC", kind: "float", initial: "6.0",
+        section: "VLM reader", status: "Experimental", lower: "1.0"
+    })
+    entries.push(Setting {
+        name: "adjudicate_static_move_m", env: "VLM_ADJUDICATE_STATIC_MOVE_M", kind: "float", initial: "0.5",
+        section: "VLM reader", status: "Experimental", lower: "0.0"
+    })
+    entries.push(Setting {
+        name: "adjudicate_cooldown_sec", env: "VLM_ADJUDICATE_COOLDOWN_SEC", kind: "float", initial: "10.0",
+        section: "VLM reader", status: "Experimental", lower: "1.0"
+    })
+    // Phase-exclusive vLLM: stop the server during tracking (its ~11GB pool
+    // plus SAM3's ~11GB peak OOMs the 24GB card; it is idle in that phase
+    // anyway), start it for the analysis loop's reads, stop it after the job.
+    entries.push(Setting {
+        name: "vllm_phase_exclusive", env: "VLLM_PHASE_EXCLUSIVE", kind: "bool", initial: "True",
+        section: "VLM reader", status: "Legacy"
+    })
+    // Phase-exclusive local Gemma 4 FRC Judge (web/judge_lifecycle.py): only
+    // acts when JEV_URL targets localhost (127.0.0.1 / localhost). On 24 GB
+    // cards (local 3090, RunPod/Vast t24) stops the bf16 judge (~14.8 GiB)
+    // before SAM3 tracking, starts it on demand for bumper reads / window_labels,
+    // and stops it post-job (0 idle VRAM). On >=40 GB swarm cards profiles.py
+    // sets JUDGE_PHASE_EXCLUSIVE=0 so the bf16 judge stays hot alongside SAM3.
+    entries.push(Setting {
+        name: "judge_phase_exclusive", env: "JUDGE_PHASE_EXCLUSIVE", kind: "bool", initial: "True",
+        section: "VLM reader"
+    })
+    // Which model serves bumper reads. Default "qwen3-vl-4b" is byte-for-byte
+    // today's behavior: vLLM serving Qwen3-VL-4B fp16 at gpu-util 0.45
+    // (web/start_vllm.sh). The other keys are alternative vision models served by
+    // the SAME vLLM server in HF format (a different VLM_MODEL_NAME /
+    // VLM_SERVER_GPU_UTIL at launch) — see web/vlm_models.py for the registry.
+    // The lifecycle (web/vllm_lifecycle.py) verifies the right model is serving
+    // and cold-restarts with the requested model on a mismatch. vLLM fetches an
+    // uncached model from the HF hub on first serve, so "needs download" models
+    // are selectable (the first run just pays the download).
+    entries.push(Setting {
+        name: "vlm_model", env: "VLM_MODEL", kind: "str", initial: models.vlm.clone(),
+        section: "VLM reader", status: "Legacy", choices: models.vlm_keys.clone()
+    })
+    // Which Workers AI decision model serves team_reader="clef" reads.
+    // clef-flash ($0.038/M input tokens) tied local Qwen3-VL-8B on the
+    // 200-crop bench (68 vs 69/90 legible, 0 wrong); clef ($0.24/M) and
+    // clef-omni ($0.15/M) are the larger alternatives. Ignored by the other
+    // readers.
+    entries.push(Setting {
+        name: "clef_model", env: "CLEF_MODEL", kind: "str", initial: models.clef.clone(),
+        section: "VLM reader", choices: models.clef_keys.clone()
+    })
+    // Which TypeSafe Jev model serves team_reader="jev" reads. Pinned to
+    // jev-1.14.0 ($0.042/M input tokens, ~0.2 s/read): the 200-crop bench
+    // (59/90 legible, 0 wrong, 2% FP) and the tentative floor below were
+    // measured on it; "jev-latest" floats. Ignored by the other readers.
+    entries.push(Setting {
+        name: "jev_model", env: "JEV_MODEL", kind: "str", initial: models.jev.clone(),
+        section: "VLM reader", choices: models.jev_keys.clone()
+    })
+    // Jev "tentative" reads (team_reader="jev" only): when the top option is
+    // "unreadable" but the best TEAM option has p >= this, the read names that
+    // team as tentative. Bench: the true team was the best team option in
+    // 23/31 legible abstains; p >= 0.17 (fitted to the bench) -> ~73/90 with
+    // 0 wrong. Tentative reads are WEAK evidence (qm8: Clef reads < 0.65 were
+    // 3/4 wrong on red): they vote p x camera weight (below a normal read's
+    // 0.5) and never drive a consecutive / contradiction / co-occlusion lock.
+    // 0 disables tentative reads.
+    entries.push(Setting {
+        name: "jev_tentative_min_p", env: "JEV_TENTATIVE_MIN_P", kind: "float", initial: std.text.show(models.jev_threshold),
+        section: "VLM reader", lower: "0.0", upper: "1.0"
+    })
+    // Multi-frame Clef reads (team_reader="clef" only; ignored otherwise): send
+    // the newest bumper crop plus the sharpest earlier crops of the SAME
+    // identity (a per-identity rolling buffer of the last clef_mf_window_s
+    // source seconds, flushed whenever the object behind the identity may
+    // have changed) in ONE request, up to clef_mf_frames images (the API max
+    // is 4). Tracklet bench: clef-flash 31/48 -> 39-41/48 legible, 0 wrong,
+    // 2% FP. A "same_robot" question rides along; below
+    // clef_mf_same_robot_min the read is discarded as tracklet_inconsistent
+    // (a hijack alarm). DEFAULT OFF pending a full-match A/B.
+    entries.push(Setting {
+        name: "clef_multiframe", env: "CLEF_MULTIFRAME", kind: "bool", initial: "False",
+        section: "VLM reader", status: "Experimental"
+    })
+    entries.push(Setting {
+        name: "clef_mf_frames", env: "CLEF_MF_FRAMES", kind: "int", initial: "4",
+        section: "VLM reader", lower: "2", upper: std.text.show(models.clef_images)
+    })
+    entries.push(Setting {
+        name: "clef_mf_window_s", env: "CLEF_MF_WINDOW_S", kind: "float", initial: "3.0",
+        section: "VLM reader", lower: "0.5", upper: "10.0"
+    })
+    entries.push(Setting {
+        name: "clef_mf_same_robot_min", env: "CLEF_MF_SAME_ROBOT_MIN", kind: "float", initial: std.text.show(models.clef_same),
+        section: "VLM reader", lower: "0.0", upper: "1.0"
+    })
+    // Per-slot read census: every live, bound slot's current identity becomes
+    // read-due once its last read ATTEMPT (on that slot or by that identity)
+    // is read_census_interval_s old — regardless of confirmation, identity
+    // births or audits — weakest-evidence slot first (per-slot top-minus-
+    // runner-up vote margin). Decouples read supply from identity churn: qm11
+    // full match read 107-170 times with blue slots attempted every 7-10 s
+    // (median) and 4786 named <=1x, and identity_continuity cut births
+    // 575->326, reads 170->145 and binding 4/6->1/6.
+    // ~3 reads/s target (6 slots / 2 s, ~500/match, ~$0.02 on clef-flash).
+    // Works with any team_reader (local vLLM: GPU time, warned once).
+    // Census reads honour the single-flight pass and the all-camera occlusion
+    // gate, and skip the (position-only) novelty gate. The failure backoff
+    // (3-4 s after a failed read) applies only with read_census_honor_backoff:
+    // ~65% of reads name no team, so honouring it caps the illegible (mostly
+    // blue) slots at ~1 read / 4.5 s — scripts/sim_read_census.py on the qm11
+    // timeline: OFF 265 reads, ON 455 (2.7/s, p90 gap <= 3.5 s), ON+honour
+    // 330 (p90 4.5-6 s). DEFAULT OFF pending a full-match A/B.
+    entries.push(Setting {
+        name: "read_census", env: "READ_CENSUS", kind: "bool", initial: "True",
+        section: "VLM reader"
+    })
+    entries.push(Setting {
+        name: "read_census_interval_s", env: "READ_CENSUS_INTERVAL_S", kind: "float", initial: "2.0",
+        section: "VLM reader", lower: "0.5", upper: "30.0"
+    })
+    entries.push(Setting {
+        name: "read_census_honor_backoff", env: "READ_CENSUS_HONOR_BACKOFF", kind: "bool", initial: "False",
+        section: "VLM reader"
+    })
+    // Keep reads whose identity was evicted (registry caps) while the read was
+    // in flight: the paid read still writes its vlm_read row (crop frame +
+    // the identity that held the crop's slot at that frame, flagged
+    // "evicted": true) so the finalize slot resolvers (global_identity_resolve
+    // / identity_swap_resolve), which credit rows to slots via the identity
+    // log at the crop frame, can use it. No live vote / identity / backoff /
+    // census state changes: live behaviour is identical to OFF. qm11 full
+    // match lost 84 of 328 paid reads (26%) to in-flight eviction with
+    // read_census on (reads.dropped_evicted; reads.kept_evicted counts the
+    // rows kept). DEFAULT OFF pending a full-match A/B.
+    entries.push(Setting {
+        name: "read_keep_evicted", env: "READ_KEEP_EVICTED", kind: "bool", initial: "True",
+        section: "VLM reader"
+    })
+    // Clef evidence floor (finalize only): team-naming Clef reads whose
+    // p(team) is below this are ignored as slot evidence by the finalize
+    // resolvers (global_identity_resolve, identity_swap_resolve,
+    // identity_segment_resolve). Live voting is untouched. Non-Clef reads
+    // (vLLM freeread confidences are on another scale) pass through. qm8
+    // 0f632e0a: all 3 wrong red reads were blurry-bumper "6497" at p 0.58/
+    // 0.59/0.64; below 0.65 3/4 red reads were wrong, >= 0.65 32/32 right.
+    // 200-crop bench (clef-flash decoy, single frame): 0.65 keeps 61/67
+    // right team reads and drops 1 of 2 wrong (precision 97.1% -> 98.4%).
+    // A p(team) - p(none) margin rule (0.4) separates no better (scripts/
+    // identity_offline_check.py --min-margin). Held-out agreement with the
+    // floor on the training reads: qm8 +0.9 pts, qm11 -0.2 (neutral: 0-3
+    // low-p reads per job). 0 = off. DEFAULT OFF pending a live A/B.
+    entries.push(Setting {
+        name: "clef_min_evidence_conf", env: "CLEF_MIN_EVIDENCE_CONF", kind: "float", initial: "0.0",
+        section: "VLM reader", lower: "0.0", upper: "1.0"
+    })
+    entries.push(Setting {
+        name: "gallery_enabled", env: "GALLERY_ENABLED", kind: "bool", initial: "True",
+        section: "Identity & votes"
+    })
+    // Trust model: deposits are saved as unverified CANDIDATES; only
+    // human-verified exemplars (gallery UI checkbox, or minted from identity
+    // corrections) vote at match time. Unverified deposits were poisoning
+    // identity — one bad row votes wrong in every later match, and DINOv2
+    // can't tell same-alliance robots apart to catch it.
+    entries.push(Setting {
+        name: "gallery_verified_only", env: "GALLERY_VERIFIED_ONLY", kind: "bool", initial: "True",
+        section: "Identity & votes"
+    })
+    // Global exact slot->team assignment (identity layer): the end-of-job
+    // labels (replay overlay, match_robot_identity, replay team lists) come
+    // from whole-match PER-SLOT evidence — every read credited to the slot
+    // its identity held at the read's frame — via an exact, collision-free,
+    // deterministic assignment; ties leave the slot unassigned. Live
+    // mid-match voting is untouched. DEFAULT ON since identity-binding-fix
+    // (2026-10-13): on qm11 full match (80a1cd4c) the last-identity labels
+    // were 0/6 (5 of 6 final identities born in the last ~10 s with no
+    // votes -> NULL everywhere); the per-slot resolve replayed offline gives
+    // 4/6 correct. GLOBAL_IDENTITY_RESOLVE=0 restores the last-identity
+    // labels. History: 2026-07-20 qm11+qm8 A/B (docs/default-on-ab-2026-07-
+    // 20.md) geometry-neutral, collision sweep fix, qm8 R1=2724 true positive.
+    entries.push(Setting {
+        name: "global_identity_resolve", env: "GLOBAL_IDENTITY_RESOLVE", kind: "bool", initial: "True",
+        section: "Identity & votes"
+    })
+    // Swap-aware, time-varying slot labels (web/field/identity_swap.py;
+    // requires global_identity_resolve): slots swap robots mid-match, so one
+    // whole-match label per slot is wrong for part of the match. A Viterbi
+    // over the 6 per-alliance slot->team permutations (reads = emissions, a
+    // transposition costs identity_swap_lambda vote-weight units and is only
+    // possible where the two slots came within identity_swap_prox_m or both
+    // lost their robot) splits each slot into team segments; labels keep gir
+    // semantics. Replay per-frame labels + replay events use the segment at
+    // their frame; segments persist to match_robot_identity_segment; the
+    // whole-match match_robot_identity label is unchanged. qm11 18a8fd23
+    // offline: R1 6800->4256 / R3 4256->6800 @f6128, auto window 4/6 -> 6/6,
+    // held-out read agreement 66% -> 86%; never worse on 3 other jobs.
+    // lambda 3.0 > the heaviest single read (2.5): one stray read never
+    // flips a segment. DEFAULT OFF pending a live full-match run.
+    entries.push(Setting {
+        name: "identity_swap_resolve", env: "IDENTITY_SWAP_RESOLVE", kind: "bool", initial: "False",
+        section: "Identity & votes", status: "Experimental"
+    })
+    entries.push(Setting {
+        name: "identity_swap_lambda", env: "IDENTITY_SWAP_LAMBDA", kind: "float", initial: "3.0",
+        section: "Identity & votes", status: "Experimental", lower: "0.5", upper: "100.0"
+    })
+    entries.push(Setting {
+        name: "identity_swap_prox_m", env: "IDENTITY_SWAP_PROX_M", kind: "float", initial: "1.5",
+        section: "Identity & votes", status: "Experimental", lower: "0.3", upper: "5.0"
+    })
+    // Segment-level slot labels (web/field/identity_segments.py; requires
+    // global_identity_resolve): a slot changes physical robot ~17x per
+    // alliance per match, only at tracker discontinuities (expiry+reseed,
+    // wide-gate coasting re-acquisition, disrupted identity births), and
+    // holds duplicates/junk -- the swap HMM's 3-slot permutation state does
+    // not hold. Each slot is cut at its discontinuities, every segment is
+    // labelled by its OWN reads, unread segments inherit labels along
+    // physically feasible end->start links (Hungarian, <= 5 m/s + 1.5 m,
+    // <= 2 s) with team exclusivity at each instant; unreachable segments
+    // stay unlabelled. Replay per-frame labels, replay events and
+    // match_robot_identity_segment use the segments; the whole-match
+    // match_robot_identity label stays gir's. Wins over identity_swap_resolve
+    // when both are on. Collects slot_boundary rows (slot_boundary_log).
+    // Offline (scripts/identity_offline_check.py --segments, 50 x 30% held-
+    // out reads, unlabelled = miss): qm11 7 jobs pooled gir 55.2% / swap
+    // 76.2% / segments 78.3% (labels 96.6% precise, 81% of reads labelled);
+    // qm8 2 jobs gir 48.4% / swap 51.1% / segments 61.8% (92.9% precise).
+    // Slot-time coverage 31-69%. DEFAULT OFF pending a live full-match A/B.
+    // DEFAULT FLIPPED Nov 7 2026 (Nick) with the identity combo below — qm8
+    // full match vs hand GT, job ecc13f9d: mis-ID 199-274 s -> 38 s, wrong
+    // labels 31-41% -> 5%, cross-alliance mis-ID 62-84 s -> 4 s (30% of time
+    // unlabelled instead of guessed). One match, one run: re-check on held-out
+    // matches (qm22/14/13/7 vs Manta auto).
+    entries.push(Setting {
+        name: "identity_segment_resolve", env: "IDENTITY_SEGMENT_RESOLVE", kind: "bool", initial: "True",
+        section: "Identity & votes"
+    })
+    // Deinterlace bumper crops before the reader upscale: crops of moving robots
+    // from interlaced source show comb teeth that blur the digits. When a crop
+    // combs, ECC-align and merge its two fields (web/bumper_register.deinterlace_crop);
+    // un-combed crops are untouched. Clef-flash bench: 30 -> 35 / 48, 0 wrong.
+    // Live qm8 full-match A/B (Nov 10, 2 runs/arm): NEUTRAL (misID 72/54 s vs
+    // 76/61 s baseline; only ~10% of reader crops comb). DEFAULT OFF.
+    entries.push(Setting {
+        name: "bumper_deinterlace", env: "BUMPER_DEINTERLACE", kind: "bool", initial: "True",
+        section: "VLM reader"
+    })
+    // Window labels: finalize-stage relabel of the replay from Jev reads on
+    // short track windows (digit pass, then a lineup pass on unread windows;
+    // one team per frame; unread windows stay unlabelled). See docs/code-map.md.
+    // qm8 GT,
+    // replay a0bbc991, offline: right 37% -> 46%, wrong 9% -> 2%, misID 69 s
+    // -> 17 s at lineup 0.8. Adds ~2-4 min and ~$0.26 of Jev calls per match.
+    // Live qm8 A/B: misID 40-68 s -> 12-20 s. DEFAULT ON since Nov 11 (Nick),
+    // with window_labels_reader=student_only (local S1 digit reads, ~40 s and
+    // ~4 cents of Jev lineup calls per match). WINDOW_LABELS=0 to disable.
+    entries.push(Setting {
+        name: "window_labels", env: "WINDOW_LABELS", kind: "bool", initial: "True",
+        section: "Identity & votes"
+    })
+    // Lowest probability at which a lineup answer names a window. 0.8 is the
+    // conservative setting from qm8; 0.65 is the A/B arm (53% right / 3% wrong
+    // / 21 s misID offline). A value above 1 disables the lineup pass.
+    entries.push(Setting {
+        name: "window_labels_lineup_min_p", env: "WINDOW_LABELS_LINEUP_MIN_P", kind: "float", initial: "0.8",
+        section: "Identity & votes", lower: "0.0", upper: "1.01"
+    })
+    // Separate red/blue lineup cards (rows_alliance_only). With Gemma 4 E4B v3
+    // at p>=0.95 this matches Cloud Jev's wrong% (0.62% vs 0.60%) while keeping
+    // +0.94 pts higher right% across the 4 hand-GT matches. Off by default
+    // (6-row mixed cards at p>=0.90 give +1.84 pts right% and 2.25s cross misID).
+    entries.push(Setting {
+        name: "window_labels_alliance_rows", env: "WINDOW_LABELS_ALLIANCE_ROWS", kind: "bool", initial: "False",
+        section: "Identity & votes", status: "Experimental"
+    })
+    // Deinterlace window-label tiles: a native-resolution tile crop that combs
+    // is ECC-merged from its two fields (web/bumper_register.deinterlace_crop)
+    // before the resize, so the Jev digit reads see whole robots. Progressive
+    // crops are untouched; the stage stats count tiles_deinterlaced. Cached
+    // digit calls are not shared between the two settings. Needs window_labels.
+    // Offline qm8 (relabel_replay a0bbc991, lineup 0.8, 2 runs per arm, Nov 10):
+    // 701/964 tiles comb; digit-named windows 93-94 -> 111-114, full right
+    // 46-47% -> 51-52%, wrong 1-2% -> 2%, misID 10-13 s -> 12-14 s, same cost.
+    // Live qm8 full match x2 (ab_qm8 "wl-deinterlace", identical tracks): right
+    // 47-50% -> 53%, wrong 1-2%, misID 11-16 s either way. DEFAULT ON (Nov 10);
+    // only acts when window_labels is on. WINDOW_LABELS_DEINTERLACE=0 to disable.
+    entries.push(Setting {
+        name: "window_labels_deinterlace", env: "WINDOW_LABELS_DEINTERLACE", kind: "bool", initial: "True",
+        section: "Identity & votes"
+    })
+    // Window-label run fill (window_labels.fill_runs): a named window's team
+    // spreads over the unread windows of the same track chain (one slot's
+    // runs, joined across gaps <= 2 s when the slot reappears within
+    // 1 m + 3 m/s * gap), between agreeing reads and out to the chain's ends,
+    // stopping at a conflicting single-sample read or where another track
+    // starts / ends within 3 m (where the tracker swaps robots). Fills are
+    // unconfirmed (HUD "1234?", segment source window_fill) and never become
+    // lineup / event anchors; one team per frame still holds. Offline, qm8
+    // hand GT + Jev audit on 6 held-out matches: plain whole-run fill 85%
+    // precise, this guarded rule ~98%, about +4-6 points of correctly
+    // labelled robot time. DEFAULT ON (Nov 11, user request: a robot named at
+    // t=15 is named back to t=0). Needs window_labels. WINDOW_LABELS_FILL=0
+    // to disable.
+    entries.push(Setting {
+        name: "window_labels_fill", env: "WINDOW_LABELS_FILL", kind: "bool", initial: "True",
+        section: "Identity & votes"
+    })
+    // Label fill (web/field/label_fill.py): the LAST naming pass at finalize,
+    // after window labels, on the final per-frame labels. Names unnamed rows
+    // of a slot "run" (consecutive presence, split at a > 1 s gap or a > 1 m
+    // step faster than 8 m/s) from labels the run already carries; existing
+    // labels never change, fills are unconfirmed (HUD "1234?", segment source
+    // label_fill_<mode>), one team per alliance per frame. "bracketed": an
+    // unnamed stretch only when the labels just before and just after it are
+    // the same team. "persist": the run's top team when it holds >= 80% of
+    // the run's labels so far, forward then backward (no second-team
+    // fallback). Offline Dec 11 (data/sonar/manta_vision_compare_dec11/
+    // naming_fill), share of visible GT time at the 1.0 m gate vs base, three
+    // check sets (Nov 17-18 real hand-GT runs / Dec 5 real hand-GT runs /
+    // 9 sim 2026sonartru matches): bracketed right +0.6 / +1.3 / +1.3 pts,
+    // wrong +0.01 / +0.06 / +0.06; persist right +3.2 / +5.8 / +6.7, wrong
+    // +0.4 / +0.9 / +1.5 (its fills ~85% precise; the extra wrong sits in
+    // already-bad matches). Handing a team to a nearby unnamed robot after
+    // its run lost it was tested and rejected (+6 to +10 right for +1.3 to
+    // +3.7 wrong). DEFAULT "bracketed" (Dec 11). LABEL_FILL=off to disable.
+    entries.push(Setting {
+        name: "label_fill", env: "LABEL_FILL", kind: "str", initial: "bracketed",
+        section: "Identity & votes", choices: ["off", "bracketed", "persist"]
+    })
+    // Window-label chain roster elimination (window_labels.eliminate_chains),
+    // EXPERIMENTAL: after the fill, an unlabelled frame of a track chain takes
+    // the third team of its slot's alliance when the alliance's other two
+    // teams are read (digits / lineup) on its other slots in that frame and
+    // the third team is on no other slot. Gated on the chain's S1 bumper
+    // colours (every coloured sample must be the slot's alliance colour), so
+    // it only acts with the student readers (Jev-only runs have no colours).
+    // Labels are unconfirmed (segment source window_elim). Offline qm8 hand
+    // GT WITHOUT the colour gate: ~+2-3 pts correct but ~1/3 wrong (all
+    // cross-alliance slots). WITH the gate (Nov 11): qm8 GT correct 59.9 ->
+    // 61.7%, wrong flat 1.7%, misID flat 12.8 s (54 GT-checked frames right,
+    // 0 wrong); held-out Jev audit of the added frames (casnd qm14/26/30)
+    // only 14 right / 6 wrong of 20 confidently judged - 4 of the 6 are a
+    // duplicate slot sitting on a partner's robot (partner 1.2-1.4 m away
+    // holding the team the judge saw). Stays OFF until a duplicate-slot guard
+    // is validated on more matches (s1_colours are now stored in every
+    // replay's window_labels_digit_calls for offline re-evaluation). Needs
+    // window_labels. WINDOW_LABELS_ELIMINATE=1 to enable.
+    entries.push(Setting {
+        name: "window_labels_eliminate", env: "WINDOW_LABELS_ELIMINATE", kind: "bool", initial: "True",
+        section: "Identity & votes"
+    })
+    // Window-label digit reader (teacher-distillation spec section 14): "jev"
+    // sends every digit request to Jev (unchanged); "student" reads every
+    // window sample first with the local S1 student (bumper detector box near
+    // the slot's projected target, padded like the harvester, PARSeq digit
+    // reader, GPU) and asks Jev only for windows S1 leaves undecided;
+    // "student_only" never asks Jev in the digit pass. The lineup pass is Jev
+    // in every mode. No CUDA / missing models: falls back to "jev" with a
+    // warning. Digit-call caches are not shared between modes. Needs
+    // window_labels. DEFAULT "student_only" since Nov 11: live qm8 A/B x2
+    // (spec section 15) quality-neutral vs jev (misID 11-16 vs 10-15 s, wrong
+    // 1.4-2.1 vs 1.3-2.0%) at ~40 s vs 163 s stage time and ~4 vs ~20 cents.
+    entries.push(Setting {
+        name: "window_labels_reader", env: "WINDOW_LABELS_READER", kind: "str", initial: "student_only",
+        section: "Identity & votes", choices: ["jev", "student", "student_only"]
+    })
+    // Per-match corner calibration (web/field/corner_per_match.py). Broadcast
+    // corner cameras are re-aimed/zoomed between matches (2026cur June corner
+    // versions are 1.5-2.1 m off on every match) and the drift check covers only
+    // main. Before tracking, each corner view's covering epoch is checked on ~6
+    // in-match frames (<= corner_check_max_m with >= 3 tags, else >= 2 if that is
+    // all the corner shows); failing that it is re-solved from THIS match's
+    // footage (tags + median + locator + Jev) from the epoch's lens and, when it
+    // validates within the match (<= corner_resolve_max_m), saved as a new
+    // version anchored at the match and used immediately. Otherwise the corner
+    // view is dropped from the job (corner_drop_on_fail). DEFAULT ON (user
+    // decision Nov 11; operator spot-checks on /calibrate). Off = old behaviour.
+    // corner_check_max_m DEFAULT 0.10 (was 0.25; user decision Nov 27): on 2026cabl
+    // 11 matches kept a nudged corner epoch at 0.20-0.24 m because it slipped under
+    // 0.25; re-run at 0.10 every one re-solved (or a newer epoch passed) to
+    // 0.01-0.06 m with 0 extra corner drops. Cost ~30 s per re-solved corner.
+    // Also the corner gate of the event-load auto-calibration (_auto_calib_cfg).
+    entries.push(Setting {
+        name: "corner_per_match_calib", env: "CORNER_PER_MATCH_CALIB", kind: "bool", initial: "True",
+        section: "Fusion & field position"
+    })
+}

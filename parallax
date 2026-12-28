@@ -4,7 +4,7 @@ set -eu
 cd "$(dirname "$0")"
 export PATH="$HOME/.local/bin:$HOME/.deno/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 case "${1:-desktop}" in
-    start|desktop|web|dev|benchmark) bash web/blood/build.sh --if-needed >&2 ;;
+    start|desktop|web|dev|benchmark|doctor) bash web/blood/build.sh --if-needed >&2 ;;
 esac
 for python in .venv/bin/python python3; do
     if "$python" -c 'import dotenv, sys; assert sys.version_info >= (3, 11)' 2>/dev/null; then

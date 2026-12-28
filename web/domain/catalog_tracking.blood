@@ -1,0 +1,600 @@
+namespace domain
+
+pub fn register_tracking(mut entries: Vec<Setting>) {
+    // --- tracking backend ---
+    entries.push(Setting {
+        name: "tracking_backend", env: "TRACKING_BACKEND", kind: "str", initial: "sam3",
+        section: "Tracking backend", choices: ["sam2", "sam3"]
+    })
+    entries.push(Setting {
+        name: "sam2_model_size", env: "SAM2_MODEL_SIZE", kind: "str", initial: "small",
+        section: "Tracking backend", status: "Legacy", choices: ["tiny", "small", "base_plus", "large"]
+    })
+    // Nov 6 2026 interim live-event defaults ("B3"): sam3_track_fps 5,
+    // corner_track_stride 3, selective_mask_prop + selective_app_weight 0.3,
+    // stream_analysis, team_reader jev + read_census + read_keep_evicted.
+    // Full match 8.9 min (qm8) / 11.3 min (qm11) vs ~25 min; costs some auto
+    // coverage on a few robots. Superseded once SAM 3.1 multiplex works.
+    // Nov 17 2026: default 5 -> 10 fps. With frame_knobs_fps_relative (frame
+    // knobs kept constant in seconds) 10 fps beat 5 fps on all 4 hand-GT
+    // matches (data/eval/fps_yolo_sweep, single runs): coverage 86.4 -> 88.8 %,
+    // labels right 72.8 -> 77.0 %, misID 9.1 -> 4.6 s, wall 8.1 -> 12.4 min on
+    // a local 3090. The frame knobs below are still written at the 5 fps
+    // reference (FRAME_KNOB_REF_FPS), NOT at this default.
+    entries.push(Setting {
+        name: "sam3_track_fps", env: "SAM3_TRACK_FPS", kind: "float", initial: "10.0",
+        section: "Tracking backend", lower: "0.5", upper: "60.0", aliases: ["sam2_track_fps"], env_aliases: ["SAM2_TRACK_FPS"]
+    })
+    // Frame-denominated tracking knobs are expressed "in frames at 5 fps"
+    // (FRAME_KNOB_REF_FPS): every one was tuned at the 5 fps default, so at
+    // another sam3_track_fps they silently changed wall-clock meaning
+    // (selective_gap_trigger 7 = 1.4 s at 5 fps but 0.7 s at 10 fps). ON: the
+    // runtime tracker objects get each duration-meaning frame count (selective
+    // gap/streak/window/kill-coast/starve frames, evict_dark_frames,
+    // dup_reap_updates, blind_zone_max_coast and the trackers' hardcoded coast
+    // / retirement / reseed / dark-stop budgets) rescaled by
+    // track_fps / 5, so durations stay the same in seconds. The stored knob
+    // values (UI, persisted config) are unchanged. At 5 fps the scale is 1.0:
+    // byte-identical to OFF. OFF = raw frame counts at any fps (A/B arm).
+    // Counts of things (chunk sizes, corner_track_stride, re-prompt
+    // boundaries, VLM image counts) are never scaled.
+    // Also covered (second pass): look-back windows (TBD / kill-coast
+    // velocity deltas, window-label fill stop slack, track-verdict
+    // displacement median window, segment overlap frames, identity
+    // assignment cadence, identity warm-up, position-history buffers) are
+    // rescaled like frame counts, and per-update RATES keep their per-second
+    // effect: coast_vel_decay d -> d ** (5 / fps); the field tracker's gate
+    // widening per missed update and the identity-confidence ramps (decay /
+    // rise / low-margin / roster-conflict) step -> step * 5 / fps; the field
+    // KF's process noise q -> q * fps / 5. Per-observation appearance EMAs
+    // (identity / fused / selective_app_ema) are NOT converted.
+    entries.push(Setting {
+        name: "frame_knobs_fps_relative", env: "FRAME_KNOBS_FPS_RELATIVE", kind: "bool", initial: "True",
+        section: "Tracking backend"
+    })
+    // Floor 0.25: below that SAM is starved of pixels; above 1.0 only
+    // upsamples (no information) and inflates mask RAM.
+    entries.push(Setting {
+        name: "sam3_export_scale", env: "SAM3_EXPORT_SCALE", kind: "float", initial: "0.5",
+        section: "Tracking backend", lower: "0.25", upper: "1.0", aliases: ["sam2_export_scale"], env_aliases: ["SAM2_EXPORT_SCALE"]
+    })
+    entries.push(Setting {
+        name: "sam3_max_gpu_frames", env: "SAM3_MAX_GPU_FRAMES", kind: "int", initial: "0",
+        section: "Tracking backend", lower: "0", aliases: ["sam2_max_gpu_frames"], env_aliases: ["SAM2_MAX_GPU_FRAMES"]
+    })
+    // Seed at the active-period open (0.0) rather than +3s: the +3s single seed
+    // left clock 0:20->0:17 untracked and missed robots still en route. Validated
+    // 2026-07-06 as lever 2 across qm8/10/11/12 (agg meanNN improved on every
+    // match; 6800/870 late-start robots now seed at ~0 lag).
+    entries.push(Setting {
+        name: "sam3_prompt_offset_seconds", env: "SAM3_PROMPT_OFFSET_SECONDS", kind: "float", initial: "0.0",
+        section: "Seeding & re-seeding", lower: "0.0", aliases: ["sam2_prompt_offset_seconds"], env_aliases: ["SAM2_PROMPT_OFFSET_SECONDS"]
+    })
+    entries.push(Setting {
+        name: "reprompt_seconds", env: "REPROMPT_SECONDS", kind: "float", initial: "2.0",
+        section: "Seeding & re-seeding", lower: "0.1"
+    })
+    // qm12 0:20-0:16 — during the first `opening_window_seconds` of active
+    // tracking, re-prompt every `opening_reprompt_seconds` (denser than
+    // reprompt_seconds) so robots streaming into center seed within a fraction
+    // of a second instead of waiting a full ~2s boundary; 0 on either disables.
+    // DEFAULT ON (0.5s / 6s) — validated 2026-07-06, no cross-match regression.
+    entries.push(Setting {
+        name: "opening_reprompt_seconds", env: "OPENING_REPROMPT_SECONDS", kind: "float", initial: "0.5",
+        section: "Seeding & re-seeding", lower: "0.0"
+    })
+    entries.push(Setting {
+        name: "opening_window_seconds", env: "OPENING_WINDOW_SECONDS", kind: "float", initial: "6.0",
+        section: "Seeding & re-seeding", lower: "0.0"
+    })
+    // Processing lead before the auto clock start_frame (teleop keeps 0.5 s).
+    // The broadcast clock holds 0:20 for 1.0-1.8 s after the real start, so
+    // the legacy 0.5 s lead missed starting positions and first motion;
+    // stops at the clock run's first sample. 0.5 reproduces the legacy lead.
+    entries.push(Setting {
+        name: "auto_start_lead_seconds", env: "AUTO_START_LEAD_SECONDS", kind: "float", initial: "2.5",
+        section: "Seeding & re-seeding", lower: "0.0"
+    })
+    // Motion override: frame-diff pixel motion as positive robot evidence at
+    // re-prompt boundaries — a moving detection claimed by a stationary mask
+    // seeds anyway, and may evict a stationary once-absent object from a
+    // capped roster (qm11: sprinting robot starved by already_tracked/
+    // roster_cap against equipment-parked masks). DEFAULT OFF pending A/B.
+    entries.push(Setting {
+        name: "motion_override", env: "SAM3_MOTION_OVERRIDE_ENABLED", kind: "bool", initial: "False",
+        section: "Seeding & re-seeding", env_aliases: ["SAM2_MOTION_OVERRIDE_ENABLED"]
+    })
+    // Min mean-abs-gray-diff (normalized /255) inside the candidate box, one
+    // track_fps step apart, to count as "moving". Static-scene JPEG noise is
+    // <0.01; a robot sweeping its own box scores >0.06.
+    entries.push(Setting {
+        name: "motion_energy_thresh", env: "SAM3_MOTION_ENERGY_THRESH", kind: "float", initial: "0.04",
+        section: "Seeding & re-seeding", lower: "0.0", upper: "1.0", env_aliases: ["SAM2_MOTION_ENERGY_THRESH"]
+    })
+    // Motion-gated low-confidence admission: run the detector down to
+    // det_conf_floor and admit the sub-threshold band (bumpers + whole-robots)
+    // only when the box shows pixel motion (blur/near-rail occlusion lowers
+    // confidence, and the blur IS the motion evidence).
+    entries.push(Setting {
+        name: "motion_gated_conf", env: "MOTION_GATED_CONF_ENABLED", kind: "bool", initial: "True",
+        section: "Seeding & re-seeding"
+    })
+    entries.push(Setting {
+        name: "det_conf_floor", env: "DET_CONF_FLOOR", kind: "float", initial: "0.12",
+        section: "Seeding & re-seeding", lower: "0.01", upper: "1.0"
+    })
+    // Detector-independent seed candidates from frame-diff blobs, fed into
+    // the colorless gap-fill path (color backfilled later). Rescues a robot
+    // YOLO whiffs on entirely (heavy blur, dark bumpers). DEFAULT OFF
+    // pending A/B.
+    entries.push(Setting {
+        name: "motion_seed_blobs", env: "MOTION_SEED_BLOBS_ENABLED", kind: "bool", initial: "False",
+        section: "Seeding & re-seeding", status: "Experimental"
+    })
+    // Blob seeding is scoped to the first N seconds of the active period
+    // (the auto-start sprint problem); match-long admission tripled roster
+    // churn on qm11. 0 disables the scope (blobs whole match).
+    entries.push(Setting {
+        name: "motion_blob_window_s", env: "MOTION_BLOB_WINDOW_S", kind: "float", initial: "6.0",
+        section: "Seeding & re-seeding", status: "Experimental", lower: "0.0"
+    })
+    // Autonomous starting-zone seed priors: during the opening window, admit
+    // sub-threshold bumper reads whose ground contact projects into a legal
+    // starting band (within start_zone_depth_m of an alliance wall, full field
+    // width) as SUBORDINATE (strong=False) candidates — robots sit stationary
+    // and rule-constrained at t=0, so grab them before they sprint (qm11 fast
+    // robot never seeded). Reuses det_conf_floor. DEFAULT OFF pending A/B.
+    entries.push(Setting {
+        name: "start_zone_seed", env: "START_ZONE_SEED_ENABLED", kind: "bool", initial: "False",
+        section: "Seeding & re-seeding", status: "Experimental"
+    })
+    entries.push(Setting {
+        name: "start_zone_depth_m", env: "START_ZONE_DEPTH_M", kind: "float", initial: "2.0",
+        section: "Seeding & re-seeding", status: "Experimental", lower: "0.5", upper: "8.0"
+    })
+    entries.push(Setting {
+        name: "start_zone_window_s", env: "START_ZONE_WINDOW_S", kind: "float", initial: "6.0",
+        section: "Seeding & re-seeding", status: "Experimental", lower: "0.0"
+    })
+    // Seed candidates adopt the union of the bumper-expanded box and the
+    // overlapping whole-robot detection (bumper color kept). A blurred
+    // bumper expands to a narrow sliver — a poor SAM prompt; the whole-robot
+    // detector knows the true extent. DEFAULT OFF pending A/B.
+    entries.push(Setting {
+        name: "seed_union_extent", env: "SEED_UNION_EXTENT_ENABLED", kind: "bool", initial: "False",
+        section: "Seeding & re-seeding"
+    })
+    // Negative-point prompting: seed/re-anchor prompts carry label-0 points at
+    // the centers of OTHER concurrent detections near the prompt box, so SAM
+    // conditions against bleeding onto a neighboring robot / adjacent
+    // structure from birth. DEFAULT ON — validated 2026-07-08 (qm8/9/10 auto
+    // A/B): neutral on the easy matches, big qm10 win (aggNN 0.644->0.509,
+    // rescued blue 59 coverage 24%->94%), no regressions. Module env default
+    // (SAM3_NEG_POINT_PROMPTS) stays off for direct/library callers; the
+    // pipeline passes this Knob value into track().
+    entries.push(Setting {
+        name: "neg_point_prompts", env: "SAM3_NEG_POINT_PROMPTS", kind: "bool", initial: "True",
+        section: "Seeding & re-seeding", env_aliases: ["SAM2_NEG_POINT_PROMPTS"]
+    })
+    entries.push(Setting {
+        name: "sam2_vos_optimized", env: "SAM2_VOS_OPTIMIZED", kind: "bool", initial: "False",
+        section: "Tracking backend", status: "Legacy"
+    })
+    // SAM3 chunked sessions: frames per GPU-resident window (~14 MB/frame).
+    // Bigger = fewer identity-risky chunk boundaries; cap is VRAM, not speed.
+    // Default lowered 400->200 for 24GB cards: 400 peaked the whole card and OOM'd
+    // when other state was co-resident (see web/field/sam3_tracker.py header).
+    entries.push(Setting {
+        name: "sam3_chunk_frames", env: "SAM3_CHUNK_FRAMES", kind: "int", initial: "200",
+        section: "Tracking backend", lower: "16", upper: "2000"
+    })
+    // SAM 3.1 Object Multiplex builder — joint multi-object propagation
+    // (~2x propagation throughput, ~half VRAM per Meta); NOT a pure perf
+    // toggle: the multiplex builder bakes in different tracking heuristics
+    // (new_det_thresh 0.65 vs 0.7, score_threshold_detection 0.4 vs 0.5,
+    // boundary suppression on, masklet confirmation on), so mask/re-seed/
+    // occlusion behavior shifts. DEFAULT OFF. Until 2026-07-20 the knob was
+    // broken outright — upstream start_session forwards offload_state_to_cpu
+    // into the multiplex model's init_state, which rejects it, so every view
+    // crashed and jobs ran the no-SAM3 fallback (now shimmed in
+    // sam3_tracker.py; any earlier "multiplex" numbers measured the
+    // fallback). Post-shim A/B: docs/default-on-ab-2026-07-20.md.
+    entries.push(Setting {
+        name: "sam3_multiplex", env: "SAM3_MULTIPLEX", kind: "bool", initial: "False",
+        section: "Tracking backend", status: "Experimental"
+    })
+    // Base SAM3 only (ignored under sam3_multiplex): on the instance-prompt
+    // propagation_partial path, upstream _prepare_backbone_feats runs the full
+    // detector (DETR encoder/decoder/seg heads/NMS, ~33-38 ms/frame) and
+    // discards the detections; only the tracker backbone features are used.
+    // ON computes backbone + tracker neck only. Offline 2026-11-06 (qm11 v_main,
+    // 9 objs): byte-identical masks, -36 ms/frame
+    // (docs/sam3-per-frame-profile-2026-11-06.md). DEFAULT ON since 2026-11-12
+    // (live A/B: qm8 GT tracking identical, see selective_retire_closed).
+    entries.push(Setting {
+        name: "sam3_skip_detector_heads", env: "SAM3_SKIP_DETECTOR_HEADS", kind: "bool", initial: "True",
+        section: "Tracking backend"
+    })
+    // Retire culled/evicted tracks from the SAM3 session (remove_object)
+    // instead of only filtering their outputs. Today a culled hijack keeps its
+    // last_box fresh, so the adapter re-anchors it every window and re-seeds
+    // it at every chunk boundary: tracked forever at ~42 ms/frame. Offline
+    // 2026-11-06: -~42 ms/frame per retired object, survivors' masks
+    // byte-identical. Bookkeeping-only under sam3_multiplex. DEFAULT ON since
+    // 2026-11-12 (live A/B, see selective_retire_closed).
+    entries.push(Setting {
+        name: "sam3_retire_culled", env: "SAM3_RETIRE_CULLED", kind: "bool", initial: "True",
+        section: "Tracking backend"
+    })
+    // Threads for SAM3 chunk-session frame loading. Upstream decodes+resizes
+    // every chunk JPEG one at a time with PIL (the session-open bottleneck on
+    // many-core / slow-single-thread hosts); this fans upstream's own
+    // per-frame loader over a shared thread pool (PIL releases the GIL).
+    // 0 = auto (min(16, effective CPUs), <=1 -> off), 1 = upstream
+    // single-thread loader, N>1 = N threads. Byte-identical masks, so DEFAULT
+    // ON (auto): Nov 12 RunPod microbench session open 8.3 s -> 1.2 s at 16
+    // threads, masks byte-identical (est. -100-130 s/job on the pod).
+    entries.push(Setting {
+        name: "sam3_frame_load_workers", env: "SAM3_FRAME_LOAD_WORKERS", kind: "int", initial: "0",
+        section: "Tracking backend", lower: "0", upper: "64"
+    })
+    // Propagate the SAM3 camera views (main + corners) CONCURRENTLY instead of
+    // one after another: one predictor per in-flight view (~3.5 GB weights +
+    // its chunk session each) on worker threads, each on its own CUDA stream
+    // (sam3_parallel_streams), shared YOLO/embedder calls serialised, results
+    // merged in view order (same output as sequential). Batch-1 SAM3 is
+    // overhead-bound (2026-11-12 RTX PRO 6000 96 GB pod, qm8: util 0-77%,
+    // 9-12 GB peak; main 170 s + corners 33 s + 24 s run back to back), so SAM
+    // wall should drop from sum(views) towards max(view). For >=48 GB cards:
+    // a free-VRAM check after the first predictor loads caps the concurrency
+    // (sam3_parallel_max is the ceiling) and falls back to sequential with a
+    // log line when even 2 don't fit (a 24 GB card always does at chunk 200).
+    // DEFAULT OFF until validated on the pod. See web/field/parallel_views.py.
+    entries.push(Setting {
+        name: "sam3_parallel_views", env: "SAM3_PARALLEL_VIEWS", kind: "bool", initial: "False",
+        section: "Tracking backend", status: "Legacy"
+    })
+    // Separate interpreters for selective SAM3 views. Enables parallel views
+    // on its own. The older thread-only mode remains available independently.
+    entries.push(Setting {
+        name: "sam3_view_processes", env: "SAM3_VIEW_PROCESSES", kind: "bool", initial: "False",
+        section: "Tracking backend"
+    })
+    entries.push(Setting {
+        name: "sam3_parallel_max", env: "SAM3_PARALLEL_MAX", kind: "int", initial: "3",
+        section: "Tracking backend", lower: "1", upper: "8"
+    })
+    // Per-view CUDA streams under sam3_parallel_views (no effect when it is
+    // off). OFF = all views share the default stream: CPU-side overhead still
+    // overlaps but kernels serialise — the fallback if streams misbehave.
+    entries.push(Setting {
+        name: "sam3_parallel_streams", env: "SAM3_PARALLEL_STREAMS", kind: "bool", initial: "True",
+        section: "Tracking backend", status: "Legacy"
+    })
+    // Selective SAM3 mask propagation (arXiv 2606.13033 re-implementation):
+    // skip full-frame mask propagation for a tracked object while its match is
+    // comfortably inside selective_margin_entry (in 1 - expanded-IoU cost
+    // units, the paper's cost metric) and only resume full propagation once
+    // the margin degrades past selective_margin_exit, a propagation-free gap
+    // reaches selective_gap_trigger frames, or the skipped window would exceed
+    // selective_window_max_frames. Margin/gap/streak values are the paper's
+    // defaults and are A/B-tunable. selective_margin_exit doubles as the seed
+    // margin and selective_min_streak doubles as SEED/EXIT_CONSECUTIVE.
+    // The launcher uses selective propagation at all three preset rates.
+    entries.push(Setting {
+        name: "selective_mask_prop", env: "SELECTIVE_MASK_PROP", kind: "bool", initial: "True",
+        section: "Tracking backend"
+    })
+    entries.push(Setting {
+        name: "selective_margin_entry", env: "SELECTIVE_MARGIN_ENTRY", kind: "float", initial: "0.05",
+        section: "Tracking backend", lower: "0.0", upper: "1.0"
+    })
+    entries.push(Setting {
+        name: "selective_margin_exit", env: "SELECTIVE_MARGIN_EXIT", kind: "float", initial: "0.1",
+        section: "Tracking backend", lower: "0.0", upper: "1.0"
+    })
+    entries.push(Setting {
+        name: "selective_gap_trigger", env: "SELECTIVE_GAP_TRIGGER", kind: "int", initial: "7",
+        section: "Tracking backend", lower: "1"
+    })
+    entries.push(Setting {
+        name: "selective_min_streak", env: "SELECTIVE_MIN_STREAK", kind: "int", initial: "5",
+        section: "Tracking backend", lower: "1"
+    })
+    entries.push(Setting {
+        name: "selective_window_max_frames", env: "SELECTIVE_WINDOW_MAX_FRAMES", kind: "int", initial: "120",
+        section: "Tracking backend", lower: "8"
+    })
+    // Pixel-IoU at which two windows' masks count as converged and both are
+    // killed to TBD (ExitMachine._check_killed). 0.90 (the knob default) fires
+    // on partially-overlapping same-alliance robots -- the qm11 blue gap, see
+    // docs/selective-mask-prop-blue-gap.md -- not just genuine mask collapse.
+    // Higher = only near-total collapse kills. Was an internal SelectiveConfig
+    // constant; promoted to a knob so it can be A/B'd (scripts/ab_qm8.py
+    // "blue-gap" profile) without editing source.
+    entries.push(Setting {
+        name: "selective_mask_overlap_exit", env: "SELECTIVE_MASK_OVERLAP_EXIT", kind: "float", initial: "0.9",
+        section: "Tracking backend", lower: "0.5", upper: "1.0"
+    })
+    // Kill-coast fallback (docs/selective-mask-prop-blue-gap.md fix #2). When a
+    // window pair is killed (masks converged), the two objects normally revert
+    // to the appearance-blind TBD tracker, which mis-links close same-alliance
+    // robots (the qm11 blue regression). ON instead pins each killed object to
+    // its last confident SAM box, coasted at constant velocity for up to
+    // selective_kill_coast_frames frames, until a TBD detection unambiguously
+    // re-claims it (expanded-IoU margin >= selective_margin_exit) or the budget
+    // expires. Default OFF -> byte-identical to today; A/B'd via the "blue-gap"
+    // profile in scripts/ab_qm8.py.
+    entries.push(Setting {
+        name: "selective_kill_coast", env: "SELECTIVE_KILL_COAST", kind: "bool", initial: "False",
+        section: "Tracking backend", status: "Deprecated"
+    })
+    entries.push(Setting {
+        name: "selective_kill_coast_frames", env: "SELECTIVE_KILL_COAST_FRAMES", kind: "int", initial: "24",
+        section: "Tracking backend", status: "Deprecated", lower: "1", upper: "240"
+    })
+    // Cross-episode SAM-frame budget for selective mode: caps total SAM
+    // propagation frames across a view's episodes at sam_budget_frac * n_frames.
+    // Motivated by the qm11 A/B (web/logs/20260719_222247_ec06450f*.log): the
+    // main view's 17 overlapping windows drove sam_frames to 213% of uniform
+    // propagation cost before episode merging existed. Default 1.0 means
+    // "never more SAM work than uniform" -- episodes that don't fit the
+    // remaining budget are skipped (dropped_windows stats, TBD stands for
+    // those frames); a later, smaller episode may still fit.
+    entries.push(Setting {
+        name: "selective_sam_budget_frac", env: "SELECTIVE_SAM_BUDGET_FRAC", kind: "float", initial: "1.0",
+        section: "Tracking backend", lower: "0.1", upper: "10.0"
+    })
+    // DINOv3 appearance term in the selective TBD tracker's assignment cost
+    // (blue-gap fix #3, docs/selective-mask-prop-blue-gap.md; spec in
+    // docs/SAM3.md).
+    // Same-color pairs gain app_weight * (1 - cosine(track EMA, det emb)) so
+    // same-alliance robots separate by appearance where motion+IoU cannot.
+    // 0.0 = OFF (exact no-op). Track gallery EMA refreshes only on confident
+    // matches (assignment margin >= selective_margin_exit).
+    entries.push(Setting {
+        name: "selective_app_weight", env: "SELECTIVE_APP_WEIGHT", kind: "float", initial: "0.3",
+        section: "Tracking backend", lower: "0.0", upper: "5.0"
+    })
+    entries.push(Setting {
+        name: "selective_app_ema", env: "SELECTIVE_APP_EMA", kind: "float", initial: "0.9",
+        section: "Tracking backend", lower: "0.0", upper: "1.0"
+    })
+    // Starvation-triggered windows (blue-gap v2 fix #1,
+    // docs/selective-mask-prop-blue-gap.md; docs/SAM3.md). Margin/gap/witness
+    // all fire on AMBIGUITY; disappearance is not a trigger class, so a robot
+    // that vanishes from the detector (3181 parks behind the hub at t=37s,
+    // sliver only -- YOLO never re-fires) just ends its TBD stream and
+    // selective loses it while baseline's uniform SAM stays latched to the
+    // sliver. ON: a track never observed again (dark tail >=
+    // selective_starve_trigger frames to sequence end) whose last box is off-
+    // border opens a SAM window from its last confident box. Starve windows
+    // skip the area-degradation abort (slivers shrink by design) and run
+    // uncapped by default (selective_starve_max_frames 0; the cross-episode
+    // selective_sam_budget_frac budget is the cost governor). DEFAULT OFF ->
+    // byte-identical no-op.
+    entries.push(Setting {
+        name: "selective_starve_windows", env: "SELECTIVE_STARVE_WINDOWS", kind: "bool", initial: "False",
+        section: "Tracking backend", status: "Experimental"
+    })
+    entries.push(Setting {
+        name: "selective_starve_trigger", env: "SELECTIVE_STARVE_TRIGGER", kind: "int", initial: "7",
+        section: "Tracking backend", status: "Experimental", lower: "1"
+    })
+    entries.push(Setting {
+        name: "selective_starve_max_frames", env: "SELECTIVE_STARVE_MAX_FRAMES", kind: "int", initial: "0",
+        section: "Tracking backend", status: "Experimental", lower: "0"
+    })
+    // Starve-trigger junk gate: a starve candidate must have been OBSERVED in
+    // at least this many frames (count, not lifetime span -- flickery junk
+    // stretches span with few actual observations). Transient YOLO
+    // false-fires otherwise satisfy the starve trigger and flood the SAM
+    // budget with uncapped windows (qm11 Jul 21: corner sam_frames 26%/42% ->
+    // 100% of uniform, main dropped 34 windows, 4786 2.31 -> 3.11). A real
+    // disappearing robot has hundreds of observations first (3181: ~37s
+    // tracked before parking). 0 disables the gate (v1 behavior).
+    entries.push(Setting {
+        name: "selective_starve_min_obs", env: "SELECTIVE_STARVE_MIN_OBS", kind: "int", initial: "30",
+        section: "Tracking backend", status: "Experimental", lower: "0"
+    })
+    // Segmented episode propagation (docs/sam3-per-frame-profile-2026-11-06.md
+    // lever 1, selective half). A selective episode is ONE SAM session that
+    // propagates every window's oid until ALL its windows close; on main that
+    // is 4-8 episodes covering 95-99% of frames, so a finished oid keeps
+    // costing ~42 ms/frame to the episode end and selective saves nothing vs
+    // uniform (main 425-596 vs 417-550 ms/frame). ON: as soon as every window
+    // of an oid has closed, break the propagate, remove_object it from the
+    // SAM3 session and resume at the next frame (survivors resume with a bare
+    // `refine` action, no new prompt). Outcome-preserving: the ExitMachine
+    // never reads a fully-closed oid's masks (kill pairs and settles only
+    // involve open windows). SAM3 base model only (SAM2 / multiplex keep the
+    // single-pass episode). DEFAULT ON since 2026-11-12: with the two SAM3 levers
+    // above, live A/B cc qm1 14.6 -> 9.1 min, hop qm45 main view 753 -> 423
+    // ms/frame (busy matches chain windows into 1-2 episodes), qm8 9.5 -> 8.0
+    // min with GT tracking identical and labels within run-to-run noise.
+    entries.push(Setting {
+        name: "selective_retire_closed", env: "SELECTIVE_RETIRE_CLOSED", kind: "bool", initial: "True",
+        section: "Tracking backend"
+    })
+    // Lazy seeding for selective episodes. Today every oid is prompted up
+    // front at its own seed frame and propagated from the EPISODE start, so a
+    // late-seeded oid is paid for (and conditioned on its future prompt) on
+    // frames before its window even exists. ON: hold the seed prompt back
+    // until propagation reaches the seed frame, then add it and resume.
+    // Changes the late oid's masks somewhat (no future-conditioned warm-up;
+    // windows never read pre-seed frames, so what they see is otherwise the
+    // same), hence its own knob. SAM3 base model only. DEFAULT OFF pending
+    // live A/B.
+    entries.push(Setting {
+        name: "selective_lazy_seed", env: "SELECTIVE_LAZY_SEED", kind: "bool", initial: "False",
+        section: "Tracking backend", status: "Experimental"
+    })
+    // torch.compile for SAM3 mask propagation. First run pays inductor
+    // compile warm-up (cached on disk thereafter); A/B knob for the
+    // propagation stage that dominates tracking wall time.
+    entries.push(Setting {
+        name: "sam3_compile", env: "SAM3_COMPILE", kind: "bool", initial: "False",
+        section: "Tracking backend", status: "Experimental"
+    })
+    // Corner-cam decimation: track corner views at track_fps/stride. SAM
+    // propagation cost scales with frames/view (export resolution is NOT a
+    // lever — the model resizes everything to a fixed square). The June qm24
+    // 45 s smoke saw stride 2 cost confirmed locks (5/6 -> 3/6, 1/6), but the
+    // Oct 31 2026 full-match A/B (qm8 + qm11, Clef reader, census) overturned
+    // it: corner propagation -45..-53%, job wall -27..-35%, identical per-slot
+    // identity results (gir/swap/segment) and equal-or-better held-out read
+    // agreement; per-slot measured frames and longest unmeasured gap
+    // unchanged (a corner frame every 0.27 s is well inside the ~1 s coast
+    // budget). Default 2. Wall-clock-denominated tracker knobs
+    // (reprompt_seconds, evict_dark_frames) are rescaled per view
+    // automatically.
+    entries.push(Setting {
+        name: "corner_track_stride", env: "CORNER_TRACK_STRIDE", kind: "int", initial: "2",
+        section: "Tracking backend", lower: "1", upper: "8"
+    })
+    // Dense head for corner decimation: corners run full-rate for the first
+    // N seconds of tracked footage (the lock-formation window), then pay the
+    // stride. Only meaningful when corner_track_stride > 1. Smoke A/B
+    // (qm24 45s, June 12 2026): stride 2 + 20s head got 2/6 locks vs 3/6
+    // same-day baseline — softer than pure stride 2 (1/6). 25 s is the
+    // head used in the Oct 31 full-match A/B that made stride 2 the default.
+    entries.push(Setting {
+        name: "corner_dense_seconds", env: "CORNER_DENSE_SECONDS", kind: "float", initial: "25.0",
+        section: "Tracking backend", lower: "0.0"
+    })
+    // Overlap the analysis loop's SAM-independent per-frame work with SAM
+    // propagation (web/analysis_prefetch.py): while the views propagate, a
+    // worker thread decodes the analysis frames and runs the scoreboard OCR
+    // (tesseract, CPU) plus the main 3-class YOLO and per-view person
+    // detector on private model instances; the loop then takes those results
+    // from a cache and computes anything missing inline. The full "loop trails
+    // a SAM ready-horizon" design is NOT safe: late_seed_backfill (default on)
+    // and the tracker's retroactive color backfill keep a view's frames
+    // mutable until that view finishes (qm8 corner_right: first backfill seed
+    // at local frame 40/727 pins the safe horizon at ~3% of the match), so the
+    // loop still starts after the last view. GPU prefetch is skipped (OCR
+    // only) without CUDA, for vLLM-reader jobs (VRAM handoff) and under the
+    // sam3_max_gpu_frames VRAM-fit mode. DEFAULT OFF -> unchanged path.
+    entries.push(Setting {
+        name: "stream_analysis", env: "STREAM_ANALYSIS", kind: "bool", initial: "True",
+        section: "Tracking backend"
+    })
+    // One extra worker per job for independent tasks within a frame.
+    entries.push(Setting {
+        name: "parallel_analysis", env: "PARALLEL_ANALYSIS", kind: "bool", initial: "False",
+        section: "Tracking backend"
+    })
+    // Bounded JPEG export and background building during SAM propagation.
+    entries.push(Setting {
+        name: "parallel_video_io", env: "PARALLEL_VIDEO_IO", kind: "bool", initial: "False",
+        section: "Tracking backend", status: "Experimental"
+    })
+    entries.push(Setting {
+        name: "cull_hijack_enabled", env: "CULL_HIJACK_ENABLED", kind: "bool", initial: "False",
+        section: "Track hygiene", status: "Experimental"
+    })
+    // Scope the absence-based cull to the main view: mid-field equipment is
+    // fully visible to main-view YOLO (absence there is strong evidence),
+    // while corner views are where qm24's false culls killed real robots
+    // parked in detector blind spots. Only meaningful with cull_hijack_enabled.
+    entries.push(Setting {
+        name: "cull_main_view_only", env: "CULL_MAIN_VIEW_ONLY", kind: "bool", initial: "True",
+        section: "Track hygiene", status: "Experimental"
+    })
+    // Person-overlap veto: cull a stationary mask that spends consecutive
+    // boundaries mostly inside a person detection — a positive hijack signal,
+    // independent of the absence cull (qm11: R3 spent all of auto on a ref).
+    entries.push(Setting {
+        name: "person_veto_enabled", env: "SAM3_PERSON_VETO_ENABLED", kind: "bool", initial: "False",
+        section: "Track hygiene", status: "Experimental", env_aliases: ["SAM2_PERSON_VETO_ENABLED"]
+    })
+    // Zone-blind corroboration: detections whose ground contact lies inside a
+    // static-structure zone (UNinflated rects) never count as mask
+    // corroboration, so a bumper-lookalike FP on equipment (2026cur OVERFLOW
+    // bin base reads "1477") can't vouch for its own hijacked mask and the
+    // absence cull can fire. Robots can't park inside an equipment footprint,
+    // so blinding corroboration there is safe. Pair with cull_hijack_enabled.
+    entries.push(Setting {
+        name: "zone_blind_corroboration", env: "ZONE_BLIND_CORROB", kind: "bool", initial: "False",
+        section: "Track hygiene", status: "Experimental"
+    })
+    // Corroboration confidence floor (seed/corroborate threshold split): at
+    // re-prompt boundaries the bumper detector runs down to this floor, and
+    // detections in [corrob_conf_floor, seed conf) that the motion/zone
+    // probes did NOT admit ride a corroborate-only band — they count as
+    // presence evidence (a parked robot rendering weak detections must not
+    // accrue absences toward cull/eviction) but can never seed, match,
+    // re-anchor, or evict. 0 disables (single-threshold behavior).
+    // SHELVED 2026-07-08: A/B'd qm8/9/10 auto (byte-identical to baseline —
+    // the band fires but flips no downstream decision) and qm11 full (inert).
+    // No benefit shown; kept default-off for a future match where roster
+    // contention actually turns on a weak detection.
+    entries.push(Setting {
+        name: "corrob_conf_floor", env: "CORROB_CONF_FLOOR", kind: "float", initial: "0.0",
+        section: "Track hygiene", status: "Experimental", lower: "0.0", upper: "1.0"
+    })
+    // Zone-blind VOTING (identity layer): a VLM read taken while the track's
+    // field position is inside a raw static zone is printed equipment text
+    // (2026cur OVERFLOW crate reads "1477" at digit_prob 1.0), never a
+    // bumper — discard the vote. Default ON: it only acts inside explicit
+    // equipment footprints, where a robot cannot be.
+    entries.push(Setting {
+        name: "zone_blind_votes", env: "VLM_ZONE_BLIND_VOTES", kind: "bool", initial: "True",
+        section: "Identity & votes"
+    })
+    // Vote ray-consistency gates (identity layer, geometry-only): a bumper
+    // crop's own camera saw it on a specific ground ray, and votes are
+    // applied later by a background task. Two independent checks —
+    // (1) candidate time: reject a crop whose source-camera ray misses the
+    // fused slot position by more than vote_ray_cross_m (wrong merge, never
+    // send to the VLM); (2) vote time: drop a vote if the slot's live
+    // position has since moved farther than vote_stale_max_m from the
+    // crop-time fused position (re-bound between crop and vote). DEFAULT OFF
+    // pending A/B.
+    entries.push(Setting {
+        name: "vote_ray_gate", env: "VOTE_RAY_GATE_ENABLED", kind: "bool", initial: "False",
+        section: "Identity & votes", status: "Experimental"
+    })
+    entries.push(Setting {
+        name: "vote_ray_cross_m", env: "VOTE_RAY_CROSS_M", kind: "float", initial: "1.5",
+        section: "Identity & votes", status: "Experimental", lower: "0.1"
+    })
+    entries.push(Setting {
+        name: "vote_stale_max_m", env: "VOTE_STALE_MAX_M", kind: "float", initial: "2.0",
+        section: "Identity & votes", lower: "0.1"
+    })
+    // Weight VLM team votes by the SAM tracker's per-object confidence in the
+    // slot being voted into (sqrt damped, floored at 0.25). Votes cast while
+    // the tracker itself is unsure of the mask (mid-hijack, mid-occlusion)
+    // are exactly the misattributed votes that flip identity locks.
+    // SHELVED 2026-07-08 (UNPROVEN, not disproven): the Manta A/B harness
+    // scores auto-period POSITION via geometric pairing and is blind to
+    // team-label features, so it can't measure this. On qm11 full it left
+    // identity counters + the visible misattribution unchanged vs baseline.
+    // Needs a team-label-accuracy metric (our team per robot vs roster) to
+    // judge; revisit then.
+    entries.push(Setting {
+        name: "vote_prob_weight", env: "VLM_VOTE_PROB_WEIGHT", kind: "bool", initial: "False",
+        section: "Identity & votes", status: "Experimental"
+    })
+    entries.push(Setting {
+        name: "reanchor_enabled", env: "SAM3_REANCHOR_ENABLED", kind: "bool", initial: "False",
+        section: "Track hygiene", status: "Experimental", env_aliases: ["SAM2_REANCHOR_ENABLED"]
+    })
+    // Evidence-ranked roster: re-prompt a dark object claimed by a fresh
+    // detection in place, and let weak-evidence roster members (dark or
+    // repeatedly detector-orphaned) lose their slot to detector-backed
+    // newcomers. The roster holds the 6 objects most likely to be robots.
+    entries.push(Setting {
+        name: "dark_reanchor_enabled", env: "SAM3_DARK_REANCHOR_ENABLED", kind: "bool", initial: "True",
+        section: "Track hygiene", env_aliases: ["SAM2_DARK_REANCHOR_ENABLED"]
+    })
+    entries.push(Setting {
+        name: "evict_dark_frames", env: "SAM3_EVICT_DARK_FRAMES", kind: "int", initial: "8",
+        section: "Track hygiene", lower: "1", env_aliases: ["SAM2_EVICT_DARK_FRAMES"]
+    })
+    entries.push(Setting {
+        name: "evict_min_absences", env: "SAM3_EVICT_MIN_ABSENCES", kind: "int", initial: "2",
+        section: "Track hygiene", lower: "1", env_aliases: ["SAM2_EVICT_MIN_ABSENCES"]
+    })
+}

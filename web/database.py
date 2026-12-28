@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Optional, List, Dict, Any
 
 from web.embedder import ACTIVE_MODEL
+from web.domain_api import call
 from web.field import event_anchors as _event_anchors
 
 DB_PATH = Path(__file__).parent.parent / "frc_scorer.db"
@@ -23,181 +24,10 @@ DB_PATH = Path(__file__).parent.parent / "frc_scorer.db"
 # cross-embedding-space contamination this tag exists to prevent.
 _LEGACY_EMBED_MODEL = "facebook/dinov2-small"
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    event_key TEXT UNIQUE NOT NULL,
-    event_name TEXT NOT NULL,
-    year INTEGER NOT NULL,
-    location TEXT,
-    start_date TEXT,
-    end_date TEXT,
-    ocr_regions TEXT,
-    created_at TEXT DEFAULT (datetime('now'))
-);
-
-CREATE TABLE IF NOT EXISTS matches (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    event_id INTEGER NOT NULL REFERENCES events(id),
-    tba_match_key TEXT UNIQUE NOT NULL,
-    comp_level TEXT NOT NULL,
-    match_number INTEGER NOT NULL,
-    set_number INTEGER DEFAULT 1,
-    video_source TEXT,
-    tba_video_key TEXT,
-    blue_predicted_score INTEGER DEFAULT 0,
-    red_predicted_score INTEGER DEFAULT 0,
-    tba_blue_score INTEGER,
-    tba_red_score INTEGER,
-    tba_blue_hub_total INTEGER,
-    tba_red_hub_total INTEGER,
-    tba_blue_hub_auto INTEGER,
-    tba_red_hub_auto INTEGER,
-    tba_blue_hub_teleop INTEGER,
-    tba_red_hub_teleop INTEGER,
-    notes TEXT,
-    created_at TEXT DEFAULT (datetime('now')),
-    updated_at TEXT DEFAULT (datetime('now'))
-);
-
-CREATE TABLE IF NOT EXISTS match_robots (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    match_id INTEGER NOT NULL REFERENCES matches(id),
-    alliance TEXT NOT NULL CHECK(alliance IN ('blue', 'red')),
-    position INTEGER NOT NULL CHECK(position BETWEEN 1 AND 3),
-    team_number TEXT NOT NULL,
-    predicted_fuel_count INTEGER DEFAULT 0,
-    corrected_fuel_count INTEGER,
-    created_at TEXT DEFAULT (datetime('now')),
-    updated_at TEXT DEFAULT (datetime('now')),
-    UNIQUE(match_id, alliance, position)
-);
-
-CREATE TABLE IF NOT EXISTS scoring_events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    match_id INTEGER NOT NULL REFERENCES matches(id),
-    match_robot_id INTEGER REFERENCES match_robots(id),
-    frame_num INTEGER,
-    timestamp REAL,
-    alliance TEXT NOT NULL,
-    confidence TEXT,
-    distance_to_hub REAL,
-    created_at TEXT DEFAULT (datetime('now'))
-);
-
-CREATE TABLE IF NOT EXISTS replays (
-    id TEXT PRIMARY KEY,
-    created_at TEXT,
-    label TEXT,
-    event_key TEXT,
-    match_key TEXT,
-    comp_level TEXT,
-    blue_score INTEGER DEFAULT 0,
-    red_score INTEGER DEFAULT 0,
-    blue_teams TEXT,
-    red_teams TEXT,
-    video_path TEXT,
-    meta_path TEXT,
-    source_video_path TEXT,
-    thumb_path TEXT,
-    fps REAL,
-    frame_count INTEGER,
-    duration_sec REAL,
-    width INTEGER,
-    height INTEGER,
-    codec TEXT,
-    status TEXT,
-    processing_sec REAL,
-    timings TEXT,
-    render_status TEXT,
-    render_error TEXT
-);
-
-CREATE TABLE IF NOT EXISTS appearance_gallery (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    event_key TEXT NOT NULL,
-    source_match_key TEXT,
-    team TEXT NOT NULL,
-    alliance_color TEXT NOT NULL,
-    embedding BLOB NOT NULL,
-    legibility REAL,
-    image BLOB,
-    verified INTEGER DEFAULT 0,
-    job_id TEXT,
-    embed_model TEXT,
-    created_at TEXT DEFAULT (datetime('now'))
-);
-CREATE INDEX IF NOT EXISTS idx_gallery_event ON appearance_gallery(event_key, alliance_color);
-
-CREATE TABLE IF NOT EXISTS match_robot_identity (
-    job_id TEXT NOT NULL,
-    identity_id INTEGER NOT NULL,
-    slot INTEGER,
-    slot_label TEXT,
-    alliance TEXT,
-    team_number TEXT,
-    confirmed INTEGER DEFAULT 0,
-    source TEXT,
-    confidence REAL,
-    created_at TEXT DEFAULT (datetime('now')),
-    label_share REAL,
-    runner_up_team TEXT,
-    runner_up_share REAL,
-    PRIMARY KEY (job_id, identity_id)
-);
-CREATE TABLE IF NOT EXISTS match_robot_binding (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    job_id TEXT NOT NULL,
-    identity_id INTEGER NOT NULL,
-    slot INTEGER NOT NULL,
-    start_frame INTEGER NOT NULL,
-    end_frame INTEGER,
-    created_at TEXT DEFAULT (datetime('now'))
-);
--- identity_swap_resolve / identity_segment_resolve: per-slot team segments
--- (slots change robots mid-match). Frames are source-video frame numbers,
--- both ends inclusive; team_number NULL = unassigned/contested; score =
--- summed read weight inside the segment naming its team (swap) or the read
--- support behind its label (segments); source = read | stitched | none
--- (segment resolve only, NULL for swap). Written only when a knob is on.
-CREATE TABLE IF NOT EXISTS match_robot_identity_segment (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    job_id TEXT NOT NULL,
-    slot INTEGER NOT NULL,
-    slot_label TEXT,
-    start_frame INTEGER NOT NULL,
-    end_frame INTEGER NOT NULL,
-    team_number TEXT,
-    confirmed INTEGER DEFAULT 0,
-    score REAL,
-    source TEXT,
-    created_at TEXT DEFAULT (datetime('now'))
-);
-CREATE INDEX IF NOT EXISTS idx_identity_segment_job
-    ON match_robot_identity_segment(job_id, slot, start_frame);
-CREATE TABLE IF NOT EXISTS match_robot_crop (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    job_id TEXT NOT NULL,
-    identity_id INTEGER NOT NULL,
-    legibility REAL,
-    embedding BLOB,
-    image BLOB,
-    embed_model TEXT
-);
--- Manual slot corrections (POST /api/replays/{id}/correct), in order (id).
--- The HUD renderer relabels the video from them: old = the slot's label just
--- before the correction (NULL = unlabelled / AMBIGUOUS), new = the team typed.
-CREATE TABLE IF NOT EXISTS replay_slot_corrections (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    replay_id TEXT NOT NULL,
-    slot INTEGER NOT NULL,
-    old_team TEXT,
-    new_team TEXT,
-    created_at TEXT DEFAULT (datetime('now'))
-);
-CREATE INDEX IF NOT EXISTS idx_replay_slot_corrections
-    ON replay_slot_corrections(replay_id, slot, id);
-"""
+_STORE = call("store", {})
+SCHEMA, _SQL = _STORE["schema"], _STORE["queries"]
+_REPLAY_COLUMNS = _STORE["replay_columns"]
+RENDER_STATUSES = tuple(_STORE["statuses"])
 
 
 async def _table_columns(db, table: str) -> set[str]:
@@ -205,120 +35,18 @@ async def _table_columns(db, table: str) -> set[str]:
     return {row[1] for row in await cursor.fetchall()}
 
 
-async def _migrate_identity_tables(db) -> None:
-    identity_columns = await _table_columns(db, "match_robot_identity")
-    if identity_columns and "identity_id" not in identity_columns:
-        await db.execute("ALTER TABLE match_robot_identity RENAME TO match_robot_identity_legacy")
-        await db.execute("""
-            CREATE TABLE match_robot_identity (
-                job_id TEXT NOT NULL,
-                identity_id INTEGER NOT NULL,
-                slot INTEGER,
-                slot_label TEXT,
-                alliance TEXT,
-                team_number TEXT,
-                confirmed INTEGER DEFAULT 0,
-                source TEXT,
-                confidence REAL,
-                created_at TEXT DEFAULT (datetime('now')),
-                PRIMARY KEY (job_id, identity_id)
-            )
-        """)
-        await db.execute("""
-            INSERT INTO match_robot_identity
-                (job_id, identity_id, slot, slot_label, alliance, team_number,
-                 confirmed, source, confidence, created_at)
-            SELECT job_id, slot, slot, slot_label, alliance, team_number,
-                   confirmed, source, confidence, created_at
-            FROM match_robot_identity_legacy
-        """)
-        await db.execute("DROP TABLE match_robot_identity_legacy")
-
-    crop_columns = await _table_columns(db, "match_robot_crop")
-    if crop_columns and "identity_id" not in crop_columns:
-        await db.execute("DROP INDEX IF EXISTS idx_match_crop")
-        await db.execute("ALTER TABLE match_robot_crop RENAME TO match_robot_crop_legacy")
-        await db.execute("""
-            CREATE TABLE match_robot_crop (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                job_id TEXT NOT NULL,
-                identity_id INTEGER NOT NULL,
-                legibility REAL,
-                embedding BLOB,
-                image BLOB
-            )
-        """)
-        await db.execute("""
-            INSERT INTO match_robot_crop
-                (id, job_id, identity_id, legibility, embedding, image)
-            SELECT id, job_id, slot, legibility, embedding, image
-            FROM match_robot_crop_legacy
-        """)
-        await db.execute("DROP TABLE match_robot_crop_legacy")
-
-    await db.execute(
-        "CREATE INDEX IF NOT EXISTS idx_match_crop "
-        "ON match_robot_crop(job_id, identity_id)"
-    )
-
-
-_IDENTITY_LABEL_CONF_COLUMNS = (("label_share", "REAL"), ("runner_up_team", "TEXT"),
-                                ("runner_up_share", "REAL"))
-
-
-async def _migrate_identity_label_conf(db) -> None:
-    """Add match_robot_identity.label_share / runner_up_team / runner_up_share
-    to a pre-existing table. Idempotent: only missing columns are added."""
-    have = await _table_columns(db, "match_robot_identity")
-    for col, typ in _IDENTITY_LABEL_CONF_COLUMNS:
-        if col not in have:
-            await db.execute(f"ALTER TABLE match_robot_identity ADD COLUMN {col} {typ}")
-
-
 async def init_db():
-    """Initialize the database and create tables if they don't exist."""
+    """Initialize a database and apply the Blood migration plan in one transaction."""
     async with aiosqlite.connect(DB_PATH) as db:
         await db.executescript(SCHEMA)
-        # Event lineup anchor store (web/field/event_anchors.py).
         await db.executescript(_event_anchors.DDL)
-        # Lightweight migrations: add columns to a pre-existing replays table.
-        # render_status / render_error: HUD post-render (NULL = live-encoded).
-        for col_def in ("processing_sec REAL", "timings TEXT", "render_status TEXT",
-                        "render_error TEXT"):
-            try:
-                await db.execute(f"ALTER TABLE replays ADD COLUMN {col_def}")
-            except Exception:
-                pass  # column already exists
-        # Lightweight migrations: add columns to a pre-existing appearance_gallery table.
-        for col_def in (
-            "image BLOB",
-            "verified INTEGER DEFAULT 0",
-            "job_id TEXT",
-            "source_match_key TEXT",
-            "embed_model TEXT",
-        ):
-            try:
-                await db.execute(f"ALTER TABLE appearance_gallery ADD COLUMN {col_def}")
-            except Exception:
-                pass  # column already exists
-        await _migrate_identity_tables(db)
-        # match_robot_crop may have just been rebuilt (above) by an older-schema
-        # rename/recreate that predates embed_model; add it post-hoc too.
-        for col_def in ("embed_model TEXT",):
-            try:
-                await db.execute(f"ALTER TABLE match_robot_crop ADD COLUMN {col_def}")
-            except Exception:
-                pass  # column already exists
-        # Whole-match label confidence (finalize resolve): the label team's
-        # share of the slot's team score + the runner-up team and its share.
-        # NULL on rows written before the columns existed (or without the
-        # global resolve). ``confidence`` stays the best crop's quality.
-        await _migrate_identity_label_conf(db)
-        # identity_segment_resolve: per-segment label source on a table that
-        # predates it.
-        if "source" not in await _table_columns(db, "match_robot_identity_segment"):
-            await db.execute(
-                "ALTER TABLE match_robot_identity_segment ADD COLUMN source TEXT")
+        await db.execute("BEGIN IMMEDIATE")
+        tables = {"replays": "replays", "gallery": "appearance_gallery",
+                  "identity": "match_robot_identity", "crop": "match_robot_crop",
+                  "segment": "match_robot_identity_segment"}
+        snapshot = {key: sorted(await _table_columns(db, table)) for key, table in tables.items()}
+        for statement in call("migrations", snapshot):
+            await db.execute(statement)
         # Every embedding written before this column existed came from dinov2-small
         # (the only backend that ever ran) — pin that fact so a future default-model
         # change can't reinterpret old rows as "unknown model".
@@ -346,18 +74,10 @@ async def upsert_event(event_key: str, event_name: str, year: int,
     """Insert or update an event. Returns the event id."""
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        await db.execute("""
-            INSERT INTO events (event_key, event_name, year, location, start_date, end_date)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(event_key) DO UPDATE SET
-                event_name = excluded.event_name,
-                location = excluded.location,
-                start_date = excluded.start_date,
-                end_date = excluded.end_date
-        """, (event_key, event_name, year, location, start_date, end_date))
+        await db.execute(_SQL["upsert_event_1"], (event_key, event_name, year, location, start_date, end_date))
         await db.commit()
 
-        cursor = await db.execute("SELECT id FROM events WHERE event_key = ?", (event_key,))
+        cursor = await db.execute(_SQL["upsert_event_2"], (event_key,))
         row = await cursor.fetchone()
         return row[0]
 
@@ -366,7 +86,7 @@ async def get_event_by_key(event_key: str) -> Optional[Dict]:
     """Get an event by its TBA key."""
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        cursor = await db.execute("SELECT * FROM events WHERE event_key = ?", (event_key,))
+        cursor = await db.execute(_SQL["get_event_by_key"], (event_key,))
         row = await cursor.fetchone()
         return dict(row) if row else None
 
@@ -375,7 +95,7 @@ async def get_all_events() -> List[Dict]:
     """Get all events."""
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        cursor = await db.execute("SELECT * FROM events ORDER BY year DESC, event_name")
+        cursor = await db.execute(_SQL["get_all_events"])
         rows = await cursor.fetchall()
         return [dict(r) for r in rows]
 
@@ -392,26 +112,7 @@ async def upsert_match(event_id: int, tba_match_key: str, comp_level: str,
     """Insert or update a match. Returns the match id."""
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        await db.execute("""
-            INSERT INTO matches (event_id, tba_match_key, comp_level, match_number, set_number,
-                               tba_blue_score, tba_red_score,
-                               tba_blue_hub_total, tba_red_hub_total,
-                               tba_blue_hub_auto, tba_red_hub_auto,
-                               tba_blue_hub_teleop, tba_red_hub_teleop,
-                               tba_video_key)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(tba_match_key) DO UPDATE SET
-                tba_blue_score = excluded.tba_blue_score,
-                tba_red_score = excluded.tba_red_score,
-                tba_blue_hub_total = excluded.tba_blue_hub_total,
-                tba_red_hub_total = excluded.tba_red_hub_total,
-                tba_blue_hub_auto = excluded.tba_blue_hub_auto,
-                tba_red_hub_auto = excluded.tba_red_hub_auto,
-                tba_blue_hub_teleop = excluded.tba_blue_hub_teleop,
-                tba_red_hub_teleop = excluded.tba_red_hub_teleop,
-                tba_video_key = COALESCE(excluded.tba_video_key, tba_video_key),
-                updated_at = datetime('now')
-        """, (event_id, tba_match_key, comp_level, match_number, set_number,
+        await db.execute(_SQL["upsert_match_1"], (event_id, tba_match_key, comp_level, match_number, set_number,
               tba_blue_score, tba_red_score,
               tba_blue_hub_total, tba_red_hub_total,
               tba_blue_hub_auto, tba_red_hub_auto,
@@ -419,7 +120,7 @@ async def upsert_match(event_id: int, tba_match_key: str, comp_level: str,
               tba_video_key))
         await db.commit()
 
-        cursor = await db.execute("SELECT id FROM matches WHERE tba_match_key = ?", (tba_match_key,))
+        cursor = await db.execute(_SQL["upsert_match_2"], (tba_match_key,))
         row = await cursor.fetchone()
         return row[0]
 
@@ -428,23 +129,14 @@ async def update_match_predictions(match_id: int, blue_predicted: int, red_predi
                                    video_source: str = None):
     """Update match with prediction scores and video source."""
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("""
-            UPDATE matches SET
-                blue_predicted_score = ?,
-                red_predicted_score = ?,
-                video_source = COALESCE(?, video_source),
-                updated_at = datetime('now')
-            WHERE id = ?
-        """, (blue_predicted, red_predicted, video_source, match_id))
+        await db.execute(_SQL["update_match_predictions"], (blue_predicted, red_predicted, video_source, match_id))
         await db.commit()
 
 
 async def update_match_notes(match_id: int, notes: str):
     """Update match notes."""
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("""
-            UPDATE matches SET notes = ?, updated_at = datetime('now') WHERE id = ?
-        """, (notes, match_id))
+        await db.execute(_SQL["update_match_notes"], (notes, match_id))
         await db.commit()
 
 
@@ -452,7 +144,7 @@ async def get_match(match_id: int) -> Optional[Dict]:
     """Get a match by id with its robots."""
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        cursor = await db.execute("SELECT * FROM matches WHERE id = ?", (match_id,))
+        cursor = await db.execute(_SQL["get_match_1"], (match_id,))
         match = await cursor.fetchone()
         if not match:
             return None
@@ -460,7 +152,7 @@ async def get_match(match_id: int) -> Optional[Dict]:
         match_dict = dict(match)
 
         cursor = await db.execute(
-            "SELECT * FROM match_robots WHERE match_id = ? ORDER BY alliance, position",
+            _SQL["get_match_2"],
             (match_id,))
         robots = await cursor.fetchall()
         match_dict['robots'] = [dict(r) for r in robots]
@@ -473,9 +165,7 @@ async def get_match_by_key(tba_match_key: str) -> Optional[Dict]:
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         cursor = await db.execute(
-            "SELECT m.*, e.event_name FROM matches m "
-            "JOIN events e ON e.id = m.event_id "
-            "WHERE m.tba_match_key = ?", (tba_match_key,))
+            _SQL["get_match_by_key_1"], (tba_match_key,))
         match = await cursor.fetchone()
         if not match:
             return None
@@ -483,7 +173,7 @@ async def get_match_by_key(tba_match_key: str) -> Optional[Dict]:
         match_dict = dict(match)
 
         cursor = await db.execute(
-            "SELECT * FROM match_robots WHERE match_id = ? ORDER BY alliance, position",
+            _SQL["get_match_2"],
             (match_dict['id'],))
         robots = await cursor.fetchall()
         match_dict['robots'] = [dict(r) for r in robots]
@@ -495,24 +185,14 @@ async def get_event_matches(event_id: int) -> List[Dict]:
     """Get all matches for an event with robots."""
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        cursor = await db.execute("""
-            SELECT * FROM matches WHERE event_id = ?
-            ORDER BY
-                CASE comp_level
-                    WHEN 'qm' THEN 1
-                    WHEN 'sf' THEN 2
-                    WHEN 'f' THEN 3
-                    ELSE 4
-                END,
-                match_number, set_number
-        """, (event_id,))
+        cursor = await db.execute(_SQL["get_event_matches_1"], (event_id,))
         matches = await cursor.fetchall()
 
         result = []
         for match in matches:
             match_dict = dict(match)
             cursor = await db.execute(
-                "SELECT * FROM match_robots WHERE match_id = ? ORDER BY alliance, position",
+                _SQL["get_match_2"],
                 (match_dict['id'],))
             robots = await cursor.fetchall()
             match_dict['robots'] = [dict(r) for r in robots]
@@ -528,17 +208,11 @@ async def upsert_match_robot(match_id: int, alliance: str, position: int,
     """Insert or update a match robot. Returns the match_robot id."""
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        await db.execute("""
-            INSERT INTO match_robots (match_id, alliance, position, team_number)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(match_id, alliance, position) DO UPDATE SET
-                team_number = excluded.team_number,
-                updated_at = datetime('now')
-        """, (match_id, alliance, position, team_number))
+        await db.execute(_SQL["upsert_match_robot_1"], (match_id, alliance, position, team_number))
         await db.commit()
 
         cursor = await db.execute(
-            "SELECT id FROM match_robots WHERE match_id = ? AND alliance = ? AND position = ?",
+            _SQL["upsert_match_robot_2"],
             (match_id, alliance, position))
         row = await cursor.fetchone()
         return row[0]
@@ -578,13 +252,9 @@ async def update_robot_scores(match_robot_id: int, predicted_fuel_count: int = N
 async def save_scoring_events(match_id: int, events: List[Dict]):
     """Save scoring events for a match (replaces existing)."""
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("DELETE FROM scoring_events WHERE match_id = ?", (match_id,))
+        await db.execute(_SQL["save_scoring_events_1"], (match_id,))
         for event in events:
-            await db.execute("""
-                INSERT INTO scoring_events (match_id, match_robot_id, frame_num, timestamp,
-                                           alliance, confidence, distance_to_hub)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (match_id, event.get('match_robot_id'), event.get('frame_num'),
+            await db.execute(_SQL["save_scoring_events_2"], (match_id, event.get('match_robot_id'), event.get('frame_num'),
                   event.get('timestamp'), event['alliance'],
                   event.get('confidence'), event.get('distance_to_hub')))
         await db.commit()
@@ -597,7 +267,7 @@ async def save_ocr_regions(event_key: str, regions: dict) -> None:
     import json
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
-            "UPDATE events SET ocr_regions = ? WHERE event_key = ?",
+            _SQL["save_ocr_regions"],
             (json.dumps({k: list(v) for k, v in regions.items()}), event_key)
         )
         await db.commit()
@@ -607,7 +277,7 @@ async def get_ocr_regions(event_key: str) -> dict:
     import json
     async with aiosqlite.connect(DB_PATH) as db:
         cursor = await db.execute(
-            "SELECT ocr_regions FROM events WHERE event_key = ?", (event_key,)
+            _SQL["get_ocr_regions"], (event_key,)
         )
         row = await cursor.fetchone()
         if row and row[0]:
@@ -621,11 +291,11 @@ async def save_hub_positions(event_key: str, positions: dict) -> None:
     async with aiosqlite.connect(DB_PATH) as db:
         # Ensure column exists
         try:
-            await db.execute("ALTER TABLE events ADD COLUMN hub_positions TEXT")
+            await db.execute(_SQL["save_hub_positions_1"])
         except Exception:
             pass  # Column already exists
         await db.execute(
-            "UPDATE events SET hub_positions = ? WHERE event_key = ?",
+            _SQL["save_hub_positions_2"],
             (json.dumps(positions), event_key)
         )
         await db.commit()
@@ -636,7 +306,7 @@ async def get_hub_positions(event_key: str) -> dict:
     async with aiosqlite.connect(DB_PATH) as db:
         try:
             cursor = await db.execute(
-                "SELECT hub_positions FROM events WHERE event_key = ?", (event_key,)
+                _SQL["get_hub_positions"], (event_key,)
             )
             row = await cursor.fetchone()
             if row and row[0]:
@@ -668,7 +338,7 @@ async def get_scored_matches(event_id: int = None) -> List[Dict]:
         for match in matches:
             match_dict = dict(match)
             cursor = await db.execute(
-                "SELECT * FROM match_robots WHERE match_id = ? ORDER BY alliance, position",
+                _SQL["get_match_2"],
                 (match_dict['id'],))
             robots = await cursor.fetchall()
             match_dict['robots'] = [dict(r) for r in robots]
@@ -679,41 +349,19 @@ async def get_scored_matches(event_id: int = None) -> List[Dict]:
 
 # --- Replays ---
 
-_REPLAY_COLUMNS = [
-    "id", "created_at", "label", "event_key", "match_key", "comp_level",
-    "blue_score", "red_score", "blue_teams", "red_teams",
-    "video_path", "meta_path", "source_video_path", "thumb_path",
-    "fps", "frame_count", "duration_sec", "width", "height", "codec", "status",
-    "processing_sec", "timings", "render_status", "render_error",
-]
-
-# HUD post-render (docs/code-map.md)
-# replays.render_status is NULL (live-encoded), queued, rendering,
-# rendered or render_failed (+ render_error). A finished render also updates
-# the video columns below.
-RENDER_STATUSES = ("queued", "rendering", "rendered", "render_failed")
-_RENDER_UPDATE_COLUMNS = ("codec", "width", "height", "video_path", "thumb_path")
-
-
 def _render_update_sql(status, error, artifacts):
-    if status not in RENDER_STATUSES:
+    plan = call("render_update", {"status": status, "columns": list(artifacts)})
+    if not plan["status_ok"]:
         raise ValueError(f"invalid render_status: {status!r}")
-    bad = set(artifacts) - set(_RENDER_UPDATE_COLUMNS)
-    if bad:
-        raise ValueError(f"invalid render update columns: {sorted(bad)}")
-    cols = ["render_status", "render_error", *artifacts]
-    return (", ".join(f"{c} = ?" for c in cols),
-            [status, error, *artifacts.values()])
+    if plan["invalid"]:
+        raise ValueError(f"invalid render update columns: {sorted(plan['invalid'])}")
+    return plan["clause"], [status, error, *artifacts.values()]
 
 
 async def insert_replay(row: Dict[str, Any]) -> None:
-    """Insert or replace a replay row (keyed by id)."""
-    cols = ", ".join(_REPLAY_COLUMNS)
-    placeholders = ", ".join("?" for _ in _REPLAY_COLUMNS)
     values = [row.get(c) for c in _REPLAY_COLUMNS]
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            f"INSERT OR REPLACE INTO replays ({cols}) VALUES ({placeholders})", values)
+        await db.execute(_SQL["insert_replay"], values)
         await db.commit()
 
 
@@ -724,16 +372,7 @@ async def list_replays() -> List[Dict]:
     alliance rosters (tba_blue_teams / tba_red_teams)."""
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        cursor = await db.execute("""
-            SELECT r.*, e.event_name,
-                   m.comp_level AS tba_comp_level,
-                   m.match_number, m.set_number,
-                   m.id AS _match_id
-            FROM replays r
-            LEFT JOIN matches m ON m.tba_match_key = r.match_key
-            LEFT JOIN events e ON e.id = m.event_id
-            ORDER BY r.created_at DESC, r.id DESC
-        """)
+        cursor = await db.execute(_SQL["list_replays"])
         rows = [dict(r) for r in await cursor.fetchall()]
 
         match_ids = [r["_match_id"] for r in rows if r["_match_id"] is not None]
@@ -763,16 +402,14 @@ async def replay_source_videos() -> List[Dict]:
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         cursor = await db.execute(
-            "SELECT source_video_path, match_key, label, created_at FROM replays "
-            "WHERE source_video_path IS NOT NULL AND source_video_path != '' "
-            "ORDER BY created_at DESC, id DESC")
+            _SQL["replay_source_videos"])
         return [dict(r) for r in await cursor.fetchall()]
 
 
 async def get_replay(replay_id: str) -> Optional[Dict]:
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        cursor = await db.execute("SELECT * FROM replays WHERE id = ?", (replay_id,))
+        cursor = await db.execute(_SQL["get_replay"], (replay_id,))
         row = await cursor.fetchone()
         return dict(row) if row else None
 
@@ -783,7 +420,7 @@ def get_replay_sync(replay_id: str, db_path=None) -> Optional[Dict]:
     con = sqlite3.connect(str(db_path or DB_PATH), timeout=30)
     try:
         con.row_factory = sqlite3.Row
-        r = con.execute("SELECT * FROM replays WHERE id = ?", (replay_id,)).fetchone()
+        r = con.execute(_SQL["get_replay"], (replay_id,)).fetchone()
         return dict(r) if r else None
     finally:
         con.close()
@@ -792,8 +429,8 @@ def get_replay_sync(replay_id: str, db_path=None) -> Optional[Dict]:
 async def delete_replay(replay_id: str) -> None:
     """Delete a replay row and its recorded slot corrections."""
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("DELETE FROM replays WHERE id = ?", (replay_id,))
-        await db.execute("DELETE FROM replay_slot_corrections WHERE replay_id = ?",
+        await db.execute(_SQL["delete_replay_1"], (replay_id,))
+        await db.execute(_SQL["delete_replay_2"],
                          (replay_id,))
         await db.commit()
 
@@ -802,8 +439,7 @@ async def insert_slot_correction(replay_id: str, slot: int, old_team, new_team) 
     """Append one manual slot correction (HUD post-render spec section 2)."""
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
-            "INSERT INTO replay_slot_corrections (replay_id, slot, old_team, new_team) "
-            "VALUES (?, ?, ?, ?)", (replay_id, int(slot), old_team, new_team))
+            _SQL["insert_slot_correction"], (replay_id, int(slot), old_team, new_team))
         await db.commit()
 
 
@@ -812,7 +448,7 @@ async def get_slot_corrections(replay_id: str) -> List[Dict]:
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute(
-            "SELECT * FROM replay_slot_corrections WHERE replay_id = ? ORDER BY id",
+            _SQL["get_slot_corrections"],
             (replay_id,))
         return [dict(r) for r in await cur.fetchall()]
 
@@ -826,7 +462,7 @@ def get_slot_corrections_sync(replay_id: str, db_path=None) -> List[Dict]:
         con.row_factory = sqlite3.Row
         try:
             rows = con.execute(
-                "SELECT * FROM replay_slot_corrections WHERE replay_id = ? ORDER BY id",
+                _SQL["get_slot_corrections"],
                 (replay_id,)).fetchall()
         except sqlite3.OperationalError:
             return []
@@ -887,10 +523,7 @@ async def insert_gallery_exemplar(row: Dict[str, Any]) -> None:
     """Insert one appearance-gallery exemplar."""
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
-            "INSERT INTO appearance_gallery "
-            "(event_key, source_match_key, team, alliance_color, embedding, legibility, "
-            "image, verified, job_id, embed_model) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            _SQL["insert_gallery_exemplar"],
             (row["event_key"], row.get("source_match_key"),
              row["team"], row["alliance_color"],
              row["embedding"], row.get("legibility"), row.get("image"),
@@ -907,10 +540,7 @@ async def insert_gallery_exemplars(rows: List[Dict[str, Any]]) -> None:
         return
     async with aiosqlite.connect(DB_PATH) as db:
         await db.executemany(
-            "INSERT INTO appearance_gallery "
-            "(event_key, source_match_key, team, alliance_color, embedding, legibility, "
-            "image, verified, job_id, embed_model) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            _SQL["insert_gallery_exemplar"],
             [(row["event_key"], row.get("source_match_key"),
               row["team"], row["alliance_color"],
               row["embedding"], row.get("legibility"), row.get("image"),
@@ -971,12 +601,7 @@ async def get_previous_gallery_exemplars(
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         cursor = await db.execute(
-            """
-            SELECT m.comp_level, m.match_number, m.set_number
-            FROM matches m
-            JOIN events e ON e.id = m.event_id
-            WHERE e.event_key = ? AND m.tba_match_key = ?
-            """,
+            _SQL["get_previous_gallery_exemplars_1"],
             (event_key, current_match_key),
         )
         current = await cursor.fetchone()
@@ -995,12 +620,7 @@ async def get_previous_gallery_exemplars(
 
         current_rank = match_rank(current)
         cursor = await db.execute(
-            """
-            SELECT m.tba_match_key, m.comp_level, m.match_number, m.set_number
-            FROM matches m
-            JOIN events e ON e.id = m.event_id
-            WHERE e.event_key = ?
-            """,
+            _SQL["get_previous_gallery_exemplars_2"],
             (event_key,),
         )
         previous_keys = [
@@ -1064,7 +684,7 @@ async def update_gallery_exemplar(gid, team=None, alliance_color=None, verified=
 async def delete_gallery_exemplar(gid):
     """Delete a gallery exemplar by id."""
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("DELETE FROM appearance_gallery WHERE id = ?", (gid,))
+        await db.execute(_SQL["delete_gallery_exemplar"], (gid,))
         await db.commit()
 
 
@@ -1076,7 +696,7 @@ async def clear_gallery_exemplars(event_key: str) -> int:
     """
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
-            "DELETE FROM appearance_gallery WHERE event_key = ?", (event_key,))
+            _SQL["clear_gallery_exemplars"], (event_key,))
         await db.commit()
         return cur.rowcount
 
@@ -1092,10 +712,7 @@ async def upsert_match_robot_identity(row: Dict[str, Any]) -> None:
         raise KeyError("Either 'identity_id' or 'slot' must be provided in row")
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
-            "INSERT OR REPLACE INTO match_robot_identity "
-            "(job_id, identity_id, slot, slot_label, alliance, team_number, confirmed, source, "
-            "confidence, label_share, runner_up_team, runner_up_share) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            _SQL["upsert_match_robot_identity"],
             (row["job_id"], identity_id, row.get("slot"), row.get("slot_label"), row.get("alliance"),
              row.get("team_number"), int(row.get("confirmed", 0)), row.get("source"),
              row.get("confidence"), row.get("label_share"), row.get("runner_up_team"),
@@ -1112,8 +729,7 @@ async def insert_match_robot_crop(row: Dict[str, Any]) -> None:
         raise KeyError("Either 'identity_id' or 'slot' must be provided in row")
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
-            "INSERT INTO match_robot_crop (job_id, identity_id, legibility, embedding, image, embed_model) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            _SQL["insert_match_robot_crop"],
             (row["job_id"], identity_id, row.get("legibility"), row.get("embedding"),
              row.get("image"), row.get("embed_model")))
         await db.commit()
@@ -1141,10 +757,7 @@ async def upsert_match_robot_identities(rows: List[Dict[str, Any]]) -> None:
     ]
     async with aiosqlite.connect(DB_PATH) as db:
         await db.executemany(
-            "INSERT OR REPLACE INTO match_robot_identity "
-            "(job_id, identity_id, slot, slot_label, alliance, team_number, confirmed, source, "
-            "confidence, label_share, runner_up_team, runner_up_share) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", params)
+            _SQL["upsert_match_robot_identity"], params)
         await db.commit()
 
 
@@ -1159,8 +772,7 @@ async def insert_match_robot_crops(rows: List[Dict[str, Any]]) -> None:
     ]
     async with aiosqlite.connect(DB_PATH) as db:
         await db.executemany(
-            "INSERT INTO match_robot_crop (job_id, identity_id, legibility, embedding, image, embed_model) "
-            "VALUES (?, ?, ?, ?, ?, ?)", params)
+            _SQL["insert_match_robot_crop"], params)
         await db.commit()
 
 
@@ -1169,7 +781,7 @@ async def get_match_identities(job_id) -> List[Dict]:
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute(
-            "SELECT * FROM match_robot_identity WHERE job_id = ? ORDER BY identity_id", (job_id,))
+            _SQL["get_match_identities"], (job_id,))
         return [dict(r) for r in await cur.fetchall()]
 
 
@@ -1178,7 +790,7 @@ async def get_match_crops(job_id, identity_id) -> List[Dict]:
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute(
-            "SELECT * FROM match_robot_crop WHERE job_id = ? AND identity_id = ? ORDER BY legibility DESC",
+            _SQL["get_match_crops"],
             (job_id, identity_id))
         return [dict(r) for r in await cur.fetchall()]
 
@@ -1196,12 +808,10 @@ async def replace_match_identity_segments(job_id: str, rows: List[Dict[str, Any]
         for r in rows
     ]
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("DELETE FROM match_robot_identity_segment WHERE job_id = ?", (job_id,))
+        await db.execute(_SQL["replace_match_identity_segments_1"], (job_id,))
         if params:
             await db.executemany(
-                "INSERT INTO match_robot_identity_segment "
-                "(job_id, slot, slot_label, start_frame, end_frame, team_number, confirmed, "
-                "score, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", params)
+                _SQL["replace_match_identity_segments_2"], params)
         await db.commit()
 
 
@@ -1211,9 +821,7 @@ async def get_match_identity_segments(job_id) -> List[Dict]:
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute(
-            "SELECT slot, slot_label, start_frame, end_frame, team_number, confirmed, score, "
-            "source FROM match_robot_identity_segment WHERE job_id = ? "
-            "ORDER BY slot, start_frame",
+            _SQL["get_match_identity_segments"],
             (job_id,))
         return [dict(r) for r in await cur.fetchall()]
 
@@ -1227,8 +835,7 @@ async def insert_match_robot_binding(row: Dict[str, Any]) -> None:
         raise KeyError("Either 'identity_id' or 'slot' must be provided in row")
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
-            "INSERT INTO match_robot_binding (job_id, identity_id, slot, start_frame, end_frame) "
-            "VALUES (?, ?, ?, ?, ?)",
+            _SQL["insert_match_robot_binding"],
             (row["job_id"], identity_id, row["slot"], row["start_frame"], row.get("end_frame")))
         await db.commit()
 
@@ -1238,7 +845,7 @@ async def get_match_bindings(job_id) -> List[Dict]:
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute(
-            "SELECT * FROM match_robot_binding WHERE job_id = ? ORDER BY id", (job_id,))
+            _SQL["get_match_bindings"], (job_id,))
         return [dict(r) for r in await cur.fetchall()]
 
 
@@ -1277,7 +884,7 @@ async def replace_event_anchors(namespace: str, event_key: str, match_key: str, 
     new_files: list = []
     async with aiosqlite.connect(DB_PATH) as db:
         try:
-            await db.execute("BEGIN IMMEDIATE")
+            await db.execute(_SQL["replace_event_anchors"])
             cur = await db.execute(ea.OLD_PATHS_SQL, (namespace, event_key, match_key))
             old = [r[0] for r in await cur.fetchall()]
             await db.execute(ea.DELETE_SQL, (namespace, event_key, match_key))

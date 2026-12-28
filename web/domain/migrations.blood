@@ -1,0 +1,90 @@
+namespace domain
+
+// Input is a snapshot taken after the idempotent base schema. Legacy identity
+// tables are rebuilt before adding modern columns to avoid losing annotations.
+@derive(std.Json)
+priv struct Columns {
+    replays: Vec<str>, gallery: Vec<str>, identity: Vec<str>, crop: Vec<str>, segment: Vec<str>
+}
+
+priv fn ensure_column(mut plan: Vec<str>, names: Vec<str>, table: str, column: str, kind: str) {
+    if !names.contains(column) { plan.push("ALTER TABLE $table ADD COLUMN $column $kind") }
+}
+
+priv fn migrations(c: Columns) -> Vec<str> {
+    let plan: Vec<str> = []
+    ensure_column(mut plan,c.replays,"replays","processing_sec","REAL")
+    for col in ["timings","render_status","render_error"] {
+        ensure_column(mut plan,c.replays,"replays",col,"TEXT")
+    }
+    ensure_column(mut plan,c.gallery,"appearance_gallery","image","BLOB")
+    ensure_column(mut plan,c.gallery,"appearance_gallery","verified","INTEGER DEFAULT 0")
+    for col in ["job_id","source_match_key","embed_model"] {
+        ensure_column(mut plan,c.gallery,"appearance_gallery",col,"TEXT")
+    }
+    let old_identity = !c.identity.is_empty() && !c.identity.contains("identity_id")
+    let old_crop = !c.crop.is_empty() && !c.crop.contains("identity_id")
+    if old_identity {
+        plan.push(r#"ALTER TABLE match_robot_identity RENAME TO match_robot_identity_legacy"#)
+        plan.push(r#"
+            CREATE TABLE match_robot_identity (
+                job_id TEXT NOT NULL,
+                identity_id INTEGER NOT NULL,
+                slot INTEGER,
+                slot_label TEXT,
+                alliance TEXT,
+                team_number TEXT,
+                confirmed INTEGER DEFAULT 0,
+                source TEXT,
+                confidence REAL,
+                created_at TEXT DEFAULT (datetime('now')),
+                PRIMARY KEY (job_id, identity_id)
+            )
+        "#)
+        plan.push(r#"
+            INSERT INTO match_robot_identity
+                (job_id, identity_id, slot, slot_label, alliance, team_number,
+                 confirmed, source, confidence, created_at)
+            SELECT job_id, slot, slot, slot_label, alliance, team_number,
+                   confirmed, source, confidence, created_at
+            FROM match_robot_identity_legacy
+        "#)
+        plan.push(r#"DROP TABLE match_robot_identity_legacy"#)
+    }
+    if old_crop {
+        plan.push(r#"DROP INDEX IF EXISTS idx_match_crop"#)
+        plan.push(r#"ALTER TABLE match_robot_crop RENAME TO match_robot_crop_legacy"#)
+        plan.push(r#"
+            CREATE TABLE match_robot_crop (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL,
+                identity_id INTEGER NOT NULL,
+                legibility REAL,
+                embedding BLOB,
+                image BLOB
+            )
+        "#)
+        plan.push(r#"
+            INSERT INTO match_robot_crop
+                (id, job_id, identity_id, legibility, embedding, image)
+            SELECT id, job_id, slot, legibility, embedding, image
+            FROM match_robot_crop_legacy
+        "#)
+        plan.push(r#"DROP TABLE match_robot_crop_legacy"#)
+    }
+    plan.push("CREATE INDEX IF NOT EXISTS idx_match_crop ON match_robot_crop(job_id, identity_id)")
+    let identity: Vec<str> = if old_identity { [] } else { c.identity.clone() }
+    let crop: Vec<str> = if old_crop { [] } else { c.crop.clone() }
+    ensure_column(mut plan,crop,"match_robot_crop","embed_model","TEXT")
+    ensure_column(mut plan,identity,"match_robot_identity","label_share","REAL")
+    ensure_column(mut plan,identity,"match_robot_identity","runner_up_team","TEXT")
+    ensure_column(mut plan,identity,"match_robot_identity","runner_up_share","REAL")
+    ensure_column(mut plan,c.segment,"match_robot_identity_segment","source","TEXT")
+    plan
+}
+
+@export("px_migrations")
+pub fn migration_plan(data: [u8], mut buf: [u8]) -> u64 {
+    let cols = decode<Columns>(data) ?? return 0
+    write_json(migrations(cols),mut buf)
+}

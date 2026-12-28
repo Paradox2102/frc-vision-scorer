@@ -1,0 +1,755 @@
+namespace domain
+
+pub fn register_analysis(mut entries: Vec<Setting>) {
+    entries.push(Setting {
+        name: "corner_drop_on_fail", env: "CORNER_DROP_ON_FAIL", kind: "bool", initial: "True",
+        section: "Fusion & field position"
+    })
+    entries.push(Setting {
+        name: "corner_check_max_m", env: "CORNER_CHECK_MAX_M", kind: "float", initial: "0.1",
+        section: "Fusion & field position", lower: "0.01", upper: "5.0"
+    })
+    entries.push(Setting {
+        name: "corner_resolve_max_m", env: "CORNER_RESOLVE_MAX_M", kind: "float", initial: "0.15",
+        section: "Fusion & field position", lower: "0.01", upper: "5.0"
+    })
+    // Same-view fallback for the per-match corner check. 2025 corners (2025hop)
+    // see only 1-2 AprilTags, so the tag check above is inconclusive on every
+    // match and the re-solve cannot run either (needs >= 3 tags) -> both corners
+    // were dropped from every job although the cameras never moved. When NO check
+    // frame shows enough tags (never when tags measure the epoch off), this
+    // match's median corner view is registered onto the epoch's calibration
+    // frame (ORB + RANSAC homography; reference median cached as
+    // calibration_refview_*.jpg in uploads); if no crop corner/centre moves more
+    // than corner_same_view_max_px the epoch is kept. 2025hop qm1 vs qm2-4: 1-7 px
+    // on ~965x347 crops. DEFAULT ON. Off = drop as before.
+    entries.push(Setting {
+        name: "corner_same_view_fallback", env: "CORNER_SAME_VIEW_FALLBACK", kind: "bool", initial: "True",
+        section: "Fusion & field position"
+    })
+    entries.push(Setting {
+        name: "corner_same_view_max_px", env: "CORNER_SAME_VIEW_MAX_PX", kind: "float", initial: "8.0",
+        section: "Fusion & field position", lower: "0.5", upper: "50.0"
+    })
+    // Auto-calibrate a camera that MOVED between matches, at job start
+    // (auto_calibrate.resolve_moved_camera). Main: when the start-of-job drift
+    // check fails, this match's footage is solved on its own — pose re-solve
+    // against the epoch's lens, then a fresh full solve (lens + pose), then both
+    // again without low-support tag decodes (tags seen in < max(5, 5%) of the
+    // best tag's frames). A solve passing the usual gates (validation <=
+    // CALIB_DRIFT_MAX_M, plausibility, tag spread) is saved as a new version
+    // anchored at this match, logged per match (reviewable / rejectable on
+    // /calibrate) and used immediately; otherwise the job aborts with the manual
+    // calibration prompt as before. Corners: after the per-lens re-solves fail,
+    // the corner step tries the same fresh full solve (+ low-support retry)
+    // under corner_resolve_max_m. 2026hop qm45 main (re-placed, lower + zoomed):
+    // full solve without 3 bogus decodes -> 0.02 m. DEFAULT ON (user request
+    // Nov 12). Off = old behaviour (staged pose autofix for main).
+    entries.push(Setting {
+        name: "calib_auto_on_move", env: "CALIB_AUTO_ON_MOVE", kind: "bool", initial: "True",
+        section: "Fusion & field position"
+    })
+    // Mid-match camera moves (docs/mid-match-camera-moves-2026-11.md). Before the
+    // corner step, every camera of the match is segmented into steady segments
+    // (web/field/camera_segments.find_camera_segments). A camera that moved
+    // mid-match becomes one view SLICE per steady segment, each with its own
+    // calibration and active window [from, until); the moving gap feeds nothing.
+    // Corners: corner_step per segment (motion detection off); a failed segment
+    // drops only that slice. Main: segment 0 keeps the start-checked calibration,
+    // later segments are tag-checked, else re-solved (resolve_moved_camera), else
+    // dropped (main inactive there). Earlier segments' adoptions are saved as
+    // "auto_segment" versions (never an epoch); the last segment's adoption is the
+    // usual per-match version. camera_segments_move_px / _min_segment_s feed
+    // SegmentConfig (shift that counts as moved; shorter steady runs fold into
+    // the gap). DEFAULT OFF pending the A/B (off = old behaviour: a moved corner
+    // is dropped for the whole match).
+    entries.push(Setting {
+        name: "camera_segments", env: "CAMERA_SEGMENTS", kind: "bool", initial: "False",
+        section: "Fusion & field position", status: "Experimental"
+    })
+    entries.push(Setting {
+        name: "camera_segments_move_px", env: "CAMERA_SEGMENTS_MOVE_PX", kind: "float", initial: "8.0",
+        section: "Fusion & field position", status: "Experimental", lower: "1.0", upper: "200.0"
+    })
+    entries.push(Setting {
+        name: "camera_segments_min_segment_s", env: "CAMERA_SEGMENTS_MIN_SEGMENT_S", kind: "float", initial: "4.0",
+        section: "Fusion & field position", status: "Experimental", lower: "0.5", upper: "120.0"
+    })
+    // A gap whose moves all measured <= this many crop px (settled, not a broadcast
+    // re-tile) is bridged: split between the neighbouring slices instead of cut
+    // (a slow creep keeps its camera; a knock with blur is still cut). 0 = never.
+    entries.push(Setting {
+        name: "camera_segments_bridge_px", env: "CAMERA_SEGMENTS_BRIDGE_PX", kind: "float", initial: "24.0",
+        section: "Fusion & field position", status: "Experimental", lower: "0.0", upper: "500.0"
+    })
+    // A moved corner segment first tries a registration transfer
+    // (web/field/calib_transfer.py): the previous steady segment's calibration carried
+    // onto the new framing as a rotation/zoom about the same camera centre, measured
+    // by ORB across the whole view. A fresh solve from a corner's 2-3 tags fits them
+    // but can be ~1 m off at the far end (Manta sim: far-half median 0.83 m -> 0.13 m).
+    // Falls back to the re-solve chain when the fit / tags / pose do not hold.
+    entries.push(Setting {
+        name: "camera_segments_transfer", env: "CAMERA_SEGMENTS_TRANSFER", kind: "bool", initial: "True",
+        section: "Fusion & field position", status: "Experimental"
+    })
+    // Record immutable evidence for offline evaluation only. No extra inference.
+    entries.push(Setting {
+        name: "hindsight_capture", env: "HINDSIGHT_CAPTURE", kind: "bool", initial: "False",
+        section: "Identity & votes", status: "Experimental"
+    })
+    // Event lineup store (docs/code-map.md):
+    // window_labels' lineup card borrows rows, for teams this match did not
+    // read at p >= 0.85 twice, from the anchors earlier matches of the event
+    // stored (frc_scorer.db event_anchors, namespace "live", tiles under
+    // data/event_anchors/), and this match's anchors are written back after
+    // its labels are applied. Needs window_labels (alone it does nothing and
+    // logs once). Adds the colour bar and the colour sentence to the card.
+    // DEFAULT OFF pending the offline evaluation (spec section 8).
+    entries.push(Setting {
+        name: "event_lineup", env: "EVENT_LINEUP", kind: "bool", initial: "False",
+        section: "Identity & votes", status: "Experimental"
+    })
+    // Robot appearance embedder (re-ID relink, identity veto, gallery, the
+    // selective TBD appearance term). "dinov3" = web/embedder.py RobotEmbedder
+    // (frozen DINOv3-S CLS 384-d, 8% inset crop, ROBOT_EMBEDDER_MODEL env
+    // route). "s4" = the teacher-distilled same-robot embedder
+    // (web/students/s4_embedder.py: DINOv3-S fine-tuned with SupCon, 128-d,
+    // harvester crop = box + 10% pad letterboxed, unmasked, full-res frame);
+    // every cosine threshold switches to its S4 value
+    // (web/embedder.py S4_THRESHOLDS, spec §16). Falls back to dinov3 with a
+    // warning when the checkpoint or CUDA is missing. Gallery / crop rows stay
+    // separated by embed_model. DEFAULT s4 since Nov 11 (Nick): live qm8 x2
+    // misID 10-13 -> 7 s, wrong 1.3-1.7 -> 0.9-1.0%; unseen 2026casnd x3
+    // (spec section 17) no audited regression, appearance-veto churn -12..-53%.
+    // ROBOT_EMBEDDER=dinov3 to roll back.
+    entries.push(Setting {
+        name: "robot_embedder", env: "ROBOT_EMBEDDER", kind: "str", initial: "s4",
+        section: "Identity & votes", choices: ["dinov3", "s4"]
+    })
+    // Exact slot discontinuity logging (web/field/slot_boundaries.py): one
+    // diagnostic JSONL "slot_boundary" row per (frame, slot) with a seed /
+    // expiry / coasting re-acquisition / feed change / identity birth /
+    // corner-only transition, with its geometry. Observation-only; lets
+    // scripts/identity_offline_check.py --segments cut on exact boundaries
+    // instead of reconstructing them. Implied by identity_segment_resolve.
+    entries.push(Setting {
+        name: "slot_boundary_log", env: "SLOT_BOUNDARY_LOG", kind: "bool", initial: "False",
+        section: "Identity & votes"
+    })
+    // Identity continuity (identity layer, web/field/identity.py): an
+    // observation on the SAME slot its identity held last frame, with no
+    // tracker binding disruption (seeded/expired/kinematic_reject/
+    // occlusion_rebind_held or a feeder-track change), moved < max_m and no
+    // team conflict, is not split by the appearance veto (soft 0.1 instead
+    // of +0.5); young identities update appearance for their first
+    // identity_warmup_frames observations. qm11 full match: 575 identities /
+    // 168 s, 88% of teleop births with the slot moved < 1 m, veto-driven.
+    // DEFAULT OFF pending A/B — the always-on [identity] summary line reports
+    // how many veto births were continuity-eligible. max_m is capped at 1.5:
+    // with the 0.1 soft penalty the association cost 0.6 + 0.1*d crosses the
+    // 0.75 threshold at d = 1.5 m anyway.
+    entries.push(Setting {
+        name: "identity_continuity", env: "IDENTITY_CONTINUITY", kind: "bool", initial: "True",
+        section: "Identity & votes"
+    })
+    entries.push(Setting {
+        name: "identity_continuity_max_m", env: "IDENTITY_CONTINUITY_MAX_M", kind: "float", initial: "1.4",
+        section: "Identity & votes", lower: "0.1", upper: "1.5"
+    })
+    // (observations at 5 fps; rescaled to the track fps under
+    // frame_knobs_fps_relative, like the other frame counts)
+    entries.push(Setting {
+        name: "identity_warmup_frames", env: "IDENTITY_WARMUP_FRAMES", kind: "int", initial: "5",
+        section: "Identity & votes", lower: "0", upper: "30"
+    })
+    // Per-camera appearance (identity layer, web/field/identity.py): fusion
+    // averages every camera's crop embedding into one, but the same robot
+    // looks different from main and from a corner. 2025hop qm2 S4 cosines,
+    // same slot: main-vs-main (<=2 s apart) median 0.93 (6% < 0.59 floor),
+    // corner-vs-corner 0.92 (5%), main-vs-corner SAME frame 0.62 (42%) — so
+    // a corner-only observation (robot hidden from main, e.g. behind the
+    // reef) was vetoed against a main-built identity; with corner cameras on
+    // 2025hop births rose 2-3x (qm3 49 -> 134), mostly appearance_veto. ON:
+    // identities keep per-camera EMA/anchor/exemplars and only same-camera
+    // embeddings are compared (max over shared cameras); no shared camera =
+    // neutral appearance (no veto, no bonus). Also applies to the appearance
+    // divergence read trigger. DEFAULT ON (Nov 12, Nick: "if it helps, flip
+    // it"). Live A/B, corners in: 2025hop births qm2 121->83, qm3 132->107,
+    // qm4 155->102 (appearance vetoes halved), wrong-alliance labels 12->7,
+    // 40->25, 124->128; 2026cur qm8 GT right 60->58%, wrong 1->1%, misID
+    // 8.5->6.2 s. Cost: named time / right% 0-2 pts lower on every match.
+    entries.push(Setting {
+        name: "identity_per_cam_appearance", env: "IDENTITY_PER_CAM_APPEARANCE", kind: "bool", initial: "True",
+        section: "Identity & votes"
+    })
+    // Per-camera appearance for the FUSED-ID relink (FusedTrackRegistry, the
+    // mask-tracker tracklet path): a cluster whose member keys are all new relinks onto
+    // an inactive fused id on appearance; the averaged multi-camera embedding
+    // rarely matches across views (main-vs-corner same-robot cosine ~0.62), so
+    // the miss becomes a new fused id -> slot track change + crop-buffer flush.
+    // ON: relink similarity = max over cameras the cluster and the id share
+    // (per-camera EMA/anchor/exemplars); no shared camera = not a candidate.
+    // Missing per-camera data on either side -> averaged comparison. OFF =
+    // today's averaged relink. The always-on fused_ids gauge counts outcomes.
+    // VERDICT Nov 12: keep OFF. Live A/B (corners in): ~99% of assignments are
+    // member-key continuations; of 26-36 new fused ids/match only 0-1 had a
+    // same-camera match above the floor (created_samecam_above_floor), and ON
+    // blocks cross-view relinks that were passing (relinks -1..-6/match).
+    // 2026cur qm8 GT right 60->62%, wrong 2->2%, misID 12.5->14.0 s; 2025hop
+    // qm2 flat, qm4 robots/frame 4.58->4.32, named time 68->62%.
+    entries.push(Setting {
+        name: "fused_per_cam_relink", env: "FUSED_PER_CAM_RELINK", kind: "bool", initial: "False",
+        section: "Identity & votes", status: "Deprecated"
+    })
+    // --- cross-camera fusion ---
+    // Ray-aware cross-camera merge gate: corner cameras sit near carpet level,
+    // so their range estimate is nearly meaningless (measured 1.1-3.8 m off on
+    // 2026hop qm24 vs the 0.6 m isotropic radius) while bearing stays useful —
+    // same-robot views were splitting into separate fused identities. The gate
+    // merges on loose bearing agreement (fuse_ray_cross_m) with generous
+    // range-proportional along-ray slack; contradicting per-frame bumper
+    // colors veto a merge. Corners are identity evidence first, geometry
+    // second. See web/field/fusion.py.
+    entries.push(Setting {
+        name: "fuse_ray_gate", env: "FUSE_RAY_GATE", kind: "bool", initial: "True",
+        section: "Fusion & field position"
+    })
+    entries.push(Setting {
+        name: "fuse_ray_cross_m", env: "FUSE_RAY_CROSS_M", kind: "float", initial: "1.0",
+        section: "Fusion & field position", lower: "0.1", upper: "2.0"
+    })
+    // Appearance-relink spatial gate: DINOv2 can't tell same-alliance robots
+    // apart, so the fused-track registry was relinking one red robot onto
+    // another red robot's inactive id (distinct robots collapse to one track).
+    // When > 0, an unmatched observation may only relink to an inactive fused id
+    // whose last-known position is within this many meters — a robot can't
+    // teleport across the field. 0 = off (no spatial gate). See fused_track_id.py.
+    entries.push(Setting {
+        name: "relink_max_dist_m", env: "RELINK_MAX_DIST_M", kind: "float", initial: "0.0",
+        section: "Fusion & field position", lower: "0.0", upper: "20.0"
+    })
+    // Fusion same-id merge guard: don't collapse a same-track_id group that has
+    // >=2 independent main-camera detections (distinct robots the registry
+    // mis-identified) — only collapse genuine corner-camera duplicates. Lets the
+    // tracker's sticky gate give each robot its own slot. See fusion.py.
+    // DEFAULT ON: A/B on 2026cur qm8 (red coverage 58->86%) and qm2 (aggregate
+    // mean-NN 1.52->0.82) both improved with this + sticky_max_dist_m.
+    entries.push(Setting {
+        name: "merge_main_guard", env: "MERGE_MAIN_GUARD", kind: "bool", initial: "True",
+        section: "Fusion & field position"
+    })
+    // Fused-id far split: in full-SAM3 tracking a corner SAM object lives all
+    // match; when it ends up on a DIFFERENT robot than the one it was first
+    // cross-view-paired with, its (camera, sam_id) key still maps to that
+    // robot's fused id, and the same-id merge above folded the second robot
+    // into the first (2025hop qm2: 103 of 546 lost GT robot-moments, the corner
+    // det absorbed into a fused obs a median 4.8 m away, range 1.5-5.8 m).
+    // ON: (1) FusedTrackRegistry unbinds a key whose id is also claimed this
+    // frame by a cluster farther than fused_split_far_m (the claimant nearest
+    // the id's last position keeps it), so the moved cluster continues /
+    // relinks / gets its own id; (2) merge_same_id_observations no longer
+    // merges a same-id member farther than fused_split_far_m from the retained
+    // member — it gets a fresh fused id. One switch: (1) fixes the source,
+    // (2) is the safety net for residual same-id groups.
+    // fused_split_far_m 2.5: same-robot same-id members differ by corner range
+    // error (~0.3-1 m typical, ~2 m bad) and fusion only pairs views within
+    // 0.6 m (isotropic) / 1.0 m cross-ray; 2.5 m clears a bad corner read with
+    // margin, matches sticky_max_dist_m (the tracker's own "too far to be the
+    // same robot" gate) and sits below the observed absorptions (median 4.8 m).
+    // DEFAULT ON (Nov 14 2026 live A/B, 4 hand-GT matches, R1: cov 85.8->86.6,
+    // misID 8.6->7.6 s, wrong flat; full-SAM3 2025hop_qm2 cov 79->83, labels
+    // right 71->76). See fusion.py / fused_track_id.py.
+    entries.push(Setting {
+        name: "fused_split_far", env: "FUSED_SPLIT_FAR", kind: "bool", initial: "True",
+        section: "Fusion & field position"
+    })
+    entries.push(Setting {
+        name: "fused_split_far_m", env: "FUSED_SPLIT_FAR_M", kind: "float", initial: "2.5",
+        section: "Fusion & field position", lower: "0.5", upper: "20.0"
+    })
+    // FusedTrackRegistry.assign returns per-observation assignment evidence in
+    // PASS order (direct key matches, then appearance relinks / new-with-
+    // embedding, then new-without-embedding), but merge_same_id_observations
+    // and the identity-registry sync pair it with fused observations BY INDEX —
+    // on any frame where a new / relinked cluster precedes a continued one, a
+    // slot's identity evidence (continuity type, relink margin) comes from a
+    // different robot. ON returns it in input order. Ids are unchanged; only
+    // which evidence each fused observation carries downstream. DEFAULT ON
+    // since Nov 15 2026: live A/B on the 4 GT matches x2 was neutral to
+    // slightly positive everywhere (misID qm8 10.1->8.5, hop_qm45 23.4->21.9,
+    // 2025hop 5.25->4.25 s, casnd flat; coverage identical).
+    entries.push(Setting {
+        name: "fused_evidence_input_order", env: "FUSED_EVIDENCE_INPUT_ORDER", kind: "bool", initial: "True",
+        section: "Fusion & field position"
+    })
+    // --- field tracker position stability (field-map-v2 spec) ---
+    // Corner-only measurements (no main-view box) get inflated KF noise —
+    // low cameras have poor range; 1.0 restores full-trust updates.
+    entries.push(Setting {
+        name: "corner_only_r_scale", env: "CORNER_ONLY_R_SCALE", kind: "float", initial: "8.0",
+        section: "Fusion & field position", lower: "1.0", upper: "100.0"
+    })
+    // Per-missed-frame velocity decay while coasting: occluded robots ease
+    // to a stop instead of sailing away; 1.0 restores constant-velocity.
+    // Value is per update at 5 fps; under frame_knobs_fps_relative the
+    // tracker gets d ** (5 / track_fps) (same decay per second).
+    entries.push(Setting {
+        name: "coast_vel_decay", env: "COAST_VEL_DECAY", kind: "float", initial: "0.85",
+        section: "Fusion & field position", lower: "0.0", upper: "1.0"
+    })
+    // Sticky-rebind distance gate: a detection carrying a known SAM3 track_id
+    // re-binds to that id's slot even when the registry mis-assigned the same id
+    // to a different robot far away (distinct robots collapse into one slot).
+    // When > 0, a sticky re-bind is only honored if the detection is within this
+    // many meters of the slot's predicted position; otherwise it falls through to
+    // distance matching and can claim its own slot. 0 = off. See tracker.py.
+    // DEFAULT 2.5 m: A/B-validated on qm8 + qm2 with merge_main_guard (above).
+    entries.push(Setting {
+        name: "sticky_max_dist_m", env: "STICKY_MAX_DIST_M", kind: "float", initial: "2.5",
+        section: "Fusion & field position", lower: "0.0", upper: "20.0"
+    })
+    // Occlusion re-acquisition guard: while a slot coasts hub-occluded, a
+    // detection sitting on a static-structure footprint (bump/hub/trench) may
+    // not re-bind that slot or seed a new one until its track_id proves motion
+    // over recent frames. Targets the bump/depot mask-hijack after a robot
+    // drives behind the hub (qm10 blue side). DEFAULT OFF pending A/B.
+    entries.push(Setting {
+        name: "occlusion_rebind_guard", env: "OCCLUSION_REBIND_GUARD", kind: "bool", initial: "False",
+        section: "Fusion & field position", status: "Experimental"
+    })
+    // Kinematic plausibility gate: hard-reject a tracker association that
+    // implies a robot speed beyond the physical cap (FRC robots sustain
+    // <= ~5.5-6 m/s) — a track "moving" several meters in one frame got
+    // stolen, not driven. Additional to (not a replacement for) the KF's
+    // existing r_scale downweighting of fast measurements. DEFAULT OFF
+    // pending A/B. See tracker.py FieldTracker._kin_violates.
+    entries.push(Setting {
+        name: "kin_gate", env: "KIN_GATE_ENABLED", kind: "bool", initial: "False",
+        section: "Fusion & field position", status: "Experimental"
+    })
+    entries.push(Setting {
+        name: "kin_max_speed_mps", env: "KIN_MAX_SPEED_MPS", kind: "float", initial: "6.5",
+        section: "Fusion & field position", status: "Experimental", lower: "1.0"
+    })
+    // Occlusion exit portals: when a slot goes into coast behind a hub prism,
+    // predict where its velocity carries it out of the hub shadow and let the
+    // tracker re-acquire a detection near that exit even outside the plain
+    // distance gate (a robot reappearing on the far side of the hub otherwise
+    // waits for the coast-gate to widen, or seeds a duplicate under a new id).
+    // Portal radius grows with coast uncertainty; teleport-through-hub paths
+    // are logged only. DEFAULT OFF pending A/B. See web/field/occlusion_portal.py.
+    entries.push(Setting {
+        name: "occlusion_portal", env: "OCCLUSION_PORTAL_ENABLED", kind: "bool", initial: "False",
+        section: "Fusion & field position", status: "Experimental"
+    })
+    // --- field-tracker re-acquisition (slot robot changes) ---
+    // Replay-A/B'd with scripts/replay_field_tracker.py on TRACKER_TRACE dumps.
+    // assign_partial_fix: the slot<->detection search summed raw costs, so when
+    // every full pairing held one gated-out (inf) pair (an extra out-of-gate
+    // det or slot — ~7% of qm8 calls) all sums tied at inf and the first
+    // permutation's in-gate pairs were applied, however poor. Fixed: gated-out
+    // pairs cost a large constant, so in-gate matches are maximised then
+    // cost-minimised. Replays: slot robot steals qm8 55->25, qm11 113->48.
+    // assign_partial_fix + coast_gate_phys + corner_dup_suppress ("combo") are
+    // DEFAULT ON since the Oct 31 2026 live full-match A/B (stride 2, Clef +
+    // census, identity_offline_check): correct auto slots qm8 2->5/6, qm11
+    // 1->4/6; held-out read agreement qm8 38->61%, qm11 66->87%; coverage
+    // flat. reseed_identity stays OFF (neutral/negative on replays).
+    entries.push(Setting {
+        name: "assign_partial_fix", env: "ASSIGN_PARTIAL_FIX", kind: "bool", initial: "True",
+        section: "Fusion & field position"
+    })
+    // coast_gate_phys: soften the coasting gate's widening (up to 4x gate_m)
+    // with physics — the distance a detection lies beyond the robot's reach
+    // (phys_reach_mps x time since the slot's last measurement + slack) is
+    // added to its cost, and the pair is rejected once that leaves the
+    // widened gate. Never tighter than the base gate; visible slots unchanged.
+    entries.push(Setting {
+        name: "coast_gate_phys", env: "COAST_GATE_PHYS", kind: "bool", initial: "True",
+        section: "Fusion & field position"
+    })
+    // reseed_identity: leftover detections seed the free slot whose last
+    // measurement explains them (min-cost) instead of the lowest-numbered one,
+    // and a slot that expired < reseed_hold_s ago is not reseeded by a
+    // detection beyond its physical reach (the 12 m expire->reseed teleports).
+    entries.push(Setting {
+        name: "reseed_identity", env: "RESEED_IDENTITY", kind: "bool", initial: "False",
+        section: "Fusion & field position", status: "Experimental"
+    })
+    // corner_dup_suppress: a corner-only detection within corner_dup_radius_m
+    // of a main-backed same-alliance detection whose fused cluster lacks that
+    // corner camera is that robot's unfused corner view (e.g. corner_right's
+    // ~1.2 m lateral offset vs main and corner_left defeats the 1.0 m ray
+    // gate); it is dropped before tracking, so it can't seed a duplicate slot.
+    entries.push(Setting {
+        name: "corner_dup_suppress", env: "CORNER_DUP_SUPPRESS", kind: "bool", initial: "True",
+        section: "Fusion & field position"
+    })
+    entries.push(Setting {
+        name: "phys_reach_mps", env: "PHYS_REACH_MPS", kind: "float", initial: "6.5",
+        section: "Fusion & field position", lower: "1.0", upper: "12.0"
+    })
+    entries.push(Setting {
+        name: "phys_reach_slack_m", env: "PHYS_REACH_SLACK_M", kind: "float", initial: "1.0",
+        section: "Fusion & field position", lower: "0.0", upper: "5.0"
+    })
+    entries.push(Setting {
+        name: "phys_corner_slack_m", env: "PHYS_CORNER_SLACK_M", kind: "float", initial: "2.0",
+        section: "Fusion & field position", lower: "0.0", upper: "6.0"
+    })
+    entries.push(Setting {
+        name: "reseed_hold_s", env: "RESEED_HOLD_S", kind: "float", initial: "1.5",
+        section: "Fusion & field position", lower: "0.0", upper: "10.0"
+    })
+    entries.push(Setting {
+        name: "corner_dup_radius_m", env: "CORNER_DUP_RADIUS_M", kind: "float", initial: "2.0",
+        section: "Fusion & field position", lower: "0.5", upper: "4.0"
+    })
+    // alliance_by_territory: decide an unknown-colour robot's alliance by the
+    // field half it stands in (x < L/2 -> blue). An older-game assumption: in
+    // 2026 robots cross midfield constantly. qm8 hand GT (Nov 7 2026): in the
+    // OPPONENT's half a robot is followed by a WRONG-alliance slot 63% of its
+    // tracked time (own half: 4%); ~1/3 of all mis-identifications are
+    // cross-alliance. False = territory-free: in the field tracker an
+    // unknown-colour detection may only EXTEND a live/coasting slot of either
+    // alliance (known-colour assignment first, then one joint pass for the
+    // leftover unknowns) and never seeds one; an unknown-alliance identity
+    // birth is deferred; the SAM prompt/re-prompt gap-fill cap counts the whole
+    // field (<= 6) instead of 3 per half. DEFAULT True (legacy, byte-identical)
+    // pending A/B (ab_qm8 territory-free).
+    // DEFAULT FLIPPED to False Nov 7 2026 (identity combo; see identity_segment_resolve).
+    entries.push(Setting {
+        name: "alliance_by_territory", env: "ALLIANCE_BY_TERRITORY", kind: "bool", initial: "False",
+        section: "Fusion & field position"
+    })
+    // Re-seed a free slot from an unmatched colourless detection when alliance
+    // ownership is unambiguous (only one alliance has a free slot, or a
+    // recently-expired slot uniquely explains it within physical reach).
+    entries.push(Setting {
+        name: "colorless_pigeonhole_seed", env: "COLORLESS_PIGEONHOLE_SEED", kind: "bool", initial: "True",
+        section: "Fusion & field position"
+    })
+    // Duplicate-slot guards (FieldTracker). Hand GT on qm8: most slot "swaps"
+    // are duplicates — two slots on one robot (a second main-view SAM object
+    // seeds a free slot next to the robot's existing slot, then the two take
+    // turns). dup_seed_guard_m: no seed within this distance of any active
+    // slot. dup_reap_m / dup_reap_updates: two active slots within dup_reap_m
+    // for that many consecutive updates -> expire the younger. Offline replay
+    // vs GT (qm8, with bumper_color_read=strict + alliance_by_territory=False):
+    // slot purity 47.8 -> 61.4%, robot-on-main-slot 43.9 -> 54.4%, switches
+    // 110 -> 88, coverage -0.3 pt. DEFAULT 0 = off pending live A/B.
+    // DEFAULTS FLIPPED Nov 7 2026 (identity combo): guard 1.0 m, reap 0.7 m x 8.
+    entries.push(Setting {
+        name: "dup_seed_guard_m", env: "DUP_SEED_GUARD_M", kind: "float", initial: "1.0",
+        section: "Fusion & field position", lower: "0.0", upper: "3.0"
+    })
+    entries.push(Setting {
+        name: "dup_reap_m", env: "DUP_REAP_M", kind: "float", initial: "0.7",
+        section: "Fusion & field position", lower: "0.0", upper: "3.0"
+    })
+    entries.push(Setting {
+        name: "dup_reap_updates", env: "DUP_REAP_UPDATES", kind: "int", initial: "8",
+        section: "Fusion & field position", lower: "1", upper: "60"
+    })
+    // colourless_stationary_gate: a colourless (bumper "unknown") fused
+    // detection whose fused track_id has stayed within
+    // colourless_stationary_span_m for the last colourless_stationary_s
+    // seconds (tracker time, fps-independent) is a ghost parked on field
+    // structure; it is excluded from the tracker update (claims no slot, seeds
+    // none). Coloured and track_id-less detections are never gated. Why:
+    // 2025hop_qm2 full SAM3 — main-only colourless objects on the processor /
+    // reef held roster slots of EITHER alliance for most of the match; a static
+    // no-seed zone can't fix it (it takes over existing slots). Offline trace
+    // prefilter (1.0 m / 50 updates at 5 fps): GT coverage 75.6 -> 80.5%, no
+    // robot worse, 96% of dropped obs on no robot. DEFAULT OFF pending live A/B.
+    entries.push(Setting {
+        name: "colourless_stationary_gate", env: "COLOURLESS_STATIONARY_GATE", kind: "bool", initial: "False",
+        section: "Fusion & field position", status: "Experimental"
+    })
+    entries.push(Setting {
+        name: "colourless_stationary_s", env: "COLOURLESS_STATIONARY_S", kind: "float", initial: "10.0",
+        section: "Fusion & field position", status: "Experimental", lower: "1.0", upper: "60.0"
+    })
+    entries.push(Setting {
+        name: "colourless_stationary_span_m", env: "COLOURLESS_STATIONARY_SPAN_M", kind: "float", initial: "1.0",
+        section: "Fusion & field position", status: "Experimental", lower: "0.1", upper: "5.0"
+    })
+    // blind_zone_coast: at tracking start, compute the field cells NO camera
+    // can usefully see from the calibrations (web/field/blind_zone.py: robot
+    // ground point inside the view inset by blind_zone_margin_px (and, with
+    // blind_zone_top_probe_m > 0, a point that far up too), depth/lens-fold
+    // checks, overlay masks, SAM top crop; non-main views also need >=
+    // blind_corner_min_range_m ground range). Why: some events' main views cut off the near corners and the
+    // 2026 corner cams sit ~0.6-0.9 m outside those corners, so a robot that
+    // drives into the gap is lost by every camera and its slot expired after
+    // max_coast_open updates. With the knob a slot within blind_zone_margin_m
+    // of a camera's dead area is occluded FOR THAT CAMERA (the ALL-cameras
+    // merge then occludes a slot no camera sees); the tracker holds such a
+    // slot in place (no velocity drift) for blind_zone_max_coast updates
+    // (0 = max_coast_occluded) and lets it re-acquire only detections within
+    // gate_m of the zone. Zone logged at job start + replay summary
+    // "blind_zone". blind_corner_min_range_m 3.0: under det_frac_backstop
+    // "always" a 0.6 m-tall robot spans > 50% of the 337-377 px 2026 corner
+    // tile height until ~3.0 m (measured on 2026cur/casnd/hop calibrations).
+    // margin_px 0 / top probe 0: hand GT marks robots "visible" with their
+    // ground point 1-30 px inside main's side edges (2026cur_qm8: 10 px + a
+    // 0.4 m probe put 779 GT-visible keyframes in the zone; 0 px, no probe 61).
+    // DEFAULT ON (Nov 14 2026 live A/B, 4 hand-GT matches, R1: cov 85.8->86.5,
+    // GT-"estimated" (robot unseen) coverage 48.9->52.0, casnd 50->63; wrong /
+    // misID flat).
+    entries.push(Setting {
+        name: "blind_zone_coast", env: "BLIND_ZONE_COAST", kind: "bool", initial: "True",
+        section: "Fusion & field position"
+    })
+    entries.push(Setting {
+        name: "blind_corner_min_range_m", env: "BLIND_CORNER_MIN_RANGE_M", kind: "float", initial: "3.0",
+        section: "Fusion & field position", lower: "0.0", upper: "10.0"
+    })
+    entries.push(Setting {
+        name: "blind_zone_margin_px", env: "BLIND_ZONE_MARGIN_PX", kind: "float", initial: "0.0",
+        section: "Fusion & field position", lower: "-100.0", upper: "200.0"
+    })
+    entries.push(Setting {
+        name: "blind_zone_top_probe_m", env: "BLIND_ZONE_TOP_PROBE_M", kind: "float", initial: "0.0",
+        section: "Fusion & field position", lower: "0.0", upper: "1.5"
+    })
+    entries.push(Setting {
+        name: "blind_zone_margin_m", env: "BLIND_ZONE_MARGIN_M", kind: "float", initial: "0.3",
+        section: "Fusion & field position", lower: "0.0", upper: "2.0"
+    })
+    entries.push(Setting {
+        name: "blind_zone_max_coast", env: "BLIND_ZONE_MAX_COAST", kind: "int", initial: "0",
+        section: "Fusion & field position", lower: "0", upper: "3000"
+    })
+    // bumper_color_read: re-read each main-backed tracker input's bumper colour
+    // from the main-view pixels every frame (web/field/bumper_colour.py: push
+    // pos 0.475 m from the camera to the robot centre, project a 0.95 m square
+    // bumper band z 0.03-0.16 m, HSV red-vs-blue fraction excluding the
+    // static red/blue of a ~40-frame median background). Why: qm8 hand GT
+    // (Nov 7 2026) — ~40% of tracker inputs carry colour "unknown" (selective
+    // SAM tracks are TBD) and take their alliance from the field half (63%
+    // wrong-colour-slot time in the opponent's half); the 6% known-but-wrong
+    // inputs are 99% STALE (SAM colour fixed at seed, mask slid onto the other
+    // alliance's robot). Offline read vs GT: own half 74% correct / 0.1% wrong
+    // / 26% undecided; opponent half 32% / 2.3% / 66%. No per-track memory
+    // (harmful: tracks swap robots). Corner-only inputs untouched.
+    // "off" (default, byte-identical); "override" = a decided read replaces
+    // the pipeline colour, undecided keeps it; "strict" = colour := the read
+    // (undecided -> unknown, discarding stale pipeline colours). Pending A/B
+    // (ab_qm8 bumper-colour).
+    // DEFAULT FLIPPED to "strict" Nov 7 2026 (identity combo; pairs with
+    // alliance_by_territory=False — strict leaves more inputs colourless).
+    entries.push(Setting {
+        name: "bumper_color_read", env: "BUMPER_COLOR_READ", kind: "str", initial: "strict",
+        section: "Fusion & field position", choices: ["off", "override", "strict"]
+    })
+    // HSV windows of the bumper colour read (OpenCV H 0-179). Blue widened to
+    // the default Nov 20 2026 (was hue_min 100 / sat_min 110 / val_min 50):
+    // off-palette bumpers -- 2026cabl 4322 teal H 95-96 / S 78-86, 2026cur
+    // 6800 dark navy V 17-43 -- never read blue, so strict mode put them on
+    // wrong-alliance slots (focus teams 28% wrong-alliance -> 1-2%, replicated;
+    // 3 GT matches: no systematic regression, wrong-colour slot +1-2 pp on 2).
+    // Red unchanged: widening it to H<12 made 4322's orange plates read red,
+    // and 2026 fuel balls sit at H 13-27, so keep red_hue_max <= 12.
+    // Evidence: runs/train/frc_bumpers_offpalette_v1/EVAL.md.
+    entries.push(Setting {
+        name: "bumper_color_red_hue_max", env: "BUMPER_COLOR_RED_HUE_MAX", kind: "int", initial: "8",
+        section: "Fusion & field position", lower: "1", upper: "20"
+    })
+    entries.push(Setting {
+        name: "bumper_color_red_sat_min", env: "BUMPER_COLOR_RED_SAT_MIN", kind: "int", initial: "110",
+        section: "Fusion & field position", lower: "0", upper: "255"
+    })
+    entries.push(Setting {
+        name: "bumper_color_blue_hue_min", env: "BUMPER_COLOR_BLUE_HUE_MIN", kind: "int", initial: "85",
+        section: "Fusion & field position", lower: "70", upper: "120"
+    })
+    entries.push(Setting {
+        name: "bumper_color_blue_sat_min", env: "BUMPER_COLOR_BLUE_SAT_MIN", kind: "int", initial: "60",
+        section: "Fusion & field position", lower: "0", upper: "255"
+    })
+    // Brightness floors. Dark navy (2026cur 6800: V 17-43) fails blue V > 50:
+    // blue_val_min 25 (with blue_sat_min 60; default since Nov 20) on 4 matches' crops took 6800 on
+    // blue 4 -> 27 of 32 right, 498 navy 4 -> 28 of 60, 1 new wrong of ~1260.
+    // red_val_min 40 gained little and added wrong reads on navy -> keep 70.
+    entries.push(Setting {
+        name: "bumper_color_red_val_min", env: "BUMPER_COLOR_RED_VAL_MIN", kind: "int", initial: "70",
+        section: "Fusion & field position", lower: "0", upper: "255"
+    })
+    entries.push(Setting {
+        name: "bumper_color_blue_val_min", env: "BUMPER_COLOR_BLUE_VAL_MIN", kind: "int", initial: "25",
+        section: "Fusion & field position", lower: "0", upper: "255"
+    })
+    // Scope of the too-large image-fraction backstop in detect_bridge.
+    // "always" (legacy): drop any box spanning >50% of the frame in either
+    // dimension. "uncalibrated": apply only when the pose-based width checks
+    // could not run — a close robot legitimately fills most of a short corner
+    // panel's height (qm10: 4027 invisible to corner_left at close range).
+    entries.push(Setting {
+        name: "det_frac_backstop", env: "DET_FRAC_BACKSTOP", kind: "str", initial: "always",
+        section: "Fusion & field position", choices: ["always", "uncalibrated"]
+    })
+    // --- match-period gating ---
+    // Process ONLY the autonomous window (clock-locked) instead of the whole
+    // match. Used to A/B against Manta human-scouted auto paths, which only
+    // cover auto. Needs a clean clock lock on the auto countdown; if the scan
+    // can't find auto, the job logs a warning and runs the legacy full range.
+    entries.push(Setting {
+        name: "auto_period_only", env: "AUTO_PERIOD_ONLY", kind: "bool", initial: "False",
+        section: "Match scope"
+    })
+    // --- live-view streaming ---
+    entries.push(Setting {
+        name: "frame_stream_interval_sec", env: "FRAME_STREAM_INTERVAL_SEC", kind: "float", initial: "0.1",
+        section: "Streaming & output", lower: "0.0", upper: "5.0"
+    })
+    entries.push(Setting {
+        name: "frame_stream_jpeg_quality", env: "FRAME_STREAM_JPEG_QUALITY", kind: "int", initial: "70",
+        section: "Streaming & output", lower: "1", upper: "100"
+    })
+    // --- verification overlays ---
+    // Draw the reprojected field wireframe (perimeter, grid, hubs, bumps, towers,
+    // trenches) onto the main view. Baked into both the live stream and the recorded
+    // replay so the operator can confirm the calibration/results line up with the
+    // real field. Off by default (it's a visual-check pass, not a scoring change).
+    entries.push(Setting {
+        name: "field_wireframe_overlay", env: "FIELD_WIREFRAME_OVERLAY", kind: "bool", initial: "False",
+        section: "Streaming & output"
+    })
+    // Estimate bumper angles after final labelling and render a second HUD with
+    // #4 wireframes. Requires the post-render draw list even with HUD_POST_RENDER=0.
+    entries.push(Setting {
+        name: "robot_orientation", env: "ROBOT_ORIENTATION", kind: "bool", initial: "False",
+        section: "Streaming & output", status: "Experimental"
+    })
+    // HUD video rendered after finalize (docs/code-map.md): the job records a draw list instead
+    // of encoding hud.mp4 live, and a render subprocess burns the FINAL labels
+    // into the video once the replay is saved. The live preview is unchanged.
+    // DEFAULT ON since Nov 11 with window_labels, so replay videos show the
+    // final (window) labels, not the live ones. HUD_POST_RENDER=0 to disable.
+    entries.push(Setting {
+        name: "hud_post_render", env: "HUD_POST_RENDER", kind: "bool", initial: "True",
+        section: "Streaming & output"
+    })
+    // Hybrid floor-fuel density + cluster + individual piece tracking (2026 REBUILT,
+    // docs/code-map.md). Writes
+    // floor_fuel.json.gz alongside meta.json and overlays the hybrid heatmap +
+    // tracked pieces on the Radar map (live and post-rendered HUD). Active on
+    // calibrated 2026 jobs only; FLOOR_FUEL_TRACK=0 to disable.
+    entries.push(Setting {
+        name: "floor_fuel_track", env: "FLOOR_FUEL_TRACK", kind: "bool", initial: "True",
+        section: "Streaming & output"
+    })
+    // Floor-fuel piece detector (models/fuel_yolo26s.pt) on a tight rectangle:
+    // the three views batch as 1280x1280 squares that are 62% grey padding; with
+    // this on they batch as 1280x512 (same image scale, about 2.5x fewer pixels
+    // on the GPU). Faster, but NOT identical: boxes near the padded top and
+    // bottom edges can move, so tracked pieces differ slightly (density grid and
+    // shots/passes are untouched). Default OFF until checked against ground
+    // truth. FLOOR_FUEL_YOLO_RECT=1 to enable.
+    entries.push(Setting {
+        name: "floor_fuel_yolo_rect", env: "FLOOR_FUEL_YOLO_RECT", kind: "bool", initial: "False",
+        section: "Streaming & output", status: "Experimental"
+    })
+    // Robot-height sidecar (data/robot_height/{event}/{match}.json) written at
+    // finalize from the replay's own draw log (tight whole-robot tracker boxes)
+    // for the archetype metric's image height (web/scouting/robot_height.py).
+    // Skipped when the draw boxes are not tight (median h/w > 1.1), without
+    // event/match keys or a calibration version; never fails the job.
+    // ROBOT_HEIGHT_SIDECAR=0 to disable (scripts/robot_height_backfill.py
+    // still back-fills by hand).
+    entries.push(Setting {
+        name: "robot_height_sidecar", env: "ROBOT_HEIGHT_SIDECAR", kind: "bool", initial: "True",
+        section: "Streaming & output"
+    })
+    // Announcer commentary (web/announcer.py): at finalize, after window labels,
+    // the local FRC Judge transcribes the match video's audio (Whisper, word
+    // times) and its Gemma model lists per-team notes (dead, stuck, broken,
+    // tipped, defense, penalties) into data/announcer/{event}/{match}.json for
+    // the scouting Announcer tab. LOCAL judge only (hosted Jev has no
+    // transcribe endpoint); skipped without an audio stream or a roster.
+    // Cost ~30 s Whisper word timing + ~20 s Gemma per match, ~5 GB transient
+    // VRAM on top of the judge. Never fails the job (a failure is a degradation
+    // warning). ANNOUNCER=0 to disable; scripts/announcer_backfill.py
+    // back-fills old matches.
+    entries.push(Setting {
+        name: "announcer", env: "ANNOUNCER", kind: "bool", initial: "True",
+        section: "Streaming & output"
+    })
+    // 60 Hz airborne-ball tracking on the corner cameras too (web/field/
+    // airborne_ball_tracker.py fuse_corner_evidence). Corner balls are not
+    // counted; their per-robot origin costs re-attribute the overlapping main
+    // balls, so a robot on the main camera's line of sight to the real shooter
+    // no longer takes its shots. DEFAULT ON (Dec 3, 14 Team 254 matches);
+    // ~+12% floor-fuel step time. AIRBORNE_CORNER_VIEWS=0 = main view only.
+    entries.push(Setting {
+        name: "airborne_corner_views", env: "AIRBORNE_CORNER_VIEWS", kind: "bool", initial: "True",
+        section: "Streaming & output"
+    })
+    // "A robot can't shoot downward": a ball picked up mid-air is traced back
+    // through the rising balls of its stream seen just before it; a robot whose
+    // box top is above that stream's lowest point can't be its shooter
+    // (AirborneTrackerConfig.stream_floor). AIRBORNE_STREAM_FLOOR=1 to enable.
+    entries.push(Setting {
+        name: "airborne_stream_floor", env: "AIRBORNE_STREAM_FLOOR", kind: "bool", initial: "False",
+        section: "Streaming & output", status: "Experimental"
+    })
+    // Pass gate: a 60 Hz "passing" ball (robot outside its own alliance zone)
+    // must also fly: robust image parabola with gravity-like curvature, a 3-D
+    // arc launched from that robot at >= 3 m/s (>= 2 m/s upward) that lands in
+    // or near its own alliance zone (web/field/pass_gate.py,
+    // AirborneTrackerConfig.pass_gate). Balls that fail (carpet-rolling,
+    // carried, track hopping between floor balls) become kind "airborne" and
+    // count as neither a pass nor a shot. DEFAULT ON (2026cur f1m1: 968 counted
+    // passes -> 25; verified flights only, so real passes are under-counted). Offline re-gate of saved docs: scripts/regate_passes.py.
+    // AIRBORNE_PASS_GATE=0 = old zone-only pass rule.
+    entries.push(Setting {
+        name: "airborne_pass_gate", env: "AIRBORNE_PASS_GATE", kind: "bool", initial: "True",
+        section: "Streaming & output"
+    })
+    // Hidden-shooter hub rule: a robot the camera sees only through its own
+    // alliance's hub (2-D hub shadow) shoots balls that first appear over the
+    // hub's top edge; credit those to it (no hopper rejection / alignment check,
+    // backward trace may meet its column up to the hub top edge, +0.25 cost)
+    // (AirborneTrackerConfig.hidden_shooter). AIRBORNE_HIDDEN_SHOOTER=1 to enable.
+    entries.push(Setting {
+        name: "airborne_hidden_shooter", env: "AIRBORNE_HIDDEN_SHOOTER", kind: "bool", initial: "False",
+        section: "Streaming & output", status: "Experimental"
+    })
+    // Zone visitor rule: a robot standing in the OPPONENT's alliance zone (a
+    // defender) is only the origin of balls that leave that zone. A ball the
+    // backward trace gives it that flies at the zone's HUB and not on past it
+    // goes to the best home-alliance candidate as a hub-bound shot (before,
+    // the defended robot's shots became the defender's failed "passes" and
+    // counted for nobody) (AirborneTrackerConfig.zone_visitor_rule). DEFAULT ON.
+    // AIRBORNE_ZONE_VISITOR=0 = nearest box keeps the ball.
+    entries.push(Setting {
+        name: "airborne_zone_visitor", env: "AIRBORNE_ZONE_VISITOR", kind: "bool", initial: "True",
+        section: "Streaming & output"
+    })
+    // Shots/passes are keyed live by the robot's display label then (its slot,
+    // "B3", when the live tracker had no team). At finalize, re-key every ball,
+    // launch state and volley to the FINAL label of the replay row at that
+    // spot (web/field/final_label_remap.py), so slot-keyed shots count for
+    // their team and finalize relabels carry over. FUEL_FINAL_LABELS=0 = live keys.
+    entries.push(Setting {
+        name: "fuel_final_labels", env: "FUEL_FINAL_LABELS", kind: "bool", initial: "True",
+        section: "Streaming & output"
+    })
+    // --- uploads (web/gdrive_upload.py) ---
+    // When the job completes, upload the match's scouting export file and
+    // refresh the event export in a Google Drive folder via rclone
+    // (GDRIVE_FOLDER_ID / GDRIVE_RCLONE_REMOTE in .env). Background, never
+    // fails the job; a host without rclone or a folder id logs a skip.
+    // gdrive_upload_video also uploads the HUD replay video (after the
+    // post-render when hud_post_render is on); it needs gdrive_upload too.
+    // Backfill / re-send: scripts/upload_gdrive.py.
+    entries.push(Setting {
+        name: "gdrive_upload", env: "GDRIVE_UPLOAD", kind: "bool", initial: "False",
+        section: "Uploads"
+    })
+    entries.push(Setting {
+        name: "gdrive_upload_video", env: "GDRIVE_UPLOAD_VIDEO", kind: "bool", initial: "False",
+        section: "Uploads"
+    })
+}

@@ -1,0 +1,111 @@
+namespace domain
+
+@derive(std.Json)
+priv struct Season {
+    year: i64, name: str, tag_layout: Option<str> = .None,
+    tag_layout_andymark: Option<str> = .None, wireframe: Option<str> = .None,
+    auto_s: f64 = 15.0, teleop_s: f64 = 135.0, endgame_s: f64 = 30.0,
+    structures: Option<str> = .None, field_m: Option<Vec<f64>> = .None,
+    known: bool = true, endgame_layout_switch: bool = false,
+    variant: str = "welded", source: str = "year",
+    tag_family: str = "tag36h11", tag_size_m: f64 = 0.1651
+}
+
+priv fn season(year: i64, andymark: bool) -> Season {
+    match year {
+        2026 => Season {
+            year: year, name: "2026 REBUILT",
+            tag_layout: .Some("2026-rebuilt-welded"), wireframe: .Some("2026-rebuilt-welded"),
+            auto_s: 20.0, teleop_s: 140.0, field_m: .Some([16.541,8.069]),
+            structures: .Some("2026_hub")
+        },
+        2025 => Season {
+            year: year, name: "2025 REEFSCAPE", endgame_s: 20.0,
+            tag_layout: .Some(if andymark { "2025-reefscape-andymark" } else { "2025-reefscape-welded" }),
+            tag_layout_andymark: .Some("2025-reefscape-andymark"), wireframe: .Some("2025-reefscape-welded"),
+            variant: if andymark { "andymark" } else { "welded" },
+            structures: .Some("2025_reef"), field_m: .Some([17.548,8.052]),
+            endgame_layout_switch: true
+        },
+        2024 => Season {
+            year: year, name: "2024 CRESCENDO", tag_layout: .Some("2024-crescendo"),
+            wireframe: .Some("2024-crescendo"), endgame_s: 20.0, field_m: .Some([16.541,8.211])
+        },
+        2023 => Season {
+            year: year, name: "2023 CHARGED UP", tag_layout: .Some("2023-chargedup"),
+            wireframe: .Some("2023-chargedup"), field_m: .Some([16.54175,8.0137]),
+            tag_family: "tag16h5", tag_size_m: 0.1524
+        },
+        _ => {
+            let why = if year <= 2022 { "no AprilTags" } else { "unknown season" }
+            Season { year: year, name: "$year ($why)", known: false }
+        }
+    }
+}
+
+@export("px_seasons")
+pub fn seasons(data: [u8], mut buf: [u8]) -> u64 {
+    if data.len() != 2 { return 0 }
+    let rows: Vec<Season> = []
+    for year in [2026i64,2025,2024,2023] { rows.push(season(year,false)) }
+    write_json(rows,mut buf)
+}
+
+@derive(std.Json)
+priv struct SeasonQuery {
+    year: Option<i64>, event: str, layout: bool, variant: str, override_set: bool, seasons: Vec<Season>
+}
+
+priv fn year_of(key: str) -> Option<i64> {
+    if key.len() < 4 { return .None }
+    let y: i64 = 0
+    for i in 0..4u64 {
+        let c = key.byte(i)
+        if c < 48 || c > 57 { return .None }
+        y = y*10 + (c-48).to_i64()
+    }
+    .Some(y)
+}
+
+@export("px_year")
+pub fn event_year(data: [u8], mut buf: [u8]) -> u64 {
+    let key = decode<str>(data) ?? return 0
+    write_json(year_of(key),mut buf)
+}
+
+@export("px_season")
+pub fn select_season(data: [u8], mut buf: [u8]) -> u64 {
+    let q = decode<SeasonQuery>(data) ?? return 0
+    let y = if q.year.is_some() { q.year } else { year_of(q.event) }
+    let alternate = !q.layout && q.variant == "andymark"
+    if q.layout {
+        for row in q.seasons {
+            if row.tag_layout is .Some(layout) {
+                if layout == q.event { y = .Some(row.year); break }
+            }
+            if row.tag_layout_andymark is .Some(layout) {
+                if layout == q.event { y = .Some(row.year); alternate = true; break }
+            }
+        }
+    }
+    if q.layout && y.is_none() { let empty: Option<Season> = .None; return write_json(empty,mut buf) }
+    let year = y ?? 2026i64
+    let item = season(year,false)
+    for row in q.seasons {
+        if row.year == year { item = row.clone(); break }
+    }
+    if alternate && item.tag_layout_andymark.is_some() {
+        item.variant = "andymark"
+        item.tag_layout = item.tag_layout_andymark.clone()
+    }
+    if y.is_none() { item.source = "default" }
+    else if q.override_set { item.source = "override" }
+    let selected: Option<Season> = .Some(move item)
+    write_json(selected,mut buf)
+}
+
+test "only known fields may pick a second layout" {
+    assert season(2025,true).variant == "andymark"
+    assert !season(2020,true).known
+    assert season(2026,true).variant == "welded"
+}

@@ -5,6 +5,8 @@ import ipaddress
 import json
 import os
 import re
+import subprocess
+import sys
 import time
 
 import httpx
@@ -21,12 +23,41 @@ class Unavailable(RuntimeError):
     """Safe to present without the provider's request or response body."""
 
 
+def keychain_token():
+    """Read the shared macOS credential without exporting it to child processes."""
+    if sys.platform != "darwin":
+        return ""
+    try:
+        result = subprocess.run(
+            [
+                "/usr/bin/security",
+                "find-generic-password",
+                "-s",
+                "org.parallax.frc-vision-scorer.lambda",
+                "-a",
+                "LAMBDA_API_KEY",
+                "-w",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=True,
+        )
+        return result.stdout.decode("ascii").strip()
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return ""
+
+
 def token():
+    """Keep explicit process and checkout settings ahead of the shared default."""
     return (
-        os.environ.get("LAMBDA_API_KEY")
-        or dotenv_values(ROOT / ".env", interpolate=False).get("LAMBDA_API_KEY")
-        or ""
-    ).strip()
+        os.environ.get("LAMBDA_API_KEY", "").strip()
+        or (
+            dotenv_values(ROOT / ".env", interpolate=False).get("LAMBDA_API_KEY") or ""
+        ).strip()
+        or keychain_token()
+    )
 
 
 def throttle(path):

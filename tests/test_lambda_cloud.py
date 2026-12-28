@@ -1,6 +1,7 @@
 """Offline Lambda Cloud lifecycle contracts. No real key, network or rental."""
 
 import shlex
+import subprocess
 
 import httpx
 import pytest
@@ -36,11 +37,72 @@ def inventory(*rows):
 @pytest.fixture(autouse=True)
 def offline(monkeypatch):
     def unexpected(*args, **kw):
-        pytest.fail("Unexpected network request")
+        pytest.fail("Unexpected network request or subprocess")
 
     monkeypatch.setattr(lc.httpx, "request", unexpected)
-    monkeypatch.setattr(lc, "token", lambda: "test-only")
+    monkeypatch.setenv("LAMBDA_API_KEY", "test-only")
     monkeypatch.setattr(lc, "throttle", lambda path: None)
+
+
+def test_credential_precedence(monkeypatch, tmp_path):
+    monkeypatch.setattr(lc, "ROOT", tmp_path)
+    monkeypatch.setattr(
+        lc.subprocess, "run", lambda *a, **kw: pytest.fail("Unexpected Keychain lookup")
+    )
+    monkeypatch.setattr(lc.sys, "platform", "darwin")
+    private = tmp_path / ".env"
+    private.write_text("LAMBDA_API_KEY=local-fixture\n")
+    assert lc.token() == "test-only"
+    monkeypatch.delenv("LAMBDA_API_KEY")
+    assert lc.token() == "local-fixture"
+    private.write_text("LAMBDA_API_KEY=\n")
+
+    def lookup(command, **kwargs):
+        assert command == [
+            "/usr/bin/security",
+            "find-generic-password",
+            "-s",
+            "org.parallax.frc-vision-scorer.lambda",
+            "-a",
+            "LAMBDA_API_KEY",
+            "-w",
+        ]
+        assert kwargs["check"] and kwargs["timeout"] > 0
+        assert kwargs["stdout"] == subprocess.PIPE
+        assert kwargs["stderr"] == subprocess.DEVNULL
+        return subprocess.CompletedProcess(command, 0, stdout=b"shared-fixture\n")
+
+    monkeypatch.setattr(lc.subprocess, "run", lookup)
+    assert lc.token() == "shared-fixture"
+    private.unlink()
+    assert lc.token() == "shared-fixture"
+    assert not private.exists() and "LAMBDA_API_KEY" not in lc.os.environ
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        FileNotFoundError(),
+        subprocess.CalledProcessError(44, "security", output=b"private diagnostic"),
+        subprocess.TimeoutExpired("security", 5, output=b"private diagnostic"),
+    ],
+)
+def test_unavailable_keychain(monkeypatch, tmp_path, failure, capsys):
+    monkeypatch.setattr(lc, "ROOT", tmp_path)
+    monkeypatch.setattr(
+        lc.subprocess, "run", lambda *a, **kw: pytest.fail("Unexpected Keychain lookup")
+    )
+    monkeypatch.delenv("LAMBDA_API_KEY")
+    monkeypatch.setattr(lc.sys, "platform", "linux")
+    assert lc.token() == ""
+
+    def unavailable(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(lc.sys, "platform", "darwin")
+    monkeypatch.setattr(lc.subprocess, "run", unavailable)
+    assert lc.rates() == []
+    assert capsys.readouterr() == ("", "")
 
 
 def test_transport_hides_errors(monkeypatch):

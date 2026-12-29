@@ -7404,7 +7404,7 @@ class InferenceJob:
               f"{record['m']:.3f} m away from the main camera "
               f"({len(record['segments'])} calibration segment(s))")
 
-    async def _save_whole_match(self, rec, summary, timings, status):
+    async def _save_whole_match(self, rec, summary, timings, status, analysis=None):
         """Prepare all consumers together, retaining the old replay on failure."""
         trace = getattr(self, "_path_trace", None)
         self._path_trace = None
@@ -7429,7 +7429,7 @@ class InferenceJob:
                 write, REPLAYS_DIR / self.job_id, job_id=self.job_id,
                 match=self.match_key, frames=rec.frames, summary=dict(summary, fps=rec.fps),
                 trace=trace, roster=roster, video=_camera_video(self),
-                fps=self.video_fps, views_at=self._frame_views, events=rec.events)
+                fps=self.video_fps, views_at=self._frame_views, events=rec.events, analysis=analysis)
             rec.frames, rec.events = delivery.frames, delivery.events
             self.autonomous_paths = delivery.auto
             summary.update(whole_match=info, path_source="whole_match", slot_labels=delivery.labels,
@@ -11192,6 +11192,7 @@ class InferenceJob:
 
     async def process_video(self) -> None:
         """Main video processing pipeline"""
+        analysis_evidence = None
         cap = None
         background_task = None
         io_workers = video_io.worker_count(getattr(self.config, "parallel_video_io", False))
@@ -12809,6 +12810,13 @@ class InferenceJob:
             if use_whole_match:
                 from web.field.hindsight.job import snapshot
                 self._path_trace = []
+                if self.match_key and self.config.whole_match_reuse:
+                    from web.field.hindsight.job import AnalysisEvidence
+                    roster = {str(t): side for side, teams in (
+                        ("red", self.match_red_teams), ("blue", self.match_blue_teams)
+                    ) for t in (teams or [])}
+                    if len(roster) == 6:
+                        analysis_evidence = AnalysisEvidence(roster, (self.video_height, self.video_width, 3))
             if getattr(self.config, "hindsight_capture", False):
                 from web.field.hindsight.capture import start
                 capture = self._hindsight = start(self)
@@ -13391,6 +13399,9 @@ class InferenceJob:
                         except Exception as e:
                             self._path_trace_error = f"Frame {frame_num}: {e}"
                             use_whole_match = False
+                    if use_whole_match and analysis_evidence is not None:
+                        analysis_evidence.add(self._path_trace[-1], frame,
+                                              cap.get(cv2.CAP_PROP_POS_FRAMES), self._frame_views)
                     if TRACKER_TRACE:
                         ft = self.field_tracker
                         self._tracker_trace = getattr(self, "_tracker_trace", [])
@@ -13809,6 +13820,8 @@ class InferenceJob:
                 processed_frame_num += 1
             
             self._stop_parallel_analysis()
+            if analysis_evidence is not None:
+                analysis_evidence.finish()
             # stream_analysis: stop the prefetch worker and record its hit
             # stats (no-op when the knob is OFF).
             await self._finish_analysis_prefetch()
@@ -13925,6 +13938,8 @@ class InferenceJob:
                 "error": str(e)
             })
         finally:
+            if analysis_evidence is not None:
+                analysis_evidence.close()
             self._stop_parallel_analysis()
             if background_task is not None:
                 # A stopped/failed propagation must not leave the private
@@ -14139,7 +14154,7 @@ class InferenceJob:
                     except Exception as e:
                         print(f"[output-push] skipped: {e}")
                     if use_paths:
-                        delivery = await self._save_whole_match(rec, summary, timings, status)
+                        delivery = await self._save_whole_match(rec, summary, timings, status, analysis_evidence)
                         if delivery:
                             blue_teams = list(self.match_blue_teams)
                             red_teams = list(self.match_red_teams)

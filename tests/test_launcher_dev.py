@@ -162,7 +162,7 @@ def test_named_run_and_score(local, tmp_path, monkeypatch, capsys):
             "job_id": job_id,
             "replay": replay,
             "wall_final_s": cfg["sam3_track_fps"] * 2,
-            "timings": {"sam3_tracking": 1},
+            "timings": {"sam3_tracking": 1, "analysis_loop": cfg["sam3_track_fps"]},
         }
         path = score_ground_truth.REPLAYS_DIR / job_id / "meta.json"
         path.parent.mkdir(parents=True)
@@ -207,6 +207,7 @@ def test_named_run_and_score(local, tmp_path, monkeypatch, capsys):
     result = json.loads(capsys.readouterr().out)
     assert result["changed"] == {"sam3_track_fps": [10, 5]}
     assert result["delta"]["time_s"] == -10
+    assert result["delta"]["analysis_loop_s"] == -5
     assert result["baseline"]["label_correct"] == 1
     a, b = dev.saved("baseline"), dev.saved("candidate")
     for key in ("match", "fingerprint", "roster", "calibration"):
@@ -336,4 +337,14 @@ def test_detector_experiment_requires_timing_and_file(local):
     with pytest.raises(ValueError, match="Missing whole-match"):
         dev.verify(job, record)
     path.with_name("whole_match.json").write_text("{}")
+    assert dev.verify(job, record) == data
+    record["settings"]["whole_match_reuse"] = True
+    with pytest.raises(ValueError, match="no matching analysis evidence"):
+        dev.verify(job, record)
+    data["whole_match"].update(reused=False, reuse_error="Unexpected analysis frame")
+    path.write_text(json.dumps({"summary": data}))
+    with pytest.raises(ValueError, match="Unexpected analysis frame"):
+        dev.verify(job, record)
+    data["whole_match"].update(reused=True, reuse_error=None)
+    path.write_text(json.dumps({"summary": data}))
     assert dev.verify(job, record) == data

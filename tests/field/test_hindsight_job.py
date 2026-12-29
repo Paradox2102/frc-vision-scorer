@@ -200,3 +200,171 @@ def test_evidence_shares_decode_and_projects_each_slice(monkeypatch):
     assert projected[4][0]["xy"] == (1, 3)
     assert projected[5][0]["xy"] == (2, 3)
     assert projected[11][0]["exact"]
+
+    # Feed the same native images as the loop. Later HUD writes cannot alter
+    # the buffered S1 panels. Include a slice change, a gap and a short tail.
+    stream = job.AnalysisEvidence(ROSTER, (64, 96, 3))
+    source = Cap()
+    for update, image, _ in job.samples(source, trace, views_at):
+        stream.add(update, image, source.n + 1, views_at)
+        image[:] = 250
+        assert len(stream.batch) < job.PANEL_BATCH
+    stream.finish()
+    assert stream.matches(trace, ROSTER)
+    assert not stream.matches(trace[:-1], ROSTER)
+    assert not stream.matches(trace, {})
+    cached, panels = stream.result
+    np.testing.assert_array_equal(cached["vectors"], packed["vectors"])
+    np.testing.assert_array_equal(cached["keys"], packed["keys"])
+    assert panels == projected
+    assert stream.collector is None
+
+
+@pytest.mark.parametrize("position, width", [(1, 96), (2, 48)])
+def test_reuse_rejects_wrong_source_or_scale(position, width):
+    stream = job.AnalysisEvidence(ROSTER, (64, 96, 3))
+    trace = [{"frame": 1}]
+    stream.add(trace[0], np.zeros((64, width, 3)), position, None)
+    stream.finish()
+    assert stream.error and not stream.matches(trace, ROSTER)
+
+
+def test_reuse_failure_releases_models_and_retries_video(tmp_path, monkeypatch):
+    meta, trace = fixture()
+    meta["summary"]["tracking_backend_used"] = "detector"
+    calls = []
+
+    class Failed:
+        def __init__(self, roster):
+            pass
+
+        def add(self, *args):
+            raise RuntimeError("reader failed")
+
+        def close(self):
+            calls.append("close")
+
+    monkeypatch.setattr(job, "Evidence", Failed)
+    stream = job.AnalysisEvidence(ROSTER, (1, 1, 3))
+    for u in trace:
+        stream.add(u, np.zeros(stream.shape), u["frame"] + 1, lambda n: [])
+    stream.finish()
+
+    def retry(*args):
+        calls.append("retry")
+        return {"keys": np.array([[0, 0]]), "vectors": np.array([[1.0, 0.0]])}, {}
+
+    monkeypatch.setattr(job, "evidence", retry)
+    info = job.write(tmp_path, job_id="job", match="test_qm1", trace=trace,
+                     roster=ROSTER, video=None, fps=10, views_at=None, analysis=stream, **meta)
+    assert calls == ["close", "retry"]
+    assert not info["reused"] and info["reuse_error"] == "reader failed"
+
+
+def test_reuse_overlaps_one_batch_and_flushes_exact_boundary(monkeypatch):
+    from threading import Event, get_ident
+
+    started, release = Event(), Event()
+    calls, threads = [], set()
+
+    class Collector:
+        def __init__(self, roster):
+            threads.add(get_ident())
+
+        def add(self, update, image, active):
+            threads.add(get_ident())
+            if not calls:
+                started.set()
+                assert release.wait(timeout=5)
+            calls.append((update["frame"], image.item()))
+
+        def finish(self):
+            threads.add(get_ident())
+            return tuple(calls)
+
+        def close(self):
+            calls.append("close")
+
+    monkeypatch.setattr(job, "Evidence", Collector)
+    image = np.zeros((1, 1, 1), dtype=np.uint8)
+    stream = job.AnalysisEvidence(ROSTER, image.shape)
+    trace = [{"frame": n} for n in range(job.PANEL_BATCH * 2)]
+
+    def feed(update):
+        image.fill(update["frame"])
+        stream.add(update, image, update["frame"] + 1, lambda n: [])
+
+    try:
+        for update in trace[:job.PANEL_BATCH]:
+            feed(update)
+        assert started.wait(timeout=5)
+        for update in trace[job.PANEL_BATCH:-1]:
+            feed(update)
+        assert len(stream.batch) == job.PANEL_BATCH - 1
+        assert not calls
+    finally:
+        release.set()
+    feed(trace[-1])
+    stream.finish()
+    stream.close()
+    assert stream.matches(trace, ROSTER)
+    assert stream.result == tuple((n, n) for n in range(len(trace)))
+    assert len(threads) == 1 and get_ident() not in threads
+    assert calls.count("close") == 1
+    assert stream.pool is stream.pending is stream.collector is None
+
+
+@pytest.mark.parametrize("count", [8, 16])
+def test_reuse_discards_failed_batch_and_skips_remaining_work(monkeypatch, count):
+    calls = []
+
+    class Broken:
+        def __init__(self, roster):
+            pass
+
+        def add(self, *args):
+            calls.append("add")
+            raise RuntimeError("model failure")
+
+        def close(self):
+            calls.append("close")
+            raise RuntimeError("cleanup failure")
+
+    monkeypatch.setattr(job, "Evidence", Broken)
+    stream = job.AnalysisEvidence(ROSTER, (1, 1, 3))
+    for n in range(count):
+        stream.add({"frame": n}, np.zeros(stream.shape), n + 1, lambda n: [])
+    stream.finish()
+    assert stream.error == "model failure"
+    assert calls == ["add", "close"]
+    assert not stream.batch and stream.result is None
+    assert stream.pool is stream.pending is stream.collector is None
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_write_reuses_only_a_complete_stream(tmp_path, monkeypatch, complete):
+    meta, trace = fixture()
+    meta["summary"]["tracking_backend_used"] = "detector"
+    evidence = {"keys": np.array([[0, 0]]), "vectors": np.array([[1.0, 0.0]])}, {}
+    decoded = []
+
+    def decode(*args):
+        decoded.append(True)
+        return evidence
+
+    monkeypatch.setattr(job, "evidence", decode)
+    stream = job.AnalysisEvidence(ROSTER, (1, 1, 3))
+    stream.frames = [u["frame"] for u in trace]
+    if not complete:
+        stream.frames.pop()
+    stream.result = evidence
+    stream.seconds, stream.copy_seconds, stream.worker_seconds = 1.5, 0.25, 4.0
+    info = job.write(
+        tmp_path, job_id="job", match="test_qm1", trace=trace, roster=ROSTER,
+        video=None, fps=10, views_at=None, analysis=stream, **meta,
+    )
+    assert info["reused"] is complete
+    assert len(decoded) == int(not complete)
+    assert info["analysis_evidence_s"] == 1.5
+    assert info["evidence_copy_s"] == 0.25
+    assert info["evidence_worker_s"] == 4.0

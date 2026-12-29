@@ -355,11 +355,12 @@ def verify(job, record):
     if record["settings"].get("whole_match"):
         from web.field.hindsight import FILENAME
 
-        if (
-            summary.get("whole_match", {}).get("status") != "complete"
-            or not meta.with_name(FILENAME).is_file()
-        ):
+        paths = summary.get("whole_match", {})
+        if paths.get("status") != "complete" or not meta.with_name(FILENAME).is_file():
             raise ValueError("Missing whole-match result. Check the replay summary.")
+        if record["settings"].get("whole_match_reuse") and paths.get("reused") is not True:
+            reason = paths.get("reuse_error") or "no matching analysis evidence"
+            raise ValueError(f"Whole-match evidence reuse failed: {reason}.")
     return summary
 
 
@@ -390,6 +391,7 @@ def saved(name=None):
         "tracking_s": timings.get("sam_views_wall")
         or timings.get("detector_tracking")
         or timings.get("sam3_tracking"),
+        "analysis_loop_s": timings.get("analysis_loop"),
         "whole_match_s": timings.get("whole_match"),
         "corner_versions": {
             name: view.get("version_id")
@@ -462,6 +464,7 @@ def comparison(a, b, *, whole_match=False, measured_only=False):
         return {
             "time_s": row["wall_final_s"],
             "tracking_s": row.get("tracking_s"),
+            "analysis_loop_s": row.get("analysis_loop_s"),
             "whole_match_s": row.get("whole_match_s"),
             "visible_samples": h["n_processed"],
             "coverage": h["coverage"],

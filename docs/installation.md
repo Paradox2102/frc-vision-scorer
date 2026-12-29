@@ -148,6 +148,34 @@ export PATH="$HOME/.local/bin:$HOME/.deno/bin:$PATH"
 brew install ffmpeg tesseract deno uv
 ```
 
+#### NVIDIA on WSL 2
+
+On Ubuntu 24.04 under WSL 2, an RTX 4090 passed the CUDA, detector,
+PARSeq and local Gemma checks. The [test run](https://github.com/Paradox2102/frc-vision-scorer/issues/17#issuecomment-8203129816)
+stopped at the SAM 3 download. It did not verify tracking, a full match
+or native Windows Python.
+
+In PowerShell, run `wsl -l -v` and check that your Ubuntu distribution
+shows version 2. [Clone the repository](#get-the-code) under your Linux
+home directory and install the Ubuntu tools above. Run the remaining
+commands in Ubuntu from the checkout.
+
+The launcher looks for `nvidia-smi` on `PATH`. If the shell cannot find
+it but `/usr/lib/wsl/lib/nvidia-smi` works, run these commands in the shell
+you use to launch Parallax.
+
+```bash
+export PATH="/usr/lib/wsl/lib:$PATH"
+nvidia-smi
+./parallax config
+```
+
+Follow [CLI setup](#cli-setup) with the local Gemma reader. Check that
+`./parallax install --dry-run` selects the native runtime and CUDA before
+installing. For the [single-camera benchmark](../benchmarks/README.md#measure-your-machine),
+check the SAM 3 result in `./parallax doctor --models`. With the default
+tracker, the overall check can pass even when SAM 3 is unavailable.
+
 #### NVIDIA Linux
 
 For DGX Spark, use the [native ARM64 launcher instructions](../launcher/README.md#native-or-docker).

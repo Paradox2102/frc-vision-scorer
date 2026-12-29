@@ -55,3 +55,33 @@ jobs:
         run: bash tests/cpu.sh
       - name: Validate hardware reports and comparison table
         run: python -S -m benchmarks --check
+
+  windows-launcher:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          lfs: false
+          sparse-checkout: |
+            benchmarks
+            deploy
+            docs/blog/img
+            launcher
+            tests
+            web
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Install launcher test dependencies
+        run: python -m pip install pytest==8.4.2 python-dotenv==1.2.2 playwright==1.57.0
+      - name: Install headless Chromium
+        run: python -m playwright install --only-shell chromium
+      - name: Test launcher tools
+        run: python -m pytest -q -rs --noconftest tests/test_launcher_tools.py
+      # If Playwright is missing, this module alone collects no tests and pytest exits 5.
+      - name: Test launcher in Chromium
+        run: python -m pytest -q -rs --noconftest tests/test_launcher_browser.py
+      - name: Validate hardware reports and comparison table
+        run: python -m benchmarks --check

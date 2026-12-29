@@ -47,12 +47,18 @@ Docker, administrator privileges or symlinks.
 py -3.12 -m venv .venv-ci
 .\.venv-ci\Scripts\python.exe -m pip install pytest==8.4.2 python-dotenv==1.2.2 playwright==1.57.0
 .\.venv-ci\Scripts\python.exe -m playwright install --only-shell chromium
-.\.venv-ci\Scripts\python.exe -m pytest -q --noconftest tests/test_launcher_tools.py tests/test_launcher_browser.py
+.\.venv-ci\Scripts\python.exe -m pytest -q -rs --noconftest tests/test_launcher_tools.py
+.\.venv-ci\Scripts\python.exe -m pytest -q -rs --noconftest tests/test_launcher_browser.py
 .\.venv-ci\Scripts\python.exe -m benchmarks --check
 ```
 
+The Windows CI job runs these launcher and benchmark checks. It runs the
+Chromium test separately so pytest exits with code 5 if missing Playwright
+causes the entire module to skip. A successful benchmark check prints
+nothing and sets `$LASTEXITCODE` to 0.
+
 `--noconftest` leaves out the shared image fixtures that import OpenCV and
-NumPy. The full CPU suite above still runs on Linux.
+NumPy. The Ubuntu job runs the full CPU suite above.
 
 ## Server startup
 

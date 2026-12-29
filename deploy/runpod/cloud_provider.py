@@ -150,7 +150,7 @@ class Jarvis(Dedicated):
         host = endpoint(instance, machine)
         return self.connect(host)
 
-    def release(self, job, update):
+    def release(self, job, update, *, locked_recovery=False):
         native = job.get("native_account")
         if native and self.recovering and native != jarvis_native.account():
             raise RuntimeError("Jarvis account changed")
@@ -185,7 +185,16 @@ class Jarvis(Dedicated):
                             if not jarvis_native.owned(row, job, self.directory):
                                 raise RuntimeError("Jarvis rental identity changed")
                             if self.recovering and row["status"] != "Paused":
-                                raise RuntimeError("Awaiting Jarvis AutoPause")
+                                if not (
+                                    locked_recovery
+                                    and row["status"] == "Running"
+                                    and type(row["is_spot"]) is bool
+                                    and row["is_spot"] is job["offer"]["spot"]
+                                    and jarvis_native.overdue(job)
+                                ):
+                                    raise RuntimeError(
+                                        "Jarvis rental not ready for recovery"
+                                    )
                         mid = int(row["machine_id"])
                         if mid == job.get("machine", mid):
                             if row.get("cost") and row["status"] == "Running":

@@ -40,12 +40,20 @@ cancellation or timeout when online. Keep the originating checkout and its
 private job records until release is confirmed.
 
 On startup and every minute the scorer checks abandoned native jobs in
-that checkout. It skips locked workers, running instances and unrelated
-machines. It only retries destruction for a paused rental matching the
-recorded account, random job name, GPU, spot mode and machine ID. A lost
-create response additionally requires the original public key to adopt
-an ID. It verifies disappearance and temporary key removal. Manual rentals
-need manual cleanup. Restart the scorer when idle to load this monitor.
+that checkout. It takes the original worker's exclusive lock and rereads
+the job. A missing or busy lock blocks recovery. After the recorded job
+deadline, the scorer destroys a matching running or paused rental. Before
+the deadline, only a paused rental already marked for cleanup is eligible.
+Other machine states are retried on later scans.
+
+Recovery checks the account, random job name, GPU, spot mode and machine
+ID. A lost create response requires the original public key to adopt an
+ID. The scorer verifies disappearance and temporary key removal. Manual
+rentals need manual cleanup. Restart the scorer when idle to load changes.
+
+AutoPause may miss the one-hour deadline, as observed on an L4 VM. While
+the scorer is offline, billing can continue until Jarvis pauses the rental
+or the scorer reconnects and completes cleanup.
 
 ### Optional independent guards
 

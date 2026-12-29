@@ -56,6 +56,7 @@ def provider(tmp_path, monkeypatch):
 def orphan(provider, tmp_path):
     directory = tmp_path / NAME
     directory.mkdir()
+    (directory / "worker.lock").touch()
     (directory / "identity").touch()
     (directory / "identity.pub").write_text("ssh-ed25519 fixture")
     provider.keys = [
@@ -110,7 +111,12 @@ def test_native_before_create_without_aws_or_ssh(provider, tmp_path, monkeypatch
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX cloud worker lock")
-def test_disconnect_then_reconnect(provider, orphan, tmp_path):
+@pytest.mark.parametrize("status", ["Running", "Paused"])
+def test_disconnect_then_reconnect(status, provider, orphan, tmp_path):
+    provider.rows[0].update(status=status, cost=0.49)
+    job = json.loads(orphan.read_text())
+    job["stage"] = "Processing"
+    orphan.write_text(json.dumps(job))
     import fcntl
 
     with (orphan.parent / "worker.lock").open("a") as f:
@@ -126,6 +132,9 @@ def test_disconnect_then_reconnect(provider, orphan, tmp_path):
     assert (
         result["released"] and result["cleanup_failed"] and result["stage"] == "Failed"
     )
+    if status == "Running":
+        assert result["session_cost"] == 0.49
+    assert sum(c.args[0] == "destroy" for c in provider.call_args_list) == 1
     assert not result["key_pending"] and not list(orphan.parent.glob("identity*"))
     assert [r["machine_id"] for r in provider.rows] == [567]
     assert [k["key_id"] for k in provider.keys] == ["another"]
@@ -138,7 +147,12 @@ def test_disconnect_then_reconnect(provider, orphan, tmp_path):
 @pytest.mark.parametrize(
     "case",
     [
-        "running",
+        "transition",
+        "missing-lock",
+        "early-cleanup",
+        "spot",
+        "missing-spot",
+        "invalid-deadline",
         "name",
         "gpu",
         "id",
@@ -153,8 +167,19 @@ def test_disconnect_then_reconnect(provider, orphan, tmp_path):
 def test_skip_unsafe_recovery(case, provider, orphan, tmp_path):
     job = json.loads(orphan.read_text())
     row = provider.rows[0]
-    if case == "running":
-        row["status"] = "Running"
+    row["status"] = "Running"
+    if case == "transition":
+        row["status"] = "Provisioning"
+    if case == "missing-lock":
+        (orphan.parent / "worker.lock").unlink()
+    if case == "early-cleanup":
+        job["deadline"] = time.time() + 600
+    if case == "invalid-deadline":
+        job["deadline"] = 0
+    if case == "missing-spot":
+        row["is_spot"] = None
+    if case == "spot":
+        row["is_spot"] = True
     if case == "name":
         row["name"] = "renamed"
     if case == "gpu":
@@ -184,13 +209,72 @@ def test_skip_unsafe_recovery(case, provider, orphan, tmp_path):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX cloud worker lock")
-def test_lost_create_requires_matching_public_key(provider, orphan, tmp_path):
+@pytest.mark.parametrize("status", ["Running", "Paused"])
+def test_lost_create_requires_matching_public_key(status, provider, orphan, tmp_path):
+    provider.rows[0]["status"] = status
     job = json.loads(orphan.read_text())
     job.pop("machine")
     orphan.write_text(json.dumps(job))
     native.reconcile(tmp_path)
     assert json.loads(orphan.read_text())["machine"] == 123
     assert len(provider.rows) == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX cloud worker lock")
+def test_worker_process_must_exit_before_recovery(provider, orphan, tmp_path):
+    provider.rows[0]["status"] = "Running"
+    script = """
+import fcntl, sys
+with open(sys.argv[1], "a") as handle:
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    print("locked", flush=True)
+    sys.stdin.read()
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", script, str(orphan.parent / "worker.lock")],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as worker:
+        assert worker.stdout.readline().strip() == "locked"
+        provider.reset_mock()
+        native.reconcile(tmp_path)
+        provider.assert_not_called()
+        assert worker.poll() is None
+        worker.communicate(timeout=5)
+    assert worker.returncode == 0
+    native.reconcile(tmp_path)
+    native.reconcile(tmp_path)
+    assert sum(c.args == ("destroy", 123, "--yes") for c in provider.call_args_list) == 1
+
+
+def test_recovery_outside_monitor_cannot_destroy_running_job(provider, orphan):
+    job = json.loads(orphan.read_text())
+    provider.rows[0]["status"] = "Running"
+    worker = cloud_provider.Jarvis(job, orphan.parent)
+    with pytest.raises(RuntimeError):
+        worker.release(job, job.update)
+    assert len(provider.rows) == 2
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX cloud worker lock")
+def test_worker_exit_before_deadline_recheck(provider, orphan, tmp_path, monkeypatch):
+    import fcntl
+
+    provider.rows[0]["status"] = "Running"
+    flock = fcntl.flock
+
+    def acquire(fd, flags):
+        # The worker saved a later deadline before releasing the lock.
+        job = json.loads(orphan.read_text())
+        job.update(stage="Working", deadline=time.time() + 60)
+        orphan.write_text(json.dumps(job))
+        flock(fd, flags)
+
+    monkeypatch.setattr(fcntl, "flock", acquire)
+    provider.reset_mock()
+    native.reconcile(tmp_path)
+    provider.assert_not_called()
 
 
 def test_immediate_release_of_running_job(provider, orphan):

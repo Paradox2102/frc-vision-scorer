@@ -69,7 +69,7 @@ def owned(row, job, directory):
     ):
         return False
     if job.get("machine") is not None:
-        return row["machine_id"] == job["machine"]
+        return type(job["machine"]) is int and row["machine_id"] == job["machine"]
     # Lost create response. Require the original per-job public key as well
     # as the random name, offer and account before adopting an ID.
     keys = [k for k in jl("ssh-key", "list") if k["key_name"] == job["id"]]
@@ -94,7 +94,17 @@ def pending(job, name):
     )
 
 
-def finish(job, directory):
+def overdue(job):
+    start = job.get("rental_start")
+    deadline = job.get("deadline")
+    return (
+        type(start) in (int, float)
+        and type(deadline) in (int, float)
+        and 0 < start < deadline <= time.time()
+    )
+
+
+def _finish_locked(job, directory):
     from .cloud_provider import Jarvis
 
     def save(**fields):
@@ -105,7 +115,7 @@ def finish(job, directory):
 
     provider = Jarvis(job, directory)
     provider.recovering = True
-    provider.release(job, save)
+    provider.release(job, save, locked_recovery=True)
     save(cleanup_failed=True, failed_at=job.get("failed_at") or "Interrupted rental")
     if job.get("downloaded") or any(t.get("downloaded") for t in job.get("tasks", [])):
         # A non-queued job can only be reconciled/imported by the worker.
@@ -135,12 +145,16 @@ def reconcile(base=None):
         try:
             if not pending(json.loads(path.read_text()), directory.name):
                 continue
-            with lock.open("a") as handle:
+            # The worker holds this file exclusively for its entire lifetime.
+            # Creating a replacement would not detect a locked, unlinked inode.
+            if not lock.is_file():
+                continue
+            with lock.open("r+") as handle:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 job = json.loads(path.read_text())
                 if not pending(job, directory.name):
                     continue
-                reimport = finish(job, directory)
+                reimport = _finish_locked(job, directory)
             if reimport and (ROOT / "deploy/runpod/cloud_run.py").is_file():
                 from . import cloud_run
 

@@ -26,6 +26,8 @@ import {
 import { Workspace, useCalibration, cameraName } from "../Workspace";
 import {
   api,
+  rendering,
+  videoNotice,
   reviewUrl,
   trackingMessage,
   type Match,
@@ -55,6 +57,7 @@ function Scorer({ event }: { event: Competition }) {
   const replays = useQuery({
     queryKey: ["replays"],
     queryFn: () => api<Replay[]>("/api/replays"),
+    refetchInterval: (q) => (q.state.data?.some(rendering) ? 5000 : false),
   });
   const history = (replays.data || []).filter((r) =>
     r.match_key?.startsWith(eventKey + "_"),
@@ -260,7 +263,7 @@ function Scorer({ event }: { event: Competition }) {
                   </div>
                   <div className="buttons">
                     <a href={reviewUrl(r.match_key, r.id)}>Review match ↗</a>
-                    <a href={r.video_url}>Video</a>
+                    {videoNotice(r) ?? <a href={r.video_url}>Video</a>}
                     <a href={"/api/replays/" + r.id + "/download/data"}>Data</a>
                   </div>
                 </section>

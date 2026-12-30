@@ -361,6 +361,26 @@ def test_marketplace_lifecycle(rental):
     assert r.job["released"] and not r.job["key_pending"] and not r.worker.key.exists()
 
 
+def test_marketplace_closed_ssh_releases_once(rental, monkeypatch):
+    r = rental
+    attempts = []
+
+    def closed(cmd, **kwargs):
+        assert cmd[0] == "ssh" and cmd[-1] == "true"
+        attempts.append(cmd)
+        return subprocess.CompletedProcess(cmd, 255)
+
+    monkeypatch.delattr(r.worker, "connect")
+    monkeypatch.setattr(subprocess, "run", closed)
+    with pytest.raises(RuntimeError, match="SSH not ready"):
+        r.worker.create(r.job.update)
+    assert len(attempts) == 20 and r.job["stage"] == "Connecting over SSH"
+    r.release()
+    r.release()
+    assert len(r.creates) == len(r.deletes) == 1
+    assert r.job["released"] and not r.worker.key.exists()
+
+
 @pytest.mark.parametrize("rental", ["runpod"], indirect=True)
 @pytest.mark.parametrize(
     "change", [{"id": "unrelated"}, {"name": "another-run"}, {"cost": 1.0}]

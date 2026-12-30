@@ -19,7 +19,20 @@ export type Replay = {
   status: string;
   thumb_url: string;
   video_url: string;
+  render_status?: "queued" | "rendering" | "rendered" | "render_failed" | null;
 };
+
+export function rendering(r: Replay) {
+  return r.render_status === "queued" || r.render_status === "rendering";
+}
+
+export function videoNotice(r: Replay) {
+  if (rendering(r))
+    return "Preparing the annotated video locally. It will appear here when ready.";
+  if (r.render_status === "render_failed")
+    return "The local video render failed. Match data is still available.";
+  return null;
+}
 
 export function reviewUrl(match: string, replay?: string) {
   return "/?" + new URLSearchParams({ match, ...(replay ? { replay } : {}) });

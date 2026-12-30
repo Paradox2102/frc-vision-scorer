@@ -26,6 +26,7 @@ import {
   lastUpdate,
   phaseAt,
   followerSync,
+  videoNotice,
   type Match,
   type Competition,
   type Report,
@@ -64,6 +65,12 @@ export function Review(props: Props) {
     return <Loader m="xl" />;
   const reports = reviews.map((r) => r.data);
   const data = reports.find((r) => r != null);
+  const notice = videoNotice(replay);
+  if (
+    notice &&
+    (!data?.broadcast || !data.source_fps || !meta.data?.frames?.length)
+  )
+    return <Alert>{notice}</Alert>;
   if (!meta.data?.frames?.length || !data || !data.source_fps)
     return (
       <Alert>
@@ -107,6 +114,7 @@ function Player({
     [muted, setMuted] = useState(false),
     [error, setError] = useState("");
   const fps = data.source_fps;
+  const notice = videoNotice(replay);
   const frame = atTime(frames, time, fps);
   const interval = frames[1]?.t - frames[0].t || 0.1;
   const available = frame && time - frame.frame_num / fps < interval + 0.001;
@@ -205,7 +213,7 @@ function Player({
       overlay?.pause();
       setAligned(false);
     };
-  }, [frames, data.broadcast, fps, interval]);
+  }, [frames, data.broadcast, fps, interval, notice]);
   function toggle() {
     const v = main.current!;
     if (v.paused) v.play().catch(() => setError("Unable to play this video."));
@@ -224,7 +232,13 @@ function Player({
             <h2>Match replay</h2>
             <SegmentedControl
               size="xs"
-              data={data.broadcast ? ["Broadcast", "Annotated"] : ["Annotated"]}
+              data={
+                notice
+                  ? ["Broadcast"]
+                  : data.broadcast
+                    ? ["Broadcast", "Annotated"]
+                    : ["Annotated"]
+              }
               value={mode}
               onChange={(s) => {
                 setError("");
@@ -232,6 +246,7 @@ function Player({
               }}
             />
           </div>
+          {notice && <Alert>{notice}</Alert>}
           <div className="screen">
             <div className="picture" onClick={toggle}>
               <video
@@ -252,7 +267,7 @@ function Player({
                   setError("Recording unavailable. Check the local video file.")
                 }
               />
-              {data.broadcast && (
+              {data.broadcast && !notice && (
                 <video
                   className="overlay"
                   style={{

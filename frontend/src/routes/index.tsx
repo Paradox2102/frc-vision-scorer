@@ -23,7 +23,14 @@ import {
   IconExternalLink,
 } from "@tabler/icons-react";
 import { useState, useEffect } from "react";
-import { api, type Competition, type Match, type Replay } from "../model";
+import {
+  api,
+  rendering,
+  videoNotice,
+  type Competition,
+  type Match,
+  type Replay,
+} from "../model";
 import { Review } from "../Review";
 export const Route = createFileRoute("/")({
   component: Studio,
@@ -54,6 +61,7 @@ function Studio() {
   const replays = useQuery({
     queryKey: ["replays"],
     queryFn: () => api<Replay[]>("/api/replays"),
+    refetchInterval: (q) => (q.state.data?.some(rendering) ? 5000 : false),
   });
   const active = useQuery({
     queryKey: ["job"],
@@ -445,11 +453,15 @@ function Studio() {
                       Scouting grades and timing belong to a different run.{" "}
                       <a href={"/?match=" + m.key}>Open scouting replay</a>
                     </Alert>
-                    <video
-                      controls
-                      src={replay.video_url}
-                      style={{ width: "100%" }}
-                    />
+                    {videoNotice(replay) ? (
+                      <Alert>{videoNotice(replay)}</Alert>
+                    ) : (
+                      <video
+                        controls
+                        src={replay.video_url}
+                        style={{ width: "100%" }}
+                      />
+                    )}
                   </>
                 ) : replay ? (
                   <Review

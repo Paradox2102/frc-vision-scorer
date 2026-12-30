@@ -35,9 +35,10 @@ includes 120 GB of disk. Data transfers cost extra. RunPod uses Secure Cloud
 on-demand pods with a 120 GB container disk and no persistent volume.
 Studio requests a stop time at the rental deadline and separately requests
 termination during cleanup. RunPod can report a running pod before SSH
-is ready. Studio checks the individual pod for its direct SSH port and
-keeps showing **Provisioning GPU** until it connects. Both workers verify
-the assigned hardware and compute rate before uploading match data.
+is ready. Studio checks the individual pod for its direct SSH port.
+Both workers verify the assigned hardware and compute rate, then show
+**Connecting over SSH** until the host accepts a connection. If the host
+never accepts SSH, Studio releases it without sending match data.
 The host must stay online.
 Check the original provider console after a timeout or connection failure.
 An uncertain start blocks new rentals until cleanup can verify the outcome.

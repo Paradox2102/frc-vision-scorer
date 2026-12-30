@@ -7,6 +7,7 @@ const { chromium } = require("playwright"),
   const errors = [],
     posts = [];
   let multiple = false;
+  let renderStatus = null;
   let missing = false,
     failure = "";
   const page = await browser.newPage({
@@ -82,6 +83,7 @@ const { chromium } = require("playwright"),
             id,
             match_key: "2026cur_qm8",
             status: "complete",
+            render_status: renderStatus,
             video_url: "/fixture",
           })),
         });
@@ -586,8 +588,13 @@ const { chromium } = require("playwright"),
     await page.getByRole("combobox", { name: "Replay" }).inputValue(),
     /Scouting.*full/,
   );
+  renderStatus = "rendering";
   await go("/?match=2026cur_qm8&replay=auto");
   await page.getByText(/Scouting grades and timing belong/).waitFor();
+  await page.getByText(/Preparing the annotated video locally/).waitFor();
+  assert.equal(await page.locator("video").count(), 0);
+  renderStatus = "rendered";
+  await page.locator("video").waitFor({ state: "attached", timeout: 12000 });
   assert.equal(await page.locator("video").getAttribute("src"), "/fixture");
   multiple = false;
   Object.assign(jobs[2], {

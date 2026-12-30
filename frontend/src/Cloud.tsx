@@ -748,6 +748,13 @@ function SetupStatus({ job: j, now }: { job: Run; now: number }) {
     );
   if (stage === "Processing match" && j.scorer_error)
     return <Text size="xs">{j.scorer_error}</Text>;
+  if (stage === "Connecting over SSH" && j.stage === "Failed")
+    return (
+      <Text size="xs" c="orange">
+        The GPU was allocated, but Studio could not connect over SSH. No match
+        data was sent.
+      </Text>
+    );
   const local = stage === "Sending local SAM 3 checkpoint";
   if (stage === "Verifying SAM 3 download before rental")
     return (
@@ -771,6 +778,7 @@ function SetupStatus({ job: j, now }: { job: Run; now: number }) {
       "Installing scorer while sending models and video",
       "Finishing scorer setup",
       "Provisioning GPU",
+      "Connecting over SSH",
     ].includes(stage);
   if (j.failed_at && j.stage !== "Cancelled" && !j.processing_start) {
     const guidance = local

@@ -327,6 +327,7 @@ def launch(slug, name, key, offer, deadline, update, approval=None):
                         )
                         if result.get("success") is not True:
                             raise RuntimeError("Instance SSH key not accepted")
+                    update(stage="Connecting over SSH")
                     return f"root@{addr}", int(port)
         time.sleep(5)
     raise RuntimeError("Rental did not become ready")

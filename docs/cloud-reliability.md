@@ -10,6 +10,15 @@ The local scorer owns dispatch. Closing the browser leaves the approved queue ru
 4. Check **GPU runs** for progress, final replay and release. A corrected link or score updates match metadata without automatically paying for another analysis of a completed match. Review cached footage before deliberately reprocessing a changed recording. By default the watch handles one match at a time. **Allow two simultaneous rentals** lets a second match start while the first is running. Check the combined hourly rate and upload requirements in the confirmation. Both use the same allowance. Parallel starts can spend it faster and can both incur charges before either result arrives. When match cadence exceeds capacity, a backlog still forms. Allow time after finals for it to drain.
 5. Allowances apply per watch. There is no midnight reset or automatic provider switch. For separate daily caps, stop or exhaust the first watch, check outstanding runs and approve a new watch with backfill. **Stop watching** cancels waiting automatic retries. Use **GPU runs** to stop active work and verify provider release. After a failure check cleanup before approving another paid attempt. After an outage inspect the provider directly for running resources and temporary keys.
 
+### Studio walkthrough
+
+These screenshots use example data. Check current rates and calibration in your own event before approving a run.
+
+| Before dispatch | During and after processing |
+| --- | --- |
+| [Select a match](assets/studio/matches.png) and [check the cameras](assets/studio/calibration.png) | [Monitor GPU runs](assets/studio/queue.png) through final labels and provider release |
+| [Review a manual queue](assets/studio/single.png) or [configure an event watch](assets/studio/admin.png) | [Inspect gaps in position evidence](assets/studio/position.png) and [compare teams](assets/studio/scouting.png) |
+
 ## Local API
 
 Use same-origin JSON requests from the local scorer. All paths below start with `/api/cloud`. Provider credentials stay on the scorer.

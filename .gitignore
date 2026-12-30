@@ -281,6 +281,7 @@ data/teacher/models/*
 !models/fuel_launch_net.pt
 !models/fuel_yolo26s.pt
 !models/robot_motion/*.pt
+!models/onepass/*.pt
 data/eval/floor_fuel/
 data/eval/fuel_launch/
 data/eval/fuel_yolo/

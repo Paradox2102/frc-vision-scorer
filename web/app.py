@@ -2334,6 +2334,13 @@ class InferenceJob:
         return detector
 
     def _load_detectors(self):
+        if getattr(self.config, "tracking_backend", None) == "onepass":
+            # That engine brings its own small detector and keeps it loaded.
+            self.model = self.bumper_model = self.corner_model = self.person_model = None
+            self.main_det_imgsz = self.corner_det_imgsz = None
+            self.det_schema = self.corner_det_schema = self.bumper_class_names = None
+            self.whole_robot_class_id = 1
+            return
         self.model = place_detector(YOLO(str(MODEL_PATH)))
         self.main_det_imgsz = _infer_det_imgsz(MODEL_PATH, "FRC_MAIN_DET_IMGSZ")
         self.bumper_model = None
@@ -6407,10 +6414,14 @@ class InferenceJob:
         x, y, w, h = self.ocr_regions[region_key]
         if x + w > fw or y + h > fh or w <= 0 or h <= 0:
             return None
-        roi = overhead_frame[y:y+h, x:x+w]
+        return self._read_score_box(overhead_frame[y:y+h, x:x+w])
+
+    @staticmethod
+    def _read_score_box(roi: np.ndarray) -> Optional[int]:
+        """The alliance score in a cut-out score box. Thread-safe: Tesseract runs in its own process."""
         if roi.size == 0:
             return None
-        
+
         # Preprocess
         roi_resized = cv2.resize(roi, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
         roi_gray = cv2.cvtColor(roi_resized, cv2.COLOR_BGR2GRAY)
@@ -7425,6 +7436,80 @@ class InferenceJob:
         print(f"[output-push] pushed {record['n_positions']} positions "
               f"{record['m']:.3f} m away from the main camera "
               f"({len(record['segments'])} calibration segment(s))")
+
+    async def _run_onepass(self) -> None:
+        """tracking_backend=onepass: one pass and one solve in place of the tracker and the live loop."""
+        from web.field.onepass import deliver, job as onepass
+
+        if not self.match_key or len(self.match_red_teams) != 3 or len(self.match_blue_teams) != 3:
+            raise ValueError("The one-pass engine needs a match with six teams")
+        t0 = time.perf_counter()
+        self._replay = self._new_replay_recorder()
+        self._replay_draw_list = True
+        self._replay.record_video = False
+        self.robot_embedder = None
+        self.use_mask_tracker = False
+        loop = asyncio.get_running_loop()
+
+        def progress(share):
+            asyncio.run_coroutine_threadsafe(self._send_ws({
+                "type": "status", "status": "processing", "message": "Watching the match…",
+                "progress": round(100 * share, 1)}), loop)
+
+        match = {"red": [str(t) for t in self.match_red_teams], "blue": [str(t) for t in self.match_blue_teams],
+                 "fps": self.video_fps, "ranges": [list(r) for r in self.processing_ranges],
+                 "periods": self.match_periods}
+        found = await asyncio.to_thread(
+            onepass.run, match, self.views, _camera_video(self), regions=self.ocr_regions,
+            height=self.overhead_height, read=self._read_score_box, filters=self._score_ocr,
+            stopped=lambda: self._stopped, progress=progress)
+        self._raise_if_stopped()
+        roster = {t: side for side in ("red", "blue") for t in match[side]}
+        rec = self._replay
+        rec.open_lazy(found["first"][0], self.video_fps / self.frame_skip, REPLAYS_DIR / self.job_id)
+        lines = deliver.draw_lines(found["solved"]["frames"], found["trace"], roster, found["seen"]["robots"], found["thumbs"])
+        for i, (path, line) in enumerate(zip(found["solved"]["frames"], lines, strict=True)):
+            rec.add_frame(found["first"][i] if i < len(found["first"]) else None,
+                          {"frame_num": path["frame_num"], "scores": found["scores"][i], "robots": []}, draw=line)
+        self.alliance_scores = dict(found["scores"][-1])
+        self._onepass = found
+        self.timings.update({k: round(v, 2) for k, v in found["timings"].items()})
+        self.timings["analysis_loop"] = round(time.perf_counter() - t0, 2)
+        self.timings["total"] = round(time.perf_counter() - self._proc_t0, 2)
+        self.status = "finalizing"
+        await self._stop_ws_senders(drain=True)
+        await self._send_ws({"type": "status", "message": "Finalizing labels and scoring…"})
+
+    async def _save_onepass(self, rec, summary, timings):
+        """Deliver the one-pass paths. There is no tracker result to fall back to, so a failure leaves no robots."""
+        from web.field.onepass import job as onepass
+        from web.field.output_push import SUMMARY_KEY
+
+        found, self._onepass = self._onepass, None
+        roster = found["seen"]["roster"]
+        await asyncio.to_thread(rec.close_video)
+        info, delivery, fuel = await asyncio.to_thread(
+            onepass.publish, REPLAYS_DIR / self.job_id, found, job_id=self.job_id, match_key=self.match_key,
+            roster=roster, periods=self.match_periods, fps=self.video_fps, summary=summary)
+        from web.field.hindsight.delivery import remap_draw
+        await asyncio.to_thread(remap_draw, REPLAYS_DIR / self.job_id, delivery.frames)
+        rec.events = delivery.events
+        if fuel is not None:
+            summary["point_attribution"] = fuel["point_attribution"]["alliance_totals"]
+            summary["fuel_volleys"] = len(fuel["volleys"])
+        # The recorder owns i and t. Everything else about a frame comes from the solved paths.
+        for old, new in zip(rec.frames, delivery.frames, strict=True):
+            old["robots"] = new["robots"]
+        self.autonomous_paths = delivery.auto
+        x, y = (float(v) for v in found["main_camera"][:2])
+        ends = [found["trace"][0]["frame"], found["trace"][-1]["frame"]]
+        # The engine already reports robot centres. Record the shift so tools that need raw positions can undo it.
+        summary[SUMMARY_KEY] = {"m": 0.35, "target_m": 0.35, "view": "main", "n_positions": info["visible"],
+                                "segments": [{"from_frame": ends[0], "until_frame": ends[1], "camera_xy": [round(x, 4), round(y, 4)]}]}
+        summary.update(whole_match=info, path_source="whole_match", slot_labels=delivery.labels,
+                       autonomous_paths=delivery.auto, robots=delivery.robots, tracking_backend_used="onepass")
+        print(f"[onepass] {info['visible']} measured, {info['estimated']} estimated")
+        return delivery
 
     async def _save_whole_match(self, rec, summary, timings, status, analysis=None):
         """Prepare all consumers together, retaining the old replay on failure."""
@@ -9672,11 +9757,9 @@ class InferenceJob:
         # Snapshot both before adopting either. After a panel swap each
         # calibration may belong to the other view in this recording.
         setups = {v.name: self._corner_epoch_setup(v.name, sel) for v in corners}
-        for v in corners:
+
+        def check(v):
             setup = setups[v.name]
-            if setup is None:
-                continue
-            epoch, prior, rejected = setup.epoch, setup.prior, setup.rejected
             ccfg = self._corner_step_config(detect_motion=v.name not in answered)
             ref = None
             if ccfg.auto_full_solve and ccfg.same_view_fallback and len(setups) == 2:
@@ -9685,7 +9768,19 @@ class InferenceJob:
                 if source and not source.rejected:
                     ref = cpm.other_panel_reference(other, source.epoch, source.ref_view_fn, v.crop)
                     ccfg.transfer = ref is not None
-            out = self._run_corner_step(v, setup, frange, ccfg, judge, drop, transfer_ref=ref)
+            return self._run_corner_step(v, setup, frange, ccfg, judge, drop, transfer_ref=ref)
+
+        # Each check reads only its own panel and the snapshots, so the one-pass engine runs them side by side.
+        pool = ThreadPoolExecutor(2) if getattr(cfg, "tracking_backend", None) == "onepass" and len(corners) > 1 else None
+        pending = {v.name: pool.submit(check, v) for v in corners if setups[v.name] is not None} if pool else {}
+        if pool:
+            pool.shutdown(wait=False)
+        for v in corners:
+            setup = setups[v.name]
+            if setup is None:
+                continue
+            epoch, prior, rejected = setup.epoch, setup.prior, setup.rejected
+            out = pending[v.name].result() if pool else check(v)
             if eg_log is not None:
                 out.metrics = {**(out.metrics or {}),
                                "endgame_cutoff_s": eg_log["cutoff_s"],
@@ -11241,6 +11336,8 @@ class InferenceJob:
         # team_reader="clef": build this job's Workers AI session up front so
         # missing credentials surface at job start (one log line + UI warning),
         # not at the first read. vLLM is never started for a clef job.
+        if self.config.tracking_backend == "onepass":
+            self.team_reader = "local"  # reads digits itself, never through a judge or a hosted reader
         if getattr(self, "team_reader", "local") in _CLOUD_READERS:
             _cs = self._get_clef_session()
             if _cs.name == "jev":
@@ -11494,6 +11591,9 @@ class InferenceJob:
                 await self._warn_degraded(
                     "blind_zone", f"Blind-zone computation failed ({e}); "
                     "blind_zone_coast is inactive for this run.")
+            if self.tracking_backend == "onepass":
+                await self._run_onepass()
+                return
             # ----- SAM3 (mask tracker) PRE-COMPUTATION PASS -----
             self.use_mask_tracker = False
             self.tracker_raw = {}
@@ -14150,7 +14250,9 @@ class InferenceJob:
                     self.identity_diagnostics.gauge(
                         "deferred_attributions", len(self.deferred_attributions)
                     )
-                    if BACKWARD_CONFIRM_ENABLED:
+                    # A one-pass job has no live labels to re-resolve, relabel or fill.
+                    one_pass = getattr(self, "_onepass", None) is not None
+                    if BACKWARD_CONFIRM_ENABLED and not one_pass:
                         try:
                             self._reresolve_replay_frames()
                             # Re-resolution may have dropped phantom/alien path
@@ -14177,13 +14279,15 @@ class InferenceJob:
                     # window_labels knob: its own guard, so a failure here is
                     # never reported as (or undoes) the re-resolve above.
                     try:
-                        await self._apply_window_labels(rec, summary, timings)
+                        if not one_pass:
+                            await self._apply_window_labels(rec, summary, timings)
                     except Exception as e:
                         print(f"[window-labels] skipped: {e}")
                     # label_fill knob: the last naming pass, on the final
                     # labels (before fuel attribution reads them). Own guard.
                     try:
-                        self._apply_label_fill(rec, summary)
+                        if not one_pass:
+                            self._apply_label_fill(rec, summary)
                     except Exception as e:
                         print(f"[label-fill] skipped: {e}")
                     # announcer knob: after window labels (which has usually
@@ -14204,14 +14308,19 @@ class InferenceJob:
                     # Keep live coordinates for the legacy fuel join on opt-out or failure.
                     # Centering replaces field_pos in place. Solve on those centered frames.
                     fuel_frames = rec.frames
-                    use_paths = getattr(self.config, "whole_match", False)
-                    if use_paths:
+                    use_paths = getattr(self.config, "whole_match", False) and not one_pass
+                    if one_pass:
+                        delivery = await self._save_onepass(rec, summary, timings)
+                        blue_teams = list(self.match_blue_teams)
+                        red_teams = list(self.match_red_teams)
+                    elif use_paths:
                         fuel_frames = [dict(frame_num=f["frame_num"], robots=[dict(r) for r in f["robots"]])
                                        for f in rec.frames]
                     else:
                         self._save_floor_fuel(REPLAYS_DIR / self.job_id, summary, replay_frames=fuel_frames)
                     try:
-                        self._apply_output_center_push(rec, summary)
+                        if not one_pass:
+                            self._apply_output_center_push(rec, summary)
                     except Exception as e:
                         print(f"[output-push] skipped: {e}")
                     if use_paths:

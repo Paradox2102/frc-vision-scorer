@@ -10,7 +10,7 @@ Status describes the control, independent of whether it starts enabled. Supporte
 
 | JSON key | Environment | Type | Default | Choices or bounds | Status | Older aliases |
 |---|---|---|---|---|---|---|
-| `tracking_backend` | `TRACKING_BACKEND` | str | `detector` | sam2, sam3, detector | Supported | — |
+| `tracking_backend` | `TRACKING_BACKEND` | str | `detector` | sam2, sam3, detector, onepass | Supported | — |
 | `detector_batch_size` | `DETECTOR_BATCH_SIZE` | int | `1` | ≥ 1, ≤ 8 | Experimental | — |
 | `sam2_model_size` | `SAM2_MODEL_SIZE` | str | `small` | tiny, small, base_plus, large | Legacy | — |
 | `sam3_track_fps` | `SAM3_TRACK_FPS` | float | `10.0` | ≥ 0.5, ≤ 60.0 | Supported | `sam2_track_fps`, `SAM2_TRACK_FPS` |

@@ -8,3 +8,4 @@ data/calib_kp/models/*/best.pt filter=lfs diff=lfs merge=lfs -text
 models/fuel_launch_net.pt filter=lfs diff=lfs merge=lfs -text
 models/fuel_yolo26s.pt filter=lfs diff=lfs merge=lfs -text
 models/robot_motion/*.pt filter=lfs diff=lfs merge=lfs -text
+models/onepass/*.pt filter=lfs diff=lfs merge=lfs -text

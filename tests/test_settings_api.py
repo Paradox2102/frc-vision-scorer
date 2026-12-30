@@ -63,7 +63,7 @@ class TestDescribeKnobs:
         desc = {d["name"]: d for d in job_config.describe_knobs()}
         assert set(desc) == {k.name for k in job_config.KNOBS}
         tb = desc["tracking_backend"]
-        assert tb["choices"] == ["sam2", "sam3", "detector"]
+        assert tb["choices"] == ["sam2", "sam3", "detector", "onepass"]
         assert tb["type"] == "str"
 
     def test_source_tracks_resolution(self, monkeypatch):

@@ -170,3 +170,22 @@
   padding: 8px 0;
   font-size: 13px;
 }
+
+.gpu-price {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  background: var(--subtle);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.gpu-price > :nth-child(2) {
+  width: 140px;
+}
+@media (max-width: 580px) {
+  .gpu-price {
+    grid-template-columns: 1fr;
+  }
+}

@@ -17,7 +17,7 @@ from fastapi import HTTPException
 
 from deploy.runpod import cloud_run as runs
 from deploy.runpod import jarvis_guard
-from deploy.runpod.cloud_provider import quote
+from deploy.runpod.cloud_selection import approved_offer, matching
 from deploy.runpod.jarvis import MATCH
 from web import tba
 
@@ -398,7 +398,7 @@ async def enable(body, offers, receipt=None):
             409, "Review and confirm the event cameras in Calibration first."
         ) from None
     rates = await asyncio.to_thread(inventory, offers, offer)
-    selected = next((quote(o) for o in rates if quote(o) == quote(offer)), None)
+    selected = approved_offer(rates, offer)
     if not selected:
         raise HTTPException(409, "GPU or rate changed. Refresh and try again.")
     check_timer(selected, minutes)
@@ -499,7 +499,8 @@ def authorized_start(job):
     return (
         job["id"] in {j["id"] for j in active}
         and job["minutes"] == p["minutes"]
-        and job["offer"] == p["offer"]
+        and job.get("approval", job["offer"]) == p["offer"]
+        and bool(matching([job["offer"]], p["offer"]))
         and job["slots"] == p.get("slots", 1)
         and job.get("reuse_gpu", False) == p.get("reuse_gpu", False)
         and job.get("idle_minutes", 0) == p.get("idle_minutes", 0)
@@ -596,9 +597,7 @@ def finish_check(name, fields, enqueue, rates=None):
         elif rates is not None and p["pending"]:
             offer = p["offer"]
             # Unprovisioned workers may still appear as free inventory.
-            available = next(
-                (o.get("available", 1) for o in rates if quote(o) == offer), 0
-            )
+            available = sum(o.get("available", 1) for o in matching(rates, offer))
             # The same detached process takes the next match on a warm GPU.
             # Only pay for capacity beyond those available workers.
             idle = sum(

@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 import httpx
 
 from . import cloud_accounts, vast
+from .cloud_selection import resolve
 
 API = {"vast": "https://console.vast.ai/api", "runpod": "https://api.runpod.io/v2"}
 
@@ -225,16 +226,13 @@ def hardware_matches(slug, row, offer, host_id):
     )
 
 
-def provision(slug, name, offer, public, deadline, update):
+def provision(slug, name, offer, public, deadline, update, approval=None):
     if find(slug, name):
         raise RuntimeError("Duplicate rental name")
     if slug == "vast":
-        choice = next(
-            ((ask, host) for o, ask, host in vast_choices() if o == offer), None
-        )
-        if not choice:
-            raise ValueError("Offer expired")
-        ask, host_id = choice
+        choices = list(vast_choices())
+        offer = resolve((o for o, _, _ in choices), offer, approval, update)
+        ask, host_id = next((ask, host) for o, ask, host in choices if o == offer)
         body = vast.build_create_body(
             image=vast.DEFAULT_IMAGE, disk_gb=vast.DEFAULT_DISK_GB, label=name
         )
@@ -248,8 +246,7 @@ def provision(slug, name, offer, public, deadline, update):
     else:
         from . import runpod_cli
 
-        if dict(offer, available=1) not in runpod_rates():
-            raise ValueError("Offer expired")
+        offer = resolve(runpod_rates(), offer, approval, update)
         host_id = None
         body = runpod_cli.api_body(
             runpod_cli.build_create_body(
@@ -275,16 +272,18 @@ def provision(slug, name, offer, public, deadline, update):
     if not valid_id(slug, mid):
         raise ValueError("Invalid rental ID")
     update(machine=mid)
-    return mid, host_id
+    return mid, host_id, offer
 
 
-def launch(slug, name, key, offer, deadline, update):
+def launch(slug, name, key, offer, deadline, update, approval=None):
     from . import cloud_run, runpod_cli
 
     public = key.with_suffix(".pub").read_text().strip()
     # Serialize selection through create to avoid racing for the same Vast ask.
     with cloud_run.lock(key.parent.parent / f"{slug}.lock", wait=True):
-        mid, host_id = provision(slug, name, offer, public, deadline, update)
+        mid, host_id, offer = provision(
+            slug, name, offer, public, deadline, update, approval
+        )
     for _ in range(90):
         row = find(slug, name, mid)
         if row:

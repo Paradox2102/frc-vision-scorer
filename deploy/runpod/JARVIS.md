@@ -234,7 +234,7 @@ timing, even when the replay eventually imports successfully.
   using the printed identifier, for example `--seconds jarvis/L4/24=1800`
   (illustrative only). Repeat for each device. Include setup and transfers.
 
-Select the recommended provider, GPU and region manually in the dashboard
+Select the recommended provider, GPU model and preferred region in Studio
 for match processing. Training uses your own training command on the selected
 hardware. The planner does not provision training machines or change queued
 jobs. On macOS, fresh worktrees can reuse the Jarvis CLI login and
@@ -274,7 +274,10 @@ histories. Direct invocations outside the wrapper are not recorded.
 
 Choose a TBA match and click **Process video**. Review the provider, GPU, region,
 spot interruption risk, time limit and compute rate before clicking **Rent**.
-The default is the lowest eligible hourly price with an L4 tie break. A
+Studio groups eligible offers by GPU model, memory and purchase option.
+It shows the full price range and prefers the selected region. Choose
+**Anywhere** for the lowest worldwide price. See [region selection and
+pricing limits](../../docs/cloud-reliability.md#choose-a-gpu-by-region-and-model). A
 45-minute example is shown until comparable completed runs exist for that
 GPU and mode. Estimates omit storage and cleanup delays. Each timer starts when a
 slot opens. Cleanup is best effort, so this is not a hard spending cap.
@@ -488,9 +491,9 @@ The benchmark cannot establish accuracy of individual scoring credits.
 ## Automatic event processing
 
 Open **Admin** on the local scorer. Choose the event, confirm its cameras
-in **Calibration**, then review the feed and choose Jarvis Labs or Lambda Cloud.
-The selected provider and rate are pinned for the watch. No provider
-secrets are entered in the browser.
+in **Calibration**, then review the feed and choose a configured provider,
+preferred region and GPU model. The watch keeps the provider, GPU and
+approved hourly limit fixed. Manage provider credentials in **GPU accounts**.
 
 **Review automation** shows the event, time window, hourly rate and maximum
 number of paid starts. **Enable watch** is the paid authorization. Leave
@@ -507,13 +510,14 @@ event queue. Each runs one scorer sequentially until the shared rental timer
 runs low, the idle limit is reached or the watch stops. Each instance stages
 the models once. The limit applies to the number of simultaneous rentals.
 The allowance counts rental starts. The queue checks available capacity before adding a rental. It waits for
-manual work to clear and for the same provider, GPU, region, purchase option,
-currency and rate. It downloads and checks the recording before renting.
+manual work to clear and for the approved GPU configuration within the
+price limits. Another location can fill a slot when the preferred region
+has no matching capacity. It downloads and checks the recording before renting.
 Setup overlaps the remaining file upload. The scorer starts only after all
 archives arrive and the SAM 3 checkpoint passes its checksum. Batch jobs
 save replay drawing instructions and skip redundant live preview rendering.
 
-An approval reserves a full timeout at the quoted compute rate for each start,
+An approval reserves a full timeout at the maximum approved compute rate for each start,
 rounded up to cents. For example, a $3 allowance and $0.29/hr with a 60-minute
 timer allow ten starts. Unused minutes do not increase the count. Provider
 storage, rounding, network failures and cleanup delays may increase billing.

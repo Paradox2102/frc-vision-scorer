@@ -428,3 +428,25 @@ def test_ambiguous_cleanup_retains_key(rental, monkeypatch):
     with pytest.raises(RuntimeError, match="ambiguous"):
         r.release()
     assert not r.deletes and r.worker.key.exists() and not r.job.get("released")
+
+
+def test_marketplace_reselects_before_one_paid_request(rental):
+    r = rental
+    live = r.job["offer"]
+    r.worker.approval = r.job["approval"] = dict(live, region="US West", flexible=True)
+    r.worker.offer = r.job["offer"] = dict(live, region="US-CA-1")
+    r.price = 0.4
+    r.worker.create(r.job.update)
+    assert r.job["offer"] == dict(live, rate=0.4)
+    r.release()
+    assert len(r.creates) == len(r.deletes) == 1
+
+
+def test_marketplace_rejects_fallback_over_ceiling(rental):
+    r = rental
+    r.worker.approval = dict(r.job["offer"], region="US West", flexible=True)
+    r.price = 0.51
+    with pytest.raises(ValueError, match="expired"):
+        r.worker.create(r.job.update)
+    r.release()
+    assert not r.creates and not r.deletes

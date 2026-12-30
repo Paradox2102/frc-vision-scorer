@@ -15,7 +15,7 @@ import {
   Badge,
 } from "@mantine/core";
 import "./cloud.css";
-import { CloudAccounts, providers, useGpuProvider } from "./CloudAccounts";
+import { CloudAccounts, useGpuProvider } from "./CloudAccounts";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState, useEffect, useRef } from "react";
 import {
@@ -28,18 +28,16 @@ import {
   type ScorerProgress,
 } from "./model";
 
-export type Offer = {
-  provider: string;
-  gpu: string;
-  sku?: string;
-  region: string;
-  spot: boolean;
-  rate: number;
-  download_per_gb?: number;
-  upload_per_gb?: number;
-  currency: string;
-  vram: number;
-};
+import {
+  price,
+  tier,
+  type Offer,
+  ProviderSelect,
+  GpuPicker,
+  useGpuPicker,
+  useRegion,
+} from "./GpuPicker";
+
 type Run = ScorerProgress & {
   id: string;
   match: string;
@@ -103,14 +101,6 @@ type Run = ScorerProgress & {
 };
 const active = (j: Run) =>
   !["Complete", "Cancelled", "Failed", "Skipped"].includes(j.stage);
-export const price = (o: Offer, n = o.rate) =>
-  new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: o.currency,
-    maximumFractionDigits: o.provider === "Vast.ai" ? 6 : 3,
-  }).format(n);
-export const tier = (o: Offer) =>
-  o.gpu + " · " + (o.spot ? "Spot" : "On demand") + " · " + o.region;
 export const post = (body: unknown) => ({
   method: "POST",
   headers: { "Content-Type": "application/json" },
@@ -124,6 +114,7 @@ export function RentalWarning({ offer }: { offer: Offer }) {
       <Alert color="orange" title="Vast.ai cleanup requires the local scorer">
         Keep the scorer online until the instance is destroyed. Billing can
         continue past the timer. Transfer costs are extra at{" "}
+        {offer.flexible && "up to "}
         {price(offer, offer.download_per_gb)}/GB in and{" "}
         {price(offer, offer.upload_per_gb)}/GB out.
       </Alert>
@@ -244,9 +235,9 @@ export function LocalFallback({
 }
 
 type Timeouts = { guard: string; jobs: number[]; watch: number[] };
-export function useRates(provider: string, enabled = true) {
+export function useRates(provider: string, preferred: string, enabled = true) {
   return useQuery({
-    queryKey: ["gpu-rates", provider],
+    queryKey: ["gpu-rates", provider, preferred],
     queryFn: async () => {
       const suffix = "?provider=" + encodeURIComponent(provider);
       const timers = await api<Timeouts>("/api/cloud/timeouts" + suffix);
@@ -259,7 +250,12 @@ export function useRates(provider: string, enabled = true) {
       const models = await api<Models>("/api/cloud/model-preflight");
       const offers = models.blocked.length
         ? []
-        : await api<Offer[]>("/api/cloud/offers" + suffix);
+        : await api<Offer[]>(
+            "/api/cloud/offers" +
+              suffix +
+              "&preferred=" +
+              encodeURIComponent(preferred),
+          );
       return { offers, timers, models };
     },
     enabled,
@@ -267,24 +263,6 @@ export function useRates(provider: string, enabled = true) {
     refetchOnWindowFocus: false,
   });
 }
-export function ProviderSelect({
-  value,
-  onChange,
-}: {
-  value: string;
-  onChange: (name: string) => void;
-}) {
-  return (
-    <Select
-      label="Provider"
-      data={providers}
-      value={value}
-      allowDeselect={false}
-      onChange={(v) => v && onChange(v)}
-    />
-  );
-}
-
 export function useCloud() {
   return useQuery({
     queryKey: ["cloud"],
@@ -369,13 +347,15 @@ function ChooseGPU({
   auto: boolean;
   overlay: boolean;
 }) {
-  const [selected, set] = useState<string | null>(null),
-    [limit, setLimit] = useState("60"),
+  const [limit, setLimit] = useState("60"),
     [sharing, setSharing] = useState("separate"),
     [slots, setSlots] = useState("1"),
     [more, setMore] = useState<string[]>([]);
   const { provider, setProvider, ready } = useGpuProvider();
-  const rates = useRates(provider, ready);
+  const region = useRegion();
+  const rates = useRates(provider, region.preferred, ready);
+  const picker = useGpuPicker(rates.data?.offers ?? [], region, true);
+  const { offer } = picker;
   const [fallback, setFallback] = useState(false);
   const [mode, setMode] = useState("standard");
   const jobs = useCloud();
@@ -392,13 +372,6 @@ function ChooseGPU({
 
   const capacity = Math.max(0, 20 - busyKeys.size - 1);
   const limits = rates.data?.timers.jobs.map(String) ?? [];
-  const choices = (rates.data?.offers ?? []).map((o) => ({
-    value: JSON.stringify(o),
-    label: tier(o) + " · " + o.vram + " GB · " + price(o) + "/hr",
-  }));
-  const offer =
-    rates.data?.offers.find((o) => JSON.stringify(o) === selected) ??
-    (!selected ? rates.data?.offers[0] : undefined);
   const canShare =
     count > 1 &&
     offer?.provider === "Jarvis Labs" &&
@@ -494,7 +467,7 @@ function ChooseGPU({
           variant="subtle"
           loading={rates.isFetching}
           onClick={() => {
-            set(null);
+            picker.select(null);
             rates.refetch();
           }}
         >
@@ -502,12 +475,13 @@ function ChooseGPU({
         </Button>
       </Group>
       <ProviderSelect
+        picker={picker}
         value={provider}
         onChange={(v) => {
           setProvider(v);
           setLimit("60");
           setFallback(false);
-          set(null);
+          picker.select(null);
           start.reset();
         }}
       />
@@ -517,17 +491,11 @@ function ChooseGPU({
         <Alert color="orange">{rates.error.message}</Alert>
       ) : rates.data?.models.blocked.length ? (
         <TransferHint models={rates.data.models} />
-      ) : !choices.length ? (
+      ) : !picker.groups.length ? (
         <Alert>No compatible GPU available.</Alert>
       ) : (
         <>
-          <Select
-            label="GPU · lowest hourly rate first"
-            allowDeselect={false}
-            data={choices}
-            value={selected ?? choices[0].value}
-            onChange={set}
-          />
+          <GpuPicker picker={picker} onChange={() => start.reset()} />
           {offer && (
             <>
               {offer.spot && (
@@ -721,7 +689,8 @@ function ChooseGPU({
                     " · " +
                     offer.gpu
                   : "Rent " + offer.gpu + " & process"}{" "}
-                · {price(offer)}/hr {workers ? "total" : "per GPU"}
+                · {offer.flexible && "up to "}
+                {price(offer)}/hr {workers ? "total" : "per GPU"}
               </Button>
             </>
           )}

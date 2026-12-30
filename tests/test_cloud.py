@@ -1918,3 +1918,117 @@ def test_refresh_sends_new_footage_and_roster_without_bootstrap(monkeypatch, tmp
         "frc/" + name for name in files + ["data/local_events/2026cur.json"]
     )
     assert len(calls) == 1 and "/api/event/load" in calls[0][-1]
+
+
+def test_regional_offers_keep_worldwide_stock(api, monkeypatch):
+    from deploy.runpod.cloud_selection import area
+
+    assert [area(r) for r in ("us-west-2", "US-CA-1", "California, US")] == [
+        "US West"
+    ] * 3
+    assert area("CA-MTL-2") == area("Quebec, CA") == "Canada"
+    assert area("EU-CZ-1") == area("EUR-IS-1") == area("France, FR") == "Europe"
+    assert area("IN2") == area("AP-JP-1") == area("China, CN") == "Asia"
+    rows = [
+        dict(RATE, region=region, rate=price)
+        for region, price in [
+            ("France, FR", 0.12),
+            ("Texas, US", 0.20),
+            ("Nevada, US", 0.28),
+            ("California, US", 0.24),
+        ]
+    ]
+    monkeypatch.setattr(
+        runs.PROVIDERS["Jarvis Labs"], "rates", staticmethod(lambda: rows)
+    )
+    url = "/api/cloud/offers"
+    params = {"provider": "Jarvis Labs"}
+    assert api.get(url, params=params).json() == rows
+    ordered = api.get(url, params=params | {"preferred": "US West"}).json()
+    assert [o["rate"] for o in ordered] == [0.24, 0.28, 0.20, 0.12]
+    assert ordered[0]["area"] == "US West" and "area" not in rows[3]
+    lowest = api.get(url, params=params | {"preferred": "Anywhere"}).json()
+    assert lowest[0]["rate"] == 0.12
+    assert api.get(url, params=params | {"preferred": "bad"}).status_code == 400
+
+
+def test_flexible_approval_keeps_identity_and_transfer_caps():
+    from deploy.runpod.cloud_selection import approved_offer
+
+    rate = dict(
+        RATE,
+        provider="Vast.ai",
+        region="Japan, JP",
+        spot=False,
+        download_per_gb=0.002,
+        upload_per_gb=0.004,
+    )
+    approved = dict(rate, flexible=True, region="US West", rate=0.30)
+    assert approved_offer([rate], approved) == approved
+    assert approved_offer([rate], dict(rate, region="US West")) is None
+    for changes in (
+        {"rate": 0.31},
+        {"spot": True},
+        {"currency": "EUR"},
+        {"gpu": "RTX 4090"},
+        {"vram": 22},
+        {"sku": "another"},
+        {"provider": "RunPod"},
+        {"workload_type": "vm"},
+        {"available": 0},
+        {"download_per_gb": 0.003},
+        {"upload_per_gb": 0.005},
+    ):
+        assert approved_offer([rate | changes], approved) is None
+    for invalid in (True, float("inf"), float("nan"), -1, "0.3", None):
+        assert approved_offer([rate], dict(approved, rate=invalid)) is None
+    del approved["download_per_gb"]
+    assert approved_offer([rate], approved) is None
+
+
+def test_manual_reselects_location_from_original_approval(api, monkeypatch):
+    rows = [dict(RATE, region="US-CA-1", available=1)]
+    monkeypatch.setattr(cloud, "offers", lambda *_: rows)
+    approval = dict(RATE, region="US West", flexible=True)
+    assert submit(api, offer=approval, more=["2026cur_qm9"], slots=1).is_success
+    jobs = {j["match"]: j for j in runs.history()}
+    first = jobs["2026cur_qm8"]
+    assert first["offer"]["region"] == "US-CA-1"
+    assert first["approval"] == approval
+    runs.save(first, stage="Complete")
+    rows[:] = [dict(RATE, region="US-TX-2", rate=0.31)]
+    cloud.tick()
+    assert any(j["stage"] == "Waiting" for j in runs.history())
+    rows.append(dict(RATE, region="IN1", rate=0.22))
+    cloud.tick()
+    queued = next(j for j in runs.history() if j["stage"] == "Queued")
+    assert queued["approval"] == approval
+    assert queued["offer"] == rows[-1]
+
+
+def test_watch_multi_region_slots_and_fallback(api, watcher, monkeypatch):
+    data, _, _, tick = watcher
+    data.extend([result(11), result(12), result(13)])
+    approval = dict(RATE, region="US West", rate=0.30, flexible=True)
+    rows = [
+        dict(RATE, region=region, rate=price, available=1)
+        for region, price in [
+            ("France, FR", 0.11),
+            ("US-CA-1", 0.30),
+            ("US-TX-1", 0.21),
+            ("US-WA-1", 0.33),
+        ]
+    ]
+    monkeypatch.setattr(cloud, "offers", lambda *_: rows)
+    params = {"slots": 3, "reuse_gpu": True, "backlog": True, "offer": approval}
+    assert enable(api, budget_cents=89, **params).status_code == 400
+    assert enable(api, budget_cents=90, **params).is_success
+    assert tick()["submitted"] == 3
+    jobs = sorted(runs.history(), key=lambda j: j["created"])
+    assert [j["offer"]["region"] for j in jobs] == ["US-CA-1", "US-TX-1", "France, FR"]
+    assert all(cloud.watch.authorized_start(j) for j in jobs)
+    assert all(j["approval"] == approval for j in jobs)
+    assert not cloud.watch.authorized_start(dict(jobs[0], offer=rows[3]))
+    assert not cloud.watch.authorized_start(
+        dict(jobs[1], approval=dict(approval, rate=0.31))
+    )

@@ -21,7 +21,14 @@ from starlette.responses import JSONResponse
 
 from deploy.runpod import cloud_accounts, cloud_pool, jarvis, lambda_cloud, marketplace
 from deploy.runpod import cloud_run as runs
-from deploy.runpod.cloud_provider import quote
+from deploy.runpod.cloud_selection import (
+    NEARBY,
+    approved_offer,
+    area,
+    matching,
+    quote,
+    ranked,
+)
 from deploy.runpod.jarvis import MATCH
 from web import cloud_watch as watch
 
@@ -232,8 +239,14 @@ def timeouts(provider: str):
     return watch.timeouts(provider)
 
 
+def regional_offers(rows, preferred):
+    if preferred is None:
+        return rows
+    return [dict(row, area=area(row["region"])) for row in ranked(rows, preferred)]
+
+
 @router.get("/offers")
-def offers(provider: str | None = None, vm: bool = False):
+def offers(provider: str | None = None, vm: bool = False, preferred: str | None = None):
     """Ask only the selected provider. Unconfigured accounts are independent."""
     if provider is not None and (
         not isinstance(provider, str) or provider not in runs.PROVIDERS
@@ -241,6 +254,8 @@ def offers(provider: str | None = None, vm: bool = False):
         raise HTTPException(400, "Unknown GPU provider.")
     if vm and provider != "Jarvis Labs":
         raise HTTPException(400, "Select Jarvis Labs for VM inventory.")
+    if preferred is not None and preferred not in NEARBY:
+        raise HTTPException(400, "Unknown region preference.")
     if provider is None:
         # Backwards-compatible discovery for clients without a provider selector.
         result = []
@@ -249,16 +264,15 @@ def offers(provider: str | None = None, vm: bool = False):
                 result.extend(offers(name))
             except HTTPException:
                 continue
-        return result
+        return regional_offers(result, preferred)
     try:
         if provider == "Lambda Cloud" and not lambda_cloud.token():
             raise HTTPException(
                 503,
                 "Lambda Cloud is not configured. Open GPU accounts or set LAMBDA_API_KEY in the private root .env, then refresh rates.",
             )
-        if vm:
-            return runs.PROVIDERS[provider].rates(vm=True)
-        return runs.PROVIDERS[provider].rates()
+        rates = runs.PROVIDERS[provider].rates
+        return regional_offers(rates(vm=True) if vm else rates(), preferred)
     except (lambda_cloud.Unavailable, marketplace.Unavailable) as e:
         raise HTTPException(503, str(e)) from None
     except (
@@ -349,17 +363,21 @@ def dispatch(available):
             or any(j["stage"] == "Cleanup required" for j in running)
         ):
             return
-        current = next((o for o in available if quote(o) == quote(job["offer"])), None)
-        # Jobs in preflight have reserved a slot but the provider still sees
-        # their future GPU as free. Do not launch two on the same last device.
-        reserved = sum(
-            1
-            for j in running
-            if not j.get("machine") and quote(j["offer"]) == quote(job["offer"])
-        )
-        if not current or current.get("available", 2) <= reserved:
+        # Preflight workers still appear as free capacity at the provider.
+        approval = job.get("approval", job["offer"])
+        for current in matching(available, approval):
+            reserved = sum(
+                1
+                for j in running
+                if not j.get("machine") and quote(j["offer"]) == quote(current)
+            )
+            if current.get("available", 2) > reserved:
+                break
+        else:
             runs.save(job, reason="Waiting for approved GPU and rate")
             return
+        if approval.get("flexible"):
+            job.update(approval=approval, offer=quote(current))
         job.pop("reason", None)
         job.pop("retry_after", None)
         runs.save(job, stage="Queued", started=now, deadline=now + job["minutes"] * 60)
@@ -560,7 +578,7 @@ def submit(body: dict, idempotency_key: ApprovalKey = None):
             400, "Select one RTX PRO 6000 and one to three workers for this batch."
         )
     rates = watch.inventory(offers, offer)
-    selected = next((quote(o) for o in rates if quote(o) == quote(offer)), None)
+    selected = approved_offer(rates, offer)
     if not selected:
         raise HTTPException(409, "Expired rate. Refresh GPU choices.")
     watch.check_timer(selected, minutes)

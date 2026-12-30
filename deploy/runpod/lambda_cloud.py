@@ -11,6 +11,7 @@ import time
 import httpx
 
 from . import cloud_accounts
+from .cloud_selection import resolve
 from .jarvis import ROOT
 
 API = "https://cloud.lambda.com/api/v1"
@@ -160,7 +161,7 @@ def verify(row, name, offer, mid=None):
     return resource_id(row["id"])
 
 
-def launch(name, key, offer, update):
+def launch(name, key, offer, update, approval=None):
     pub = key.with_suffix(".pub").read_text().strip()
     registered = request(
         "POST",
@@ -171,10 +172,7 @@ def launch(name, key, offer, update):
     if registered["name"] != name:
         raise ValueError("Unexpected Lambda SSH key")
     update(lambda_key=resource_id(registered["id"]), lambda_registering=False)
-    if not any(
-        offer == {k: v for k, v in row.items() if k != "available"} for row in rates()
-    ):
-        raise ValueError("Lambda Cloud price or capacity changed")
+    offer = resolve(rates(), offer, approval, update)
     # Never retry a POST after a lost response. Recovery looks up the unique name and key.
     reply = request(
         "POST",

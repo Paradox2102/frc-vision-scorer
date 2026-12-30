@@ -24,6 +24,7 @@ const { chromium } = require("playwright"),
     currency: "USD",
     spot: false,
   };
+  let inventory = [offer];
   const now = Date.now() / 1000;
   const matches = [8, 9, 10, 11].map((n) => ({
     key: "2026cur_qm" + n,
@@ -188,7 +189,7 @@ const { chromium } = require("playwright"),
               : p.endsWith("/jobs")
                 ? jobs
                 : p.endsWith("/offers")
-                  ? [offer]
+                  ? inventory
                   : p.endsWith("/active")
                     ? { job_id: null }
                     : [],
@@ -483,6 +484,37 @@ const { chromium } = require("playwright"),
   await go("/admin");
   await page.getByText(/Configure Jarvis AutoPause/).waitFor();
   assert.equal(await button("Review automation").count(), 0);
+  // Simulate a cheaper fallback and separate spot / memory tiers on mobile.
+  failure = "";
+  inventory = [
+    { ...offer, area: "US West", region: "US-CA-1", rate: 0.499654321 },
+    { ...offer, area: "US East", region: "US-VA-1", rate: 0.3 },
+    { ...offer, area: "US East", region: "US-VA-2", rate: 0.6 },
+    { ...offer, area: "US East", spot: true, rate: 0.1 },
+    { ...offer, area: "US East", vram: 48, rate: 0.25 },
+  ];
+  await go("/admin");
+  const region = page.getByRole("combobox", { name: "Preferred region" });
+  await region.click();
+  await page.getByRole("option", { name: "US West", exact: true }).click();
+  await page.getByPlaceholder("Choose an available GPU").click();
+  assert.equal(await page.getByRole("option").count(), 3);
+  await page.getByRole("option", { name: /\$0.30–\$0.60/ }).click();
+  await page.getByText(/Best match · US-CA-1/).waitFor();
+  const maxPrice = page.getByLabel("Max / hour (USD)");
+  assert.equal(await maxPrice.inputValue(), "0.5");
+  await maxPrice.fill("0.4");
+  await page.getByText(/Fallback · US-VA-1/).waitFor();
+  await maxPrice.fill("0.2");
+  assert.ok(await button("Review automation").isDisabled());
+  await maxPrice.fill("0.4");
+  await button("Review automation").click();
+  await page.getByText(/US West preferred at up to \$0.40/).waitFor();
+  await button("Back to settings").click();
+  await page.reload();
+  await page.getByPlaceholder("Choose an available GPU").waitFor();
+  assert.equal(await region.inputValue(), "US West");
+  inventory = [offer];
   failure = "partial";
   await go("/admin");
   await page.getByPlaceholder("Choose an available GPU").click();

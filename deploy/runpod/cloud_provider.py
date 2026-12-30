@@ -4,12 +4,8 @@ import subprocess
 import time
 
 from . import jarvis_guard, jarvis_native, lambda_cloud, marketplace
+from .cloud_selection import quote, resolve
 from .jarvis import endpoint, jl, offers, remote_cmd
-
-
-def quote(offer):
-    """Inventory can fluctuate independently of a quote."""
-    return {k: v for k, v in offer.items() if k != "available"}
 
 
 class Dedicated:
@@ -18,6 +14,7 @@ class Dedicated:
         self.recovering = job.get("stage") not in (None, "Queued")
         self.deadline = job.get("deadline")
         self.offer = job["offer"]
+        self.approval = job.get("approval")
         self.directory = directory
         self.key = directory / "identity"
 
@@ -113,8 +110,7 @@ class Jarvis(Dedicated):
         o = self.offer
         vm = o.get("workload_type") == "vm"
         rates = self.rates(vm=True) if vm else self.rates()
-        if quote(o) not in [quote(rate) for rate in rates]:
-            raise ValueError("Offer expired")
+        o = self.offer = resolve(rates, o, self.approval, update)
         if guard != "native":
             jarvis_guard.arm(guard, self.name, self.deadline)
         elif not native or self.deadline - time.time() <= 60:
@@ -242,7 +238,9 @@ class Lambda(Dedicated):
 
     def create(self, update):
         self.generate_key(update)
-        host = lambda_cloud.launch(self.name, self.key, self.offer, update)
+        host = lambda_cloud.launch(
+            self.name, self.key, self.offer, update, self.approval
+        )
         return self.connect(host)
 
     def release(self, job, update):
@@ -257,7 +255,13 @@ class Marketplace(Dedicated):
     def create(self, update):
         self.generate_key(update)
         host, port = marketplace.launch(
-            self.slug, self.name, self.key, quote(self.offer), self.deadline, update
+            self.slug,
+            self.name,
+            self.key,
+            quote(self.offer),
+            self.deadline,
+            update,
+            self.approval,
         )
         return self.connect(host, port)
 

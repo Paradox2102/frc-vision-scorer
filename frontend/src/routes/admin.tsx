@@ -29,17 +29,22 @@ import { CloudAccounts, useGpuProvider } from "../CloudAccounts";
 import { Workspace, useCalibration, cameraName } from "../Workspace";
 import { api, reviewUrl, type Competition } from "../model";
 import {
-  price,
-  tier,
   post,
-  type Offer,
-  ProviderSelect,
   RentalWarning,
   useRates,
   useApproval,
   TransferHint,
   LocalFallback,
 } from "../Cloud";
+import {
+  price,
+  tier,
+  type Offer,
+  ProviderSelect,
+  GpuPicker,
+  useGpuPicker,
+  useRegion,
+} from "../GpuPicker";
 
 export const Route = createFileRoute("/admin")({ component: Page });
 function Page() {
@@ -136,12 +141,13 @@ function Admin({ event }: { event: Competition }) {
       cameras.some((c) => ["confirmed", "verified"].includes(c.status))) &&
     !cameras.some((c) => ["running", "ready", "failed"].includes(c.status));
   const { provider, setProvider, ready: providerReady } = useGpuProvider();
-  const rates = useRates(provider, providerReady && !enabled);
+  const region = useRegion();
+  const rates = useRates(provider, region.preferred, providerReady && !enabled);
   const [fallback, setFallback] = useState(false);
   const options = rates.data?.offers ?? [];
   const limits = rates.data?.timers.watch.map(String) ?? [];
-  const [selected, setSelected] = useState<string | null>(null);
-  const offer = options.find((o) => JSON.stringify(o) === selected);
+  const picker = useGpuPicker(options, region);
+  const { offer } = picker;
   const [budget, setBudget] = useState<number | string>(3);
   const [minutes, setMinutes] = useState("60"),
     [hours, setHours] = useState("24");
@@ -205,7 +211,7 @@ function Admin({ event }: { event: Competition }) {
       await client.cancelQueries({ queryKey: ["watch"] });
       client.setQueryData(["watch"], data);
       setReviewId(null);
-      setSelected(null);
+      picker.select(null);
       setBacklog(false);
       setParallel(false);
       setReuse(false);
@@ -329,8 +335,9 @@ function Admin({ event }: { event: Competition }) {
                         </Badge>
                       </Group>
                       <Text size="sm">
-                        {tier(policy.offer)} · {price(policy.offer)}/hr ·{" "}
-                        {policy.minutes} min per{" "}
+                        {tier(policy.offer)} ·{" "}
+                        {policy.offer.flexible && "up to "}
+                        {price(policy.offer)}/hr · {policy.minutes} min per{" "}
                         {policy.reuse_gpu ? "rental" : "match"} ·{" "}
                         {policy.allow_local_sam3
                           ? "Local upload allowed"
@@ -359,9 +366,9 @@ function Admin({ event }: { event: Competition }) {
                         policy.message ===
                           "Waiting for the selected GPU and rate" && (
                           <Text size="sm">
-                            Only the approved GPU and rate can start. Wait for
-                            availability or stop watching and review a new
-                            offer.
+                            {policy.offer.flexible
+                              ? "No matching GPU is available in any region within your limits. Studio will keep checking."
+                              : "Only the approved GPU and rate can start. Wait for availability or stop watching and review a new offer."}
                           </Text>
                         )}
                       <Text size="sm">
@@ -577,7 +584,7 @@ function Admin({ event }: { event: Competition }) {
                           loading={rates.isFetching}
                           leftSection={<IconRefresh size={15} />}
                           onClick={() => {
-                            setSelected(null);
+                            picker.select(null);
                             change.reset();
                             rates.refetch();
                           }}
@@ -586,6 +593,7 @@ function Admin({ event }: { event: Competition }) {
                         </Button>
                       </div>
                       <ProviderSelect
+                        picker={picker}
                         value={provider}
                         onChange={(v) => {
                           setProvider(v);
@@ -594,7 +602,7 @@ function Admin({ event }: { event: Competition }) {
                           setPoolSize("1");
                           setMinutes("60");
                           setFallback(false);
-                          setSelected(null);
+                          picker.select(null);
                           change.reset();
                         }}
                       />
@@ -610,25 +618,12 @@ function Admin({ event }: { event: Competition }) {
                         </Alert>
                       ) : (
                         <>
-                          <Select
-                            label="GPU and approved rate"
-                            placeholder="Choose an available GPU"
-                            data={options.map((o) => ({
-                              value: JSON.stringify(o),
-                              label:
-                                tier(o) +
-                                " · " +
-                                o.vram +
-                                " GB · " +
-                                price(o) +
-                                "/hr",
-                            }))}
-                            value={offer ? selected : null}
-                            onChange={(v) => {
-                              setSelected(v);
+                          <GpuPicker
+                            picker={picker}
+                            onChange={() => {
                               setParallel(false);
+                              change.reset();
                             }}
-                            description="On demand avoids spot interruptions. A rate change pauses new starts."
                           />
                           <SimpleGrid cols={{ base: 1, sm: 3 }}>
                             <Select
@@ -1002,8 +997,11 @@ function Admin({ event }: { event: Competition }) {
                 : "new videos only"}
             </Text>
             <Text>
-              {offer.provider} · {tier(offer)} at {price(offer)}/hr per GPU. Up
-              to {limit} paid {limit === 1 ? "start" : "starts"} at {minutes}{" "}
+              {offer.provider} · {tier(offer)} at {offer.flexible && "up to "}
+              {price(offer)}/hr per GPU.{" "}
+              {offer.flexible &&
+                "Other regions are eligible within this limit. "}
+              Up to {limit} paid {limit === 1 ? "start" : "starts"} at {minutes}{" "}
               minutes.{" "}
               {fallback
                 ? "Local SAM 3 upload allowed on every start."

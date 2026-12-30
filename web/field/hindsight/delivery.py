@@ -75,7 +75,15 @@ def build(frames, events, paths, trace, roster, periods, fps):
             raise ValueError("Whole-match delivery clocks disagree")
         at = clock.at(fn)
         live = {r["slot"]: r for r in frame["robots"]}
-        links = _links(live, path["robots"], update)
+        # Motion predictions are for paths only. They cannot claim a live slot,
+        # a review crop, a scoring event or a ball from a measured robot.
+        # In paths-only refinement, use the pre-refinement coordinates for
+        # both nearest-slot matching and non-fused shooter anchors.
+        evidence = [
+            dict(r, field_pos=r["attribution_field_pos"]) if "attribution_field_pos" in r else r
+            for r in path["robots"] if r.get("source") != "motion_estimate"
+        ]
+        links = _links(live, evidence, update)
         rows, anchors = [], []
         for r in path["robots"]:
             team = r["team_number"]
@@ -92,10 +100,11 @@ def build(frames, events, paths, trace, roster, periods, fps):
                        tracker_prob=old.get("tracker_prob") if measured else None,
                        det_conf=old.get("det_conf") if measured else None)
             rows.append(row)
-            pos = r["field_pos"]
+            pos = r.get("attribution_field_pos", r["field_pos"])
             if (r.get("source") or "").startswith("fused/"):
                 pos = update["fused"][int(r["source"].split("/")[1])]["pos"]
-            anchors.append(dict(field_pos=pos, team_number=team, alliance=r["alliance"]))
+            if r.get("source") != "motion_estimate":
+                anchors.append(dict(field_pos=pos, team_number=team, alliance=r["alliance"]))
             if at and at[0] == "auto":
                 auto[label].append(dict(frame_num=fn, timestamp=round(fn / fps, 4),
                                         field_pos=r["field_pos"], state=r["state"],

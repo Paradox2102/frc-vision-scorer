@@ -7451,7 +7451,8 @@ class InferenceJob:
                 write, REPLAYS_DIR / self.job_id, job_id=self.job_id,
                 match=self.match_key, frames=rec.frames, summary=dict(summary, fps=rec.fps),
                 trace=trace, roster=roster, video=_camera_video(self),
-                fps=self.video_fps, views_at=self._frame_views, events=rec.events, analysis=analysis)
+                fps=self.video_fps, views_at=self._frame_views, events=rec.events, analysis=analysis,
+                motion_fill=self.config.whole_match_motion, models=self.config.whole_match_models)
             rec.frames, rec.events = delivery.frames, delivery.events
             self.autonomous_paths = delivery.auto
             summary.update(whole_match=info, path_source="whole_match", slot_labels=delivery.labels,
@@ -12850,7 +12851,8 @@ class InferenceJob:
                         ("red", self.match_red_teams), ("blue", self.match_blue_teams)
                     ) for t in (teams or [])}
                     if len(roster) == 6:
-                        analysis_evidence = AnalysisEvidence(roster, (self.video_height, self.video_width, 3))
+                        analysis_evidence = AnalysisEvidence(
+                            roster, (self.video_height, self.video_width, 3), self.config.whole_match_models)
             if getattr(self.config, "hindsight_capture", False):
                 from web.field.hindsight.capture import start
                 capture = self._hindsight = start(self)

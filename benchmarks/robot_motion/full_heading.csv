@@ -1,0 +1,11 @@
+match,arm,model,checks,covered,within15,over45,median_deg
+2026cur_qm8,base,rgb_pair,159,159,48,78,43.5
+2026cur_qm8,base,vision,159,159,23,110,69.05
+2026cur_qm8,repeat,rgb_pair,159,159,48,78,43.5
+2026cur_qm8,repeat,vision,159,159,25,108,69.05
+2026cur_qm8,vision,rgb_pair,159,159,48,78,43.5
+2026cur_qm8,vision,vision,159,159,25,108,69.05
+2026cur_qm8,replace,rgb_pair,159,159,48,79,43.65
+2026cur_qm8,replace,vision,159,159,26,108,68.7
+2026cur_qm8,refine,rgb_pair,159,159,45,78,43.48
+2026cur_qm8,refine,vision,159,159,26,108,69.05

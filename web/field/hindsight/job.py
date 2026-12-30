@@ -69,7 +69,7 @@ def active_views(views_at, fn):
 class Evidence:
     """Drain synchronously at eight native frames or 128 detached robot crops."""
 
-    def __init__(self, roster):
+    def __init__(self, roster, models="standard"):
         from web.field.window_student import StudentReader
         from web.students.s4_embedder import S4Embedder
 
@@ -82,7 +82,11 @@ class Evidence:
         self.crops, self.vectors, self.keys = [], [], []
         self.batches = defaultdict(list)
         self.ref = self.count = 0
-        self.net = S4Embedder()
+        if models in ("standard", "refine"):
+            self.net = S4Embedder()
+        else:
+            from .learned import Appearance
+            self.net = Appearance()
         self.reader = StudentReader(require_gpu=False)
 
     def flush_reads(self):
@@ -136,14 +140,14 @@ class Evidence:
         self.reader.close()
 
 
-def evidence(video, trace, roster, fps, views_at):
+def evidence(video, trace, roster, fps, views_at, models="standard"):
     import cv2
 
     cap = camera_orientation.open_capture(video)
     try:
         if not same_fps(cap.get(cv2.CAP_PROP_FPS), fps):
             raise ValueError("Source video clock changed")
-        collector = Evidence(roster)
+        collector = Evidence(roster, models)
         try:
             for sample in samples(cap, trace, views_at):
                 collector.add(*sample)
@@ -157,7 +161,8 @@ def evidence(video, trace, roster, fps, views_at):
 class AnalysisEvidence:
     """One batch in flight, one filling. Only the worker runs the models."""
 
-    def __init__(self, roster, shape):
+    def __init__(self, roster, shape, models="standard"):
+        self.models = models
         self.roster, self.shape = dict(roster), shape
         self.collector = self.result = None
         self.frames = []
@@ -170,7 +175,7 @@ class AnalysisEvidence:
         start = time.monotonic()
         try:
             if self.collector is None:
-                self.collector = Evidence(self.roster)
+                self.collector = Evidence(self.roster, self.models)
             for sample in batch:
                 self.collector.add(*sample)
             if final:
@@ -242,7 +247,8 @@ class AnalysisEvidence:
 
 
 def write(
-    directory, *, job_id, match, frames, summary, trace, roster, video, fps, views_at, events=None, analysis=None
+    directory, *, job_id, match, frames, summary, trace, roster, video, fps, views_at,
+    events=None, analysis=None, motion_fill=True, models="standard",
 ):
     """Write the independent evidence file. With events, prepare the final replay too."""
     start = time.monotonic()
@@ -258,14 +264,46 @@ def write(
         raise ValueError("No usable view tracker")
     # An omitted push means the replay is already in the tracker's coordinates.
     meta = {"frames": frames, "summary": {"output_center_push": {}, **summary}}
-    reuse = analysis is not None and analysis.matches(trace, roster)
-    packed, projected = analysis.result if reuse else evidence(video, trace, roster, fps, views_at)
-    ready = time.monotonic()
-    result = solve(meta, trace, roster, fps, packed, projected)
-    solved = time.monotonic()
-    counts = Counter(r["state"] for f in result["frames"] for r in f["robots"])
-    if not counts["visible"]:
-        raise ValueError("Whole-match solver found no paths")
+    if models not in ("standard", "appearance", "learned", "refine"):
+        raise ValueError("Unknown whole-match model selection")
+    requested = models
+    model_error = None
+    # A missing experimental checkpoint must not discard the whole-match
+    # solver or reuse evidence from an incompatible appearance encoder.
+    while True:
+        reuse = (analysis is not None and getattr(analysis, "models", "standard") == models
+                 and analysis.matches(trace, roster))
+        try:
+            packed, projected = (analysis.result if reuse else
+                                 evidence(video, trace, roster, fps, views_at, models))
+            ready = time.monotonic()
+            result = solve(meta, trace, roster, fps, packed, projected, smooth=models != "learned")
+            solved = time.monotonic()
+            result["summary"]["source_fps"] = fps
+            if models == "learned":
+                from .learned import replace_positions
+                result, motion_info = replace_positions(result, packed, motion_fill)
+            else:
+                from .motion_fill import fill_missing
+                result, motion_info = fill_missing(result, motion_fill)
+            counts = Counter(r["state"] for f in result["frames"] for r in f["robots"])
+            if not counts["visible"]:
+                raise ValueError("Whole-match solver found no paths")
+            break
+        except Exception as exc:
+            if models in ("standard", "refine"):
+                raise
+            model_error = str(exc) or type(exc).__name__
+            models = "standard"
+    if models == "refine":
+        # The standard solution is already complete. Keep it on failure
+        # without decoding the video or running the solver a second time.
+        try:
+            from .learned import refine_paths
+            result, motion_info = refine_paths(result, motion_info)
+        except Exception as exc:
+            model_error = str(exc) or type(exc).__name__
+            models = "standard"
     info = {
         "status": "complete",
         "file": FILENAME,
@@ -277,7 +315,12 @@ def write(
         "panels": sum(map(len, projected.values())),
         "prepare_s": round(ready - start, 3),
         "solve_s": round(solved - ready, 3),
+        "motion_fill": motion_info,
+        "models": models,
+        "embedding_dim": int(packed["vectors"].shape[1]) if len(packed["keys"]) else 0,
     }
+    if model_error:
+        info.update(requested_models=requested, model_error=model_error)
     if analysis is not None:
         info.update(reused=reuse, analysis_evidence_s=round(analysis.seconds, 3),
                     evidence_worker_s=round(analysis.worker_seconds, 3),

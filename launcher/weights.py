@@ -14,6 +14,8 @@ def required_weights(local=False):
         BUMPER,
         "data/teacher/models/s1_digits.pt",
         "data/teacher/models/s4_embedder.pt",
+        "models/robot_motion/motion.pt",
+        "models/robot_motion/refine.pt",
         "data/teacher/models/field_keypoints_2026.pt",
     ) + (("data/teacher/models/frc_judge_e4b_v3.tar",) if local else ())
 

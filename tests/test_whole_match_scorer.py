@@ -51,6 +51,8 @@ def test_detector_mode_never_requires_sam_or_falls_back(tmp_path):
 )
 def test_partial_and_failed_jobs_preserve_replay(monkeypatch, status, expected):
     scorer = app.InferenceJob.__new__(app.InferenceJob)
+    from web.job_config import JobConfig
+    scorer.config = JobConfig()
     scorer._warn_degraded = AsyncMock()
     scorer._path_trace = [{}]
     scorer.job_id = "test"
@@ -115,6 +117,8 @@ def test_finalize_uses_the_real_solution_in_every_replay_view(tmp_path, monkeypa
     scorer.video_path, scorer.video_fps = "test.mp4", 10.0
     scorer.match_red_teams, scorer.match_blue_teams = ["4", "5", "6"], ["1", "2", "3"]
     scorer._path_trace = trace
+    from web.job_config import JobConfig
+    scorer.config = JobConfig()
     scorer._warn_degraded = AsyncMock()
     monkeypatch.setattr(app, "REPLAYS_DIR", tmp_path)
     directory = tmp_path / scorer.job_id
@@ -130,6 +134,7 @@ def test_finalize_uses_the_real_solution_in_every_replay_view(tmp_path, monkeypa
     assert delivered is not None and rec.frames is delivered.frames
     assert summary["path_source"] == "whole_match"
     assert summary["whole_match"]["visible"] == 10
+    assert summary["whole_match"]["models"] == "refine"
     assert summary["slot_labels"][0]["team_number"] == "1"
     assert rec.frames[0]["robots"][0]["team_number"] == "1"
     assert rec.frames[4]["robots"][0]["state"] == "estimated"

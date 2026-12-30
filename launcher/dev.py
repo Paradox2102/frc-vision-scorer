@@ -422,6 +422,9 @@ def verify(job, record, *, meta=None, replay_dir=None):
         paths = summary.get("whole_match", {})
         if paths.get("status") != "complete" or not (replay_dir / FILENAME).is_file():
             raise ValueError("Missing whole-match result. Check the replay summary.")
+        requested_models = record["settings"].get("whole_match_models", "standard")
+        if paths.get("models", "standard") != requested_models:
+            raise ValueError(f"Whole-match model fallback: {paths.get('model_error', 'unexpected models')}")
         if record["settings"].get("whole_match_reuse") and paths.get("reused") is not True:
             reason = paths.get("reuse_error") or "no matching analysis evidence"
             raise ValueError(f"Whole-match evidence reuse failed: {reason}.")

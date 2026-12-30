@@ -47,6 +47,21 @@ LAMBDA = {
 }
 
 
+VAST = JARVIS | {
+    "provider": "Vast.ai",
+    "gpu": "RTX 4090",
+    "region": "US",
+    "download_per_gb": 0.001,
+    "upload_per_gb": 0.002,
+}
+RUNPOD = JARVIS | {
+    "provider": "RunPod",
+    "gpu": "RTX 4090",
+    "region": "US-KS-2",
+    "sku": "NVIDIA GeForce RTX 4090",
+}
+
+
 def row(n, *, video=True, score=0, level="qm"):
     return {
         "key": f"{EVENT}_{level}{n}" + ("m1" if level != "qm" else ""),
@@ -134,6 +149,7 @@ def offline(tmp_path, monkeypatch):
     monkeypatch.setattr(scorer, "current_event", None)
     monkeypatch.setattr(database, "DB_PATH", tmp_path / "frc_scorer.db")
     monkeypatch.setattr(runs, "ROOT", tmp_path)
+    monkeypatch.setattr(cloud.cloud_accounts, "ROOT", tmp_path)
     monkeypatch.setattr(jarvis, "ROOT", tmp_path)
     monkeypatch.setattr(runs, "BASE", tmp_path / ".parallax-dev/cloud")
     monkeypatch.setattr(jarvis_native, "BASE", runs.BASE)
@@ -193,7 +209,7 @@ def offline(tmp_path, monkeypatch):
                     raise OSError("offline")
                 update(released=time.time(), key_pending=False, session_cost=0.12)
 
-    for offer in (JARVIS, LAMBDA):
+    for offer in (JARVIS, LAMBDA, VAST, RUNPOD):
         fake = type(
             "FakeProvider",
             (Fake,),
@@ -1091,7 +1107,7 @@ def warm(offline, monkeypatch, tmp_path):
     return f
 
 
-@pytest.mark.parametrize("offer", [JARVIS, LAMBDA])
+@pytest.mark.parametrize("offer", [JARVIS, LAMBDA, VAST, RUNPOD])
 def test_reuse_one_setup_and_budget_for_multiple_replays(warm, offer):
     f = warm
     f.rows = [row(n) for n in range(1, 5)]

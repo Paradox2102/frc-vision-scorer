@@ -1,9 +1,9 @@
-"""A single dedicated machine per match. Provider code never selects by GPU alone."""
+"""A dedicated machine per rental, optionally shared across matches. Provider code never selects by GPU alone."""
 
 import subprocess
 import time
 
-from . import jarvis_guard, jarvis_native, lambda_cloud
+from . import jarvis_guard, jarvis_native, lambda_cloud, marketplace
 from .jarvis import endpoint, jl, offers, remote_cmd
 
 
@@ -40,7 +40,7 @@ class Dedicated:
         )
         update(key_pending=True)
 
-    def connect(self, host):
+    def connect(self, host, port=22):
         ssh = [
             "ssh",
             "-i",
@@ -57,6 +57,8 @@ class Dedicated:
             "ConnectTimeout=15",
             "-o",
             "ServerAliveInterval=30",
+            "-p",
+            str(port),
             host,
         ]
         for _ in range(20):
@@ -247,4 +249,33 @@ class Lambda(Dedicated):
         lambda_cloud.release(job, self.key, update)
 
 
-PROVIDERS = {"Jarvis Labs": Jarvis, "Lambda Cloud": Lambda}
+class Marketplace(Dedicated):
+    @classmethod
+    def rates(cls):
+        return marketplace.rates(cls.slug)
+
+    def create(self, update):
+        self.generate_key(update)
+        host, port = marketplace.launch(
+            self.slug, self.name, self.key, quote(self.offer), self.deadline, update
+        )
+        return self.connect(host, port)
+
+    def release(self, job, update):
+        marketplace.release(self.slug, job, self.key, update)
+
+
+class Vast(Marketplace):
+    slug = "vast"
+
+
+class RunPod(Marketplace):
+    slug = "runpod"
+
+
+PROVIDERS = {
+    "Jarvis Labs": Jarvis,
+    "Lambda Cloud": Lambda,
+    "Vast.ai": Vast,
+    "RunPod": RunPod,
+}

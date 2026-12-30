@@ -8,11 +8,11 @@ import subprocess
 from collections import defaultdict
 from pathlib import Path
 
-from . import gpu_accuracy, lambda_cloud, training_times
+from . import cloud_accounts, gpu_accuracy, lambda_cloud, marketplace, training_times
 from .cloud_provider import PROVIDERS
 from .jarvis import ROOT
 
-NAMES = {"jarvis": "Jarvis Labs", "lambda": "Lambda Cloud"}
+NAMES = {slug: name for slug, (name, _) in cloud_accounts.PROVIDERS.items()}
 
 
 def device(offer):
@@ -257,6 +257,9 @@ def plan(args):
                 and (args.max_hourly is None or offer["rate"] <= args.max_hourly)
                 and (args.allow_spot or not offer["spot"])
             ]
+        except marketplace.Unavailable as exc:
+            status[provider] = str(exc)
+            continue
         except (
             OSError,
             subprocess.SubprocessError,

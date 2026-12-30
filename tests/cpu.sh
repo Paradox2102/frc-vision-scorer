@@ -9,7 +9,7 @@ python -m pytest -q --deselect=tests/field/test_tracker_colourless_stationary.py
   tests/test_field_{model,corners}.py \
   tests/field/test_hindsight_*.py \
   tests/test_jarvis_guard.py tests/test_jarvis_aws.py tests/test_jarvis_native.py \
-  tests/test_cloud.py tests/test_tba_event_directory.py tests/field/test_window_continuity.py \
+  tests/test_cloud.py tests/test_cloud_accounts.py tests/test_tba_event_directory.py tests/field/test_window_continuity.py \
   tests/field/test_camera_orientation.py \
   tests/test_orientation_browser.py \
   tests/field/test_robot_{heading,orientation}.py \

@@ -1,3 +1,4 @@
+import { CloudAccounts } from "./CloudAccounts";
 import { CloudHistory } from "./Cloud";
 import { useState, useEffect, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -74,6 +75,7 @@ export function Workspace({
               <h2>{page}</h2>
               <p>Select an event to get started.</p>
               <Button onClick={() => setOpen(true)}>Choose event</Button>{" "}
+              {page === "Admin" && <CloudAccounts />}
               {page !== "Admin" && (
                 <Button
                   component="a"

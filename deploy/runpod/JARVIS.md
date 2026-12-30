@@ -8,17 +8,36 @@ Keep the Mac powered, open and online through cleanup.
 
 ## Provider setup
 
-* **Jarvis Labs** uses the authenticated `jl` CLI on the scorer's PATH.
-* **Lambda Cloud** uses [Lambda's API](https://docs.lambda.com/api/cloud).
-  Create an API key in the [Lambda console](https://cloud.lambda.com/),
-  then set `LAMBDA_API_KEY` in the private root `.env` or the scorer process
-  environment. Use `chmod 600 .env` on macOS or Linux. Keep the real value out
-  of the example file, shell history, chat, logs and frontend variables.
-  Select Lambda Cloud and click **Refresh rates** to verify account access
-  without renting. Restart the scorer after changing an exported key.
-  The account needs capacity in the chosen region and permission to manage
-  instances and SSH keys. Allow SSH from the scorer to the temporary VM.
-  The application leaves account firewall rules unchanged.
+Open **Admin → GPU accounts** on the scorer or use **GPU accounts** in
+the match dialog. Select a provider, follow **Get an API key**, paste the key
+and click **Save key**. **Check access** makes a read-only account request.
+It cannot prove that the account has capacity, credit or permission to rent
+and terminate machines. Select the same provider in the run form and refresh
+rates. A paid request requires a separate match or event-watch approval.
+
+Studio saves an unencrypted, owner-only file under
+`.parallax-dev/cloud-accounts/` in this checkout. A saved key overrides the
+environment, private root `.env` and existing login or Keychain fallback.
+**Remove key** restores those fallbacks. Revoke a key in the provider console
+if necessary. Keep this directory private. Never copy keys to a rental,
+another worktree, a frontend variable or a report. Finish all runs and
+cleanup and stop that provider's watch before changing credentials.
+
+| Provider | Alternative setting | Rental requirements |
+| --- | --- | --- |
+| [Jarvis Labs](https://docs.jarvislabs.ai/cli/) | `JL_API_KEY` or `jl setup` | Install the `jl` CLI on the scorer. Confirm the [timeout guard](#native-jarvis-autopause) for the same account. |
+| [Lambda Cloud](https://docs.lambda.com/api/cloud) | `LAMBDA_API_KEY` or macOS Keychain | Allow listing, creating and terminating instances, managing SSH keys, and connecting over SSH. |
+| [Vast.ai](https://docs.vast.ai/api-reference/creating-instances-with-api) | `VASTAI_API`, `VASTAI_API_KEY` or `VAST_API_KEY` | Allow listing offers and instances, renting, attaching an instance SSH key and destroying instances. |
+| [RunPod](https://docs.runpod.io/get-started/credentials) | `RUNPOD_API` or `RUNPOD_API_KEY` | Allow catalog access and listing, creating and terminating pods. |
+
+Vast.ai uses verified on-demand hosts with a direct SSH port. The quote
+includes 120 GB of disk. Data transfers cost extra. RunPod uses Secure Cloud
+on-demand pods with a 120 GB container disk and no persistent volume.
+Studio requests a stop time at the rental deadline and separately requests
+termination during cleanup. Both workers verify the assigned hardware
+and compute rate before uploading match data. The host must stay online.
+Check the original provider console after a timeout or connection failure.
+An uncertain start blocks new rentals until cleanup can verify the outcome.
 
 Lambda pricing uses the API's USD rate per instance. The UI lists available
 single-GPU x86-64 machines with at least 24 GB of GPU memory, 32 GiB RAM and
@@ -140,8 +159,8 @@ and cache local hand-label scores. They never submit a job or change a machine.
 ./parallax dev gpu inference --provider lambda --json
 ```
 
-Auto checks both accounts independently. Use `--provider jarvis` or
-`--provider lambda` to check only that account. The star marks the recommendation.
+Auto checks configured providers independently. Limit the comparison with
+`--provider jarvis`, `--provider lambda`, `--provider vast` or `--provider runpod`. The star marks the recommendation.
 Only available USD offers qualify. On-demand is the default. Add `--allow-spot`
 for interruptible work with a restart plan. The single-GPU memory floor is
 24 GB for inference and replay generation for evaluation. Training defaults

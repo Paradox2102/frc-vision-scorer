@@ -323,6 +323,8 @@ def prepare(job, directory):
             "web/field/hindsight/weighted.py",
             "deploy/runpod/start_pool.sh",
             "deploy/runpod/cloud_provider.py",
+            "deploy/runpod/cloud_accounts.py",
+            "deploy/runpod/marketplace.py",
             "deploy/runpod/lambda_cloud.py",
         ]
     ):
@@ -845,7 +847,7 @@ def work(job):
 
     def update(**fields):
         if "rental_start" in fields:
-            # Both providers call this just before the one paid POST. A stop
+            # Each provider calls this just before its one paid request. A stop
             # during key registration or price refresh still prevents launch.
             with lock(BASE / "submit.lock", wait=True):
                 check()
@@ -937,16 +939,17 @@ def work(job):
             for path in directory.glob("inputs*.tar"):
                 path.unlink(missing_ok=True)
         if job["stage"] != "Waiting":
+            service = job["offer"]["provider"].removesuffix(" Cloud")
             cleanup_update(stage="Releasing rental and temporary key")
             try:
                 provider.release(job, cleanup_update)
-                if job["offer"]["provider"] == "Lambda Cloud":
+                if service in {"Lambda", "Vast.ai", "RunPod"}:
                     job.pop("reason", None)
             except Exception:  # noqa: BLE001 - persist terminal state for the dashboard
                 traceback.print_exc()
-                if job["offer"]["provider"] == "Lambda Cloud":
+                if service in {"Lambda", "Vast.ai", "RunPod"}:
                     job["reason"] = (
-                        "Lambda release unverified. Check the original account for "
+                        f"{service} release unverified. Check the original account for "
                         "this job's instance and SSH key. Cleanup retries automatically."
                     )
                 update(

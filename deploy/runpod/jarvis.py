@@ -6,6 +6,7 @@ import argparse
 import ipaddress
 import json
 import math
+import os
 import re
 import shlex
 import subprocess
@@ -20,8 +21,15 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def jl(*args):
+    if __package__:
+        from . import cloud_accounts
+    else:
+        import cloud_accounts
+
+    secret, _ = cloud_accounts.resolve("jarvis")
     result = subprocess.run(
         ["jl", *map(str, args), "--json"],
+        env={**os.environ, "JL_API_KEY": secret} if secret else None,
         capture_output=True,
         text=True,
         timeout=480 if args[0] == "create" and "--vm" in args else 90,

@@ -15,6 +15,7 @@ import {
   Badge,
 } from "@mantine/core";
 import "./cloud.css";
+import { CloudAccounts, providers } from "./CloudAccounts";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState, useEffect, useRef } from "react";
 import {
@@ -34,6 +35,8 @@ export type Offer = {
   region: string;
   spot: boolean;
   rate: number;
+  download_per_gb?: number;
+  upload_per_gb?: number;
   currency: string;
   vram: number;
 };
@@ -104,7 +107,7 @@ export const price = (o: Offer, n = o.rate) =>
   new Intl.NumberFormat("en-US", {
     style: "currency",
     currency: o.currency,
-    maximumFractionDigits: 3,
+    maximumFractionDigits: o.provider === "Vast.ai" ? 6 : 3,
   }).format(n);
 export const tier = (o: Offer) =>
   o.gpu + " · " + (o.spot ? "Spot" : "On demand") + " · " + o.region;
@@ -114,8 +117,25 @@ export const post = (body: unknown) => ({
   body: JSON.stringify(body),
 });
 const clock = (s?: number) => (s === undefined ? "—" : stamp(Math.round(s)));
-export const providers = ["Jarvis Labs", "Lambda Cloud"];
-export function LambdaWarning() {
+export function RentalWarning({ offer }: { offer: Offer }) {
+  if (offer.provider === "Jarvis Labs") return null;
+  if (offer.provider === "Vast.ai")
+    return (
+      <Alert color="orange" title="Vast.ai cleanup requires the local scorer">
+        Keep the scorer online until the instance is destroyed. Billing can
+        continue past the timer. Transfer costs are extra at{" "}
+        {price(offer, offer.download_per_gb)}/GB in and{" "}
+        {price(offer, offer.upload_per_gb)}/GB out.
+      </Alert>
+    );
+  if (offer.provider === "RunPod")
+    return (
+      <Alert color="orange" title="RunPod Secure Cloud">
+        Studio sets a stop time and deletes the pod after processing. Keep the
+        scorer online and verify termination in RunPod. Storage and transfer
+        charges may apply.
+      </Alert>
+    );
   return (
     <Alert color="orange" title="Lambda cleanup requires the local scorer">
       If the host sleeps, disconnects or stops running Parallax, billing can
@@ -300,33 +320,36 @@ export function ProcessVideo({
       <Button disabled={disabled} loading={loading} onClick={() => show(true)}>
         {replay ? "Reprocess video" : "Process video"}
       </Button>
-      <Modal
-        opened={open}
-        onClose={() => !busy && show(false)}
-        withCloseButton={!busy}
-        title={
-          <strong>
-            Process {m.label} · {m.key}
-          </strong>
-        }
-        size="lg"
-        centered
-      >
-        {open && (
-          <ChooseGPU
-            key={m.key}
-            setBusy={setBusy}
-            m={m}
-            matches={matches}
-            auto={auto}
-            overlay={overlay}
-            local={() => {
-              show(false);
-              local();
-            }}
-          />
-        )}
-      </Modal>
+      <Modal.Stack>
+        <Modal
+          stackId="process"
+          opened={open}
+          onClose={() => !busy && show(false)}
+          withCloseButton={!busy}
+          title={
+            <strong>
+              Process {m.label} · {m.key}
+            </strong>
+          }
+          size="lg"
+          centered
+        >
+          {open && (
+            <ChooseGPU
+              key={m.key}
+              setBusy={setBusy}
+              m={m}
+              matches={matches}
+              auto={auto}
+              overlay={overlay}
+              local={() => {
+                show(false);
+                local();
+              }}
+            />
+          )}
+        </Modal>
+      </Modal.Stack>
     </>
   );
 }
@@ -465,6 +488,7 @@ function ChooseGPU({
       </div>
       <Group justify="space-between">
         <Text fw={600}>Rent a cloud GPU</Text>
+        <CloudAccounts provider={provider} compact />
         <Button
           size="compact-xs"
           variant="subtle"
@@ -637,7 +661,7 @@ function ChooseGPU({
                 confirmed. This sends the recording, event roster, models,
                 scorer and calibration to a temporary instance.
               </Text>
-              {provider === "Lambda Cloud" && <LambdaWarning />}
+              <RentalWarning offer={offer} />
               {rates.data && <TransferHint models={rates.data.models} />}
               <LocalFallback checked={fallback} onChange={setFallback} />
               {blocked && !jobs.isPending && !jobs.error ? (

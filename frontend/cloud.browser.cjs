@@ -59,6 +59,16 @@ const { chromium } = require("playwright"),
     failed_at: i === 3 ? "Checking availability and rate" : undefined,
   }));
   let watch = { enabled: false };
+  const accountActions = [];
+  const accounts = ["Jarvis Labs", "Lambda Cloud", "Vast.ai", "RunPod"].map(
+    (provider, i) => ({
+      provider,
+      slug: ["jarvis", "lambda", "vast", "runpod"][i],
+      variable: ["JL_API_KEY", "LAMBDA_API_KEY", "VASTAI_API", "RUNPOD_API"][i],
+      source: "",
+      saved: false,
+    }),
+  );
   page.on("pageerror", (e) => errors.push(e.message));
   await page.route("**/*", async (r) => {
     const url = new URL(r.request().url()),
@@ -88,6 +98,20 @@ const { chromium } = require("playwright"),
           "dist/client" + (p.startsWith("/assets/") ? p : "/_shell.html"),
         ),
       });
+    }
+    if (p === "/api/cloud/accounts")
+      return r.fulfill({ json: { accounts, preview: false } });
+    if (p === "/api/cloud/accounts/runpod") {
+      const { action, key } = r.request().postDataJSON();
+      accountActions.push(action);
+      if (action === "save") assert.equal(key, "browser-fixture");
+      else assert.equal(key, undefined);
+      if (action !== "check")
+        Object.assign(accounts[3], {
+          source: action === "save" ? "Saved in Studio" : "",
+          saved: action === "save",
+        });
+      return r.fulfill({ json: { ok: true } });
     }
     if (failure && p.endsWith("/" + failure))
       return r.fulfill({
@@ -230,6 +254,35 @@ const { chromium } = require("playwright"),
     }
   };
   assert.equal(posts.length, 0);
+  await button("GPU accounts").click();
+  await button(/RunPod/).click();
+  const field = page.getByLabel("API key", { exact: true });
+  assert.equal(await field.getAttribute("type"), "password");
+  await field.fill("browser-fixture");
+  await button(/Vast.ai/).click();
+  assert.equal(await field.inputValue(), "");
+  await button(/RunPod/).click();
+  await field.fill("browser-fixture");
+  await button("Save key").click();
+  await page.getByText(/Key saved/).waitFor();
+  assert.equal(await field.inputValue(), "");
+  await button("Check access").click();
+  await page.getByText(/Read access confirmed/).waitFor();
+  assert.equal(
+    await page.evaluate(() =>
+      JSON.stringify([localStorage, sessionStorage]).includes(
+        "browser-fixture",
+      ),
+    ),
+    false,
+  );
+  await button("Remove key").click();
+  await button("Confirm removal").click();
+  await page.getByText(/Saved key removed/).waitFor();
+  assert.deepEqual(accountActions, ["save", "check", "remove"]);
+  assert.equal(posts.length, 0);
+  await page.keyboard.press("Escape");
+  await field.waitFor({ state: "hidden" });
   await page.getByRole("combobox", { name: "Limit per match" }).click();
   assert.equal(await page.getByRole("option").count(), 2);
   await page.keyboard.press("Escape");
@@ -255,6 +308,15 @@ const { chromium } = require("playwright"),
   await page.getByText(/is already in the queue/).waitFor();
   assert.ok(await button(/Queue 1 match/).isDisabled());
   await go("/admin");
+  await button("GPU accounts").click();
+  await button(/Vast.ai/).click();
+  await page.getByText(/VASTAI_API/).waitFor();
+  await page.keyboard.press("Escape");
+  await field.waitFor({ state: "hidden" });
+  await page.getByRole("combobox", { name: "Provider" }).click();
+  for (const a of accounts)
+    await page.getByRole("option", { name: a.provider }).waitFor();
+  await page.keyboard.press("Escape");
   await button(/Existing \+ new/).click();
   await page.getByPlaceholder("Choose an available GPU").click();
   await page.getByRole("option").first().click();

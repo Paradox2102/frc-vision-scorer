@@ -141,6 +141,10 @@ FRC_HOST=127.0.0.1 SAM3_VIEW_PROCESSES=1 PARALLEL_ANALYSIS=1 .venv/bin/python we
 
 ## Running in the Cloud
 
+For Studio, open **Admin → GPU accounts** and [configure a provider](../deploy/runpod/JARVIS.md#provider-setup).
+Use **Process video** to rent for a single match, or [enable event watch](cloud-reliability.md#reuse-gpus-between-matches)
+to reuse up to four rentals across matches. The standalone deployment CLI below uses its own environment settings.
+
 For a single reference match on a dedicated Jarvis Labs container, see
 [Jarvis Labs setup, run and import](../deploy/runpod/JARVIS.md).
 

@@ -33,7 +33,7 @@ def add_commands(parser):
     plan = cmds.add_parser("gpu", help="Compare live GPU offers without renting")
     plan.add_argument("workload", choices=("inference", "evaluation", "training"))
     plan.add_argument(
-        "--provider", choices=("auto", "jarvis", "lambda"), default="auto"
+        "--provider", choices=("auto", "jarvis", "lambda", "vast", "runpod"), default="auto"
     )
     plan.add_argument(
         "--min-vram", type=int, help="Minimum GB (default 24, training 48)"

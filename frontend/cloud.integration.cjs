@@ -137,6 +137,12 @@ assert.match(base, /^http:\/\/127\.0\.0\.1:\d+$/);
     assert.ok(await button("Review automation").isDisabled());
   } else if (step === "single") {
     await button("Process video").first().click();
+    await chooseProvider("Vast.ai");
+    await page.getByText(/Vast.ai cleanup requires/).waitFor();
+    await button(/Rent RTX 4090/).waitFor();
+    await chooseProvider("RunPod");
+    await page.getByText(/RunPod Secure Cloud/).waitFor();
+    await button(/Rent RTX 4090/).waitFor();
     await chooseProvider("Lambda Cloud");
     await button(/Rent A10/).waitFor();
     await page.getByText(/billing can continue past the timer/).waitFor();

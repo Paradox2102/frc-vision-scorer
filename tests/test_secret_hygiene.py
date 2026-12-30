@@ -27,6 +27,7 @@ def test_secret_files_ignored(tmp_path):
         "dev.pem",
         ".parallax-dev/cloud/example/identity",
         ".parallax-dev/cloud/example/worker.log",
+        ".parallax-dev/cloud-accounts/runpod.key",
         "frc_scorer.db-wal",
         "frc_scorer.db.bak-swarm",
         "google/client_secret_example.json",
@@ -58,4 +59,11 @@ def test_secret_placeholders_are_empty():
             found.add(name)
             if value.strip() or name.startswith("VITE_"):
                 raise AssertionError(f"Use a blank server-side placeholder for {name}")
-    assert {"TBA_API_KEY", "HF_TOKEN", "JL_API_KEY", "LAMBDA_API_KEY"} <= found
+    assert {
+        "TBA_API_KEY",
+        "HF_TOKEN",
+        "JL_API_KEY",
+        "LAMBDA_API_KEY",
+        "RUNPOD_API",
+        "VASTAI_API",
+    } <= found

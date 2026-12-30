@@ -1,5 +1,6 @@
 """Offline Lambda Cloud lifecycle contracts. No real key, network or rental."""
 
+import os
 import shlex
 import subprocess
 
@@ -35,7 +36,9 @@ def inventory(*rows):
 
 
 @pytest.fixture(autouse=True)
-def offline(monkeypatch):
+def offline(monkeypatch, tmp_path):
+    monkeypatch.setattr(lc.cloud_accounts, "ROOT", tmp_path)
+
     def unexpected(*args, **kw):
         pytest.fail("Unexpected network request or subprocess")
 
@@ -76,7 +79,7 @@ def test_credential_precedence(monkeypatch, tmp_path):
     assert lc.token() == "shared-fixture"
     private.unlink()
     assert lc.token() == "shared-fixture"
-    assert not private.exists() and "LAMBDA_API_KEY" not in lc.os.environ
+    assert not private.exists() and "LAMBDA_API_KEY" not in os.environ
 
 
 @pytest.mark.parametrize(

@@ -1,17 +1,16 @@
-"""Lambda Cloud on-demand API. Secrets and full API responses stay off disk."""
+"""Lambda Cloud on-demand API. Never log secrets or full API responses."""
 
 import fcntl
 import ipaddress
 import json
-import os
 import re
 import subprocess
 import sys
 import time
 
 import httpx
-from dotenv import dotenv_values
 
+from . import cloud_accounts
 from .jarvis import ROOT
 
 API = "https://cloud.lambda.com/api/v1"
@@ -50,14 +49,7 @@ def keychain_token():
 
 
 def token():
-    """Keep explicit process and checkout settings ahead of the shared default."""
-    return (
-        os.environ.get("LAMBDA_API_KEY", "").strip()
-        or (
-            dotenv_values(ROOT / ".env", interpolate=False).get("LAMBDA_API_KEY") or ""
-        ).strip()
-        or keychain_token()
-    )
+    return cloud_accounts.resolve("lambda", root=ROOT)[0]
 
 
 def throttle(path):

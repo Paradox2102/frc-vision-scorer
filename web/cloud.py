@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import time
 import uuid
@@ -15,8 +16,10 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from starlette.concurrency import run_in_threadpool
+from starlette.responses import JSONResponse
 
-from deploy.runpod import cloud_pool, lambda_cloud
+from deploy.runpod import cloud_accounts, cloud_pool, jarvis, lambda_cloud, marketplace
 from deploy.runpod import cloud_run as runs
 from deploy.runpod.cloud_provider import quote
 from deploy.runpod.jarvis import MATCH
@@ -59,6 +62,107 @@ async def lifespan(_app):
 router = APIRouter(
     prefix="/api/cloud", dependencies=[Depends(local)], lifespan=lifespan
 )
+
+
+def account_info(slug):
+    name, names = cloud_accounts.PROVIDERS[slug]
+    _, source = cloud_accounts.resolve(slug)
+    info = {
+        "slug": slug,
+        "provider": name,
+        "variable": names[0],
+        "source": source,
+        "saved": source == "Saved in Studio",
+    }
+    if slug == "jarvis":
+        info.update(cli=bool(shutil.which("jl")), guard=watch.timeouts(name)["guard"])
+    return info
+
+
+@router.get("/accounts")
+def accounts(request: Request):
+    # No provider requests merely for opening the panel.
+    try:
+        data = [account_info(slug) for slug in cloud_accounts.PROVIDERS]
+    except (OSError, UnicodeError):
+        raise HTTPException(
+            503, "Check the scorer's private account file permissions."
+        ) from None
+    return JSONResponse(
+        {
+            "accounts": data,
+            "preview": getattr(request.app.state, "cloud_preview", False),
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def edit_account(slug, body):
+    name = cloud_accounts.PROVIDERS[slug][0]
+    action = body.get("action")
+    if action == "check":
+        try:
+            if slug == "jarvis":
+                jarvis.jl("status")["user"]["user_id"]
+            elif slug == "lambda":
+                lambda_cloud.request("GET", "/instance-types")["data"]
+            else:
+                marketplace.instances(slug)
+        except (lambda_cloud.Unavailable, marketplace.Unavailable) as exc:
+            raise HTTPException(503, str(exc)) from None
+        except (
+            OSError,
+            subprocess.SubprocessError,
+            ValueError,
+            KeyError,
+            TypeError,
+            AttributeError,
+        ):
+            raise HTTPException(
+                503, f"Could not check {name}. Verify your credentials and connection."
+            ) from None
+    elif action in ("save", "remove"):
+        runs.BASE.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with runs.lock(runs.BASE / "submit.lock", wait=True):
+            policy = watch.read()
+            if (
+                policy["enabled"]
+                and policy["expires"] > time.time()
+                and policy["offer"]["provider"] == name
+            ) or any(
+                j["offer"]["provider"] == name and j["stage"] not in runs.END
+                for j in runs.history()
+            ):
+                raise HTTPException(
+                    409,
+                    "Stop this provider’s watch and wait for all runs and cleanup to finish first.",
+                )
+            cloud_accounts.store(
+                slug, body.get("key", "") if action == "save" else None
+            )
+    else:
+        raise HTTPException(400, "Choose save, check or remove.")
+    return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/accounts/{slug}")
+async def change_account(slug: str, request: Request):
+    # Avoid validation errors that echo the submitted key back to the browser.
+    if slug not in cloud_accounts.PROVIDERS:
+        raise HTTPException(404, "Unknown GPU account.")
+    try:
+        body = await request.json()
+        if not isinstance(body, dict) or (
+            body.get("action") == "save" and not body.get("key")
+        ):
+            raise ValueError()
+        return await run_in_threadpool(edit_account, slug, body)
+    except (ValueError, RecursionError):
+        raise HTTPException(400, "Enter one valid API key without spaces.") from None
+    except OSError:
+        raise HTTPException(
+            503, "Check the scorer's private account file permissions."
+        ) from None
 
 
 def readable_size(path):
@@ -150,14 +254,22 @@ def offers(provider: str | None = None, vm: bool = False):
         if provider == "Lambda Cloud" and not lambda_cloud.token():
             raise HTTPException(
                 503,
-                "Lambda Cloud is not configured. Set LAMBDA_API_KEY in the private .env at the project root, then refresh rates.",
+                "Lambda Cloud is not configured. Open GPU accounts or set LAMBDA_API_KEY in the private root .env, then refresh rates.",
             )
         if vm:
             return runs.PROVIDERS[provider].rates(vm=True)
         return runs.PROVIDERS[provider].rates()
-    except lambda_cloud.Unavailable as e:
+    except (lambda_cloud.Unavailable, marketplace.Unavailable) as e:
         raise HTTPException(503, str(e)) from None
-    except (subprocess.SubprocessError, OSError, KeyError, ValueError, TypeError):
+    except (
+        subprocess.SubprocessError,
+        OSError,
+        KeyError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        OverflowError,
+    ):
         raise HTTPException(
             503,
             f"Could not check {provider} rates. Check the local account and connection.",
@@ -260,7 +372,7 @@ def dispatch(available):
 
 def retry_cleanup(job):
     # Native rentals already have a dedicated monitor. A key-only failure
-    # before create, Lambda or a separate guard needs the worker cleanup path.
+    # before create, an API rental or a separate guard needs the worker cleanup path.
     if job.get("native_account") and job.get("rental_start"):
         return
     if time.time() < job.get("cleanup_retry_at", 0):
@@ -272,7 +384,7 @@ def retry_cleanup(job):
         # and release. Never create a replacement for a missing lock inode.
         worker = directory / "worker.lock"
         if (
-            job["offer"]["provider"] != "Lambda Cloud"
+            job["offer"]["provider"] not in {"Lambda Cloud", "RunPod", "Vast.ai"}
             or not (
                 job.get("key_pending")
                 or (job.get("rental_start") and not job.get("released"))
@@ -290,11 +402,12 @@ def retry_cleanup(job):
             if latest != job:
                 return
             if orphan:
+                service = job["offer"]["provider"].removesuffix(" Cloud")
                 job.update(
                     stage="Cleanup required",
                     cleanup_failed=True,
-                    failed_at=job.get("failed_at") or "Lambda worker interrupted",
-                    reason="Worker exited. Verifying Lambda instance and key release.",
+                    failed_at=job.get("failed_at") or f"{service} worker interrupted",
+                    reason=f"Worker exited. Verifying {service} instance and key release.",
                 )
             runs.save(job, cleanup_retry_at=time.time() + 60)
     except BlockingIOError:

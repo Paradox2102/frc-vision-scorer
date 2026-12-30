@@ -45,6 +45,8 @@ def inventory(monkeypatch, tmp_path):
     monkeypatch.setattr(gpu.lambda_cloud, "token", lambda: "fixture")
     monkeypatch.setattr(gpu.PROVIDERS["Jarvis Labs"], "rates", lambda: jarvis)
     monkeypatch.setattr(gpu.PROVIDERS["Lambda Cloud"], "rates", lambda: cloud)
+    for provider in ("Vast.ai", "RunPod"):
+        monkeypatch.setattr(gpu.PROVIDERS[provider], "rates", list)
     return jarvis, cloud
 
 
@@ -454,3 +456,11 @@ def test_recovered_replay_only_contributes_accuracy(
     row = plan("evaluation", "--provider", "jarvis")["recommendation"]
     assert row["history_samples"] == 1 and row["seconds"] == 600
     assert row["accuracy"]["runs"] == 1 and row["accuracy"]["label_correct"] == 1
+
+
+@pytest.mark.parametrize("slug", ["vast", "runpod"])
+def test_marketplace_comparison(monkeypatch, inventory, slug):
+    name = gpu.NAMES[slug]
+    offer = inventory[0][0] | {"provider": name}
+    monkeypatch.setattr(gpu.PROVIDERS[name], "rates", lambda: [offer])
+    assert plan("inference", "--provider", slug)["recommendation"]["provider"] == name

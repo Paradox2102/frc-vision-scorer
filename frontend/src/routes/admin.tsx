@@ -25,6 +25,7 @@ import {
   IconRefresh,
   IconLock,
 } from "@tabler/icons-react";
+import { CloudAccounts } from "../CloudAccounts";
 import { Workspace, useCalibration, cameraName } from "../Workspace";
 import { api, reviewUrl, type Competition } from "../model";
 import {
@@ -33,7 +34,7 @@ import {
   post,
   type Offer,
   ProviderSelect,
-  LambdaWarning,
+  RentalWarning,
   useRates,
   useApproval,
   TransferHint,
@@ -257,6 +258,7 @@ function Admin({ event }: { event: Competition }) {
                   ? "Watching " + policy.event
                   : "Automation off"}
           </Badge>
+          <CloudAccounts provider={provider} />
           <Button
             component="a"
             href="/analyze#cloud"
@@ -952,9 +954,8 @@ function Admin({ event }: { event: Competition }) {
                     automatic runs stop the watch for review.
                   </Text>
                   <Text size="sm" c="dimmed">
-                    Provider credentials stay on this machine. Configure Jarvis
-                    Labs with the local CLI or Lambda Cloud with LAMBDA_API_KEY
-                    in the private root .env.
+                    Open GPU accounts to save a provider key or check access.
+                    Review the rate and budget before enabling event watch.
                   </Text>
                 </Stack>
               </section>
@@ -1008,7 +1009,7 @@ function Admin({ event }: { event: Competition }) {
                 ? "Local SAM 3 upload allowed on every start."
                 : "Require verified SAM 3 download."}
             </Text>
-            {offer.provider === "Lambda Cloud" && <LambdaWarning />}
+            <RentalWarning offer={offer} />
             {reuse && (
               <Alert color="blue" title="Reuse GPUs between matches">
                 Up to {slots} {slots === 1 ? "GPU" : "GPUs"} at a time. Each

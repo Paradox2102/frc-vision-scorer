@@ -142,3 +142,62 @@ test("zone times follow phase selection and never count an entire tracking gap",
   assert.deepEqual(zones([track], "Teleop", 0.24), [0, 1, 0]);
   assert.deepEqual(zones([track], "Endgame", 0.24), [0, 0, 1]);
 });
+
+import { benchmark, defenseFrequency, playoff } from "./src/scoutStats.ts";
+test("profile rankings pool matches, respect ties and require three observations", () => {
+  const row = (...values) => ({
+    matches: values.map((total_points) => ({
+      total_points,
+      max_sustained_mps: total_points,
+    })),
+  });
+  const events = [
+    { a: row(0, 2, 2), b: row(2, 2, 2), c: row(9, 9, 9), d: row(90) },
+    { a: row(4, null) },
+  ];
+  const points = measure("total_points_per_match");
+  assert.deepEqual(benchmark(events, "a", points), {
+    n: 2,
+    count: 4,
+    rank: 2,
+    peers: [2, 2, 9],
+  });
+  assert.equal(benchmark(events, "d", points).rank, null);
+  assert.equal(benchmark(events, "e", points).n, null);
+  assert.equal(
+    benchmark([{ a: row(1, 2, 10) }], "a", measure("max_sustained_mps")).n,
+    2,
+  );
+});
+test("defense distinguishes missing observations, zeros, thresholds and playoffs", () => {
+  const row = {
+    matches: [
+      { match_key: "a_qm1", def_s: 0 },
+      { match_key: "a_qm2", def_s: 30, counted: false },
+      { match_key: "a_sf2m1", def_s: 10 },
+    ],
+  };
+  const d = defenseFrequency(row, measure("def_s_per_match"), 10);
+  assert.equal(d.count, 2);
+  assert.equal(d.hits, 1);
+  assert.equal(d.items[1].seconds, null);
+  assert.deepEqual(
+    d.items.map((m) => playoff(m.key)),
+    [false, false, true],
+  );
+});
+
+test("event benchmark respects the API's rounding and low coverage", () => {
+  const f = measure("auto_points_per_match");
+  const a = {
+    auto_points_per_match: 10.4,
+    matches: [10, 11, 10].map((auto_points) => ({ auto_points })),
+  };
+  const b = { auto_points_per_match: 12.3, matches: [{ auto_points: 12.3 }] };
+  assert.deepEqual(benchmark([{ a, b }], "a", f), {
+    n: 10.4,
+    count: 3,
+    rank: 1,
+    peers: [10.4],
+  });
+});

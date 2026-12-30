@@ -13,6 +13,7 @@ import {
 } from "./trends";
 import {
   qualificationSplit,
+  playoff,
   axisLimit,
   formatStat,
   matchValue,
@@ -619,10 +620,13 @@ export function MatchBars({
       </div>
       {sections.map(({ event, items, aggregate, change }) => (
         <div key={event.event_key}>
-          {sections.length > 1 && (
+          {(sections.length > 1 || split) && (
             <div className="line">
               <b>{event.event_name}</b>
-              <small>Event value {formatStat(aggregate, focus.percent)}</small>
+              <small>
+                {split ? "Average hub points" : "Event value"}{" "}
+                {formatStat(aggregate, focus.percent)}
+              </small>
             </div>
           )}
           {change && (
@@ -648,6 +652,16 @@ export function MatchBars({
               <span>0</span>
             </div>
             <div className="bar-grid">
+              {split &&
+                aggregate !== null &&
+                aggregate > 0 &&
+                (items.length > 3 || sections.length > 1) && (
+                  <span
+                    aria-hidden="true"
+                    className="bar-average"
+                    style={{ top: 130 * (1 - aggregate / max) }}
+                  />
+                )}
               {items.map(({ match: m, n }) => {
                 const parts =
                   split &&
@@ -676,7 +690,11 @@ export function MatchBars({
                     openDelay={100}
                     events={{ hover: true, focus: true, touch: false }}
                   >
-                    <a href={matchLink(m.match_key)} aria-label={caption}>
+                    <a
+                      href={matchLink(m.match_key)}
+                      data-playoff={playoff(m.match_key)}
+                      aria-label={caption}
+                    >
                       <span className="bar-space">
                         <span
                           className="bar-shape"
@@ -716,8 +734,19 @@ export function MatchBars({
         </div>
       ))}
       <small>
+        {split &&
+          sections.some(
+            (s) =>
+              s.aggregate !== null &&
+              s.aggregate > 0 &&
+              (s.items.length > 3 || sections.length > 1),
+          ) &&
+          "The dashed line marks the team’s event average. "}
         Open a match to review its replay. A dash means the measurement is
-        unavailable.
+        unavailable.{" "}
+        {sections.some((s) =>
+          s.items.some((i) => playoff(i.match.match_key)),
+        ) && "Underlined match labels indicate playoffs."}
       </small>
     </div>
   );

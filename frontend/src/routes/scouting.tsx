@@ -6,6 +6,7 @@ import {
 } from "../ScoutCharts";
 import { EventPicker } from "../EventPicker";
 import { FieldViews } from "../FieldViews";
+import { TeamProfile } from "../TeamProfile";
 import { createFileRoute } from "@tanstack/react-router";
 import { useQuery, useQueries } from "@tanstack/react-query";
 import { useState, useEffect } from "react";
@@ -42,7 +43,13 @@ export const Route = createFileRoute("/scouting")({
   validateSearch: (s: Record<string, unknown>) => ({
     event: s.event ? String(s.event) : undefined,
     team: s.team ? String(s.team) : undefined,
-    view: s.view === "compare" || s.view === "table" ? s.view : undefined,
+    view:
+      s.view === "compare" ||
+      s.view === "table" ||
+      s.view === "team" ||
+      s.view === "spread"
+        ? s.view
+        : undefined,
     versus:
       typeof s.versus === "string" || typeof s.versus === "number"
         ? String(s.versus)
@@ -161,6 +168,13 @@ function Scouts() {
   const eventKey =
     search.event || current.data?.event_key || events.data?.[0]?.event_key;
   const ev = events.data?.find((e) => e.event_key === eventKey);
+  const saved = useQuery({
+    queryKey: ["saved", eventKey],
+    enabled: !!ev && current.data?.event_key !== eventKey,
+    queryFn: () =>
+      api<Competition>("/api/event/saved/" + encodeURIComponent(eventKey!)),
+    retry: false,
+  });
   const base = "/api/scouting/" + encodeURIComponent(eventKey || "");
   const roster = useQuery({
     queryKey: ["teams", eventKey],
@@ -201,7 +215,7 @@ function Scouts() {
   const name = (t: string) =>
     current.data?.event_key === eventKey
       ? current.data?.teams?.[t]?.name
-      : undefined;
+      : saved.data?.teams?.[t]?.name;
   const allIds = teams.map(id);
   const others = [...new Set(search.versus?.split(",") || [])]
     .filter((t) => t !== team && allIds.includes(t))
@@ -209,7 +223,14 @@ function Scouts() {
   const focus =
     group.fields.find((f) => f.key === search.measure) || group.fields[0];
   const spread = group.key !== "announcer";
-  const view = search.view || (spread ? "spread" : "table");
+  const view =
+    search.view ||
+    (search.event && search.team && !search.metric && !search.versus
+      ? "team"
+      : spread
+        ? "spread"
+        : "table");
+  const profile = view === "team";
   const list = teams.filter((t) =>
     (id(t) + " " + (name(id(t)) || ""))
       .toLowerCase()
@@ -225,21 +246,30 @@ function Scouts() {
   });
   const set = (options: Partial<typeof search>) =>
     nav({
-      search: { ...search, event: eventKey, team, ...options },
+      search: { ...search, event: eventKey, team, view, ...options },
       resetScroll: false,
     });
-  const selectTeam = (next: string) => {
+  const selectTeam = (next: string, openProfile = false) => {
     const swap = others
       .map((t) => (t === next ? team : t))
       .filter((t) => t !== next && allIds.includes(t));
-    set({ team: next, versus: swap.join(",") || undefined });
+    set({
+      team: next,
+      view: openProfile ? "team" : view,
+      versus: swap.join(",") || undefined,
+    });
   };
   useEffect(() => {
-    document.title = "Parallax · Scouting";
+    document.title = profile
+      ? "Parallax · Team " + team
+      : "Parallax · Scouting";
     document
       .querySelector("#teamList [aria-current=true]")
       ?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [team, roster.isPending]);
+  }, [team, roster.isPending, profile]);
+  useEffect(() => {
+    if (profile) document.querySelector("main.scout")?.scrollTo(0, 0);
+  }, [team, profile]);
   const matchLink = (key: string) =>
     "/?" + new URLSearchParams({ match: key, team });
   const active = ev?.event_name || current.data?.event_name || eventKey;
@@ -273,6 +303,7 @@ function Scouts() {
           set({
             event,
             team: undefined,
+            view: undefined,
             scope: undefined,
             versus: undefined,
             metric: undefined,
@@ -316,7 +347,7 @@ function Scouts() {
                 <button
                   key={id(t)}
                   aria-current={team === id(t)}
-                  onClick={() => selectTeam(id(t))}
+                  onClick={() => selectTeam(id(t), view !== "compare")}
                 >
                   <div className="line">
                     <b>{id(t)}</b>
@@ -339,10 +370,30 @@ function Scouts() {
                     ? "match with a replay"
                     : "matches with replays"}
                 </small>
-                <h1>Scouting</h1>
-                <MatchCoverage event={ev} metric={metric.data} />
+                <h1>
+                  {profile ? (
+                    <>
+                      <span className="team-number">{team}</span>{" "}
+                      {name(team) || "Team profile"}
+                    </>
+                  ) : (
+                    "Scouting"
+                  )}
+                </h1>
+                {!profile && <MatchCoverage event={ev} metric={metric.data} />}
               </div>
               <div className="buttons">
+                {team && (
+                  <Button
+                    onClick={() =>
+                      set({
+                        view: profile ? (spread ? "spread" : "table") : "team",
+                      })
+                    }
+                  >
+                    {profile ? "Event comparison" : "Team profile · " + team}
+                  </Button>
+                )}
                 <CopyButton
                   value={
                     window.location.origin +
@@ -351,9 +402,11 @@ function Scouts() {
                       event: ev.event_key,
                       team,
                       metric: group.label,
-                      measure: focus.key,
+                      measure: profile
+                        ? search.measure || "total_points_per_match"
+                        : focus.key,
                       ...(season ? { scope: "season" } : {}),
-                      ...(search.view ? { view: search.view } : {}),
+                      view,
                       ...(others.length ? { versus: others.join(",") } : {}),
                     })
                   }
@@ -382,162 +435,170 @@ function Scouts() {
               <Alert>This season has no comparison metrics yet.</Alert>
             ) : (
               <>
-                <section
-                  className={view === "spread" ? "board plot-board" : "board"}
-                >
-                  <div className="line">
-                    <h2>Event comparison</h2>
-                    <SegmentedControl
-                      size="xs"
-                      aria-label="Event view"
-                      value={view}
-                      data={[
-                        ...(spread
-                          ? [{ value: "spread", label: "Box plot" }]
-                          : []),
-                        { value: "compare", label: "Compare teams" },
-                        { value: "table", label: "Table" },
-                      ]}
-                      onChange={(v) =>
-                        set({ view: v === "spread" ? undefined : v })
-                      }
-                    />
-                  </div>
-                  <div className="scout-controls">
-                    <Select
-                      aria-label="Compare metric"
-                      allowDeselect={false}
-                      data={available.map((g) => g.label)}
-                      value={group.label}
-                      onChange={(v) => {
-                        setSort("");
-                        desc(true);
-                        set({ metric: v || undefined, measure: undefined });
-                      }}
-                    />
-                    {view === "spread" && (
-                      <Select
-                        aria-label="Chart measure"
-                        allowDeselect={false}
-                        data={group.fields.map((f) => ({
-                          value: f.key,
-                          label: f.label,
-                        }))}
-                        value={focus.key}
-                        onChange={(v) => set({ measure: v || undefined })}
+                {!profile && (
+                  <section
+                    className={view === "spread" ? "board plot-board" : "board"}
+                  >
+                    <div className="line">
+                      <h2>Event comparison</h2>
+                      <SegmentedControl
+                        size="xs"
+                        aria-label="Event view"
+                        value={view}
+                        data={[
+                          ...(spread
+                            ? [{ value: "spread", label: "Box plot" }]
+                            : []),
+                          { value: "compare", label: "Compare teams" },
+                          { value: "table", label: "Table" },
+                        ]}
+                        onChange={(v) => set({ view: v })}
                       />
-                    )}
-                  </div>
-                  {metric.error ? (
-                    <Alert color="red">Metric unavailable</Alert>
-                  ) : metric.isPending ? (
-                    <p className="chart-loading" role="status">
-                      <Loader size="sm" />
-                      Loading {group.label.toLowerCase()} for {ev.n_matches}{" "}
-                      {ev.n_matches === 1 ? "match" : "matches"}…
-                    </p>
-                  ) : view === "spread" ? (
-                    <MatchSpread
-                      followTeam={!!search.team}
-                      key={ev.event_key + focus.key}
-                      field={focus}
-                      teams={list.map(id)}
-                      rows={rows}
-                      team={team}
-                      name={name}
-                      select={selectTeam}
-                    />
-                  ) : view === "compare" ? (
-                    <CompareTeams
-                      teams={allIds}
-                      rows={rows}
-                      team={team}
-                      name={name}
-                      select={selectTeam}
-                      fields={group.fields}
-                      others={others}
-                      setOthers={(ids) =>
-                        set({ versus: ids.join(",") || undefined })
-                      }
-                    />
-                  ) : (
-                    <div className="boardscroll">
-                      <table>
-                        <thead>
-                          <tr>
-                            <th>Team</th>
-                            <th>Counted</th>
-                            {group.fields.map((f) => (
-                              <th
-                                key={f.key}
-                                aria-sort={
-                                  order === f
-                                    ? descending
-                                      ? "descending"
-                                      : "ascending"
-                                    : "none"
-                                }
-                              >
-                                <button
-                                  onClick={() => {
-                                    setSort(f.key);
-                                    desc(order === f ? !descending : true);
-                                  }}
-                                >
-                                  {f.label}
-                                  {order === f && (
-                                    <IconChevronDown
-                                      size={13}
-                                      style={{
-                                        transform: descending
-                                          ? ""
-                                          : "rotate(180deg)",
-                                      }}
-                                    />
-                                  )}
-                                </button>
-                              </th>
-                            ))}
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {sorted.map((t) => {
-                            const n = id(t),
-                              row = rows[n];
-                            return (
-                              <tr
-                                key={n}
-                                aria-selected={team === n}
-                                onClick={() => selectTeam(n)}
-                              >
-                                <td>
-                                  <button>{n}</button> <small>{name(n)}</small>
-                                </td>
-                                <td>
-                                  {row?.n_counted ?? "—"} / {t.n_matches}
-                                </td>
-                                {group.fields.map((f) => (
-                                  <td key={f.key}>
-                                    {number(
-                                      value(row, f),
-                                      f.percent ? "%" : "",
-                                    )}
-                                  </td>
-                                ))}
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
                     </div>
-                  )}
-                  {view === "table" && (
-                    <small>
-                      Counted matches / processed matches. Select a team in the
-                      sidebar or table. Values are estimates.
-                    </small>
-                  )}
-                </section>
+                    <div className="scout-controls">
+                      <Select
+                        aria-label="Compare metric"
+                        allowDeselect={false}
+                        data={available.map((g) => g.label)}
+                        value={group.label}
+                        onChange={(v) => {
+                          setSort("");
+                          desc(true);
+                          set({
+                            metric: v || undefined,
+                            measure: undefined,
+                            view:
+                              v === "Commentary" && view === "spread"
+                                ? "table"
+                                : view,
+                          });
+                        }}
+                      />
+                      {view === "spread" && (
+                        <Select
+                          aria-label="Chart measure"
+                          allowDeselect={false}
+                          data={group.fields.map((f) => ({
+                            value: f.key,
+                            label: f.label,
+                          }))}
+                          value={focus.key}
+                          onChange={(v) => set({ measure: v || undefined })}
+                        />
+                      )}
+                    </div>
+                    {metric.error ? (
+                      <Alert color="red">Metric unavailable</Alert>
+                    ) : metric.isPending ? (
+                      <p className="chart-loading" role="status">
+                        <Loader size="sm" />
+                        Loading {group.label.toLowerCase()} for {ev.n_matches}{" "}
+                        {ev.n_matches === 1 ? "match" : "matches"}…
+                      </p>
+                    ) : view === "spread" ? (
+                      <MatchSpread
+                        followTeam={!!search.team}
+                        key={ev.event_key + focus.key}
+                        field={focus}
+                        teams={list.map(id)}
+                        rows={rows}
+                        team={team}
+                        name={name}
+                        select={selectTeam}
+                      />
+                    ) : view === "compare" ? (
+                      <CompareTeams
+                        teams={allIds}
+                        rows={rows}
+                        team={team}
+                        name={name}
+                        select={selectTeam}
+                        fields={group.fields}
+                        others={others}
+                        setOthers={(ids) =>
+                          set({ versus: ids.join(",") || undefined })
+                        }
+                      />
+                    ) : (
+                      <div className="boardscroll">
+                        <table>
+                          <thead>
+                            <tr>
+                              <th>Team</th>
+                              <th>Counted</th>
+                              {group.fields.map((f) => (
+                                <th
+                                  key={f.key}
+                                  aria-sort={
+                                    order === f
+                                      ? descending
+                                        ? "descending"
+                                        : "ascending"
+                                      : "none"
+                                  }
+                                >
+                                  <button
+                                    onClick={() => {
+                                      setSort(f.key);
+                                      desc(order === f ? !descending : true);
+                                    }}
+                                  >
+                                    {f.label}
+                                    {order === f && (
+                                      <IconChevronDown
+                                        size={13}
+                                        style={{
+                                          transform: descending
+                                            ? ""
+                                            : "rotate(180deg)",
+                                        }}
+                                      />
+                                    )}
+                                  </button>
+                                </th>
+                              ))}
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {sorted.map((t) => {
+                              const n = id(t),
+                                row = rows[n];
+                              return (
+                                <tr
+                                  key={n}
+                                  aria-selected={team === n}
+                                  onClick={() => selectTeam(n)}
+                                >
+                                  <td>
+                                    <button>{n}</button>{" "}
+                                    <small>{name(n)}</small>
+                                  </td>
+                                  <td>
+                                    {row?.n_counted ?? "—"} / {t.n_matches}
+                                  </td>
+                                  {group.fields.map((f) => (
+                                    <td key={f.key}>
+                                      {number(
+                                        value(row, f),
+                                        f.percent ? "%" : "",
+                                      )}
+                                    </td>
+                                  ))}
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                    {view === "table" && (
+                      <small>
+                        Counted matches / processed matches. Select a team in
+                        the sidebar or table. Values are estimates.
+                      </small>
+                    )}
+                  </section>
+                )}
                 {unprocessed && (
                   <section className="board">
                     <h2>
@@ -564,6 +625,7 @@ function Scouts() {
                 {team && (!unprocessed || season) && (
                   <Profile
                     key={ev.event_key + team}
+                    profile={profile}
                     team={team}
                     name={name(team)}
                     event={ev}
@@ -573,7 +635,15 @@ function Scouts() {
                     rows={rows}
                     season={season}
                     measure={search.measure}
-                    setMeasure={(measure) => set({ measure })}
+                    setMeasure={(measure) =>
+                      set({
+                        measure,
+                        metric:
+                          available.find((g) =>
+                            g.fields.some((f) => f.key === measure),
+                          )?.label ?? group.label,
+                      })
+                    }
                     setSeason={(s) => set({ scope: s ? "season" : undefined })}
                     matchLink={matchLink}
                     classic={classic}
@@ -588,6 +658,7 @@ function Scouts() {
   );
 }
 function Profile({
+  profile,
   team,
   name,
   event,
@@ -602,6 +673,7 @@ function Profile({
   matchLink,
   classic,
 }: {
+  profile: boolean;
   team: string;
   name?: string;
   event: EventInfo;
@@ -616,14 +688,15 @@ function Profile({
   matchLink: (k: string) => string;
   classic: string;
 }) {
-  const others = season
-    ? events.filter(
-        (e) =>
-          e.year === event.year &&
-          e.event_key !== event.event_key &&
-          e.metrics.some((m) => m.key === group.key),
-      )
-    : [];
+  const others =
+    season && !profile
+      ? events.filter(
+          (e) =>
+            e.year === event.year &&
+            e.event_key !== event.event_key &&
+            e.metrics.some((m) => m.key === group.key),
+        )
+      : [];
   const related = useQueries({
     queries: others.map((e) => ({
       queryKey: ["detail", e.event_key, group.key, team],
@@ -668,102 +741,117 @@ function Profile({
   const focus = group.fields.find((f) => f.key === measure) || group.fields[0];
   return (
     <>
-      <section className="board">
-        <div className="line">
-          <div>
-            <h2>
-              {team} {name && " · " + name}{" "}
-              {data?.low_data && <em>Limited data</em>}
-            </h2>
-            <small>
-              {group.label} ·{" "}
-              {season ? event.year + " season" : event.event_name}
-            </small>
+      {profile ? (
+        <TeamProfile
+          team={team}
+          events={scoped}
+          season={season}
+          setSeason={setSeason}
+          reports={results.data}
+          matchLink={matchLink}
+          measure={measure}
+          choose={setMeasure}
+        />
+      ) : (
+        <section className="board">
+          <div className="line">
+            <div>
+              <h2>
+                {team} {name && " · " + name}{" "}
+                {data?.low_data && <em>Limited data</em>}
+              </h2>
+              <small>
+                {group.label} ·{" "}
+                {season ? event.year + " season" : event.event_name}
+              </small>
+            </div>
+            <SegmentedControl
+              size="xs"
+              data={["Current event", "All events"]}
+              value={season ? "All events" : "Current event"}
+              onChange={(v) => setSeason(v === "All events")}
+            />
           </div>
-          <SegmentedControl
-            size="xs"
-            data={["Current event", "All events"]}
-            value={season ? "All events" : "Current event"}
-            onChange={(v) => setSeason(v === "All events")}
-          />
-        </div>
-        {season ? (
-          <>
-            {related.some((q) => q.isPending) ? (
-              <Loader m="md" />
-            ) : (
-              <>
-                {related.some((q) => q.isError) && (
-                  <Alert color="orange">Some events could not be loaded.</Alert>
-                )}
-                <div className="line trendhead">
-                  <b>
-                    <IconChartBar size={17} /> Season trend
-                  </b>
-                  <Select
-                    aria-label="Trend measure"
-                    size="xs"
-                    data={group.fields.map((f) => ({
-                      label: f.label,
-                      value: f.key,
-                    }))}
-                    value={focus.key}
-                    allowDeselect={false}
-                    onChange={(v) => setMeasure(v || "")}
-                  />
-                </div>
-                {history.length > 1 && (
-                  <div className="figures changes">
-                    {group.fields.map((f) => {
-                      const change = trend(history, f);
-                      return (
-                        <button
-                          key={f.key}
-                          aria-pressed={focus.key === f.key}
-                          onClick={() => setMeasure(f.key)}
-                        >
-                          <small>{f.label}</small>
-                          <strong>
-                            {change
-                              ? (change.delta > 0 ? "+" : "") +
-                                number(change.delta, f.percent ? " pp" : "")
-                              : "—"}
-                          </strong>
-                          <small
-                            data-direction={change?.status}
-                            className="trendtext"
-                          >
-                            {change?.status || "Insufficient data"}
-                          </small>
-                        </button>
-                      );
-                    })}
+          {season ? (
+            <>
+              {related.some((q) => q.isPending) ? (
+                <Loader m="md" />
+              ) : (
+                <>
+                  {related.some((q) => q.isError) && (
+                    <Alert color="orange">
+                      Some events could not be loaded.
+                    </Alert>
+                  )}
+                  <div className="line trendhead">
+                    <b>
+                      <IconChartBar size={17} /> Season trend
+                    </b>
+                    <Select
+                      aria-label="Trend measure"
+                      size="xs"
+                      data={group.fields.map((f) => ({
+                        label: f.label,
+                        value: f.key,
+                      }))}
+                      value={focus.key}
+                      allowDeselect={false}
+                      onChange={(v) => setMeasure(v || "")}
+                    />
                   </div>
-                )}
-                <Season rows={history} focus={focus} team={team} />
-                <small>
-                  Includes processed events for this team in {event.year}.
-                  Changes compare the earliest and latest dated events. Missing
-                  values are excluded.
-                </small>
-              </>
-            )}
-          </>
-        ) : (
-          <EventProfile
-            team={team}
-            rows={rows}
-            fields={group.fields}
-            focus={focus}
-            choose={setMeasure}
-          />
-        )}
-        {(!season || !related.some((q) => q.isPending)) && (
-          <MatchBars history={history} focus={focus} matchLink={matchLink} />
-        )}
-      </section>
+                  {history.length > 1 && (
+                    <div className="figures changes">
+                      {group.fields.map((f) => {
+                        const change = trend(history, f);
+                        return (
+                          <button
+                            key={f.key}
+                            aria-pressed={focus.key === f.key}
+                            onClick={() => setMeasure(f.key)}
+                          >
+                            <small>{f.label}</small>
+                            <strong>
+                              {change
+                                ? (change.delta > 0 ? "+" : "") +
+                                  number(change.delta, f.percent ? " pp" : "")
+                                : "—"}
+                            </strong>
+                            <small
+                              data-direction={change?.status}
+                              className="trendtext"
+                            >
+                              {change?.status || "Insufficient data"}
+                            </small>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  <Season rows={history} focus={focus} team={team} />
+                  <small>
+                    Includes processed events for this team in {event.year}.
+                    Changes compare the earliest and latest dated events.
+                    Missing values are excluded.
+                  </small>
+                </>
+              )}
+            </>
+          ) : (
+            <EventProfile
+              team={team}
+              rows={rows}
+              fields={group.fields}
+              focus={focus}
+              choose={setMeasure}
+            />
+          )}
+          {(!season || !related.some((q) => q.isPending)) && (
+            <MatchBars history={history} focus={focus} matchLink={matchLink} />
+          )}
+        </section>
+      )}
       <FieldViews team={team} events={scoped} matchLink={matchLink} />
-      <section className="board">
+      <section className="board" id="team-ratings">
         <div className="line">
           <h2>Match history · {season ? event.year : event.event_name}</h2>
           <a href={classic}>Review ratings & maps ↗</a>

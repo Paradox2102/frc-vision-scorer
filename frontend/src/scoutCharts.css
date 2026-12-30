@@ -555,6 +555,11 @@
   gap: 2px;
   font-weight: 600;
 }
+.bar-grid a[data-playoff="true"] .bar-label {
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
 .zone-band,
 .zone-labels {
   display: flex;
@@ -785,4 +790,24 @@
 }
 .phase-totals {
   grid-column: 2;
+}
+.bar-grid {
+  position: relative;
+}
+.bar-average {
+  position: absolute;
+  left: 0;
+  right: 0;
+  border-top: 1px dashed var(--ink);
+  opacity: 0.72;
+  pointer-events: none;
+  z-index: 1;
+}
+.bar-shape b {
+  background: var(--surface);
+  padding: 0 2px;
+  z-index: 2;
+}
+.bar-axis {
+  z-index: 3;
 }

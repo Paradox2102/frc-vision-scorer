@@ -176,3 +176,59 @@ export function qualificationSplit(matches: MetricMatch[]) {
     last: mean(scored.slice(-size)),
   };
 }
+
+// Give each measured match equal weight across events. Sustained speed is
+// the median of match maxima, as in the movement metric.
+export function benchmark(
+  events: Record<string, MetricRow>[],
+  team: string,
+  f: Measure,
+) {
+  const pool = new Map<string, number[]>();
+  for (const rows of events) {
+    for (const [id, row] of Object.entries(rows)) {
+      const numbers = samples(row, f).map(({ n }) => n);
+      if (numbers.length) pool.set(id, [...(pool.get(id) ?? []), ...numbers]);
+    }
+  }
+  function aggregate(id: string, values: number[]) {
+    // Prefer the scorer's published aggregate (computed before rounding
+    // individual matches) when a single event is in scope.
+    const reported = events.length === 1 ? events[0][id]?.[f.key] : null;
+    if (finite(reported)) return reported;
+    const v =
+      f.key === "max_sustained_mps"
+        ? summary(values)!.median
+        : values.reduce((sum, n) => sum + n, 0) / values.length;
+    return Number(v.toFixed(2));
+  }
+  const own = pool.get(team) || [];
+  const n = own.length ? aggregate(team, own) : null;
+  const peers = [...pool]
+    .filter(([, a]) => a.length >= 3)
+    .map(([id, a]) => aggregate(id, a));
+  const rank =
+    n === null || own.length < 3 ? null : 1 + peers.filter((v) => v > n).length;
+  return { n, count: own.length, rank, peers };
+}
+
+export function playoff(key: string) {
+  return /_(?:ef|qf|sf|f)\d+m\d+$/.test(key);
+}
+
+export function defenseFrequency(
+  row: MetricRow | undefined,
+  f: Measure,
+  threshold: number,
+) {
+  const items = (row?.matches ?? []).map((match) => ({
+    key: match.match_key,
+    seconds: matchValue(match, f),
+  }));
+  const counted = items.filter((m) => m.seconds !== null);
+  return {
+    items,
+    count: counted.length,
+    hits: counted.filter((m) => m.seconds! >= threshold).length,
+  };
+}

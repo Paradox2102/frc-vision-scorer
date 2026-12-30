@@ -14,7 +14,11 @@ const { chromium } = require("playwright");
     event_name: "Demo",
     n_matches: 4,
     year: 2026,
-    metrics: [{ key: "shooting_passing" }, { key: "announcer" }],
+    metrics: [
+      { key: "shooting_passing" },
+      { key: "announcer" },
+      { key: "defense_types" },
+    ],
   };
   const row = (points) => ({
     n_counted: points.length,
@@ -78,6 +82,22 @@ const { chromium } = require("playwright");
     if (p.endsWith("/metric/announcer"))
       return r.fulfill({
         json: { teams: { 100: { n_mentions: 1, issues: 0 } } },
+      });
+    if (p.endsWith("/metric/defense_types"))
+      return r.fulfill({
+        json: {
+          params: { defending_match_s: 10 },
+          teams: {
+            100: {
+              matches: teams[100].matches.map((m, i) => ({
+                ...m,
+                def_s: i * 5,
+                defended_s: 12,
+                counted: i !== 1,
+              })),
+            },
+          },
+        },
       });
     if (p.includes("/paths/")) return r.fulfill({ json: { tracks: [] } });
     if (p.includes("/field-image/")) return r.fulfill({ json: {} });
@@ -146,6 +166,50 @@ const { chromium } = require("playwright");
   await page.getByRole("option", { name: "Commentary" }).click();
   await page.getByRole("columnheader", { name: "Mentions" }).waitFor();
   assert.equal(await page.locator(".spread-team").count(), 0);
+  await page.goto("http://localhost:19299/scouting?event=2026demo&team=100");
+  await page.getByText("Scouting report", { exact: true }).waitFor();
+  const profile = page.locator(".team-report");
+  await profile.getByText("6 hub points", { exact: true }).waitFor();
+  assert.match(
+    await profile.locator(".bench-row").first().innerText(),
+    /1 \/ 2/,
+  );
+  assert.equal(
+    await profile.locator(".match-tiles a[data-level=high]").count(),
+    5,
+  );
+  assert.equal(
+    await profile.locator(".match-tiles a[data-level=missing]").count(),
+    2,
+  );
+  await profile
+    .locator(".bench-row")
+    .filter({ hasText: "Defense · s" })
+    .click();
+  await profile.getByText("Match by match · Defense · s").waitFor();
+  assert.equal(await profile.locator("#team-stats tbody tr").count(), 4);
+  assert.equal(
+    await profile.locator(".match-tiles a").first().getAttribute("href"),
+    "/?match=2026demo_qm1&team=100",
+  );
+  await page.reload();
+  await profile.getByText("Match by match · Defense · s").waitFor();
+  assert.ok(
+    await page.evaluate(
+      () => document.querySelector("main").scrollWidth <= 390,
+    ),
+  );
+  await page
+    .getByRole("button", { name: "Event comparison", exact: true })
+    .click();
+  await rows.first().waitFor();
+  assert.equal(
+    await page.getByRole("combobox", { name: "Compare metric" }).inputValue(),
+    "Defense",
+  );
+  await page.locator("#teamList .list button").nth(1).click();
+  await profile.getByText("7 hub points", { exact: true }).waitFor();
+  assert.match(await profile.locator(".bench-row").first().innerText(), /—/);
   assert.deepEqual(errors, []);
   console.log(
     "Passed isolated scouting charts, comparison links and mobile checks",

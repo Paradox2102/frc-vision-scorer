@@ -4,7 +4,7 @@ import { Alert, Loader, Select, SegmentedControl } from "@mantine/core";
 import { api, type Competition } from "./model";
 import type { EventInfo } from "./trends";
 import { visitPositions, zones, type PathTrack as Track } from "./scoutStats";
-type Field = {
+export type Field = {
   alliance_zone_fraction?: number;
   url: string;
   field_top_left_px: number[];
@@ -87,17 +87,27 @@ function render(
     layer.width = cols;
     layer.height = rows;
     const context = layer.getContext("2d")!;
+    const ramp = [
+      [39, 99, 233],
+      [58, 189, 249],
+      [255, 222, 126],
+      [251, 111, 44],
+    ];
     bins.forEach((n, i) => {
       if (n <= 0) return;
       const t = Math.sqrt(n / max);
+      const a = Math.min(2, Math.floor(t * 3));
+      const rgb = ramp[a].map((v, i) =>
+        Math.round(v + (ramp[a + 1][i] - v) * (t * 3 - a)),
+      );
       context.fillStyle =
-        "hsla(" + (185 - 168 * t) + ",100%,55%," + Math.min(0.94, t * 2) + ")";
+        "rgba(" + rgb.join(",") + "," + Math.min(0.95, t * 1.6) + ")";
       context.fillRect(i % cols, Math.floor(i / cols), 1, 1);
     });
     c.drawImage(layer, 0, 0, w, h);
   }
 }
-function ZoneTime({
+export function ZoneTime({
   tracks,
   phase,
   boundary,
@@ -144,16 +154,18 @@ function ZoneTime({
   );
 }
 
-function MapCanvas({
+export function MapCanvas({
   field,
   tracks,
   phase,
   heat,
+  compact = false,
 }: {
   field?: Field;
   tracks: Track[];
   phase: string;
   heat: boolean;
+  compact?: boolean;
 }) {
   const ref = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
@@ -170,18 +182,20 @@ function MapCanvas({
   const label = heat ? "Time on field" : "Robot paths";
   return (
     <div>
-      <h3>{label}</h3>
+      {!compact && <h3>{label}</h3>}
       <canvas
-        width="1100"
-        height="537"
+        width={compact ? 660 : 1100}
+        height={compact ? 322 : 537}
         ref={ref}
         aria-label={label + " · " + phase}
       />
-      <small>
-        {heat
-          ? "More time in an area shifts the color from cyan to orange."
-          : "White squares mark first sightings. Gaps stay disconnected."}
-      </small>
+      {!compact && (
+        <small>
+          {heat
+            ? "Blue marks less tracked time. Yellow and orange mark more."
+            : "White squares mark first sightings. Gaps stay disconnected."}
+        </small>
+      )}
     </div>
   );
 }
@@ -242,7 +256,7 @@ export function FieldViews({
   if (paths.some((q) => q.isPending)) return <Loader />;
   return (
     <>
-      <section className="board maps">
+      <section className="board maps" id="team-maps">
         <div className="line">
           <div>
             <h2>Robot movement · {team}</h2>

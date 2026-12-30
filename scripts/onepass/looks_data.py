@@ -9,6 +9,7 @@ Both write the harvest layout that scripts.teacher.students.embedder reads.
 import csv
 import gzip
 import json
+import re
 import sys
 import tarfile
 from collections import defaultdict
@@ -40,6 +41,13 @@ def pack(out):
     print(f"{n} crops, {m} matches, {Path(out).stat().st_size / 1e9:.2f} GB")
 
 
+def safe(name):
+    """A name from a downloaded table, used in paths: letters, digits and underscores only."""
+    if not re.fullmatch(r"\w+", name, re.ASCII):
+        raise ValueError(f"Unexpected name in the archive: {name!r}")
+    return name
+
+
 def convert(source, root):
     import cv2
 
@@ -48,7 +56,9 @@ def convert(source, root):
     with gzip.open(source / "pictures.csv.gz", "rt") as f:
         for r in csv.DictReader(f):
             if r["match"] not in MATCHES and r["event"] not in EVENTS:
-                groups[r["event"], r["match"]].append(r)
+                if Path(r["file"]).is_absolute() or ".." in Path(r["file"]).parts:
+                    raise ValueError(f"Unexpected path in the archive: {r['file']!r}")
+                groups[safe(r["event"]), safe(r["match"])].append(r)
     n = 0
     for (event, match), rows in sorted(groups.items()):
         # The trainer would mix these with our own copy of the same match.

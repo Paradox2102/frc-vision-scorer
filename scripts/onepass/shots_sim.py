@@ -36,6 +36,8 @@ def build(job):
         ends = root + "alliance/index.json"  # a few packs only have the main camera
         ends = json.loads(z.read(ends)) if ends in z.namelist() else {"frames": [], "cameras": []}
     key, slots = shots["match"], sorted(shots["teams"])
+    if key != pack.name.split("_training_")[0].removeprefix("sim_"):  # it names the output file
+        return pack.name, 0, "the match inside does not fit the file name"
     robots, length = places["robots"], places["frames"]
     alliance = {f["video_frame"]: f for f in ends["frames"]}
     cams = {c["name"]: c for c in ends["cameras"]}

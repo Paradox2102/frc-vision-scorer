@@ -45,7 +45,7 @@ def cut(job):
         return key, 0, "different recording"
     if ratio not in (1, 2) or abs(ratio * meta["frames"] - count) > 2 * ratio:
         return key, 0, f"frame counts differ: {meta['frames']} x{ratio}, {count:.0f}"
-    tracks, first = data["tracks"], data["tracks_f0"]
+    tracks, first = {s: t for s, t in data["tracks"].items() if s in ("R1", "R2", "R3", "B1", "B2", "B3")}, data["tracks_f0"]
     heads, step = data.get("headings") or {"robots": {}, "f0": 0, "step": 6}, max(1, round(EVERY * meta["fps"]))
     wanted = {}
     for i in range(0, data["tracks_f1"] - first + 1, step):

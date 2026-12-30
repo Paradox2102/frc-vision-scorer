@@ -129,7 +129,8 @@ def _shift_meta(meta: dict, event_key: str, match_key: str, offset_m: float) -> 
     return meta
 
 
-def load_replay(row: dict, score_shift_m: float = 0.0, meta_path=None):
+def load_replay(row: dict, score_shift_m: float = 0.0, meta_path=None, *,
+                whole_match=False, measured_only=False):
     """-> ReplayTrack for a replay row (fingerprint + fps from its source video).
     ``meta_path``: score this meta.json instead of the replay's own (e.g. an
     offline relabel from scripts/event_relabel.py); the video stays the
@@ -144,6 +145,29 @@ def load_replay(row: dict, score_shift_m: float = 0.0, meta_path=None):
         raise FileNotFoundError(f"meta.json missing for replay {row['id']}"
                                 + (f" ({meta_path})" if meta_path else ""))
     meta = json.loads(meta_p.read_text())
+    if whole_match:
+        from web.field.hindsight import FILENAME
+
+        info = meta["summary"].get("whole_match") or {}
+        path = meta_p.with_name(FILENAME)
+        if info.get("status") != "complete" or not path.is_file():
+            raise ValueError("No complete whole-match paths for this replay.")
+        paths = json.loads(path.read_text())
+        summary = paths.get("summary") or {}
+        if (summary.get("replay_id") != row["id"]
+                or summary.get("match_key") != row["match_key"]
+                or summary.get("whole_match") != info
+                or any(summary.get(k) != meta["summary"].get(k)
+                       for k in ("processing_ranges", "periods", "fps"))
+                or [f["frame_num"] for f in paths["frames"]] !=
+                   [f["frame_num"] for f in meta["frames"]]):
+            raise ValueError("Whole-match paths do not match the original replay.")
+        meta = paths
+    if measured_only:
+        if not whole_match:
+            raise ValueError("Use --measured-only with --whole-match.")
+        for frame in meta["frames"]:
+            frame["robots"] = [r for r in frame["robots"] if r["state"] == "visible"]
     if score_shift_m:
         mk = row.get("match_key") or ""
         meta = _shift_meta(meta, mk.split("_")[0], mk, score_shift_m)
@@ -160,7 +184,8 @@ def score_replay(replay_id: str, *, period: str = "full", match_radius_m: float 
                  gt_dir: Path = GT_DIR, force: bool = False, eval_step_s: float = 0.25,
                  lag_ms: float = 0.0, details: bool = False,
                  gt_docs: Optional[list] = None, score_shift_m: float = 0.0,
-                 meta_path: Optional[str] = None) -> dict:
+                 meta_path: Optional[str] = None, whole_match: bool = False,
+                 measured_only: bool = False) -> dict:
     """Score one replay against its match's GT. Never raises for expected
     failures (no GT, alignment, missing files): returns ``{"error": ...}``."""
     try:
@@ -172,13 +197,16 @@ def score_replay(replay_id: str, *, period: str = "full", match_radius_m: float 
                 "created_at": row["created_at"]}
         if not docs:
             return {**base, "error": f"no ground truth for {row['match_key']} in {gt_dir}"}
-        rt = load_replay(row, score_shift_m, meta_path)
+        rt = load_replay(row, score_shift_m, meta_path, whole_match=whole_match,
+                         measured_only=measured_only)
         res = score_match(docs, rt, match_radius_m=match_radius_m, period=period,
                           eval_step_s=eval_step_s, lag_ms=lag_ms, force=force,
                           details=details, roster=match_roster(row["match_key"]),
                           match_key=row["match_key"])
         res["params"]["score_shift_m"] = score_shift_m
         res["params"]["meta"] = meta_path
+        if whole_match:
+            res["params"].update(whole_match=True, measured_only=measured_only)
         if rt.fingerprint is None:
             res["warnings"].append("replay source video not found; no fingerprint check")
         return {**base, **res}

@@ -19,7 +19,8 @@ from scripts.showcase_accuracy import gt_run_metrics
 from web.field.gt_scoring import replay_from_meta, score_match
 from web.field.hindsight import capture, panels
 from web.field.hindsight.coverage import recover_coverage
-from web.field.hindsight.whole_match import recover_corners, solve
+from web.field.hindsight.whole_match import recover_corners
+from web.field.hindsight.participation_paths import solve
 
 
 def validate_native_grid(packet, frames):

@@ -323,7 +323,7 @@ previous match results and caches stay isolated.
 
 Add `--four` to the rental command to run only QM8 through QM11 simultaneously
 on one GPU. The report command detects the schedule from the saved job.
-The fourth scorer is available only for benchmarking. To use a VM with
+Four to six scorers are available only for benchmarking. To use a VM with
 the same GPU, add `--jarvis-vm` to the planner commands and `--vm` to
 the benchmark offer and rental commands. Check the deployment type
 alongside the rate and hardware when comparing runs.
@@ -405,6 +405,37 @@ Decode time measures the consumer's wait. Compare `piece_yolo_wait` with
 `piece_yolo_predict` to measure overlap. These intervals overlap other stages
 and cannot be added to estimate latency. The sparse motion and launch clip
 pixel operations are shared by all modes.
+
+### Compare four, five and six scorers
+
+`--scale 4`, `--scale 5` and `--scale 6` each select one wave on one
+Blackwell. These include the pipeline, schedule memory eligibility readback
+when SAM produces a score and give the image encoder two frames of lead.
+The GPU probe compares against the pipeline on the same instance. It stops
+before processing if masks or tracker IDs differ on any of the 48 frames.
+Review `gpu_profile.decisions` for submitted copies, consumed decisions
+and waits. The tracker retains the same history and selection threshold.
+
+All waves include Curie QM8–11. Five adds QM12 and six also adds QM13.
+For each wave, refresh the planners and check the offer. These examples
+check a container without launching it.
+
+```bash
+./parallax dev gpu inference --min-vram 80 --json
+./parallax dev gpu evaluation --match 2026cur_qm8 --min-vram 80 --json
+.venv/bin/python -m deploy.runpod.benchmark_pool --scale 4
+```
+
+Use the approved rental command below with the selected scale. Wait for
+release between waves. Compare common matches by team number and timestamp
+and report both per-match latency and throughput. Check `tesseract` before
+comparing scoreboard traces across host images. The `after_occlusion` count
+measures visible robot-frames assigned names across short gaps. It does
+not measure accuracy. The rule requires repeated digit evidence, an
+isolated path of at most 0.65 seconds and two visible re-entry samples.
+It preserves gaps with no robot detection and marks inferred IDs unconfirmed.
+
+### Rental and reporting
 
 Check the GPU planner and the current offer first. These calls are read-only.
 

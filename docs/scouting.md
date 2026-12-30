@@ -49,7 +49,7 @@ numbers. Check the job warnings if you see any of the following.
 
 | Symptom | What to check |
 |---|---|
-| “Falling back to Kalman tracking” with a Hub error | The default SAM 3 loader needs both `config.json` and `sam3.pt`. Check gated access, `HF_TOKEN`, network access and the cache **where the app runs**. Git LFS cannot supply these files. [Docker troubleshooting](../deploy/docker/README.md#if-tracking-falls-back-to-kalman) |
+| “Falling back to Kalman tracking” with a Hub error | When you select SAM 3, its loader needs both `config.json` and `sam3.pt`. Check gated access, `HF_TOKEN`, network access and the cache **where the app runs**. Git LFS cannot supply these files. [Docker troubleshooting](../deploy/docker/README.md#if-tracking-falls-back-to-kalman) |
 | Local judge fails to start | Check the judge log, the `.venv-gemma4` install on native NVIDIA, the v3 adapter and free GPU memory. The first run needs to download the Gemma base weights. |
 | Hosted reads fail | Check the empty `JEV_URL=` setting, the TypeSafe token and account credits. The local judge does not need a TypeSafe token. |
 | Tiny weight files or missing detector | Run `git lfs pull` from the checkout mounted or copied to the server. |
@@ -70,7 +70,7 @@ Results land in the local app as each match finishes.
 
 ### Overlapping matches on one GPU
 
-A match spends about two thirds of its time in SAM 3 tracking (GPU) and the
+With the optional SAM 3 backend, a match spends about two thirds of its time in SAM 3 tracking (GPU) and the
 rest in an analysis loop that mostly uses the CPU. With staggering, the next
 match tracks while the previous one is analysed; only one job tracks at a
 time. Run one app per job, sharing a lock file:

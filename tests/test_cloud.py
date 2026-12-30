@@ -351,6 +351,8 @@ def test_watch_requires_consent_and_uses_new_videos_only(api, watcher):
     job = runs.history()[0]
     assert job["watch"] == tick()["id"]
     assert job["analysis_mode"] == "standard" and not job["config"]["parallel_analysis"]
+    assert job["config"]["tracking_backend"] == "sam3"
+    assert "whole_match" not in job["config"]
     runs.save(job, stage="Complete", finished=1, session_cost=0.21)
     data[2] = result(10)
     data.append(result(11))
@@ -607,6 +609,8 @@ def test_benchmark_respects_guard_deadline(api, monkeypatch, guard, minutes, mod
     assert job.get("continuity", False) == (mode in ("--continuity", "--pipeline"))
     assert job.get("pipeline", False) == (mode == "--pipeline")
     assert job["config"]["sam3_frame_load_workers"] == 4
+    assert job["config"]["tracking_backend"] == "sam3"
+    assert job["config"]["whole_match"] is False
 
 
 def test_pool_one_rental_reserves_all_matches(api, monkeypatch):
@@ -1840,12 +1844,31 @@ def test_scale_trial_single_wave_is_benchmark_only(api, monkeypatch, count):
     with pytest.raises(ValueError):
         cloud_pool.plan("test", keys, count)
     monkeypatch.setattr(cloud, "dispatch", lambda rates: None)
-    body = dict(workers=count, balanced=True, shared_sam3=True, predictive_sam3=True,
-                adaptive_sam3=True, continuity=True, pipeline=True, scheduled_memory=True)
+    body = {
+        "workers": count,
+        "balanced": True,
+        "shared_sam3": True,
+        "predictive_sam3": True,
+        "adaptive_sam3": True,
+        "continuity": True,
+        "pipeline": True,
+        "scheduled_memory": True,
+    }
     job = cloud.enqueue(keys, BLACKWELL, [BLACKWELL], 60, 1, body, benchmark=True)
     assert job["scheduled_memory"]
     assert job["config"]["sam3_frame_load_workers"] == 4
+    assert job["config"]["tracking_backend"] == "sam3"
+    assert job["config"]["whole_match"] is False
     assert [task["match"] for task in job["tasks"]] == keys
     assert {task["wave"] for task in job["tasks"]} == {1}
     with pytest.raises(ValueError):
         cloud_pool.plan("test", keys + ["2026cur_qm14"], 7, benchmark=True)
+
+
+def test_benchmark_ocr_version_is_numeric_only(tmp_path):
+    from deploy.runpod.benchmark_pool import scoreboard_version
+
+    path = tmp_path / "worker.log"
+    assert scoreboard_version(path) is None
+    path.write_text("unrelated\ntesseract: tesseract 4.1.1 extra\n")
+    assert scoreboard_version(path) == "4.1.1"

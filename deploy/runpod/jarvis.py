@@ -209,8 +209,7 @@ def import_run(name, *, expected_match=None):
 
             if match != expected_match or job.get("wall_final_s") is None:
                 raise ValueError("Expected final results for the requested match")
-            meta = json.loads((rdir / rid / "meta.json").read_text())
-            verify(job, record, meta=meta)
+            verify(job, record, replay_dir=rdir / rid)
         swarm.cli.mark_pulled_replays(rdir, [rid], source / "frc_scorer.db", False)
         state = {
             "members": [{"pod_id": "jarvis"}],

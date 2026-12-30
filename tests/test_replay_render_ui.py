@@ -18,7 +18,7 @@ def test_elements_exist_and_are_used():
     for i in IDS:
         assert f'id="{i}"' in html, i
         assert f"'{i}'" in js, i
-    assert "/render`, { method: 'POST' }" in js
+    assert "/render`" in js and "?sam3_overlay=true" in js and "fetch(url, { method: 'POST' })" in js
     assert re.search(r"render_status === 'render_failed'", js)
     assert "frames relabelled" in js and "Rendering video" in js
 

@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Curie QM8 · Wireframe #4</title>
+<style>
+*{box-sizing:border-box}
+body{color-scheme:dark;background:#0e141d;color:#f2f5f9;margin:0;font:15px/1.4 system-ui,sans-serif}
+main{margin:0 auto;max-width:1560px;padding:20px clamp(12px,3vw,40px)}
+header,nav,.moments,footer{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header,footer{justify-content:space-between}
+header{margin-bottom:16px}
+.kicker{font-size:11px;letter-spacing:.18em;color:#ffdf58;font-weight:700}
+h1{font-size:clamp(23px,2.5vw,32px);font-weight:630;letter-spacing:-.035em;margin:0}
+button{font:inherit;font-weight:500;color:#eef4fb;background:#1a2635;border:1px solid #3d4c60;border-radius:8px;min-height:42px;padding:8px 15px;cursor:pointer}
+button:hover{background:#2d4057}
+button[aria-pressed=true]{background:#f0f3f8;color:#0e141d;font-weight:640}
+video{width:100%;max-height:calc(100vh - 270px);min-height:180px;display:block;background:#04080d;border-radius:10px;aspect-ratio:16/9}
+video[hidden]{display:none}
+.moments{margin:14px 0;color:#becadb}
+.moments button{font-size:14px;min-height:36px;padding:6px 11px;font-variant-numeric:tabular-nums}
+strong{color:#ffdf58;font-weight:600}
+footer{font-size:14px;color:#b1c2d6;gap:6px}
+p{margin:0}
+#warning{color:#ffdc6f;padding-top:10px}
+@media(max-width:700px){main{padding-top:10px}button,.moments button{min-height:44px}.moments{gap:6px}video{max-height:none;min-height:0}}
+</style>
+<main>
+<header>
+<div><div class="kicker">PARALLAX &nbsp; / &nbsp; CURIE QM8</div><h1>Wireframe #4</h1></div>
+<nav aria-label="Tracking version"><button aria-pressed="true" accesskey="1">1 &nbsp; Original</button><button aria-pressed="false" accesskey="2">2 &nbsp; Revised</button></nav>
+</header>
+<video controls muted playsinline preload="auto" aria-label="Original wireframe" src="Curie-QM8-4-Wireframe.mp4"></video>
+<video controls muted playsinline preload="metadata" aria-label="Revised wireframe" src="Curie-QM8-4-Wireframe-v2.mp4" hidden></video>
+<p hidden id="warning" role="alert">Keep this page and both MP4 files together in the same folder.</p>
+<div class="moments">Compare
+<button data-t="13.5">0:13.5 · 2637 on the right</button>
+<button data-t="30.67">0:31 · All five</button>
+<button data-t="52.033333">0:52 · 3128 dropout</button>
+<button data-t="69.5">1:09.5 · 6773 on the left</button>
+<button data-t="85.5">1:25.5 · 2637 corrected</button>
+<button data-t="141.5">2:21.5 · 2637 still reversed</button>
+</div>
+<footer><p><strong>Yellow marks the estimated intake.</strong> An unmarked square means the front is uncertain.</p>
+<p>Press 1 or 2 to switch at the same point. Pause and use ← or → to step one frame.</p></footer>
+</main>
+<script>
+const videos=[...document.querySelectorAll('video')], buttons=[...document.querySelectorAll('nav button')];
+let active=0;
+const warning=document.querySelector('#warning');
+const play=v=>v.play().catch(e=>{if(e.name==='NotSupportedError')warning.hidden=false});
+function choose(i){
+ if(i===active)return;
+ const old=videos[active], next=videos[i], resume=!old.paused;
+ const t=old.currentTime,speed=old.playbackRate;
+ old.pause();old.hidden=true;
+ active=i;next.hidden=false;next.currentTime=t;next.playbackRate=speed;
+ buttons.forEach((b,j)=>b.setAttribute('aria-pressed',i===j));
+ if(resume)play(next);
+}
+buttons.forEach((b,i)=>b.onclick=()=>choose(i));
+videos.forEach(v=>{v.onerror=()=>warning.hidden=false;if(v.error)warning.hidden=false});
+document.querySelectorAll('[data-t]').forEach(b=>b.onclick=()=>{videos[active].pause();videos[active].currentTime=+b.dataset.t});
+document.addEventListener('keydown',e=>{
+ if(e.altKey||e.metaKey||e.ctrlKey)return;
+ if(e.key==='1'||e.key==='2'){e.preventDefault();choose(e.key==='1'?0:1)}
+ const v=videos[active];
+ if(v.paused&&['ArrowRight','ArrowLeft'].includes(e.key)){
+  e.preventDefault();v.currentTime=Math.max(0,Math.min(v.duration,v.currentTime+(e.key==='ArrowRight'?1:-1)/30));
+ }
+});
+</script>
+</html>

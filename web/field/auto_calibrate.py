@@ -107,8 +107,8 @@ class AutoCalibConfig:
     # corner_left). Below this field-space spread a full solve is never "ready".
     min_full_solve_spread_m: float = 2.0
     # Neural field-keypoint fallback (web.field.keypoint_calib): when < min_tags
-    # AprilTags decode or tags cluster below min_full_solve_spread_m on a 2026 field,
-    # predict 55 canonical 3D landmarks on the temporal median and solve via RANSAC-PnP.
+    # AprilTags decode or tags cluster below min_full_solve_spread_m, predict
+    # the season's landmarks on the temporal median and solve via RANSAC-PnP.
     keypoint_fallback: bool = True
     keypoint_model_path: Optional[str] = None
     keypoint_min_inliers: int = 10
@@ -939,6 +939,11 @@ def _keypoint_full_solve(background, corners, image_size, cfg, extra, validate, 
     from web.field.keypoint_calib import solve_calibration_from_keypoints
     from web.field.keypoints_2026 import keypoints_for_season
     try:
+        keypoints = keypoints_for_season(cfg.field_season)
+        if (det.season != cfg.field_season or det.num_keypoints != len(keypoints)
+                or (det.keypoint_names is not None and det.keypoint_names != [kp.name for kp in keypoints])):
+            extra["notes"].append(f"keypoint model does not match {cfg.field_season} landmarks")
+            return None
         pred = det.predict(background)
         kres = solve_calibration_from_keypoints(
             pred.uv, pred.vis_prob, image_size,
@@ -960,7 +965,7 @@ def _keypoint_full_solve(background, corners, image_size, cfg, extra, validate, 
             f"keypoint fallback had too few visual landmarks ({len(neural_names)} < 6)"
         )
         return None
-    kp_by_name = {kp.name: np.array(kp.xyz, dtype=float) for kp in keypoints_for_season(cfg.field_season)}
+    kp_by_name = {kp.name: np.array(kp.xyz, dtype=float) for kp in keypoints}
     inlier_3d = [kp_by_name[n] for n in neural_names if n in kp_by_name]
     if len(inlier_3d) >= 2:
         pts_arr = np.stack(inlier_3d, axis=0)

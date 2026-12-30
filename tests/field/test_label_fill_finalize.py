@@ -35,7 +35,7 @@ SLOT_SEGS = {0: [{"start_frame": 420, "end_frame": 456, "team_number": None,
                   "confirmed": False, "score": 0.0, "source": "none", "track": 0}]}
 
 
-def _job(mode="bracketed", status="completed", window_segs=True, slot_segs=True):
+def _job(mode="bracketed", status="finalizing", window_segs=True, slot_segs=True):
     job = InferenceJob.__new__(InferenceJob)
     job.status = status
     job.job_id = "lf_test"

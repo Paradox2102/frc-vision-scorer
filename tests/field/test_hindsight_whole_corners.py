@@ -7,10 +7,8 @@ import pytest
 from scripts import whole_match as wm
 from scripts.hindsight_panel_archive import camera_version
 from scripts.hindsight_panels import CORNER_SEARCH, add_corner_reads
-from web.field.hindsight.whole_match import (
-    recover_corners,
-    remove_overlapping_estimates,
-)
+from web.field.hindsight.whole_match import recover_corners
+from web.field.hindsight.participation_paths import remove_overlapping_estimates
 
 
 def test_refits_use_the_active_segment_or_abstain():

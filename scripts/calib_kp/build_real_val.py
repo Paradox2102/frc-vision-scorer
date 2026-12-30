@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the real-world 2026 field-keypoint validation & test benchmark.
+"""Build a real-world field-keypoint benchmark. The default event split is for 2026.
 
 Extracts temporal-median frames (plus 3 live active-match frames per camera) from
 our verified calibrated 2026 events using their stored calibrations in web/uploads/
@@ -29,7 +29,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
 from web.field import store  # noqa: E402
-from web.field.keypoints_2026 import keypoints_2026, project_keypoints  # noqa: E402
+from web.field.keypoints_2026 import SEASON_2026, keypoints_for_season, project_keypoints  # noqa: E402
 from web.field.match_order import select_epoch  # noqa: E402
 
 TEST_EVENTS = ("2026cur", "2026hop", "2026casnd", "2026cabl", "2026utwv")
@@ -96,17 +96,27 @@ def extract_median_and_live(
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", default=str(REPO / "data" / "calib_kp" / "real_val"))
+    ap.add_argument("--out")
+    ap.add_argument("--season", default=SEASON_2026)
+    ap.add_argument("--val-events", nargs="+")
+    ap.add_argument("--test-events", nargs="+")
     ap.add_argument("--matches-per-event", type=int, default=2)
     ap.add_argument("--live-per-match", type=int, default=2)
     a = ap.parse_args()
 
-    out = Path(a.out)
+    if a.season != SEASON_2026 and not (a.val_events and a.test_events):
+        ap.error("Specify --val-events and --test-events for this layout")
+    val_events, test_events = a.val_events or VAL_EVENTS, a.test_events or TEST_EVENTS
+    if set(val_events) & set(test_events):
+        ap.error("Validation and test events must be disjoint")
+    keypoints = keypoints_for_season(a.season)
+    default_dir = "real_val" if a.season == SEASON_2026 else f"real_val_{a.season}"
+    out = Path(a.out) if a.out else REPO / "data" / "calib_kp" / default_dir
     img_dir = out / "images"
     img_dir.mkdir(parents=True, exist_ok=True)
 
     records = []
-    all_events = [(ev, "test") for ev in TEST_EVENTS] + [(ev, "val") for ev in VAL_EVENTS]
+    all_events = [(ev, "test") for ev in test_events] + [(ev, "val") for ev in val_events]
     for ev, split in all_events:
         vids = find_event_videos(ev)
         if not vids:
@@ -127,6 +137,10 @@ def main() -> None:
                 cal = v["calibration"] if isinstance(v, dict) else v
                 if cal is None:
                     continue
+                if cal.field_season != a.season:
+                    raise ValueError(f"{mk} {cam} calibrated on {cal.field_season}, expected {a.season}")
+                if cal.mode != "pinhole":
+                    raise ValueError(f"{mk} {cam} needs a pinhole calibration, got {cal.mode}")
                 j = cal.to_json()
                 cw, ch = j["image_size"]
                 if (cw, ch) != (crop[2], crop[3]):
@@ -138,7 +152,7 @@ def main() -> None:
                 D = np.array(j["D"], dtype=np.float64).reshape(-1)
                 rvec = np.array(j["rvec"], dtype=np.float64).reshape(3, 1)
                 tvec = np.array(j["tvec"], dtype=np.float64).reshape(3, 1)
-                uv, vis = project_keypoints(K, D, rvec, tvec, (cw, ch))
+                uv, vis = project_keypoints(K, D, rvec, tvec, (cw, ch), season=a.season)
                 if int(vis.sum()) < 6:
                     continue
 
@@ -174,12 +188,14 @@ def main() -> None:
                     _save(f"f{fidx:05d}", limg, False, fidx)
                 print(f"  {split:4s} {ev:10s} {mk:16s} {cam:12s} {cw}x{ch} vis={int(vis.sum()):2d} (+{len(live)} live)")
 
+    if {r["split"] for r in records} != {"val", "test"}:
+        raise SystemExit("Both splits need usable frames. Check the videos, crops and calibrations.")
     manifest = {
-        "season": "2026-rebuilt-welded",
-        "keypoint_names": [kp.name for kp in keypoints_2026()],
+        "season": a.season,
+        "keypoint_names": [kp.name for kp in keypoints],
         "n_records": len(records),
-        "test_events": list(TEST_EVENTS),
-        "val_events": list(VAL_EVENTS),
+        "test_events": list(test_events),
+        "val_events": list(val_events),
         "records": records,
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=1))

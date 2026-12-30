@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Curie QM8 · Wireframe #4 · Fast turns</title>
+<style>
+*{box-sizing:border-box}
+body{color-scheme:dark;background:#0e141d;color:#f2f5f9;margin:0;font:15px/1.4 system-ui,sans-serif}
+main{margin:0 auto;max-width:1560px;padding:20px clamp(12px,3vw,40px)}
+header,nav,.moments,footer{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header,footer{justify-content:space-between}
+header{margin-bottom:16px}
+.kicker{font-size:11px;letter-spacing:.18em;color:#ffdf58;font-weight:700}
+h1{font-size:clamp(23px,2.5vw,32px);font-weight:630;letter-spacing:-.035em;margin:0}
+button{font:inherit;font-weight:500;color:#eef4fb;background:#1a2635;border:1px solid #3d4c60;border-radius:8px;min-height:42px;padding:8px 15px;cursor:pointer}
+button:hover{background:#2d4057}
+button[aria-pressed=true]{background:#f0f3f8;color:#0e141d;font-weight:640}
+video{width:100%;max-height:calc(100vh - 270px);min-height:180px;display:block;background:#04080d;border-radius:10px;aspect-ratio:16/9}
+video[hidden]{display:none}
+.moments{margin:14px 0;color:#becadb}
+.moments button{font-size:14px;min-height:36px;padding:6px 11px;font-variant-numeric:tabular-nums}
+strong{color:#ffdf58;font-weight:600}
+footer{font-size:14px;color:#b1c2d6;gap:6px}
+p{margin:0}
+#warning{color:#ffdc6f;padding-top:10px}
+@media(max-width:700px){main{padding-top:10px}button,.moments button{min-height:44px}.moments{gap:6px}video{max-height:none;min-height:0}}
+select{font:inherit;color:#eef4fb;padding:6px 10px;background:#1a2635;border:1px solid #3d4c60;border-radius:8px}
+</style>
+<main>
+<header>
+<div><div class="kicker">PARALLAX &nbsp; / &nbsp; CURIE QM8</div><h1>Wireframe #4 · Fast turns</h1></div>
+<nav aria-label="Tracking version"><button aria-pressed="true" accesskey="1">1 &nbsp; Previous</button><button aria-pressed="false" accesskey="2">2 &nbsp; Motion-assisted</button></nav>
+</header>
+<video controls muted playsinline preload="auto" aria-label="Previous wireframe" src="Curie-QM8-4-Wireframe-v2.mp4"></video>
+<video controls muted playsinline preload="metadata" aria-label="Motion-assisted wireframe" src="Curie-QM8-4-Wireframe-v3.mp4" hidden></video>
+<p hidden id="warning" role="alert">Keep this page and both MP4 files together in the same folder.</p>
+<div class="moments">Watch
+<button data-t="13.1">0:13 · 2724 full turn</button>
+<button data-t="30.3">0:30 · 6773</button>
+<button data-t="71.45">1:11 · 3128</button>
+<button data-t="81.3">1:21 · 3128 still lags</button>
+<button data-t="157.0">2:37 · 3128</button>
+<label>Speed <select aria-label="Playback speed"><option value=".25">¼×</option><option value=".5">½×</option><option value="1" selected>1×</option></select></label>
+</div>
+<footer><p><strong>Yellow marks the estimated intake.</strong> An unmarked square means the front is uncertain.</p>
+<p>Use 1 or 2 to switch versions. Pause and press ← or → to step a frame.</p></footer>
+</main>
+<script>
+const videos=[...document.querySelectorAll('video')], buttons=[...document.querySelectorAll('nav button')];
+let active=0;
+const warning=document.querySelector('#warning');
+const play=v=>v.play().catch(e=>{if(e.name==='NotSupportedError')warning.hidden=false});
+function choose(i){
+ if(i===active)return;
+ const old=videos[active], next=videos[i], resume=!old.paused;
+ const t=old.currentTime,speed=old.playbackRate;
+ old.pause();old.hidden=true;
+ active=i;next.hidden=false;next.currentTime=t;next.playbackRate=speed;
+ buttons.forEach((b,j)=>b.setAttribute('aria-pressed',i===j));
+ if(resume)play(next);
+}
+buttons.forEach((b,i)=>b.onclick=()=>choose(i));
+videos.forEach(v=>{v.onerror=()=>warning.hidden=false;if(v.error)warning.hidden=false});
+const rate=document.querySelector('select');
+rate.onchange=()=>{videos.forEach(v=>v.playbackRate=+rate.value);rate.blur()};
+videos.forEach(v=>v.onratechange=()=>{if(v===videos[active])rate.value=String(v.playbackRate).replace(/^0\./,'.')});
+document.querySelectorAll('[data-t]').forEach(b=>b.onclick=()=>{
+ const v=videos[active];v.currentTime=+b.dataset.t;play(v);
+});
+document.addEventListener('keydown',e=>{
+ if(e.altKey||e.metaKey||e.ctrlKey||e.target.tagName==="SELECT")return;
+ if(e.key==='1'||e.key==='2'){e.preventDefault();choose(e.key==='1'?0:1)}
+ const v=videos[active];
+ if(v.paused&&['ArrowRight','ArrowLeft'].includes(e.key)){
+  e.preventDefault();v.currentTime=Math.max(0,Math.min(v.duration,v.currentTime+(e.key==='ArrowRight'?1:-1)/30));
+ }
+});
+</script>
+</html>

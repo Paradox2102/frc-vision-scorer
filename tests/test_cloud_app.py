@@ -117,6 +117,11 @@ def archive(root, job, labels):
 
 @pytest.fixture
 def offline(tmp_path, monkeypatch):
+    # App startup sets local judge defaults. Isolate them from both the host
+    # and later tests, including processes where neither variable was set.
+    for key in ("JEV_URL", "WINDOW_LABELS_LINEUP_MIN_P"):
+        monkeypatch.setenv(key, "")
+        monkeypatch.delenv(key)
     monkeypatch.syspath_prepend(str(ROOT / "web"))
     monkeypatch.syspath_prepend(str(ROOT / "deploy/runpod"))
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")

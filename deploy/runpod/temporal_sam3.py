@@ -11,7 +11,7 @@ class MemoryDecisions:
 
     def __init__(self):
         self.pending = OrderedDict()
-        self.stats = dict(submitted=0, consumed=0, waited=0, evicted=0)
+        self.stats = {"submitted": 0, "consumed": 0, "waited": 0, "evicted": 0}
 
     def submit(self, score, threshold):
         if not score.is_cuda or score.numel() != 1:

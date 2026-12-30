@@ -134,7 +134,8 @@ def test_server_requires_idle_roster_and_review(monkeypatch):
 def test_named_run_and_score(local, tmp_path, monkeypatch, capsys):
     dev.prepare(MATCH, local)
     settings = {k.name: k.default for k in job_config.KNOBS}
-    settings.update(sam3_track_fps=10, window_labels=True, gdrive_upload=True)
+    settings.update(sam3_track_fps=10, window_labels=True, gdrive_upload=True,
+                    tracking_backend="sam3", whole_match=False)
     monkeypatch.setattr(dev, "ready", lambda base, match: settings)
     monkeypatch.setattr(score_ground_truth, "DB_PATH", tmp_path / "frc_scorer.db")
     monkeypatch.setattr(score_ground_truth, "REPLAYS_DIR", tmp_path / "web/replays")
@@ -161,7 +162,7 @@ def test_named_run_and_score(local, tmp_path, monkeypatch, capsys):
             "job_id": job_id,
             "replay": replay,
             "wall_final_s": cfg["sam3_track_fps"] * 2,
-            "timings": {"sam3_tracking": 1},
+            "timings": {"sam3_tracking": 1, "analysis_loop": cfg["sam3_track_fps"]},
         }
         path = score_ground_truth.REPLAYS_DIR / job_id / "meta.json"
         path.parent.mkdir(parents=True)
@@ -206,6 +207,7 @@ def test_named_run_and_score(local, tmp_path, monkeypatch, capsys):
     result = json.loads(capsys.readouterr().out)
     assert result["changed"] == {"sam3_track_fps": [10, 5]}
     assert result["delta"]["time_s"] == -10
+    assert result["delta"]["analysis_loop_s"] == -5
     assert result["baseline"]["label_correct"] == 1
     a, b = dev.saved("baseline"), dev.saved("candidate")
     for key in ("match", "fingerprint", "roster", "calibration"):
@@ -214,6 +216,53 @@ def test_named_run_and_score(local, tmp_path, monkeypatch, capsys):
     b["settings"]["auto_period_only"] = True
     with pytest.raises(ValueError, match="auto-only"):
         dev.comparison(a, b)
+    with pytest.raises(ValueError, match="No complete whole-match"):
+        main(["dev", "evaluate", "--latest", "--whole-match"])
+    with pytest.raises(ValueError, match="with --whole-match"):
+        main(["dev", "evaluate", "--latest", "--measured-only"])
+    for rid in ("abc1", "abc2"):
+        path = score_ground_truth.REPLAYS_DIR / rid / "meta.json"
+        replay = dev.read(path)
+        replay["summary"]["whole_match"] = {"status": "complete"}
+        path.write_text(json.dumps(replay))
+        replay["summary"].update(replay_id=rid, match_key=MATCH)
+        for frame in replay["frames"]:
+            frame["robots"][0].update(
+                state="estimated" if frame["frame_num"] >= 32 else "visible",
+                team_number="200" if rid == "abc1" else "100",
+            )
+        path.with_name("whole_match.json").write_text(json.dumps(replay))
+    capsys.readouterr()
+    main(["dev", "compare", "baseline", "candidate", "--whole-match", "--json"])
+    result = json.loads(capsys.readouterr().out)
+    assert result["delta"]["label_correct"] == 1
+    for key in ("corner_versions", "orientation"):
+        with pytest.raises(ValueError, match=key):
+            dev.comparison(
+                dev.saved("baseline"),
+                {**dev.saved("candidate"), key: {"left": "changed"}},
+                whole_match=True,
+            )
+    main(
+        [
+            "dev",
+            "evaluate",
+            "--replay",
+            "abc2",
+            "--whole-match",
+            "--measured-only",
+            "--json",
+        ]
+    )
+    measured = json.loads(capsys.readouterr().out)
+    assert measured["params"]["measured_only"]
+    assert 0 < measured["headline"]["coverage"] < 1
+    assert dev.evaluate("abc1")["headline"]["label_correct"] == 1
+    replay["summary"]["replay_id"] = "abc1"
+    path.with_name("whole_match.json").write_text(json.dumps(replay))
+    with pytest.raises(ValueError, match="do not match"):
+        dev.evaluate("abc2", whole_match=True)
+
     path = score_ground_truth.REPLAYS_DIR / "abc1/meta.json"
     replay = dev.read(path)
     replay["summary"]["window_labels"]["request_errors"] = 32
@@ -232,6 +281,8 @@ def test_named_run_and_score(local, tmp_path, monkeypatch, capsys):
         {"window_labels": {"lineup_failed": "offline"}},
         {"tracking_backend_used": "kalman"},
         {"degradation_warnings": [{"component": "sam3"}]},
+        {"degradation_warnings": [{"component": "detector"}]},
+        {"degradation_warnings": [{"component": "whole_match"}]},
         {"stopped": True},
     ],
 )
@@ -258,3 +309,51 @@ def test_degraded_run_is_not_comparable(local, fields):
                 "settings": {"window_labels": True, "tracking_backend": "sam3"},
             },
         )
+
+
+def test_detector_experiment_requires_timing_and_file(local):
+    path = dev.ROOT / "web/replays/abc/meta.json"
+    path.parent.mkdir(parents=True)
+    job = {
+        "status": "done",
+        "job_id": "abc",
+        "match_key": MATCH,
+        "replay": {"status": "complete", "match_key": MATCH},
+    }
+    record = {
+        "match": MATCH,
+        "settings": {
+            "window_labels": False,
+            "tracking_backend": "detector",
+            "whole_match": True,
+        },
+    }
+    data = {"tracking_backend_used": "detector", "timings": {"sam3_tracking": 3}}
+    path.write_text(json.dumps({"summary": data}))
+    with pytest.raises(ValueError, match="detector tracking"):
+        dev.verify(job, record)
+    data.update(timings={"detector_tracking": 3}, whole_match={"status": "complete"})
+    path.write_text(json.dumps({"summary": data}))
+    with pytest.raises(ValueError, match="Missing whole-match"):
+        dev.verify(job, record)
+    # A cloud transfer must be complete in its own staging folder.
+    staging = dev.ROOT / "incoming"
+    staging.mkdir()
+    (staging / "meta.json").write_text(path.read_text())
+    (staging / "whole_match.json").write_text("{}")
+    assert dev.verify(job, record, replay_dir=staging) == data
+    (staging / "whole_match.json").unlink()
+    path.with_name("whole_match.json").write_text("{}")
+    with pytest.raises(ValueError, match="Missing whole-match"):
+        dev.verify(job, record, replay_dir=staging)
+    assert dev.verify(job, record) == data
+    record["settings"]["whole_match_reuse"] = True
+    with pytest.raises(ValueError, match="no matching analysis evidence"):
+        dev.verify(job, record)
+    data["whole_match"].update(reused=False, reuse_error="Unexpected analysis frame")
+    path.write_text(json.dumps({"summary": data}))
+    with pytest.raises(ValueError, match="Unexpected analysis frame"):
+        dev.verify(job, record)
+    data["whole_match"].update(reused=True, reuse_error=None)
+    path.write_text(json.dumps({"summary": data}))
+    assert dev.verify(job, record) == data

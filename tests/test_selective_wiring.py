@@ -125,6 +125,7 @@ def test_make_frame_detect_fn_carries_det_conf_payload(tmp_path):
 
 def test_make_frame_detect_fn_swallows_errors_with_first_only_warning(capsys):
     job = _make_job()
+    job.tracking_backend = "sam3"  # Only the selective SAM path tolerates errors.
     job.field_dims = (16.54, 8.21)
     job.field_model = None
     job.detection_archive = MagicMock()
@@ -536,3 +537,52 @@ def test_replay_confs_null_unless_visible():
     assert _replay_confs(coast) == {"tracker_prob": None, "det_conf": None}
     bare = TrackOut(1, "red", (1.0, 2.0), (0.0, 0.0), None, "visible")
     assert _replay_confs(bare) == {"tracker_prob": None, "det_conf": None}
+
+
+def test_batched_camera_slices_reset_motion_and_route_models(tmp_path):
+    job = _make_job()
+    job.config.detector_batch_size = 8
+    job.config.motion_gated_conf = True
+    job.config.det_conf_floor = .12
+    job.model = job.bumper_model = MagicMock()
+    job.corner_model = MagicMock()
+    job.det_schema = job.corner_det_schema = SimpleNamespace(is_unified=True)
+    job.main_det_imgsz, job.corner_det_imgsz = 960, 1024
+    job.detection_archive = MagicMock()
+    job.field_model = None
+    job.field_dims = (16.54, 8.21)
+    plan = SimpleNamespace(source_frames=[200, 206, 212])
+    paths = []
+    for i in range(3):
+        path = str(tmp_path / f"{i}.jpg")
+        assert cv2.imwrite(path, np.full((80, 120, 3), i, np.uint8))
+        paths.append(path)
+
+    observed = []
+
+    def cascade(img, *, unified_result, motion_grays=None, **kwargs):
+        pair = None if motion_grays is None else tuple(int(g[0, 0]) for g in motion_grays)
+        observed.append((unified_result, pair))
+        return []
+
+    job._robot_seed_candidates = cascade
+    for name, model, size in (("main~1", job.model, 960),
+                              ("corner_left~2", job.corner_model, 1024)):
+        view = SimpleNamespace(name=name, calibration=MagicMock())
+        model.side_effect = lambda images, **kw: [(kw["imgsz"], int(im[0, 0, 0]))
+                                                  for im in images]
+        detect = job.make_frame_detect_fn(view, plan, .5, 0)
+        prepare = job._prepare_robot_frames(view)
+        for i, args in enumerate(prepare(paths, lambda: False)):
+            detect(i, paths[i], *args)
+        assert observed == [((size, 0), None), ((size, 1), (0, 1)), ((size, 2), (1, 2))]
+        assert [call.kwargs["conf"] for call in model.call_args_list] == [
+            job._unified_floors(False)[1], .12]
+        observed.clear()
+    assert [(c.args[0], c.args[2]) for c in job.detection_archive.record.call_args_list] == [
+        (name, frame) for name in ("main~1", "corner_left~2") for frame in plan.source_frames]
+    job.config.detector_batch_size = 1
+    assert job._prepare_robot_frames(view) is None
+    job.config.detector_batch_size = 8
+    job.det_schema = job.corner_det_schema = None
+    assert job._prepare_robot_frames(view) is None

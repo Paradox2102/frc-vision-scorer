@@ -51,7 +51,7 @@ We could even tell a wide volley from a single-file stream using the tracks we'd
 ## How it works
 
 1. **Calibrate the broadcast cameras.** AprilTags sit at known positions on the field. Parallax uses them to estimate each camera's position and lens distortion.
-2. **Follow the robots.** YOLO finds robots and bumpers. Parallax combines the main and corner views on one field map in meters. When robots cross, SAM 3 follows their outlines to help keep the tracks separate.
+2. **Follow the robots.** YOLO finds robots and bumpers. Parallax combines the main and corner views on one field map in meters. After tracking, [whole-match analysis](docs/whole-match-jobs.md) uses earlier and later observations to assign team paths for scoring and exports. For masks, choose **Render SAM 3 overlay** on the saved replay.
 3. **Read the bumpers again.** A clear number late in a match can tell us which team ran an earlier auto. After the first pass, PARSeq reads digits and a vision model compares uncertain images with clear views of the robots in that match. If the evidence is weak, the track stays unnamed.
 4. **Measure each play.** Rules applied to positions over time produce cycle counts, heatmaps and defense measurements. The [event export](docs/scouting-export/README.md) lets teams bring those measurements and the underlying paths into their own scouting apps.
 
@@ -122,7 +122,7 @@ cd frc-vision-scorer
 ### Desktop launcher
 
 1. Leave **Hardware profile** on Automatic and choose **Native** or **Docker**.
-2. Save a [TBA read key](https://www.thebluealliance.com/account) and a Hugging Face read token with [SAM 3 access](https://huggingface.co/facebook/sam3). The local NVIDIA judge also needs [Gemma access](https://huggingface.co/google/gemma-4-E4B-it). For judge calls on AMD and Apple Silicon, opt into [hosted Jev](docs/installation.md#choose-the-reader-and-set-the-keys), which can incur charges.
+2. Save a [TBA read key](https://www.thebluealliance.com/account) and a Hugging Face read token. Request [SAM 3 access](https://huggingface.co/facebook/sam3) for optional overlays or SAM tracking. The local NVIDIA judge needs [Gemma access](https://huggingface.co/google/gemma-4-E4B-it). For judge calls on AMD and Apple Silicon, opt into [hosted Jev](docs/installation.md#choose-the-reader-and-set-the-keys), which can incur charges.
 3. Install dependencies or build the image, then run **Test models**. Select **Launch Parallax** and **Open Parallax**.
 
 [CLI setup](docs/installation.md#cli-setup) · [Launcher guide](launcher/README.md) · [Model downloads](docs/installation.md#model-weights)
@@ -156,7 +156,7 @@ Use **Check for updates** followed by **Download & install**, or run `./parallax
 | Other NVIDIA CUDA GPUs, e.g. H100 | Expected with sufficient memory | Same CUDA path as the tested Linux systems | [Native NVIDIA](docs/installation.md#nvidia-linux) or [cloud](docs/scouting.md#running-in-the-cloud) |
 | Other Apple Silicon Macs or ROCm-compatible RDNA3 cards | Expected with sufficient memory | No full-match result for these models | [Mac](docs/installation.md#apple-silicon-macs) or [AMD](docs/installation.md#amd-gpus-rocm), hosted Jev |
 
-CPU-only machines cannot run the default SAM 3 tracker. We have no verified native Windows setup. A working web page alone does not establish GPU support.
+The launcher requires a supported GPU for scoring. We have no verified native Windows setup. A working web page alone does not establish GPU support.
 
 ### Minimum specs
 
@@ -216,7 +216,9 @@ Teams whose work is part of this repository or its training data.
 
 ### Learned from
 
-Teams whose public projects we studied and learned from.
+[Jonathan Norris](https://github.com/jonathannorris) shared [FRC Vision Scout](https://github.com/jonathannorris/frc-vision-scout) and its [match data](https://frcscout.app/data). His approach inspired us to [test detector tracking with our whole-match solver](docs/whole-match-jobs.md) and make SAM 3 masks optional.
+
+We also learned from these teams and their public projects.
 
 - 1148, including [Project Vector](https://www.chiefdelphi.com/t/1148-project-vector-ai-scouting-for-rebuilt/519559)
 - 334, [Building AI-assisted FRC scouting: what worked, what failed and what we learned](https://www.chiefdelphi.com/t/building-ai-assisted-frc-scouting-what-worked-what-failed-and-what-we-learned/522442)

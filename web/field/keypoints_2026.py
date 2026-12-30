@@ -40,7 +40,7 @@ class FieldKeypoint:
     index: int
     name: str
     kind: str                          # "tag" | "carpet" | "hub_base" | "hub_belt"
-    xyz: Tuple[float, float, float]    # WPILib field metres
+    xyz: Tuple[float, float, float]    # Parallax field metres from the blue-right corner
     normal: Optional[Tuple[float, float, float]] = None  # outward unit normal for planar tags
     tag_id: Optional[int] = None
 
@@ -63,7 +63,8 @@ def keypoints_for_season(season: str = SEASON_2026) -> List[FieldKeypoint]:
     For any future season (e.g. 2027-*-welded): automatically derives all N AprilTag centers
     with outward normals from data/field/<season>.json + 7 carpet landmarks (4 corners,
     2 midline-wall intersections, field center) + any extra structural landmarks listed in
-    optional data/field/<season>_extra_keypoints.json.
+    optional data/field/<season>_extra_keypoints.json. Extras are always in the
+    same blue-corner frame as the carpet, even with centered WPILib input.
     """
     if season in _CACHE_BY_SEASON:
         return _CACHE_BY_SEASON[season]
@@ -136,7 +137,7 @@ def keypoints_2026() -> List[FieldKeypoint]:
 
 
 def keypoints_3d_array(season: str = SEASON_2026) -> np.ndarray:
-    """Return (K, 3) float64 array of canonical 3D coordinates in WPILib metres."""
+    """Return (K, 3) float64 array of 3D coordinates in Parallax field metres."""
     return np.array([kp.xyz for kp in keypoints_for_season(season)], dtype=np.float64)
 
 
@@ -184,7 +185,7 @@ def project_keypoints(
 
     R, _ = cv2.Rodrigues(rvec)
     cam_pos = (-R.T @ tvec).reshape(3)
-    cam_pts = (R @ pts3d.T + tvec).T          # (55, 3) in OpenCV camera frame (+z forward)
+    cam_pts = (R @ pts3d.T + tvec).T          # (K, 3) in OpenCV camera frame (+z forward)
     depth = cam_pts[:, 2]
 
     # Check radial distortion fold radius so points outside monotonic lens region are excluded

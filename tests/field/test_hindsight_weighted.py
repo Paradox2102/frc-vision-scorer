@@ -5,7 +5,7 @@ import copy
 import numpy as np
 import pytest
 
-from web.field.hindsight.whole_match import solve
+from web.field.hindsight.participation_paths import solve
 
 ROSTER = {str(i): "blue" if i <= 3 else "red" for i in range(1, 7)}
 

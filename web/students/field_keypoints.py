@@ -1,8 +1,7 @@
 """Field Keypoint Detector (ConvNeXt-S + FPN + DSNT) for zero-click FRC auto-calibration.
 
-Predicts the 2D image coordinates and visibility probabilities of the 55 canonical
-3D 2026 REBUILT field keypoints (32 AprilTag centers + 7 carpet landmarks + 16 hub
-corners) from a single camera view (temporal median or live match frame).
+Predicts the 2D image coordinates and visibility probabilities of the selected
+season's field keypoints from a single camera view (temporal median or live frame).
 
 Architecture:
   - Backbone: timm ``convnext_small.fb_in22k_ft_in1k_384`` (features_only=True,
@@ -28,7 +27,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from web.device import best_device
-from web.field.keypoints_2026 import NUM_KEYPOINTS_2026
+from web.field.keypoints_2026 import NUM_KEYPOINTS_2026, SEASON_2026
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
@@ -186,6 +185,9 @@ class FieldKeypointDetector:
 
         ckpt = torch.load(self.ckpt_path, map_location="cpu", weights_only=False)
         cfg = ckpt.get("config", {})
+        # The first published REBUILT weights did not include layout metadata.
+        self.season = cfg.get("season", SEASON_2026)
+        self.keypoint_names = cfg.get("keypoint_names")
         self.input_hw = tuple(cfg.get("input_hw", DEFAULT_INPUT_HW))
         self.num_keypoints = int(cfg.get("num_keypoints", NUM_KEYPOINTS_2026))
         self.model = FieldKeypointNet(

@@ -85,11 +85,16 @@ def test_short_occlusion_only_labels_visible_reentry():
             frames.reverse()
             for i, frame in enumerate(frames):
                 frame["frame_num"] = i * 6
-        lab = {(i, "B1"): ("100", RANK_DIGITS, 0.95, 2) for i in ([0, 1] if step > 0 else [6, 7])}
+        lab = {
+            (i, "B1"): ("100", RANK_DIGITS, 0.95, 2)
+            for i in ([0, 1] if step > 0 else [6, 7])
+        }
         assert recover(frames, lab, 60)["recovered"] == 0
         stats = recover(frames, lab, 60, bridge_occlusions=True)
         assert stats["after_occlusion"] == 4
-        assert {i for i, _ in lab} == ({0, 1, 4, 5, 6, 7} if step > 0 else {0, 1, 2, 3, 6, 7})
+        assert {i for i, _ in lab} == (
+            {0, 1, 4, 5, 6, 7} if step > 0 else {0, 1, 2, 3, 6, 7}
+        )
 
 
 def test_occlusion_rejects_crossings_conflicts_and_impossible_motion():
@@ -97,7 +102,9 @@ def test_occlusion_rejects_crossings_conflicts_and_impossible_motion():
         frames, lab = sample()
         frames[5]["robots"][0]["state"] = "coasting"
         if issue == "crossing":
-            frames[5]["robots"].append({"slot": "R1", "state": "visible", "field_pos": [0.5, 1]})
+            frames[5]["robots"].append(
+                {"slot": "R1", "state": "visible", "field_pos": [0.5, 1]}
+            )
         elif issue == "conflict":
             lab[5, "B1"] = ("200", RANK_DIGITS, 0.95, 2)
         elif issue == "jump":

@@ -29,6 +29,8 @@ Use same-origin JSON requests from the local scorer. All paths below start with 
 
 ## Model transfer and setup
 
+Cloud jobs explicitly select SAM 3 to match the GPU planner and the staged checkpoint. Normal jobs inherit whole-match scoring from the worker. The separate throughput benchmark disables whole-match scoring to preserve comparability with earlier runs.
+
 Studio checks required model file sizes and the local SAM 3 configuration before offering a paid run. Missing weights, Git LFS placeholders, unreadable explicit checkpoints or an incomplete offline cache block Studio approval. Restore the files and refresh rates. An online cache miss can still resolve during worker preparation before rental. The local check cannot validate gated model access, remote connectivity, the actual upload speed, checkout packaging or model integrity. The worker is authoritative and still checks the staged bundle.
 
 Before calling the provider to create an instance, the worker matches the local checkpoint SHA-256 against the Hub metadata, requests the first 64 KiB of the signed HTTPS object from the scorer and checks the returned bytes and reported object size. Redirects and mismatches fail the check. The URL stays in memory and is passed by SSH stdin. The GPU still verifies the full SHA-256 before starting the scorer. A successful local probe does not guarantee GPU network access or a valid link after a long delay.

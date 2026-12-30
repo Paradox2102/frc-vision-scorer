@@ -33,6 +33,7 @@ SLOT_COLORS = {
     5: (0, 165, 255),
 }
 PANEL_MAX_WIDTH = 720
+PANEL_HEADER = 26
 
 
 @dataclasses.dataclass(frozen=True)
@@ -466,6 +467,11 @@ def extract_view(composite_frame: np.ndarray, crop, masks=()) -> np.ndarray:
     return out
 
 
+def panel_size(w, h, max_width):
+    """Corner image dimensions before the name header is added."""
+    return (max_width, int(h * (max_width / float(w)))) if w > max_width else (w, h)
+
+
 def camera_panel(name: str, panel: np.ndarray, entries, flags: HudFlags,
                  max_width: int = PANEL_MAX_WIDTH) -> np.ndarray:
     """One corner-camera panel: ``panel`` (the view's working frame, drawn on
@@ -482,9 +488,8 @@ def camera_panel(name: str, panel: np.ndarray, entries, flags: HudFlags,
                    field_pos=e.get("field_pos"), vel=e.get("vel"))
     h, w = panel.shape[:2]
     if w > max_width:
-        scale = max_width / float(w)
-        panel = cv2.resize(panel, (max_width, int(h * scale)))
-    header_h = 26
+        panel = cv2.resize(panel, panel_size(w, h, max_width))
+    header_h = PANEL_HEADER
     out = np.full((panel.shape[0] + header_h, panel.shape[1], 3), 18, np.uint8)
     out[header_h:, :] = panel
     cv2.putText(out, name, (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
@@ -508,45 +513,74 @@ def _resize_panel(src: np.ndarray, size: tuple[int, int]) -> np.ndarray:
     return cv2.resize(padded, size, interpolation=cv2.INTER_LINEAR)[:, :, :3]
 
 
+def dashboard_layout(aw, ah, radar_size, panels):
+    """Return the actual map and panel rectangles in dashboard pixels.
+
+    The orientation overlay and encoded HUD must use the same rounding.
+    All sizes are (width, height), rectangles are (left, top, width, height).
+    """
+    dash_h = max(300, min(560, int(ah * 0.48)))
+    pad, gap, body_y = 12, 10, 42
+    body_h = dash_h - body_y - pad
+
+    def fit(size, x, y, w, h, limit):
+        sw, sh = size
+        if min(sh, sw, w, h) <= 0:
+            return None
+        scale = min(w / sw, h / sh, limit)
+        dw, dh = max(1, int(sw * scale)), max(1, int(sh * scale))
+        return x + (w - dw) // 2, y + (h - dh) // 2, dw, dh
+
+    map_w = int(aw * 0.34) if panels else aw - 2 * pad
+    radar = fit(radar_size, pad, body_y, map_w - pad, body_h, 2.0)
+    cells = []
+    if panels:
+        left = map_w + pad
+        cell_w = max(1, (aw - left - pad - gap * (len(panels) - 1)) // len(panels))
+        for i, size in enumerate(panels):
+            x = left + i * (cell_w + gap)
+            rect = fit(size, x + 4, body_y + 4, cell_w - 8, body_h - 8, 1.7)
+            cells.append(((x, body_y, cell_w, body_h), rect))
+    return dash_h, radar, cells
+
+
+def camera_viewports(w, h, radar_size, views, limit):
+    """Camera pixels in the composed HUD, excluding the corner panel headers."""
+    panels = []
+    for view in views:
+        pw, ph = panel_size(*view["crop"][2:], limit)
+        panels.append((pw, ph + PANEL_HEADER))
+    dash_h, field, cells = dashboard_layout(w, h, radar_size, panels)
+    corners = {}
+    for view, (_, rect), (_, ph) in zip(views, cells, panels):
+        if rect:
+            x, y, dw, dh = rect
+            top = PANEL_HEADER * dh / ph
+            corners[view["name"]] = (x, h + y + top, dw, dh - top)
+    return dash_h, field, corners
+
+
 def compose(annotated_frame, radar_img, camera_panels) -> np.ndarray:
     """Stack a larger field/corner-camera dashboard below the main view."""
     ah, aw = annotated_frame.shape[:2]
-    dash_h = max(300, min(560, int(ah * 0.48)))
+    dash_h, radar, cells = dashboard_layout(
+        aw, ah, radar_img.shape[1::-1], [p.shape[1::-1] for p in camera_panels])
     dash = np.full((dash_h, aw, 3), 16, np.uint8)
-    pad = 12
-    title_h = 30
-    body_y = pad + title_h
-    body_h = dash_h - body_y - pad
 
-    def paste_fit(dst, src, x, y, w, h, max_upscale=1.8):
-        sh, sw = src.shape[:2]
-        if sh <= 0 or sw <= 0 or w <= 0 or h <= 0:
-            return
-        scale = min(w / sw, h / sh, max_upscale)
-        out = _resize_panel(src, (max(1, int(sw * scale)), max(1, int(sh * scale))))
-        ox = x + max(0, (w - out.shape[1]) // 2)
-        oy = y + max(0, (h - out.shape[0]) // 2)
-        dst[oy:oy + out.shape[0], ox:ox + out.shape[1]] = out
+    def paste_fit(src, rect):
+        if rect:
+            x, y, w, h = rect
+            dash[y:y + h, x:x + w] = _resize_panel(src, (w, h))
 
-    map_w = int(aw * 0.34) if camera_panels else aw - 2 * pad
-    cv2.putText(dash, "FIELD MAP", (pad, pad + 21), cv2.FONT_HERSHEY_SIMPLEX,
+    cv2.putText(dash, "FIELD MAP", (12, 33), cv2.FONT_HERSHEY_SIMPLEX,
                 0.7, (235, 235, 235), 1, cv2.LINE_AA)
-    paste_fit(dash, radar_img, pad, body_y, map_w - pad, body_h, max_upscale=2.0)
-
-    if camera_panels:
-        cams_x = map_w + pad
-        cams_w = aw - cams_x - pad
-        cv2.putText(dash, "CORNER CAMERA HUD", (cams_x, pad + 21),
+    paste_fit(radar_img, radar)
+    if cells:
+        cv2.putText(dash, "CORNER CAMERA HUD", (cells[0][0][0], 33),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (235, 235, 235), 1, cv2.LINE_AA)
-        n = len(camera_panels)
-        gap = 10
-        cell_w = max(1, (cams_w - gap * (n - 1)) // n)
-        for i, panel in enumerate(camera_panels):
-            x = cams_x + i * (cell_w + gap)
-            cv2.rectangle(dash, (x, body_y), (x + cell_w, body_y + body_h),
-                          (55, 55, 55), 1)
-            paste_fit(dash, panel, x + 4, body_y + 4, cell_w - 8, body_h - 8,
-                      max_upscale=1.7)
+        for panel, ((x, y, w, h), rect) in zip(camera_panels, cells):
+            cv2.rectangle(dash, (x, y), (x + w, y + h), (55, 55, 55), 1)
+            paste_fit(panel, rect)
 
     cv2.line(dash, (0, 0), (aw, 0), (80, 80, 80), 1)
     return np.vstack([annotated_frame, dash])

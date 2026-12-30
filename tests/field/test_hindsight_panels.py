@@ -178,6 +178,30 @@ def test_bridge_is_marked_and_cannot_cross_a_hole_or_reconfirm_itself():
         panels.reconstruct(meta, b, packet, panels.Policy(past_only=True, bridge=True))
 
 
+@pytest.mark.parametrize(
+    "layout, position, accepted",
+    [
+        ("2025-reefscape-welded", (17.1, 4.0), True),
+        ("2025-reefscape-andymark", (17.1, 4.0), True),
+        ("2025-reefscape-welded", (17.6, 4.0), False),
+        ("2026-rebuilt-welded", (17.1, 4.0), False),
+        ("2024-crescendo", (4.0, 8.1), True),
+        ("2023-chargedup", (4.0, 8.1), False),
+        (None, (17.1, 4.0), False),
+    ],
+)
+def test_panel_projection_uses_the_calibrated_field(layout, position, accepted):
+    class Camera:
+        field_season = layout
+
+        def image_to_field(self, xy, z):
+            return position
+
+    read = dict(box=[4, 5, 6, 7], view="main", team=None, color="blue", confidence=1)
+    row = panels.project_read(read, 0, Camera(), (100, 100), {})
+    assert (row is not None) == accepted
+
+
 def test_projection_verifies_clock_crops_roster_and_epoch():
     class Camera:
         crop_region = (50, 80, 100, 100)

@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from itertools import groupby
 
 from launcher import dev
@@ -57,6 +58,18 @@ def rental_slots(jobs, alongside):
 
 def fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def scoreboard_version(path):
+    """Only copy the numeric OCR version into reports, never bootstrap logs."""
+    if not path.is_file():
+        return None
+    with path.open(errors="replace") as stream:
+        for line in stream:
+            match = re.match(r"^tesseract: tesseract (\d+\.\d+(?:\.\d+)?)\b", line)
+            if match:
+                return match[1]
+    return None
 
 
 def batching_stats(histogram):
@@ -112,6 +125,9 @@ def result(name):
         "export_workers": info["timings"].get("video_io.export_workers", 0),
         "decode_depth": info["timings"].get("video_io.decode_depth", 0),
         "frame_load_workers": run["settings"]["sam3_frame_load_workers"],
+        "after_occlusion": info.get("window_labels", {})
+        .get("continuity", {})
+        .get("after_occlusion"),
         "peak_mib": record["peak_vram_mib"],
         "frames": len(meta["frames"]),
         "settings": fingerprint(run["settings"]),
@@ -166,6 +182,7 @@ def report(job, baseline=None):
         "pipeline": job.get("pipeline", False),
         "scheduled_memory": job.get("scheduled_memory", False),
         "workers": workers,
+        "tesseract": scoreboard_version(cloud_run.BASE / job["id"] / "worker.log"),
         "encoder_batches": job.get("encoder_batches"),
         "rental_s": job["released"] - job["rental_start"],
         "provider_session_usd": paid,
@@ -198,6 +215,8 @@ def report(job, baseline=None):
                 raise ValueError("Unexpected match in worker output")
             if out["balanced"] and row["frame_load_workers"] != 4:
                 raise ValueError(f"{key} did not use the requested SAM 3 loader count")
+            if out["scheduled_memory"] and row["after_occlusion"] is None:
+                raise ValueError(f"{key} is missing the occlusion recovery pass")
             if out["pipeline"] and (
                 row["export_workers"] != 2
                 or row["decode_depth"] != 6
@@ -238,7 +257,9 @@ def main():
     )
     size = parser.add_mutually_exclusive_group()
     size.add_argument(
-        "--scale", type=int, choices=(4, 5, 6),
+        "--scale",
+        type=int,
+        choices=(4, 5, 6),
         help="One wave with scheduled SAM memory, bounded lookahead and occlusion recovery",
     )
     size.add_argument(
@@ -293,7 +314,7 @@ def main():
     if args.shared:
         args.balanced = True
     if args.balanced and not (args.four or args.scale):
-        parser.error("--balanced requires --four")
+        parser.error("--balanced requires --four or --scale")
     if args.report:
         job = next((j for j in cloud_run.history() if j["id"] == args.report), None)
         if not job:
@@ -330,7 +351,11 @@ def main():
             or any(m["gpu_type"] == "RTX-PRO6000" for m in jl("list"))
         ):
             parser.error("Wait for idle capacity and disable event watch")
-        keys = SCALE_KEYS[:args.scale] if args.scale else (FOUR_KEYS if args.four else KEYS)
+        keys = (
+            SCALE_KEYS[: args.scale]
+            if args.scale
+            else (FOUR_KEYS if args.four else KEYS)
+        )
         job = cloud.enqueue(
             keys,
             offers[0],

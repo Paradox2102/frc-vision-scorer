@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Curie 2026 · Heading recovery</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#101721;color:#f4f6f9;font:15px/1.45 system-ui,sans-serif;color-scheme:dark}
+main{max-width:1770px;margin:auto;padding:23px clamp(12px,2.5vw,42px)}
+h1,h2,p{margin:0}h1{font-size:clamp(24px,2.2vw,34px);letter-spacing:-.03em;line-height:1.2;font-weight:640}h2{font-size:17px;font-weight:620;margin:16px 0 7px}
+small{color:#ffdc61;font-weight:650;letter-spacing:.14em;font-size:11px}
+header,nav,.controls,.buttons,.status{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header,.controls,.status{justify-content:space-between}header{margin-bottom:19px}
+button,select{font:inherit;cursor:pointer;background:#1e2b3d;border:1px solid #41526a;color:inherit;border-radius:7px;padding:8px 13px;font-weight:520}
+button:hover{background:#304661}button[aria-pressed=true]{background:#e6eef7;color:#0c1520}
+button:disabled{opacity:.45;cursor:default}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) 342px;gap:24px}
+.stage{position:relative;aspect-ratio:16/9;background:#020508;border-radius:9px;overflow:hidden}
+video{display:block;width:100%;height:100%}video[hidden]{display:none}
+#marker{position:absolute;transform:translate(-50%,-120%);background:#ffdc61;color:#141718;border-radius:4px;padding:1px 6px;font-size:clamp(11px,1.1vw,18px);font-weight:720;pointer-events:none;box-shadow:0 1px 4px #000a}
+#marker:after{content:"";position:absolute;left:50%;top:100%;transform:translateX(-50%);border:5px solid transparent;border-top-color:#ffdc61}
+.controls{margin:12px 0;font-size:14px;color:#d0ddeb}
+#versions button[aria-pressed=true]{background:#ffdc61;border-color:#ffdc61}
+strong{color:#ffdc61;font-weight:600}
+.note,footer{color:#afc0d1;font-size:14px;margin-top:8px}
+table{width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}
+td,th{padding:6px 0;border-bottom:1px solid #334155;text-align:right}th{font-size:13px;color:#afc0d1;font-weight:500}
+th:first-child,td:first-child{text-align:left}td:last-child{font-weight:630;color:#ffdc61}
+.cues{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.cues button{font-size:14px;display:flex;align-items:center;justify-content:space-between;padding:7px 8px;gap:5px;font-variant-numeric:tabular-nums}
+.cues span{color:#afc0d1;font-size:13px}.cues .miss{color:#ffb886}.cues .hit{color:#9ddfbe}
+button[aria-pressed=true] span{color:inherit}
+.status{margin:4px 0 10px;border-top:1px solid #334155;padding-top:14px}
+#caption{flex:1;min-width:195px;color:#d7e3ed;font-size:14px}
+a{color:#bbdafa}footer{border-top:1px solid #334155;padding:14px 0;margin-top:21px}
+@media(max-width:1140px){.grid{grid-template-columns:1fr;gap:18px}.cues{grid-template-columns:repeat(auto-fit,minmax(160px,1fr))}th,td{width:27%}td:first-child,th:first-child{width:46%}}
+@media(max-width:640px){main{padding-top:12px}button,select{min-height:42px}header{gap:15px}.cues button{font-size:13px}.cues span{font-size:12px}.controls{gap:12px}.controls button{padding:8px 10px}}
+</style>
+</head>
+<body><main>
+<header><div><small>PARALLAX &nbsp; / &nbsp; CURIE 2026 &nbsp; / &nbsp; WIREFRAME #4</small>
+<h1>Heading recovery</h1></div>
+<nav id="matches" aria-label="Match"><button>Playoff 13</button><button>Final 1</button></nav>
+</header>
+<div class="grid"><section>
+<div class="stage">
+<video hidden controls muted preload="metadata" playsinline aria-label="Original tracking"></video>
+<video controls muted preload="auto" playsinline aria-label="Tracking with recovery"></video>
+<div id="marker" hidden></div></div>
+<div class="controls">
+<nav aria-label="Tracking version" id="versions"><button>1 &nbsp; Original</button><button>2 &nbsp; Recovery</button></nav>
+<label>Speed &nbsp;<select id="speed"><option value=".25">¼×</option><option value=".5">½×</option><option value="1" selected>1×</option></select></label>
+</div>
+<div class="status"><p id="caption" aria-live="polite">Choose a moment to locate a robot, then switch versions to compare.</p><button id="replay" disabled>Replay 3 s</button></div>
+<p><strong>Yellow marks the estimated intake.</strong> A plain square means the front is uncertain.</p>
+<p class="note">Use 1 or 2 to switch versions at the current time. Pause and press ← or → to step one frame.</p>
+<p id="warning" role="alert" hidden>Keep all four video files in the same folder as this page.</p>
+</section>
+<aside>
+<table aria-label="Tracking results"><thead><tr><th>Full match</th><th>Original</th><th>Recovery</th></tr></thead><tbody></tbody></table>
+<p id="gain" class="note"></p>
+<h2>Gaps filled</h2><div class="cues" id="gaps"></div>
+<h2>New headings on return</h2><div class="cues" id="returns"></div>
+<p class="note">Angles show the difference from a manual estimate. Orange marks errors of 45° or more. The team tag shows which track to inspect in both versions.</p>
+</aside></div>
+<footer>References came from Playoffs 3, 7, 9 and 11. Coverage counts each robot once per frame across all three cameras. A return starts when the main tracker detects the team for at least 0.3 s after a gap of 0.5 s or longer. Manual checks use the main view two frames later, without gyro data. &nbsp; <a download href="Curie-Recovery-Checks.csv">Download return checks</a></footer>
+</main>
+<script>
+const matches=__MATCHES__;
+const $=q=>document.querySelector(q),all=q=>[...document.querySelectorAll(q)];
+const videos=all("video"),tabs=all("#matches button"),versions=all("#versions button");
+const marker=$("#marker"),speed=$("#speed"),caption=$("#caption"),replay=$("#replay");
+let active=1,cue=null,stop=null;
+const selected=(buttons,index)=>buttons.forEach((b,i)=>b.setAttribute('aria-pressed',i===index));
+const label=t=>Math.floor(t/60)+':'+String(Math.floor(t%60)).padStart(2,'0');
+function play(v){v.play().catch(e=>{if(e.name!=='AbortError')$("#warning").hidden=false})}
+function locate(){
+ const v=videos[active];
+ marker.hidden=!(cue && v.paused && Math.abs(v.currentTime-cue.frame/30)<.022);
+}
+function seek(v,t){
+ if(v.readyState>=1)v.currentTime=t;
+ else v.onloadedmetadata=()=>{v.currentTime=t;v.onloadedmetadata=null};
+}
+function toggle(i){
+ if(i===active)return;
+ const prev=videos[active],v=videos[i],t=prev.currentTime,resume=!prev.paused;
+ prev.pause();prev.hidden=true;active=i;v.hidden=false;selected(versions,i);
+ seek(v,t);v.playbackRate=+speed.value;locate();if(resume)play(v);
+}
+function inspect(r,b){
+ cue=r;stop=null;replay.disabled=false;
+ const v=videos[active];v.pause();seek(v,r.frame/30);
+ marker.textContent=r.team;marker.style.left=r.x+'%';marker.style.top=r.y+'%';
+ selected(all(".cues button"),all(".cues button").indexOf(b));
+ const panel=['main view','left corner','right corner'][r.panel];
+ caption.textContent='Team '+r.team+' · '+panel+' · '+label(r.frame/30)+(r.error===null?' · Added heading':(r.error>=45?' · Wrong side':' · Correct side')+' ('+r.error.toFixed(1)+'° error)');
+ locate();
+}
+function choose(i){
+ const m=matches[i];stop=cue=null;replay.disabled=true;marker.hidden=true;
+ caption.textContent='Choose a moment to locate a robot, then switch versions to compare.';
+ $("#warning").hidden=true;selected(tabs,i);selected(versions,active);
+ videos.forEach((v,j)=>{v.pause();v.onloadedmetadata=null;v.src=m.files[j];v.defaultPlaybackRate=+speed.value;v.load()});
+ const metrics=[['Heading coverage',s=>s.coverage.toFixed(1)+'%'],['First frame back',s=>s.immediate+'/'+s.events],
+ ['Within 0.2 s',s=>s.within_200ms+'/'+s.events],['Gaps of 0.5 s or more',s=>s.long_gaps]];
+ $('tbody').innerHTML=metrics.map(([title,fmt])=>'<tr><td>'+title+'</td>'+m.versions.map(s=>'<td>'+fmt(s)+'</td>').join('')+'</tr>').join('');
+ $('#gain').textContent='Added '+(m.extra/30).toFixed(1)+' seconds of heading across six robots, including '+(m.corner_only/30).toFixed(1)+' seconds visible only in corner views.';
+ $('#gaps').replaceChildren();$('#returns').replaceChildren();
+ for(const r of m.cues){
+  const b=document.createElement("button");
+  b.type="button";b.onclick=()=>inspect(r,b);
+  const detail=r.error===null?['Main','Left','Right'][r.panel]:r.error.toFixed(1)+'°';
+  b.innerHTML='<span>'+label(r.frame/30)+'</span>'+r.team+'<span class="'+(r.error===null?'':r.error<45?'hit':'miss')+'">'+detail+'</span>';
+  $(r.kind==='gap'?'#gaps':'#returns').append(b);
+ }
+}
+replay.onclick=()=>{
+ const v=videos[active];stop=cue.frame/30+1.5;seek(v,cue.frame/30-1.5);play(v);
+};
+speed.onchange=()=>{videos[active].playbackRate=+speed.value;speed.blur()};
+videos.forEach(v=>{
+ v.onerror=()=>$("#warning").hidden=false;
+ v.onplay=v.onpause=v.onseeked=locate;
+ v.ontimeupdate=()=>{
+  if(v!==videos[active])return;
+  if(stop!==null&&!v.seeking&&(v.currentTime>=stop||v.currentTime<stop-3.05)){
+   const end=stop;stop=null;if(Math.abs(v.currentTime-end)<.5)v.pause();
+  }
+  locate();
+ };
+});
+versions.forEach((b,i)=>b.onclick=()=>toggle(i));
+tabs.forEach((b,i)=>b.onclick=()=>choose(i));
+document.addEventListener("keydown",e=>{
+ if(e.altKey||e.ctrlKey||e.metaKey||e.target.tagName==='SELECT')return;
+ if(e.key==='1'||e.key==='2'){e.preventDefault();toggle(+e.key-1)}
+ const v=videos[active];
+ if(v.paused&&Number.isFinite(v.duration)&&['ArrowRight','ArrowLeft'].includes(e.key)){
+  e.preventDefault();stop=null;v.currentTime=Math.max(0,Math.min(v.duration,v.currentTime+(e.key==='ArrowRight'?1:-1)/30));
+ }
+});
+choose(0);
+</script></body></html>

@@ -481,6 +481,9 @@ def enqueue(
                 "expires": now + 24 * 3600,
                 "slots": slots,
                 "config": {
+                    # GPU offers, the shared encoder and historical planner samples
+                    # describe SAM 3 even when the local scorer defaults to detector.
+                    "tracking_backend": "sam3",
                     "auto_period_only": body.get("auto") is True,
                     "field_wireframe_overlay": body.get("overlay") is True,
                     "parallel_analysis": mode == "parallel",
@@ -490,6 +493,8 @@ def enqueue(
                 job["allow_local_sam3"] = True
             if benchmark:
                 job["benchmark"] = True
+                # Keep the throughput benchmark comparable with its recorded runs.
+                job["config"]["whole_match"] = False
                 if workers in (4, 5, 6) and body.get("balanced") is True:
                     job["balanced"] = True
                     job["config"]["sam3_frame_load_workers"] = 4

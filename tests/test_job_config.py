@@ -13,7 +13,9 @@ def test_defaults_without_env(monkeypatch):
     for knob in KNOBS:
         monkeypatch.delenv(knob.env, raising=False)
     cfg = JobConfig()
-    assert cfg.tracking_backend == "sam3"
+    assert cfg.tracking_backend == "detector"
+    assert cfg.whole_match is True
+    assert cfg.whole_match_reuse is True
     assert cfg.sam2_model_size == "small"
     assert cfg.sam3_track_fps == 10.0      # 5 -> 10 Nov 17 2026
     assert cfg.sam3_export_scale == 0.5
@@ -21,6 +23,15 @@ def test_defaults_without_env(monkeypatch):
     assert cfg.cull_hijack_enabled is False
     assert cfg.reanchor_enabled is False
     assert cfg.frame_stream_jpeg_quality == 70
+
+
+def test_whole_match_reuse_opt_out(monkeypatch):
+    monkeypatch.setenv("WHOLE_MATCH_REUSE", "0")
+    assert JobConfig().whole_match_reuse is False
+    assert JobConfig({"whole_match_reuse": True}).whole_match_reuse is True
+    monkeypatch.setenv("WHOLE_MATCH_REUSE", "1")
+    cfg = JobConfig({"whole_match_reuse": False})
+    assert cfg.whole_match and not cfg.whole_match_reuse
 
 
 def test_env_provides_defaults(monkeypatch):

@@ -140,7 +140,7 @@ def cached_score(root, name, replay, match):
             except (OSError, ValueError, KeyError, TypeError):
                 pass
         meta = json.loads(raw)
-        summary = dev.verify(report, record, meta=meta)
+        summary = dev.verify(report, record, meta=meta, replay_dir=root / "web/replays" / replay)
         if summary.get("tracking_backend_used") != "sam3" or summary.get(
             "degradation_warnings"
         ):

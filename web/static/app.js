@@ -144,8 +144,9 @@ class VisionScorer {
         }
         const rerenderBtn = document.getElementById('replayRerenderBtn');
         if (rerenderBtn) rerenderBtn.addEventListener('click', () => this.requestReplayRender());
+        document.getElementById('replaySam3Btn').addEventListener('click', () => this.requestReplayRender(true));
         const retryBtn = document.getElementById('replayRenderRetryBtn');
-        if (retryBtn) retryBtn.addEventListener('click', () => this.requestReplayRender());
+        if (retryBtn) retryBtn.addEventListener('click', () => this.requestReplayRender(this._maskRenderId === this._replayOpenId));
 
         // Gallery
         const galleryLoadBtn = document.getElementById('galleryLoadBtn');
@@ -261,13 +262,39 @@ class VisionScorer {
 
     // --- Settings (runtime knob overrides) ---
 
-    async loadSettings() {
+    syncJobToggle(id, enabled, reset = false) {
+        const toggle = document.getElementById(id);
+        if (reset || toggle.checked === toggle.defaultChecked) toggle.checked = !!enabled;
+        toggle.defaultChecked = !!enabled;
+    }
+
+    syncDetectorBatchDefault(size) {
+        const select = document.getElementById('detectorBatchSize');
+        select.options[0].textContent = `Server default (${size})`;
+    }
+
+    async loadSettings(resetJobDefaults = false) {
         const list = document.getElementById('settingsList');
         list.innerHTML = '<p class="empty-state">Loading…</p>';
         try {
             const resp = await fetch('/api/settings');
             if (!resp.ok) { list.innerHTML = '<p class="empty-state">Failed to load settings</p>'; return; }
             const { knobs } = await resp.json();
+            const batch = knobs.find(k => k.name === 'detector_batch_size');
+            if (batch) this.syncDetectorBatchDefault(batch.effective);
+            if (resetJobDefaults) {
+                const backend = document.getElementById('trackingBackend');
+                const setting = knobs.find(k => k.name === 'tracking_backend');
+                if (setting) {
+                    backend.value = setting.effective;
+                    backend.dispatchEvent(new Event('change'));
+                }
+                document.getElementById('detectorBatchSize').value = '';
+            }
+            for (const [name, id] of [['robot_orientation', 'robotOrientation'], ['whole_match', 'wholeMatch']]) {
+                const knob = knobs.find(k => k.name === name);
+                if (knob) this.syncJobToggle(id, knob.effective, resetJobDefaults);
+            }
             list.innerHTML = '';
             // Group by section, preserving first-appearance order from the registry.
             const sections = new Map();
@@ -412,6 +439,17 @@ class VisionScorer {
                 if (errEl) errEl.textContent = body.error || `HTTP ${resp.status}`;
                 return;
             }
+            if (name === 'robot_orientation') {
+                this.syncJobToggle('robotOrientation', body.knob.effective, true);
+            } else if (name === 'detector_batch_size') {
+                this.syncDetectorBatchDefault(body.knob.effective);
+            } else if (name === 'tracking_backend') {
+                const backend = document.getElementById('trackingBackend');
+                backend.value = body.knob.effective;
+                backend.dispatchEvent(new Event('change'));
+            } else if (name === 'whole_match') {
+                this.syncJobToggle('wholeMatch', body.knob.effective, true);
+            }
             if (row) {
                 row.replaceWith(this.settingRow(body.knob));
                 // The fresh row ignores any active filter; re-apply it so the
@@ -429,7 +467,7 @@ class VisionScorer {
         try {
             await fetch('/api/settings/reset', { method: 'POST' });
         } finally {
-            this.loadSettings();
+            this.loadSettings(true);
         }
     }
 
@@ -1181,6 +1219,9 @@ class VisionScorer {
         try {
             const resp = await fetch('/api/tracker_models');
             const data = await resp.json();
+            this.syncJobToggle('robotOrientation', data.robot_orientation);
+            this.syncJobToggle('wholeMatch', data.whole_match);
+            if (data.detector_batch_size != null) this.syncDetectorBatchDefault(data.detector_batch_size);
             backendSelect.replaceChildren();
             for (const backend of data.backends || []) {
                 const opt = document.createElement('option');
@@ -1213,7 +1254,8 @@ class VisionScorer {
             const syncModelControls = () => {
                 const isSam2 = backendSelect.value === 'sam2';
                 select.disabled = !isSam2;
-                if (sam3Group) sam3Group.style.display = isSam2 ? 'none' : '';
+                document.getElementById('detectorBatchGroup').hidden = backendSelect.value !== 'detector';
+                if (sam3Group) sam3Group.style.display = backendSelect.value === 'sam3' ? '' : 'none';
                 for (const g of sam2Groups) {
                     if (g) g.style.display = isSam2 ? '' : 'none';
                 }
@@ -1336,12 +1378,22 @@ class VisionScorer {
         // Accumulate per-job knobs into one config_json object (validated
         // server-side against the JobConfig registry).
         const config = {};
+        const batch = document.getElementById('detectorBatchSize');
+        if (trackingBackend === 'detector' && batch.value) {
+            config.detector_batch_size = Number(batch.value);
+        }
         const chunkFrames = parseInt(document.getElementById('sam3ChunkFrames')?.value, 10);
         if (trackingBackend === 'sam3' && Number.isFinite(chunkFrames) && chunkFrames > 0) {
             config.sam3_chunk_frames = chunkFrames;
         }
         if (document.getElementById('autoPeriodOnly')?.checked) {
             config.auto_period_only = true;
+        }
+        const whole = document.getElementById('wholeMatch');
+        if (whole.checked || whole.defaultChecked) config.whole_match = whole.checked;
+        const orientation = document.getElementById('robotOrientation');
+        if (orientation.checked || orientation.defaultChecked) {
+            config.robot_orientation = orientation.checked;
         }
         if (document.getElementById('fieldWireframeOverlay')?.checked) {
             config.field_wireframe_overlay = true;
@@ -1385,6 +1437,9 @@ class VisionScorer {
             }
 
             this.jobId = data.job_id;
+            batch.value = '';
+            orientation.checked = orientation.defaultChecked;
+            whole.checked = whole.defaultChecked;
             this.refreshDiagnosticButtonVisibility();
 
             // Store the match video URL for calibration frame grab
@@ -1822,7 +1877,7 @@ class VisionScorer {
         this.hudFps.textContent = data.fps.toFixed(1);
         const hudBackend = document.getElementById('hudBackend');
         if (hudBackend && data.backend) {
-            hudBackend.textContent = data.backend === 'sam3' ? 'SAM 3' : 'SAM 2.1';
+            hudBackend.textContent = ({ sam3: 'SAM 3', sam2: 'SAM 2.1', detector: 'Detector only' })[data.backend] || data.backend;
             hudBackend.classList.toggle('hud-backend-sam3', data.backend === 'sam3');
         }
         if (this.hudReader && data.vlm_status) {
@@ -2086,10 +2141,10 @@ class VisionScorer {
         }
         const labels = {
             model_load: 'Model load', frame_export: 'Frame export',
-            sam3_tracking: 'Tracker propagation', analysis_loop: 'Analysis loop',
+            sam3_tracking: 'Tracker propagation', detector_tracking: 'Detector tracking', analysis_loop: 'Analysis loop', whole_match: 'Whole-match paths',
             bumper_vlm: '↳ Bumper VLM',
         };
-        const topLevel = ['model_load', 'frame_export', 'sam3_tracking', 'analysis_loop'];
+        const topLevel = ['model_load', 'frame_export', 'sam3_tracking', 'detector_tracking', 'analysis_loop', 'whole_match'];
         const total = timings.total;
         const known = topLevel.reduce((a, k) => a + (timings[k] || 0), 0);
         const rowHtml = (label, val, sub) => {
@@ -2101,7 +2156,7 @@ class VisionScorer {
             </div>`;
         };
         let rows = '';
-        for (const k of ['model_load', 'frame_export', 'sam3_tracking', 'analysis_loop', 'bumper_vlm']) {
+        for (const k of [...topLevel, 'bumper_vlm']) {
             if (timings[k] != null) rows += rowHtml(labels[k], timings[k], k === 'bumper_vlm');
         }
         const other = Math.max(0, total - known);
@@ -2134,7 +2189,10 @@ class VisionScorer {
         this.inferenceResults = data;
         this.setInferenceControlState('hidden');
 
-        if (data.robots) this.updateRobotTables(data.robots);
+        if (data.robots) {
+            this.updateRobotTables(data.robots);
+            this.updateTeamsSummary(data.robots);
+        }
         if (data.scoring_events) this.updateTimeline(data.scoring_events);
 
         // Show results section for editing after a brief delay
@@ -2904,6 +2962,10 @@ class VisionScorer {
     // --- Match Replay Player ---
 
     async openReplay(id) {
+        this._replayOpenId = id;
+        this.showReplayPaths(id, null);
+        this.replayVideo.pause();
+        document.getElementById('replayOrientationBar').hidden = true;
         // Switch to the replays view if invoked from elsewhere (e.g. results screen)
         this.switchToReplaysView();
         this.showReplayPlayerView();
@@ -2943,6 +3005,7 @@ class VisionScorer {
                 return;
             }
             const meta = await resp.json();
+            if (this._replayOpenId !== id) return;
             this.replayMeta = meta;
 
             const summary = meta.summary || {};
@@ -2969,15 +3032,14 @@ class VisionScorer {
             // Point the <video> at the range-aware stream (native scrub/seek/speed),
             // unless the HUD video is still being rendered (hud_post_render).
             this._replayOpenId = id;
-            const bar = document.getElementById('replayRenderBar');
-            if (bar) bar.style.display = 'none';
+            document.getElementById('replayRerenderStatus').textContent = '';
             this.applyReplayRenderState(id, info);
 
             // Wire the export/download buttons (server sends Content-Disposition: attachment)
-            const dlVideo = document.getElementById('replayDownloadVideo');
             const dlData = document.getElementById('replayDownloadData');
-            if (dlVideo) dlVideo.href = `/api/replays/${id}/download/video`;
             if (dlData) dlData.href = `/api/replays/${id}/download/data`;
+
+            this.showReplayPaths(id, meta.summary?.whole_match);
 
             // Render the full clickable scoring-event timeline up front
             const events = meta.events || [];
@@ -3140,14 +3202,47 @@ class VisionScorer {
 
     // --- HUD post-render state (render_status) ---
 
+    setReplayVariant(id, base, overlay, preserveTime) {
+        const video = this.replayVideo;
+        const src = base + (overlay ? '&orientation=true' : '');
+        const download = document.getElementById('replayDownloadVideo');
+        if (download?.hasAttribute('href')) {
+            download.href = `/api/replays/${id}/download/video` + (overlay ? '?orientation=true' : '');
+        }
+        if (video.getAttribute('src') === src) return;
+        if (preserveTime) {
+            const time = video.currentTime, rate = video.playbackRate, playing = !video.paused;
+            video.addEventListener('loadedmetadata', () => {
+                if (this._replayOpenId !== id || video.getAttribute('src') !== src) return;
+                video.currentTime = time;
+                video.playbackRate = rate;
+                if (playing) video.play().catch(() => {});
+            }, { once: true });
+        }
+        video.src = src;
+        video.load();
+    }
+
     applyReplayRenderState(id, info) {
         clearTimeout(this._replayRenderPoll);
         const st = info ? info.render_status : null;
+        const videoDownload = document.getElementById('replayDownloadVideo');
+        if (videoDownload) {
+            if (info?.render_stale) videoDownload.removeAttribute('href');
+            else videoDownload.href = `/api/replays/${id}/download/video`;
+            videoDownload.title = info?.render_stale ? 'Re-render before downloading' : '';
+        }
         this._replayRenderStatus = st;
+        if (st === 'rendered' && this._maskRenderId === id) this._maskRenderId = null;
         const box = document.getElementById('replayRenderState');
         const text = document.getElementById('replayRenderText');
         const retry = document.getElementById('replayRenderRetryBtn');
         const pending = st === 'queued' || st === 'rendering';
+        document.getElementById('replaySam3Btn').disabled = pending;
+        document.getElementById('replayRerenderBtn').disabled = pending;
+        if (!pending) document.getElementById('replayRerenderStatus').textContent = '';
+        const orientationBar = document.getElementById('replayOrientationBar');
+        orientationBar.hidden = true;
         if (pending) {
             this.replayVideo.pause();
             this.replayVideo.removeAttribute('src');
@@ -3167,12 +3262,26 @@ class VisionScorer {
             // Cache-bust per render (a re-render replaces hud.mp4 under the
             // same URL); the same render keeps one URL so the browser caches it.
             const stats = info ? info.render_stats : null;
-            const v = (stats && stats.rendered_at) || st || 'live';
+            const v = ((stats && stats.rendered_at) || st || 'live') + '-' + (stats?.result?.revision ?? '');
             const src = `/api/replays/${id}/video?v=${encodeURIComponent(v)}`;
-            if (this.replayVideo.getAttribute('src') !== src) {
-                this.replayVideo.src = src;
-                this.replayVideo.load();
+            const orientation = !info?.render_stale && st !== 'render_failed' && stats?.orientation;
+            const available = orientation?.status === 'available';
+            if (orientation) {
+                orientationBar.hidden = false;
+                const toggle = document.getElementById('replayOrientation');
+                const data = document.getElementById('replayOrientationData');
+                toggle.checked = available;
+                toggle.disabled = !available;
+                toggle.onchange = () => this.setReplayVariant(id, src, toggle.checked, true);
+                data.hidden = !available;
+                if (available) data.href = `/api/replays/${id}/download/orientation`;
+                document.getElementById('replayOrientationNote').textContent = !available
+                    ? orientation.reason
+                    : orientation.directed
+                        ? 'Yellow marks the estimated intake. White alone shows only the bumper angle.'
+                        : 'Bumper angles only. No confident intake direction for this replay.';
             }
+            this.setReplayVariant(id, src, available, false);
         }
         this.renderReplayRenderStats(info ? info.render_stats : null);
     }
@@ -3204,21 +3313,25 @@ class VisionScorer {
         }
     }
 
-    async requestReplayRender() {
+    async requestReplayRender(sam3Overlay = false) {
         const id = this._replayOpenId;
         if (!id) return;
         const status = document.getElementById('replayRerenderStatus');
         if (this._replayRenderStatus == null && !confirm(
             'This replay\'s video was encoded live and has no recorded draw list. ' +
-            'The re-rendered video uses approximate projected boxes without masks ' +
-            '(with the final labels). The live video is kept as hud.live.mp4. Re-render?')) {
+            'The re-rendered video uses approximate projected boxes ' +
+            (sam3Overlay ? 'with SAM 3 masks. ' : 'without masks. ') +
+            'The live video is kept as hud.live.mp4. Re-render?')) {
             return;
         }
         if (status) status.textContent = '…';
         try {
-            const resp = await fetch(`/api/replays/${id}/render`, { method: 'POST' });
+            const url = `/api/replays/${id}/render` + (sam3Overlay ? '?sam3_overlay=true' : '');
+            const resp = await fetch(url, { method: 'POST' });
+            if (this._replayOpenId !== id) return;
             const data = await resp.json().catch(() => ({}));
             if (resp.ok) {
+                this._maskRenderId = sam3Overlay ? id : null;
                 if (status) status.textContent = 'queued';
                 this.applyReplayRenderState(id, { render_status: 'queued' });
             } else if (resp.status === 409) {
@@ -3238,6 +3351,7 @@ class VisionScorer {
         if (!el) return;
         if (!stats) { el.style.display = 'none'; el.innerHTML = ''; return; }
         const parts = [];
+        if (stats.sam3_overlay_masks) parts.push(`SAM 3 · ${Number(stats.sam3_overlay_masks)} masks`);
         const corr = stats.corrections || {};
         for (const [slot, c] of Object.entries(corr)) {
             const n = c.frames_relabelled || 0;
@@ -3249,6 +3363,21 @@ class VisionScorer {
         const src = stats.source === 'approx' ? ' (approximate boxes)' : '';
         el.innerHTML = `Video rendered ${this.escapeHtml(when)}${src}` + (parts.length ? ` — ${parts.join('; ')}` : '');
         el.style.display = 'block';
+    }
+
+    showReplayPaths(id, paths) {
+        document.getElementById('replayPathBar').hidden = !paths;
+        const link = document.getElementById('replayDownloadPaths');
+        const status = document.getElementById('replayPathStatus');
+        link.hidden = paths?.status !== 'complete';
+        if (link.hidden) {
+            link.removeAttribute('href');
+            status.textContent = paths ? `${paths.status}. ${paths.reason || paths.error || ''}` : '';
+            return;
+        }
+        link.href = `/api/replays/${id}/download/data?whole_match=true`;
+        const elapsed = this.formatDuration(paths.prepare_s + paths.solve_s);
+        status.textContent = `${paths.visible} measured · ${paths.estimated} estimated · ${elapsed} for paths`;
     }
 
     renderReplayFrame(idx) {
@@ -3273,14 +3402,13 @@ class VisionScorer {
         document.getElementById('replayHudTime').textContent =
             this.formatTimestamp(frame.t != null ? frame.t : this.replayVideo.currentTime);
 
-        // Robot tables — map replay robot fields to the shape updateRobotTables expects.
-        // Replay robots carry {slot, alliance, team_number, confirmed, field_pos}; no per-robot
-        // goal count, so `scores` is left absent (table renders '—'). `position` is null here.
+        // Solved replays carry cumulative per-team scoring events.
         const robots = (frame.robots || []).map(r => ({
             slot: r.slot,
             alliance: r.alliance,
             team_number: r.team_number,
             confirmed: r.confirmed,
+            scores: r.scores,
             position: null,
         }));
         this.updateRobotTables(

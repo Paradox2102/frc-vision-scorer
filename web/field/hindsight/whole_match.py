@@ -10,9 +10,7 @@ import numpy as np
 from web.field.output_push import push_xy
 from web.field.track_evidence import slot_label_to_id
 
-from . import weighted
 from .panels import protected
-from .participation import MAX_BRIDGE_S, assess
 
 RESTART = 4.0
 
@@ -116,12 +114,19 @@ def observations(frame, update, push, reads):
     return nodes
 
 
-def gallery(nodes, times, indices, vectors, teams, direct):
+def gallery(nodes, times, indices, vectors, teams):
     """Compare with independent, confirmed examples in three distant time bins."""
     result = np.zeros((len(nodes), len(teams)))
     t = times[indices]
-    for j in range(len(teams)):
-        refs = np.flatnonzero(direct[indices, j])
+    for j, team in enumerate(teams):
+        refs = np.array(
+            [
+                i
+                for i, k in enumerate(indices)
+                if nodes[k].confirmed and nodes[k].team == team
+            ],
+            dtype=int,
+        )
         _, starts = np.unique(np.floor(t[refs]), return_index=True)
         if len(starts) < 3:
             continue
@@ -148,6 +153,8 @@ def rewards(nodes, roster):
             value = 0.48 if n.source.startswith("fused") else 0.12
             if n.color in ("red", "blue"):
                 value += 0.18 if side == n.color else -0.65
+            if n.team:
+                value += (1.35 if n.confirmed else 0.8) if team == n.team else -1.05
             for read in n.reads:
                 if read["team"]:
                     value += (
@@ -156,6 +163,13 @@ def rewards(nodes, roster):
                 elif read["color"] in ("blue", "red"):
                     value += 0.14 if read["color"] == side else -0.65
             out[i, k] = value
+    # A roster entry alone cannot establish presence in this recording.
+    for k, team in enumerate(roster):
+        if not any(
+            n.team == team or any(r["team"] == team and r["exact"] for r in n.reads)
+            for n in nodes
+        ):
+            out[:, k] = -np.inf
     return out
 
 
@@ -241,12 +255,8 @@ def optimize(times, xy, offsets, scores):
             allowed[i, winner] = scores[i, winner]
 
 
-def solve(
-    meta, trace, roster, fps, packed=None, panels=None, *, gap=2, mode="conservative"
-):
-    """Return detached tracks, never a finalized replay or scoring evidence."""
-    if mode not in ("weighted", "conservative"):
-        raise ValueError("Unknown participation mode")
+def solve(meta, trace, roster, fps, packed=None, panels=None, *, gap=2):
+    """Solve team paths without modifying the input frames."""
     summary = meta["summary"]
     frames = meta["frames"]
     fn = np.array([r["frame_num"] for r in frames])
@@ -284,13 +294,8 @@ def solve(
     ix = np.repeat(np.arange(len(fn)), np.diff(offsets))
     xy = np.asarray([n.xy for n in nodes])
     times = fn[ix] / fps
-    eligible, direct, segments, participation = assess(
-        nodes, offsets, fn, fps, ranges, roster
-    )
     scores = rewards(nodes, roster)
-    scores[~eligible] = -np.inf
     # Gallery evidence spans periods, motion edges never do.
-    appearance = np.zeros_like(scores)
     if packed is not None:
         keys = packed["keys"]
         vectors = packed["vectors"]
@@ -307,9 +312,8 @@ def solve(
             or not np.isfinite(vectors).all()
         ):
             raise ValueError("Invalid or unordered appearance evidence")
-        appearance = gallery(nodes, times, np.array(indices), vectors, teams, direct)
-        scores += appearance
-    for start, end in ranges:
+        scores += gallery(nodes, times, np.array(indices), vectors, teams)
+    for period_index, (start, end) in enumerate(ranges):
         a, b = np.searchsorted(fn, [start, end + 1])
         sl = slice(offsets[a], offsets[b])
         if sl.start == sl.stop:
@@ -317,43 +321,18 @@ def solve(
         chosen = optimize(times[sl], xy[sl], offsets[a : b + 1] - sl.start, scores[sl])
         for k, team in enumerate(teams):
             path = np.flatnonzero(chosen[:, k]) + sl.start
-            append_path(
-                result,
-                fn,
-                team,
-                roster[team],
-                nodes,
-                ix,
-                xy,
-                times,
-                path,
-                min(gap, MAX_BRIDGE_S),
-                segments[:, k],
-                direct[:, k],
-            )
+            append_path(result, fn, team, roster[team], nodes, ix, xy, times, path, gap, period_index)
     if panels:
         for frame in result:
             remove_overlapping_estimates(frame, panels.get(frame["frame_num"], ()))
-    if mode == "weighted":
-        weighted.recover(
-            result, nodes, offsets, fn, fps, ranges, roster, appearance, participation
-        )
-    counts = Counter(
-        (r["team_number"], r["state"]) for f in result for r in f["robots"]
-    )
-    for team, stats in participation["teams"].items():
-        stats.update(
-            measured=counts[team, "visible"], estimated=counts[team, "estimated"]
-        )
     return {
-        "participation": participation,
         "frames": result,
         "summary": {k: summary[k] for k in ("periods", "processing_ranges", "fps")},
     }
 
 
 def remove_overlapping_estimates(frame, reads):
-    """Yield to a supported measurement and suppress both colliding estimates."""
+    """An interpolated point cannot occupy a measured robot with matching digits."""
     rows = frame["robots"]
     if not any(r["state"] == "estimated" for r in rows):
         return
@@ -361,39 +340,27 @@ def remove_overlapping_estimates(frame, reads):
         r["field_pos"]
         for r in rows
         if r["state"] == "visible"
-        and (
-            "support" in r
-            or any(
-                q["exact"]
-                and q["team"] == r["team_number"]
-                and dist(q["xy"], r["field_pos"]) < 0.5
-                for q in reads
-            )
+        and any(
+            q["exact"]
+            and q["team"] == r["team_number"]
+            and dist(q["xy"], r["field_pos"]) < 0.5
+            for q in reads
         )
     ]
     frame["robots"] = [
         r
         for r in rows
         if r["state"] != "estimated"
-        or (
-            all(dist(r["field_pos"], xy) > 0.45 for xy in verified)
-            and all(
-                q is r
-                or q["state"] != "estimated"
-                or dist(q["field_pos"], r["field_pos"]) > 0.45
-                for q in rows
-            )
-        )
+        or all(dist(r["field_pos"], xy) > 0.45 for xy in verified)
     ]
 
 
-def append_path(
-    result, fn, team, side, nodes, ix, xy, times, path, gap, segments, direct
-):
+def append_path(result, fn, team, side, nodes, ix, xy, times, path, gap, period_index=0):
     """Split unreachable jumps. Never let an estimate seed another estimate."""
-    segment = int(fn[ix[path[0]]]) if len(path) else 0
+    # A processing break always ends a segment, even between adjacent samples.
+    segment = period_index * len(fn)
 
-    def emit(i, pos, source, anchored=False):
+    def emit(i, pos, source):
         result[i]["robots"].append(
             {
                 "slot": f"path/{team}/{segment}",
@@ -402,8 +369,6 @@ def append_path(
                 "team_number": team,
                 "state": "visible" if source else "estimated",
                 "source": source,
-                "support": int(segments[i]),
-                "direct": bool(anchored),
             }
         )
 
@@ -412,12 +377,8 @@ def append_path(
         i = ix[j]
         if last is not None:
             dt = times[j] - times[last]
-            if (
-                dt > gap + 1e-8
-                or dist(xy[j], xy[last]) > 0.45 + 5 * dt
-                or np.any(segments[ix[last] : i + 1] != segments[i])
-            ):
-                segment = int(fn[i])
+            if dt > gap or dist(xy[j], xy[last]) > 0.45 + 5 * dt:
+                segment += 1
             else:
                 for h in range(ix[last] + 1, i):
                     f = (fn[h] - fn[ix[last]]) / (fn[i] - fn[ix[last]])
@@ -428,10 +389,8 @@ def append_path(
             nxt = path[n + 1]
             if (
                 ix[last] + 1 == i == ix[nxt] - 1
-                and segments[i - 1] == segments[i] == segments[i + 1]
-                and not direct[j]
                 and max(dist(pos, xy[last]), dist(pos, xy[nxt])) < 0.92
             ):
                 pos = 0.5 * pos + 0.25 * (xy[last] + xy[nxt])
-        emit(i, pos, nodes[j].source, direct[j])
+        emit(i, pos, nodes[j].source)
         last = j

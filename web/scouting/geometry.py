@@ -2,7 +2,7 @@
 
 ALLIANCE PERSPECTIVE puts the robot's own alliance wall at x=0 so a team's
 red-alliance and blue-alliance matches overlay. Blue is already in that frame
-(WPILib origin is the blue-right corner). Red is transformed with the field's
+(Parallax uses the blue-right corner). Red is transformed with the field's
 symmetry:
   rotational (2026, 2025):  (x, y) -> (L - x, W - y)
   mirror     (2024, 2023):  (x, y) -> (L - x, y)
@@ -19,6 +19,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
+from web.field.field_model import FieldModel
 from web.field.season import season_for_year
 
 FIELD_DIR = Path(__file__).resolve().parents[2] / "data" / "field"
@@ -41,9 +42,9 @@ def field_symmetry(year: int) -> str:
     path = FIELD_DIR / f"{s.tag_layout}.json" if s.tag_layout else None
     if not path or not path.exists():
         return ROTATIONAL
-    d = json.loads(path.read_text())
-    L, W = d["field"]["length"], d["field"]["width"]
-    pts = [(t["pose"]["translation"]["x"], t["pose"]["translation"]["y"]) for t in d["tags"]]
+    field = FieldModel.from_path(path)
+    L, W = field.length_m, field.width_m
+    pts = [field.tag_translation(tid)[:2] for tid in field.tags]
 
     def worst(f):
         return max(min(math.dist(f(p), q) for q in pts) for p in pts)

@@ -81,7 +81,10 @@ def recover(frames, labels, fps, *, bridge_occlusions=False):
             return False
         for j in range(a[0] + step, b[0], step):
             k = (j, a[1])
-            if k in duplicates or rows.get(k, {}).get("state") not in (None, "coasting"):
+            if k in duplicates or rows.get(k, {}).get("state") not in (
+                None,
+                "coasting",
+            ):
                 return False
             if (labels.get(k) and labels[k][0] != team) or any(
                 owner != k for owner in owners.get((j, team), ())
@@ -92,7 +95,9 @@ def recover(frames, labels, fps, *, bridge_occlusions=False):
                 return False
             expected = [x + frac * (y - x) for x, y in zip(pos(a), pos(b))]
             if any(
-                math.dist(expected, xy) < 1.25 for other, xy in positions[j] if other != k
+                math.dist(expected, xy) < 1.25
+                for other, xy in positions[j]
+                if other != k
             ):
                 return False
         return True
@@ -122,8 +127,12 @@ def recover(frames, labels, fps, *, bridge_occlusions=False):
                 if abs(times[i] - times[j]) > 1.5:
                     break
                 if not pos(key):
-                    if (bridge_occlusions and not crossed and not skipped
-                            and (key not in rows or rows[key].get("state") == "coasting")):
+                    if (
+                        bridge_occlusions
+                        and not crossed
+                        and not skipped
+                        and (key not in rows or rows[key].get("state") == "coasting")
+                    ):
                         gap = True
                         continue
                     break
@@ -164,5 +173,9 @@ def recover(frames, labels, fps, *, bridge_occlusions=False):
         labels[key] = (team, RANK_CONTINUITY, 0.0, 1)
         filled += 1
         reentries += key in bridged
-    return {"recovered": filled, "coasting_replaced": displaced, "conflicts": conflicts,
-            "after_occlusion": reentries}
+    return {
+        "recovered": filled,
+        "coasting_replaced": displaced,
+        "conflicts": conflicts,
+        "after_occlusion": reentries,
+    }

@@ -1,4 +1,7 @@
-"""Season field model: WPILib AprilTag layout + dimensions + alliance geometry."""
+"""Field coordinates in metres from the blue-right corner, +X toward red, +Z up.
+
+Normalize WPILib layouts here, before calibration, rendering or alliance tests.
+"""
 from __future__ import annotations
 import json
 from dataclasses import dataclass
@@ -10,6 +13,28 @@ TAG_SIZE_M = 0.1651
 TAG_FAMILY = "tag36h11"
 
 DATA_DIR = Path(__file__).resolve().parents[2] / "data" / "field"
+
+
+def _layout_frame(data: dict, xy: np.ndarray, size: np.ndarray) -> str:
+    """WPILib also republished older seasons in the 2027 format.
+
+    Some exporters keep the old keys with centered poses. Only infer that case
+    when the whole layout fits the centered bounds and cannot be a corner layout.
+    Allow for tags mounted behind the wall (e.g. 2024 has x=-0.0381 m).
+    """
+    margin = 0.25
+    fits_corner = np.all((xy >= -margin) & (xy <= size + margin))
+    fits_center = np.all(np.abs(xy) <= size / 2 + margin)
+    frame = data.get("coordinate_frame")
+    if "field-tags" in data:
+        if frame is not None and frame != "field-centered":
+            raise ValueError("WPILib field-tags requires field-centered coordinates")
+        frame = "field-centered"
+    elif frame is None:
+        frame = "blue-corner" if fits_corner else "field-centered"
+    if (frame == "blue-corner" and fits_corner) or (frame == "field-centered" and fits_center):
+        return frame
+    raise ValueError(f"Unknown frame or tag coordinates outside {frame!r} field bounds. Check units and layout.")
 
 
 def _quat_to_matrix(q: np.ndarray) -> np.ndarray:
@@ -30,21 +55,52 @@ class FieldModel:
     # tag-layout stem this model was loaded from ("2026-rebuilt-welded", ...); ""
     # for a hand-built model. web.field.season dispatches drawing/structures on it.
     season: str = ""
+    source_frame: str = "blue-corner"
 
     @classmethod
     def load(cls, season: str) -> "FieldModel":
-        path = DATA_DIR / f"{season}.json"
+        return cls.from_path(DATA_DIR / f"{season}.json")
+
+    @classmethod
+    def from_path(cls, path: str | Path) -> "FieldModel":
+        """Read either an FRC field resource or a legacy AprilTagFieldLayout."""
+        path = Path(path)
         data = json.loads(path.read_text())
+        if str(data.get("program", "frc")).lower() != "frc":
+            raise ValueError(f"Expected an FRC field layout in {path}")
+        if "field-tags" in data and "tags" in data:
+            raise ValueError(f"Conflicting tag lists in {path}")
+        dims_key, tags_key = ("field-dimensions", "field-tags") if "field-tags" in data else ("field", "tags")
+        dims = data.get(dims_key)
+        if not dims or not data.get(tags_key):
+            raise ValueError(f"Expected {dims_key} and a nonempty {tags_key} list in {path}")
+        size = np.array([dims["length"], dims["width"]], dtype=float)
+        if not np.all(np.isfinite(size) & (size > 0)):
+            raise ValueError(f"Invalid field dimensions in {path}")
         tags = {}
-        for tag in data["tags"]:
+        for tag in data[tags_key]:
+            tid = int(tag["ID"])
+            if tid in tags:
+                raise ValueError(f"Duplicate tag ID {tid} in {path}")
             tr = tag["pose"]["translation"]
             q = tag["pose"]["rotation"]["quaternion"]
-            tags[int(tag["ID"])] = {
-                "t": np.array([tr["x"], tr["y"], tr["z"]], dtype=float),
-                "q": np.array([q["W"], q["X"], q["Y"], q["Z"]], dtype=float),
-            }
-        return cls(tags=tags, length_m=float(data["field"]["length"]),
-                   width_m=float(data["field"]["width"]), season=str(season))
+            t = np.array([tr["x"], tr["y"], tr["z"]], dtype=float)
+            quat = np.array([q["W"], q["X"], q["Y"], q["Z"]], dtype=float)
+            norm = np.linalg.norm(quat)
+            if not np.isfinite(t).all() or not np.isclose(norm, 1, atol=1e-4):
+                raise ValueError(f"Invalid pose for tag {tid} in {path}")
+            if abs(norm - 1) > 1e-12:
+                quat /= norm
+            tags[tid] = {"t": t, "q": quat}
+
+        frame = _layout_frame(data, np.array([tag["t"][:2] for tag in tags.values()]), size)
+        if frame == "field-centered":
+            for tag in tags.values():
+                tag["t"][:2] = size / 2 - tag["t"][:2]
+                # Rotate the world axes, including tilted tags: Rz(pi) @ R_tag.
+                w, x, y, z = tag["q"]
+                tag["q"] = np.array([-z, -y, x, w])
+        return cls(tags, float(size[0]), float(size[1]), path.stem, frame)
 
     def tag_translation(self, tag_id: int) -> np.ndarray:
         return self.tags[tag_id]["t"]

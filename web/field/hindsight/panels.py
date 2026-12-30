@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from itertools import combinations, pairwise
 from math import dist, isfinite, ulp
 
+from web.field.season import season_for_layout
+
 from . import capture
 from .recovery import boundaries
 
@@ -79,43 +81,59 @@ def project_frames(meta, delivered, packet, cameras):
             raise ValueError("invalid panel observation")
         if t not in frames:
             continue
-        x, y, X, Y = r["box"]
-        _, _, width, height = packet["views"][r["view"]]
-        if not (0 <= x < X <= width and 0 <= y < Y <= height):
-            raise ValueError("invalid panel bounds")
-        # Use the bumper midpoint, or a point near the base of a full robot.
-        body = r.get("body", False)
-        if body and (grid is None or r["team"] or r["color"] != "unknown"):
-            raise ValueError("Expected anonymous body from a coverage scan")
-        py = y + 0.9 * (Y - y) if body else (y + Y) * 0.5
-        xy = cameras[r["view"]].image_to_field(((x + X) * 0.5, py), z=0.10)
-        if (
-            xy is None
-            or not all(map(isfinite, xy))
-            or not (0 <= xy[0] <= 16.55 and 0 <= xy[1] <= 8.22)
-        ):
-            continue
-        team = r["team"]
-        if team and (
-            team not in meta["roster"]
-            or meta["roster"][team] != r["color"]
-            or (r["text"] != team and r["p"] < 0.95)
-        ):
-            team = None
-        out[t].append(
-            {
-                "xy": xy,
-                "view": r["view"],
-                "team": team,
-                "color": r["color"],
-                "ref": i,
-                "exact": bool(team and r["text"] == team),
-                "p": r["p"],
-                "confidence": r["confidence"],
-                **({"body": r["box"]} if body else {}),
-            }
+        view = r["view"]
+        row = project_read(
+            r,
+            i,
+            cameras[view],
+            packet["views"][view][2:],
+            meta["roster"],
+            on_grid=grid is not None,
         )
+        if row is not None:
+            out[t].append(row)
     return out
+
+
+def project_read(r, i, camera, size, roster, *, on_grid=True):
+    """Project panel-local boxes with the pose active on the sampled frame."""
+    x, y, X, Y = r["box"]
+    width, height = size
+    if not (0 <= x < X <= width and 0 <= y < Y <= height):
+        raise ValueError("invalid panel bounds")
+    # Use the bumper midpoint, or a point near the base of a full robot.
+    body = r.get("body", False)
+    if body and (not on_grid or r["team"] or r["color"] != "unknown"):
+        raise ValueError("Expected anonymous body from a coverage scan")
+    py = y + 0.9 * (Y - y) if body else (y + Y) * 0.5
+    xy = camera.image_to_field(((x + X) * 0.5, py), z=0.10)
+    season = season_for_layout(getattr(camera, "field_season", None))
+    # Preserve the original projection limits for archives without a known layout.
+    length_m, width_m = (season and season.field_m) or (16.55, 8.22)
+    if (
+        xy is None
+        or not all(map(isfinite, xy))
+        or not (0 <= xy[0] <= length_m and 0 <= xy[1] <= width_m)
+    ):
+        return None
+    team = r["team"]
+    if team and (
+        team not in roster
+        or roster[team] != r["color"]
+        or (r["text"] != team and r["p"] < 0.95)
+    ):
+        team = None
+    return {
+        "xy": xy,
+        "view": r["view"],
+        "team": team,
+        "color": r["color"],
+        "ref": i,
+        "exact": bool(team and r["text"] == team),
+        **({"p": r["p"]} if "p" in r else {}),
+        "confidence": r["confidence"],
+        **({"body": r["box"]} if body else {}),
+    }
 
 
 def observations(available, main_only):

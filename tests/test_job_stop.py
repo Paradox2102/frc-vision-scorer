@@ -12,6 +12,7 @@ These tests cover the two app.py seams that don't need a GPU:
     standard error websocket message, and still runs the ``finally`` cleanup.
 """
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
@@ -82,6 +83,7 @@ def _make_stoppable_job(ws, monkeypatch):
     job.config = type("C", (), {"gallery_enabled": False,
                                 "auto_period_only": False,
                                 "vllm_phase_exclusive": False,
+                                "judge_phase_exclusive": False,
                                 "non_defaults": lambda self: {}})()
     job.event_key = None
     job.match_key = None
@@ -94,6 +96,7 @@ def _make_stoppable_job(ws, monkeypatch):
     cleanup = {"log_closed": False, "cap_released": False}
 
     # Fake the heavy setup so we reach the "after clock scan" poll quickly.
+    job.field_model = SimpleNamespace(season="2026-rebuilt-welded")
     job._init_field_tracking = lambda: True
     job._open_log_file = lambda: None
 
@@ -117,6 +120,7 @@ def _make_stoppable_job(ws, monkeypatch):
     job._stop_ws_senders = _stop_senders
 
     import web.app as app_mod
+    monkeypatch.setattr(app_mod.camera_orientation, "inspect_video", lambda *args: {})
     monkeypatch.setattr(app_mod.cv2, "VideoCapture", _FakeCap)
 
     return job, cleanup

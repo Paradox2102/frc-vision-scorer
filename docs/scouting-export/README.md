@@ -386,6 +386,10 @@ neighbours.
 
 **Where the points come from.**
 
+* **Whole-match results** include `path_source: "whole_match"` on the match.
+  Both periods use the final per-team frames, including bounded estimates.
+  Identity segments distinguish `whole_match` and `whole_match_estimated`.
+  Older results can omit `path_source`.
 * **Auto**: when `auto_source` is `"autonomous_paths"`, auto points come from
   the pipeline's per-slot auto track. It is followed continuously from the
   start position and split wherever the slot changed robots, so it is the
@@ -1061,6 +1065,7 @@ interface SourceRef {
   replay_id: string;
   replay_created_at: string | null;   // no timezone
   legacy_labels: boolean;
+  path_source?: "whole_match";
 }
 
 interface ExportMatch extends SourceRef {

@@ -1,5 +1,5 @@
 """Headless Blender Cycles-OptiX synthetic data generator for:
-  1. High-ROI #2: Field Keypoint Auto-Calibration (55 canonical 2026 REBUILT 3D landmarks)
+  1. Field Keypoint Auto-Calibration (SYNTH_SEASON selects the layout)
   2. High-ROI #1: Unified 5-class 1280px Detector (fuel_ball, robot, hub_opening,
      blue_bumper, red_bumper) — including close-range corner blockers & off-palette lighting!
 
@@ -8,8 +8,9 @@ Runs inside Blender 4.x/5.x headless:
       blender -b manta_qm8_3cam.blend -P scripts/calib_kp/render_synth.py
 
 Key design details:
-  - Uses scripts/blender/scene_fixes.place_apriltags() for exact WPILib 32-tag placement.
-  - Cycles through all 7 realistic venue lighting presets in lighting_presets.py
+  - Uses the scorer’s field coordinates and keypoint order, including 2027 WPILib resources.
+  - Uses the scene's saved lighting for new fields. The optional 2026 Manta setup
+    cycles through 7 venue lighting presets in lighting_presets.py
     (champs_truss, gym_fluorescent, gym_dim, gym_blown, factory_sodium, arena_stadium,
     window_golden) with randomized jitter seeds + PBR carpet/surface wear.
   - Samples cameras spanning the measured real-world 10-event FRC distribution:
@@ -40,21 +41,27 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "scripts" / "blender"))
+# Optional isolated OpenCV install for Blender's bundled Python (see kickoff runbook).
+sys.path.append(str(REPO / ".parallax-dev" / "blender-python"))
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
-# Prevent lighting_presets.main() from running heavy metering/HDRI download on import
+# Disable metering and HDRI downloads in the optional 2026 Manta setup.
 os.environ.setdefault("LIGHT_METER", "0")
 os.environ.setdefault("LIGHT_HDRI", "0")
 os.environ.setdefault("LIGHT_SURFACES", "1")
 os.environ.setdefault("LIGHT_CARPET", "1")
 
-import lighting_presets as lp  # noqa: E402
-import scene_fixes as sf  # noqa: E402
+from scripts.calib_kp.blender_tags import place_apriltags  # noqa: E402
+from web.field.field_model import FieldModel  # noqa: E402
+from web.field.keypoints_2026 import (  # noqa: E402
+    SEASON_2026, keypoint_normals_array, keypoints_3d_array, keypoints_for_season,
+)
 
-FIELD_L = sf.FIELD_L  # 16.540988
-FIELD_W = sf.FIELD_W  # 8.069072
+SEASON = os.environ.get("SYNTH_SEASON", SEASON_2026)
+FIELD = FieldModel.load(SEASON)
+FIELD_L, FIELD_W = FIELD.length_m, FIELD.width_m
 SHIFT = Vector((FIELD_L / 2.0, FIELD_W / 2.0, 0.0))
 FLIP_CV_TO_BL = Matrix(((1, 0, 0), (0, -1, 0), (0, 0, -1)))
 
@@ -71,70 +78,6 @@ PRESETS = [
 
 def log(msg: str) -> None:
     print(f"[synth] {msg}", file=sys.stderr, flush=True)
-
-
-def load_55_keypoints() -> Tuple[np.ndarray, np.ndarray, np.ndarray, List[str]]:
-    """Load canonical 3D keypoints for SYNTH_SEASON (default 2026-rebuilt-welded)."""
-    season = os.environ.get("SYNTH_SEASON", "2026-rebuilt-welded")
-    layout = json.loads((REPO / "data" / "field" / f"{season}.json").read_text())
-    L, W = float(layout["field"]["length"]), float(layout["field"]["width"])
-    tags = {int(t["ID"]): t for t in layout["tags"]}
-
-    def q2m(q):
-        w, x, y, z = q["W"], q["X"], q["Y"], q["Z"]
-        return np.array([
-            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
-            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
-            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
-        ], dtype=np.float64)
-
-    pts, norms, has_n, names = [], [], [], []
-    for tid in sorted(tags):
-        p = tags[tid]["pose"]
-        t = p["translation"]
-        R = q2m(p["rotation"]["quaternion"])
-        n = R @ np.array([1.0, 0.0, 0.0])
-        n /= max(float(np.linalg.norm(n)), 1e-9)
-        pts.append([t["x"], t["y"], t["z"]])
-        norms.append(n.tolist())
-        has_n.append(True)
-        names.append(f"tag_{tid:02d}")
-
-    carpet = [
-        ("corner_blue_right", [0.0, 0.0, 0.0]),
-        ("corner_blue_left", [0.0, W, 0.0]),
-        ("corner_red_right", [L, 0.0, 0.0]),
-        ("corner_red_left", [L, W, 0.0]),
-        ("midline_near", [L / 2.0, 0.0, 0.0]),
-        ("midline_far", [L / 2.0, W, 0.0]),
-        ("field_center", [L / 2.0, W / 2.0, 0.0]),
-    ]
-    for name, xyz in carpet:
-        pts.append(xyz); norms.append([0.0, 0.0, 0.0]); has_n.append(False); names.append(name)
-
-    if season == "2026-rebuilt-welded":
-        for prefix, tids in [("blue_hub", (18, 19, 20, 21, 24, 25, 26, 27)), ("red_hub", (2, 3, 4, 5, 8, 9, 10, 11))]:
-            xs = [tags[t]["pose"]["translation"]["x"] for t in tids]
-            ys = [tags[t]["pose"]["translation"]["y"] for t in tids]
-            zs = [tags[t]["pose"]["translation"]["z"] for t in tids]
-            x0, x1, y0, y1, zb = min(xs), max(xs), min(ys), max(ys), float(np.mean(zs))
-            for z_kind, zv in [("base", 0.0), ("belt", zb)]:
-                for suf, x, y in [("bl", x0, y0), ("tl", x0, y1), ("br", x1, y0), ("tr", x1, y1)]:
-                    pts.append([x, y, zv]); norms.append([0.0, 0.0, 0.0]); has_n.append(False)
-                    names.append(f"{prefix}_{z_kind}_{suf}")
-    else:
-        extra_p = REPO / "data" / "field" / f"{season}_extra_keypoints.json"
-        if extra_p.is_file():
-            for item in json.loads(extra_p.read_text()).get("keypoints", []):
-                pts.append([float(item["x"]), float(item["y"]), float(item.get("z", 0.0))])
-                norms.append([0.0, 0.0, 0.0]); has_n.append(False); names.append(str(item["name"]))
-
-    return (
-        np.array(pts, dtype=np.float64),
-        np.array(norms, dtype=np.float64),
-        np.array(has_n, dtype=bool),
-        names,
-    )
 
 
 def enable_gpu_optix(sc) -> None:
@@ -245,7 +188,7 @@ def sample_camera(rng: random.Random, cam_family: str) -> dict:
     if cam_family == "main":
         w, h = 768, 288  # ~2.67:1 matching 1920x705 / 1920x723 broadcast main panel
         side = rng.choice([-1, 1])  # scoring-table side (-y) or far side (+y)
-        cx = rng.uniform(5.8, 10.8)
+        cx = FIELD_L / 2.0 + rng.uniform(-2.5, 2.5)
         cy = rng.uniform(-10.5, -3.5) if side < 0 else rng.uniform(FIELD_W + 3.5, FIELD_W + 14.0)
         cz = rng.uniform(2.5, 9.2)
         tx = FIELD_L / 2.0 + rng.uniform(-1.5, 1.5)
@@ -321,16 +264,94 @@ def set_blender_camera(sc, cam_obj, cam: dict) -> Tuple[int, int, int, int]:
     cd.sensor_width = 36.0
     cd.lens = float(fx * 36.0 / W)
     cd.shift_x = float((W / 2.0 - cx) / W)
-    cd.shift_y = float((cy - H / 2.0) / W)
+    cd.shift_y = float((cy - H / 2.0) * (fx / fy) / W)
     cd.clip_start = 0.12
     cd.clip_end = 150.0
 
     sc.render.resolution_x = W
     sc.render.resolution_y = H
     sc.render.resolution_percentage = 100
-    sc.render.pixel_aspect_x = 1.0
-    sc.render.pixel_aspect_y = float(fx / fy)
+    # Blender clamps both pixel aspects to >= 1. Preserve their ratio either way.
+    sc.render.pixel_aspect_x = max(1.0, float(fy / fx))
+    sc.render.pixel_aspect_y = max(1.0, float(fx / fy))
     return pads
+
+
+def check_scene(sc, camera, faces):
+    """Cross-check the placed meshes and carpet against OpenCV before rendering."""
+    from bpy_extras.object_utils import world_to_camera_view
+
+    bpy.context.view_layer.update()
+    points, world = [], []
+    for kp in keypoints_for_season(SEASON):
+        if kp.kind == "tag":
+            face = faces[kp.tag_id]
+            normal = -face.matrix_world.to_3x3().col[1].normalized()
+            if (normal - Vector(kp.normal)).length > 1e-4:
+                raise ValueError(f"Wrong face normal for {kp.name}")
+            # The print is deliberately 0.5 mm proud of the mounting plane.
+            center = face.matrix_world.translation - normal * 0.0005
+            if (center + SHIFT - Vector(kp.xyz)).length > 1e-4:
+                raise ValueError(f"Wrong face position for {kp.name}")
+            world.append(center)
+        elif kp.kind == "carpet":
+            world.append(Vector(kp.xyz) - SHIFT)
+        else:
+            continue
+        points.append(kp.xyz)
+
+    # Two oblique views with off-axis principal points and non-square pixels.
+    # Use the same overscan and camera setup as a real render.
+    worst = 0.0
+    for side in (-1, 1):
+        pos = np.array([FIELD_L / 2, FIELD_W / 2 + side * FIELD_L, FIELD_W])
+        R, t = look_at_cv(pos, np.array([FIELD_L / 2, FIELD_W / 2, 0.0]))
+        K = np.array([[950., 0., 651.], [0., 950. + side * 12, 345.], [0., 0., 1.]])
+        cam = dict(w=1280, h=720, K=K, D=np.zeros(5), cam_pos=pos, R=R)
+        left, top, _, _ = set_blender_camera(sc, camera, cam)
+        bpy.context.view_layer.update()
+        ndc = [world_to_camera_view(sc, camera, pt) for pt in world]
+        uv = np.array([(p.x * sc.render.resolution_x - left,
+                        (1 - p.y) * sc.render.resolution_y - top) for p in ndc])
+        expected, _ = cv2.projectPoints(np.array(points), cv2.Rodrigues(R)[0], t, K, None)
+        error = np.linalg.norm(uv - expected.reshape(-1, 2), axis=1).max()
+        if not np.isfinite(error) or error > 0.05:
+            raise ValueError(f"Blender and OpenCV disagree by {error:.4f} px")
+        worst = max(worst, error)
+        if os.environ.get("SYNTH_PREVIEW"):
+            preview_overlay(sc, cam, side, Path(os.environ["SYNTH_PREVIEW"]))
+    log(f"{SEASON} ({FIELD.source_frame}): {len(faces)} tags and 7 carpet points, "
+        f"max Blender/OpenCV error {worst:.5f} px")
+    for side in ("blue", "red"):
+        ids = sorted(tid for tid in faces if FIELD.alliance_side(FIELD.tag_translation(tid)) == side)
+        log(f"{side} half: {ids}")
+
+
+def preview_overlay(sc, cam, side, directory):
+    """Draw projected carpet boundaries and front-facing tags on a separate proof image."""
+    directory.mkdir(parents=True, exist_ok=True)
+    sc.render.image_settings.file_format = "PNG"
+    sc.render.filepath = str((directory / f"view_{side}.png").resolve())
+    bpy.ops.render.render(write_still=True, scene=sc.name)
+    image = cv2.imread(sc.render.filepath)
+    left, top, _, _ = radial_overscan(cam["K"], cam["D"], cam["w"], cam["h"])
+    image = image[top:top + cam["h"], left:left + cam["w"]].copy()
+    kps = keypoints_for_season(SEASON)
+    xyz = keypoints_3d_array(SEASON)
+    uv, _ = cv2.projectPoints(xyz, cv2.Rodrigues(cam["R"])[0], -cam["R"] @ cam["cam_pos"], cam["K"], None)
+    pixels = np.rint(uv.reshape(-1, 2)).astype(np.int32)
+    corners = [pixels[k.index] for k in kps if k.kind == "carpet"]
+    cv2.polylines(image, [np.array(corners)[[0, 1, 3, 2]]], True, (0, 230, 255), 1, cv2.LINE_AA)
+    cv2.line(image, corners[4], corners[5], (0, 230, 255), 1, cv2.LINE_AA)
+    for kp, pixel in zip(kps, pixels):
+        if kp.normal and np.dot(kp.normal, cam["cam_pos"] - kp.xyz) <= 0:
+            continue
+        color = (255, 190, 40) if FIELD.alliance_side(kp.xyz) == "blue" else (70, 80, 255)
+        cv2.circle(image, pixel, 5, color, 1, cv2.LINE_AA)
+        if kp.tag_id is not None:
+            cv2.putText(image, str(kp.tag_id), pixel + (3, -6), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.42, color, 1, cv2.LINE_AA)
+    cv2.imwrite(str(directory / f"overlay_{side}.png"), image)
 
 
 def compute_keypoint_labels(
@@ -341,7 +362,7 @@ def compute_keypoint_labels(
     normals: np.ndarray,
     has_n: np.ndarray,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Project all 55 keypoints and verify line-of-sight visibility via Blender ray_cast."""
+    """Project all keypoints and verify line-of-sight visibility via Blender ray_cast."""
     w, h, K, D = cam["w"], cam["h"], cam["K"], cam["D"]
     R, t = cam["R"], cam["tvec"].reshape(3, 1)
     rvec = cam["rvec"].reshape(3, 1)
@@ -517,24 +538,23 @@ def main() -> None:
     shard_total = int(os.environ.get("SYNTH_SHARD_TOTAL", "1"))
     det_frac = float(os.environ.get("SYNTH_DET_FRAC", "0.25"))  # export YOLO boxes on 25% (~6k) frames
 
-    rng = random.Random(seed + 10007 * shard_idx)
     img_dir = out_dir / "images"
     det_img_dir = out_dir / "det_yolo" / "images"
     det_lbl_dir = out_dir / "det_yolo" / "labels"
-    img_dir.mkdir(parents=True, exist_ok=True)
-    det_img_dir.mkdir(parents=True, exist_ok=True)
-    det_lbl_dir.mkdir(parents=True, exist_ok=True)
-
     sc = bpy.data.scenes.get("cam_main") or bpy.context.scene
     bpy.context.window.scene = sc
 
-    # Place exact 32 WPILib AprilTags + prepare matte materials
-    sf.place_apriltags()
-    enable_gpu_optix(sc)
-    sc.cycles.samples = samples
-    sc.render.image_settings.file_format = "PNG"
-    sc.render.image_settings.color_depth = "8"
-    sc.render.image_settings.color_mode = "RGB"
+    # The local Manta presets run scene_fixes.apply() on import, replacing
+    # walls, tags and cameras with REBUILT assets. Never run them on a new field.
+    preview = os.environ.get("SYNTH_PREVIEW")
+    check_only = os.environ.get("SYNTH_CHECK_ONLY") == "1" or bool(preview)
+    lp = None
+    if not check_only and SEASON == SEASON_2026 and (REPO / "scripts/blender/lighting_presets.py").exists():
+        import lighting_presets as lp
+    else:
+        log("Using the lighting saved in the scene")
+
+    faces = place_apriltags(FIELD, sc)
 
     # Dedicated synthetic camera
     cam_data = bpy.data.cameras.new("synth_cam")
@@ -542,7 +562,26 @@ def main() -> None:
     sc.collection.objects.link(cam_obj)
     sc.camera = cam_obj
 
-    pts3d, normals, has_n, kp_names = load_55_keypoints()
+    pts3d = keypoints_3d_array(SEASON)
+    normals, has_n = keypoint_normals_array(SEASON)
+    kp_names = [kp.name for kp in keypoints_for_season(SEASON)]
+    if preview:
+        enable_gpu_optix(sc)
+        sc.cycles.samples = samples
+    check_scene(sc, cam_obj, faces)
+    if check_only:
+        return
+
+    enable_gpu_optix(sc)
+    sc.cycles.samples = samples
+    sc.render.image_settings.file_format = "PNG"
+    sc.render.image_settings.color_depth = "8"
+    sc.render.image_settings.color_mode = "RGB"
+    img_dir.mkdir(parents=True, exist_ok=True)
+    det_img_dir.mkdir(parents=True, exist_ok=True)
+    det_lbl_dir.mkdir(parents=True, exist_ok=True)
+
+
     robots, fuels = collect_robot_and_fuel_objects()
     log(f"Indexed {len(robots)} robots, {len(fuels)} fuel balls, {len(pts3d)} keypoints")
 
@@ -556,10 +595,10 @@ def main() -> None:
     if manifest_path.exists():
         for line in manifest_path.read_text().splitlines():
             if line.strip():
-                try:
-                    done_ids.add(int(json.loads(line)["idx"]))
-                except Exception:
-                    pass
+                record = json.loads(line)
+                if record.get("season") != SEASON or record.get("keypoint_names") != kp_names:
+                    raise ValueError(f"Use an empty SYNTH_OUT for {SEASON}. Incompatible {manifest_path}")
+                done_ids.add(int(record["idx"]))
     log(f"Shard {shard_idx}/{shard_total}: target {total_n} frames ({len(done_ids)} already done), {samples} spp")
 
     # Apply lighting preset in chunks of 40 frames so shader/BVH rebuild cost is amortized
@@ -571,7 +610,9 @@ def main() -> None:
     try:
         indices = [i for i in range(shard_idx, total_n, shard_total) if i not in done_ids]
         for pos, idx in enumerate(indices):
-            if pos % chunk_size == 0:
+            # Resume must not repeat the first camera samples in the validation set.
+            rng = random.Random(seed + 10007 * idx)
+            if lp is not None and pos % chunk_size == 0:
                 preset = PRESETS[(idx // chunk_size) % len(PRESETS)]
                 lseed = (idx // chunk_size) + 1
                 os.environ["LIGHT_PRESET"] = preset
@@ -634,6 +675,8 @@ def main() -> None:
 
             rec = {
                 "idx": idx,
+                "season": SEASON,
+                "keypoint_names": kp_names,
                 "image": f"images/{fname}",
                 "family": fam,
                 "empty_field": empty_field,

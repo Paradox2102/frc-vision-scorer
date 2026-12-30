@@ -109,12 +109,14 @@ class MatchData:
     # only by registry.run_metric(exclude_dead=True), on a shallow copy of the cached
     # MatchData; the loader never sets it.
     excluded_teams: frozenset = frozenset()
+    path_source: Optional[str] = None
 
     def source_ref(self) -> dict:
         return {"match_key": self.match_key, "comp_level": self.comp_level,
                 "set_number": self.set_number, "match_number": self.match_number,
                 "replay_id": self.replay_id, "replay_created_at": self.replay_created_at,
-                "legacy_labels": self.legacy_labels}
+                "legacy_labels": self.legacy_labels,
+                **({"path_source": self.path_source} if self.path_source else {})}
 
     def station_of(self, team: int) -> tuple:
         """(alliance, station) from the TBA lineup, or (None, None)."""

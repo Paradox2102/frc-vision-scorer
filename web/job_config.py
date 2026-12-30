@@ -124,8 +124,10 @@ class Knob:
 
 KNOBS = [
     # --- tracking backend ---
-    Knob("tracking_backend", "TRACKING_BACKEND", str, "sam3",
-         choices=("sam2", "sam3"), section="Tracking backend"),
+    Knob("tracking_backend", "TRACKING_BACKEND", str, "detector",
+         choices=("sam2", "sam3", "detector"), section="Tracking backend"),
+    Knob("detector_batch_size", "DETECTOR_BATCH_SIZE", int, 1, min=1, max=8,
+         status="Experimental", section="Tracking backend"),
     Knob("sam2_model_size", "SAM2_MODEL_SIZE", str, "small",
          choices=("tiny", "small", "base_plus", "large"), status="Legacy", section="Tracking backend"),
     # Nov 6 2026 interim live-event defaults ("B3"): sam3_track_fps 5,
@@ -1170,6 +1172,10 @@ KNOBS = [
     # Falls back to the re-solve chain when the fit / tags / pose do not hold.
     Knob("camera_segments_transfer", "CAMERA_SEGMENTS_TRANSFER", bool, True,
          status="Experimental", section="Fusion & field position"),
+    # Finalize replay, scoring and scouting paths from the complete recording.
+    Knob("whole_match", "WHOLE_MATCH", bool, True, section="Identity & votes"),
+    # Collect native evidence during analysis. Fall back to decoding on incomplete input.
+    Knob("whole_match_reuse", "WHOLE_MATCH_REUSE", bool, True, section="Identity & votes"),
     # Record immutable evidence for offline evaluation only. No extra inference.
     Knob("hindsight_capture", "HINDSIGHT_CAPTURE", bool, False, status="Experimental", section="Identity & votes"),
     # Event lineup store (docs/code-map.md):
@@ -1576,6 +1582,10 @@ KNOBS = [
     # real field. Off by default (it's a visual-check pass, not a scoring change).
     Knob("field_wireframe_overlay", "FIELD_WIREFRAME_OVERLAY", bool, False,
          section="Streaming & output"),
+    # Estimate bumper angles after final labelling and render a second HUD with
+    # #4 wireframes. Requires the post-render draw list even with HUD_POST_RENDER=0.
+    Knob("robot_orientation", "ROBOT_ORIENTATION", bool, False,
+         status="Experimental", section="Streaming & output"),
     # HUD video rendered after finalize (docs/code-map.md): the job records a draw list instead
     # of encoding hud.mp4 live, and a render subprocess burns the FINAL labels
     # into the video once the replay is saved. The live preview is unchanged.

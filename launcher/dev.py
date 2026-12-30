@@ -122,6 +122,16 @@ def add_commands(parser):
     compare.add_argument("candidate")
     for p in (score, compare):
         p.add_argument(
+            "--whole-match",
+            action="store_true",
+            help="Score experimental whole-match paths",
+        )
+        p.add_argument(
+            "--measured-only",
+            action="store_true",
+            help="Exclude interpolated whole-match positions",
+        )
+        p.add_argument(
             "--json", action="store_true", help="Print machine-readable results"
         )
 
@@ -352,18 +362,26 @@ def replay_issues(summary):
     if summary.get("tracking_backend_used") == "kalman":
         yield "Tracker fell back to Kalman."
     for warning in summary.get("degradation_warnings") or []:
-        if warning.get("component") in ("sam2", "sam3", "window_labels"):
+        if warning.get("component") in (
+            "sam2",
+            "sam3",
+            "detector",
+            "window_labels",
+            "whole_match",
+        ):
             yield f"Degraded {warning['component']}. Check the replay summary."
     wl = summary.get("window_labels") or {}
     if wl.get("aborted") or wl.get("request_errors") or wl.get("lineup_failed"):
         yield "Degraded final labels. Check reader access and the replay summary."
 
 
-def verify(job, record, *, meta=None):
+def verify(job, record, *, meta=None, replay_dir=None):
     if job["status"] != "done" or job["match_key"] != record["match"]:
         raise ValueError("No completed job for this match.")
+    if replay_dir is None:
+        replay_dir = ROOT / "web/replays" / job["job_id"]
     if meta is None:
-        meta = read(ROOT / "web/replays" / job["job_id"] / "meta.json")
+        meta = read(replay_dir / "meta.json")
     summary = meta["summary"]
     if (
         job["replay"].get("status") != "complete"
@@ -390,6 +408,19 @@ def verify(job, record, *, meta=None):
         raise ValueError(
             "Missing SAM 3 timing. Check for Kalman fallback in the job log."
         )
+    if expected == "detector" and (
+        actual != expected or not timing.get("detector_tracking")
+    ):
+        raise ValueError("Missing detector tracking or timing.")
+    if record["settings"].get("whole_match"):
+        from web.field.hindsight import FILENAME
+
+        paths = summary.get("whole_match", {})
+        if paths.get("status") != "complete" or not (replay_dir / FILENAME).is_file():
+            raise ValueError("Missing whole-match result. Check the replay summary.")
+        if record["settings"].get("whole_match_reuse") and paths.get("reused") is not True:
+            reason = paths.get("reuse_error") or "no matching analysis evidence"
+            raise ValueError(f"Whole-match evidence reuse failed: {reason}.")
     return summary
 
 
@@ -408,6 +439,7 @@ def saved(name=None):
     folder = run_dir(name)
     job, record = read(folder / "job.json"), read(folder / "input.json")
     summary = verify(job, record)
+    timings = summary.get("timings") or job["timings"]
     return {
         **record,
         "name": name,
@@ -415,15 +447,31 @@ def saved(name=None):
         "wall_final_s": job["wall_final_s"],
         "calibration": summary.get("calibration_version"),
         "roster": [job["replay"].get(side + "_teams") for side in ("red", "blue")],
+        "match_roster": summary.get("whole_match", {}).get("roster"),
+        "tracking_s": timings.get("sam_views_wall")
+        or timings.get("detector_tracking")
+        or timings.get("sam3_tracking"),
+        "analysis_loop_s": timings.get("analysis_loop"),
+        "whole_match_s": timings.get("whole_match"),
+        "corner_versions": {
+            name: view.get("version_id")
+            for name, view in (summary.get("corner_calibration") or {}).items()
+            if isinstance(view, dict)
+        },
+        "orientation": {
+            name: view.get("status")
+            for name, view in (summary.get("camera_orientation") or {}).items()
+            if isinstance(view, dict)
+        },
     }
 
 
-def evaluate(replay):
+def evaluate(replay, *, whole_match=False, measured_only=False):
     from scripts.score_ground_truth import score_replay
 
     if not re.fullmatch("[A-Za-z0-9-]+", replay):
         raise ValueError("Use a replay ID or unique prefix.")
-    result = score_replay(replay)
+    result = score_replay(replay, whole_match=whole_match, measured_only=measured_only)
     if result.get("error"):
         raise ValueError(result["error"])
     if not result["headline"]["n_processed"]:
@@ -431,14 +479,37 @@ def evaluate(replay):
     return result
 
 
-def comparison(a, b):
+def comparison(a, b, *, whole_match=False, measured_only=False):
     if a["job_id"] == b["job_id"]:
         raise ValueError("Choose two different runs.")
-    for key in ("match", "fingerprint", "roster", "calibration"):
+    # Compare scheduled teams where recorded. Resolved labels may differ by design.
+    roster = (
+        "match_roster" if a.get("match_roster") and b.get("match_roster") else "roster"
+    )
+    for key in ("match", "fingerprint", roster, "calibration"):
         if a[key] != b[key]:
             raise ValueError(f"Cannot compare runs with different {key}.")
     if a["settings"]["auto_period_only"] != b["settings"]["auto_period_only"]:
         raise ValueError("Cannot mix auto-only and full-match runs.")
+    if whole_match:
+        from web.field.hindsight import FILENAME
+
+        for key in ("corner_versions", "orientation"):
+            if a.get(key) != b.get(key):
+                raise ValueError(f"Whole-match runs have different {key}.")
+
+        def grid(row):
+            path = ROOT / "web/replays" / row["job_id"] / FILENAME
+            if not path.is_file():
+                raise ValueError("No complete whole-match paths for this replay.")
+            paths = read(path)
+            return (
+                paths["summary"].get("processing_ranges"),
+                [frame["frame_num"] for frame in paths["frames"]],
+            )
+
+        if grid(a) != grid(b):
+            raise ValueError("Whole-match paths cover different source frames.")
     changed = {
         k: [a["settings"].get(k), b["settings"].get(k)]
         for k in sorted(a["settings"].keys() | b["settings"].keys())
@@ -446,10 +517,15 @@ def comparison(a, b):
     }
 
     def metrics(row):
-        score = evaluate(row["job_id"])
+        score = evaluate(
+            row["job_id"], whole_match=whole_match, measured_only=measured_only
+        )
         h = score["headline"]
         return {
             "time_s": row["wall_final_s"],
+            "tracking_s": row.get("tracking_s"),
+            "analysis_loop_s": row.get("analysis_loop_s"),
+            "whole_match_s": row.get("whole_match_s"),
             "visible_samples": h["n_processed"],
             "coverage": h["coverage"],
             "label_correct": h["label_correct"],
@@ -459,8 +535,17 @@ def comparison(a, b):
         }
 
     x, y = metrics(a), metrics(b)
+    if whole_match and x["visible_samples"] != y["visible_samples"]:
+        raise ValueError("Whole-match runs cover different numbers of hand labels.")
     delta = {k: None if x[k] is None or y[k] is None else y[k] - x[k] for k in x}
-    return {"baseline": x, "candidate": y, "delta": delta, "changed": changed}
+    return {
+        "baseline": x,
+        "candidate": y,
+        "delta": delta,
+        "changed": changed,
+        "whole_match": whole_match,
+        "measured_only": measured_only,
+    }
 
 
 def dispatch(args, argv):
@@ -513,6 +598,11 @@ def dispatch(args, argv):
         from deploy.runpod.gpu_plan import display
 
         return display(args)
+    if args.task in ("evaluate", "compare") and args.whole_match and not args.json:
+        print(
+            "Whole-match paths",
+            "(measured only)" if args.measured_only else "(including estimates)",
+        )
     if args.task == "prepare":
         prepare(args.match, args.video)
     elif args.task == "run":
@@ -520,7 +610,11 @@ def dispatch(args, argv):
     elif args.task == "evaluate":
         from scripts.score_ground_truth import print_robots
 
-        result = evaluate(args.replay or saved(args.name)["job_id"])
+        result = evaluate(
+            args.replay or saved(args.name)["job_id"],
+            whole_match=args.whole_match,
+            measured_only=args.measured_only,
+        )
         if args.replay:
             path = ROOT / "web/replays" / result["replay_id"] / "meta.json"
             if path.is_file():
@@ -532,7 +626,12 @@ def dispatch(args, argv):
         else:
             print_robots(result)
     else:
-        result = comparison(saved(args.baseline), saved(args.candidate))
+        result = comparison(
+            saved(args.baseline),
+            saved(args.candidate),
+            whole_match=args.whole_match,
+            measured_only=args.measured_only,
+        )
         if args.json:
             print(json.dumps(result, indent=2))
         else:

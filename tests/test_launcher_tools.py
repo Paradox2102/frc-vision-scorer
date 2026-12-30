@@ -601,3 +601,13 @@ def test_apple_report_without_peak_memory_renders_a_dash(runtime, tmp_path):
     tracking["samples"]["balanced"][1]["peak_mib"] = 6200
     tracking["samples"]["detail"][2]["peak_mib"] = 5400
     assert peak_mib(tracking) == 6200
+
+
+def test_optional_mask_failure_is_a_warning(capsys):
+    def missing():
+        raise ValueError("signed-url")
+
+    assert not diagnostics.check("SAM 3", missing, "Check access.", optional=True)
+    out = capsys.readouterr().out
+    assert "signed-url" not in out
+    assert json.loads(out.split(diagnostics.PREFIX)[1])["status"] == "warn"

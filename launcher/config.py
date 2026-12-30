@@ -468,11 +468,12 @@ def resolve(hw, values, inputs):
     if not valid_key(inputs.get("TBA_API_KEY")):
         notes.append("Add a TBA read key before scouting an event.")
     if not valid_key(inputs.get("HF_TOKEN")) and not inputs.get("SAM3_CHECKPOINT"):
-        notes.append("SAM 3 needs an approved Hugging Face token or cached weights.")
+        notes.append("Optional SAM 3 overlays need an approved Hugging Face token or cached weights.")
     env = {
         "FRC_HOST": "127.0.0.1",
         "FRC_PORT": str(cfg["port"]),
-        "TRACKING_BACKEND": "sam3",
+        "TRACKING_BACKEND": "detector",
+        "WHOLE_MATCH": "1",
         "SAM3_TRACK_FPS": str(MODES[cfg["mode"]]),
         "SAM3_CHUNK_FRAMES": str(cfg["chunk"]),
         "CORNER_TRACK_STRIDE": str(REPO_DEFAULTS["corner_track_stride"]),

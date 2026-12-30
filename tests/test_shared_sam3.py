@@ -227,6 +227,7 @@ def test_adaptive_respects_window_and_standalone_prompts(monkeypatch, order, lea
     }
 
     client.lead = lead
+
     def stream(st, **kwargs):
         for i in order:
             yield client.frame(model, st, i, order.step < 0)[0][0].item()
@@ -281,6 +282,7 @@ def test_temporal_attention_preserves_rotations_and_pointer_tail():
 
 def test_memory_decisions_wait_on_exact_score_and_threshold():
     from unittest.mock import Mock
+
     from deploy.runpod.temporal_sam3 import MemoryDecisions
 
     cache = MemoryDecisions()

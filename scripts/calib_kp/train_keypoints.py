@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Train FieldKeypointNet (ConvNeXt-S + FPN + DSNT) for zero-click 2026 auto-calibration.
+"""Train FieldKeypointNet (ConvNeXt-S + FPN + DSNT) for season-specific auto-calibration.
 
 Trains on synthetic Blender views (with aggressive broadcast sim-to-real augmentations:
 HUD scoreboard overlays, interlacing, JPEG compression, blur, color/WB jitter, random
-crop/scale/shift, cutout occluders) and evaluates EVERY epoch on the real 9-venue
-calibration benchmark (both keypoint pixel error and actual RANSAC-PnP 3D ground-plane
-accuracy in metres!).
+crop/scale/shift, cutout occluders). Before real footage is available, omit
+--real-manifest to select checkpoints on held-out synthetic views only.
 
 Usage:
     python scripts/calib_kp/train_keypoints.py \
@@ -41,7 +40,7 @@ from web.field.keypoint_calib import (  # noqa: E402
     evaluate_calibration_ground_error,
     solve_calibration_from_keypoints,
 )
-from web.field.keypoints_2026 import NUM_KEYPOINTS_2026  # noqa: E402
+from web.field.keypoints_2026 import SEASON_2026, keypoints_for_season  # noqa: E402
 from web.students.field_keypoints import (  # noqa: E402
     DEFAULT_INPUT_HW,
     IMAGENET_MEAN,
@@ -254,6 +253,7 @@ def evaluate_real_benchmark(
     device: torch.device,
     input_hw: Tuple[int, int],
     *,
+    season: str = SEASON_2026,
     splits: Tuple[str, ...] = ("val",),
     only_medians: bool = True,
 ) -> dict:
@@ -304,7 +304,7 @@ def evaluate_real_benchmark(
         # Solve full camera calibration from predicted keypoints ONLY (zero AprilTag decodes!)
         pnp_total += 1
         w, h = int(rec["width"]), int(rec["height"])
-        res = solve_calibration_from_keypoints(uv_pred, vp, (w, h))
+        res = solve_calibration_from_keypoints(uv_pred, vp, (w, h), field_season=season)
         gt_cal = CameraCalibration(
             K=np.array(rec["K"], float),
             D=np.array(rec["D"], float).reshape(-1),
@@ -312,7 +312,7 @@ def evaluate_real_benchmark(
             tvec=np.array(rec["tvec"], float).reshape(3, 1),
             image_size=(w, h),
             rms_error=float(rec.get("rms_error", 0.0)),
-            field_season="2026-rebuilt-welded",
+            field_season=season,
             mode="pinhole",
         )
         row = {"event": rec["event"], "camera": rec["camera"], "match": rec["match_key"], "solved": False}
@@ -346,21 +346,39 @@ def evaluate_real_benchmark(
     }
 
 
-def load_synth_records(synth_dir: Path) -> List[dict]:
+@torch.inference_mode()
+def synthetic_val_loss(model, loader, device):
+    model.eval()
+    total = 0.0
+    for batch in loader:
+        out = model(batch["image"].to(device))
+        loss, _ = compute_loss(out, batch["coords"].to(device), batch["vis"].to(device))
+        total += float(loss) * len(batch["image"])
+    return total / len(loader.dataset)
+
+
+def load_synth_records(synth_dir: Path, season: str, names: List[str]) -> List[dict]:
     recs = []
     for p in sorted(synth_dir.glob("manifest*.jsonl")):
         for line in p.read_text().splitlines():
             if line.strip():
-                recs.append(json.loads(line))
+                rec = json.loads(line)
+                # Only the original REBUILT shards predate layout metadata.
+                legacy = season == SEASON_2026 and "season" not in rec and "keypoint_names" not in rec
+                if not legacy and (rec.get("season") != season or rec.get("keypoint_names") != names):
+                    raise ValueError(f"{p} does not match the {season} keypoint order")
+                if len(rec["uv"]) != len(names) or len(rec["visible"]) != len(names):
+                    raise ValueError(f"Wrong keypoint count for {rec['image']} in {p}")
+                recs.append(rec)
     return recs
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--synth-dir", required=True)
-    ap.add_argument("--real-manifest", required=True)
+    ap.add_argument("--real-manifest", help="Omit before real event footage is available")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--season", default="2026-rebuilt-welded",
+    ap.add_argument("--season", default=SEASON_2026,
                     help="WPILib field layout stem (e.g. 2026-rebuilt-welded, 2027-<game>-welded)")
     ap.add_argument("--backbone", default="convnext_small.fb_in22k_ft_in1k_384")
     ap.add_argument("--fpn-dim", type=int, default=192)
@@ -371,7 +389,7 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--ema-decay", type=float, default=0.995)
     ap.add_argument("--mix-real-val", action="store_true",
-                    help="Optional Stage-2 sim-to-real fine-tune adding the 4 real VAL venues (never touching the 5 TEST venues)")
+                    help="Optional Stage-2 sim-to-real fine-tune adding real VAL venues (never training on TEST)")
     ap.add_argument("--init-ckpt", default=None)
     a = ap.parse_args()
 
@@ -380,41 +398,53 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     synth_dir = Path(a.synth_dir)
-    synth_recs = load_synth_records(synth_dir)
-    if not synth_recs:
-        raise SystemExit(f"No synthetic manifest records found in {synth_dir}")
+    if a.mix_real_val and not a.real_manifest:
+        ap.error("--mix-real-val requires --real-manifest")
+    names = [kp.name for kp in keypoints_for_season(a.season)]
+    num_kps = len(names)
+    synth_recs = load_synth_records(synth_dir, a.season, names)
+    if len(synth_recs) < 2:
+        ap.error(f"Need at least two synthetic records in {synth_dir}")
 
-    real_manifest_path = Path(a.real_manifest)
-    real_root = real_manifest_path.parent
-    real_data = json.loads(real_manifest_path.read_text())
-    real_recs = real_data["records"]
+    real_recs = []
+    if a.real_manifest:
+        real_manifest_path = Path(a.real_manifest)
+        real_root = real_manifest_path.parent
+        real_data = json.loads(real_manifest_path.read_text())
+        if real_data["season"] != a.season or real_data["keypoint_names"] != names:
+            ap.error(f"Real manifest does not match the {a.season} keypoint order")
+        real_recs = real_data["records"]
+        if not any(r["split"] == "val" and r["is_median"] for r in real_recs):
+            ap.error("Real manifest contains no validation medians")
 
-    # Hold out 5% of synthetic for synth-val sanity check
+    # Fixed synthetic holdout, bounded for small smoke tests.
     rng = random.Random(42)
     rng.shuffle(synth_recs)
-    n_sval = max(200, int(0.04 * len(synth_recs)))
+    n_sval = min(max(200, int(0.04 * len(synth_recs))), max(1, len(synth_recs) // 5))
     train_recs = synth_recs[n_sval:]
     sval_recs = synth_recs[:n_sval]
 
     print(f"Loaded {len(train_recs)} synth train, {len(sval_recs)} synth val, {len(real_recs)} real benchmark frames", flush=True)
 
     train_ds = KeypointDataset(train_recs, synth_dir, DEFAULT_INPUT_HW, augment=True)
+    if not real_recs:
+        val_ds = KeypointDataset(sval_recs, synth_dir, DEFAULT_INPUT_HW, augment=False)
+        val_loader = DataLoader(val_ds, batch_size=a.batch, num_workers=a.workers)
     if a.mix_real_val:
         real_val_only = [r for r in real_recs if r["split"] == "val"]
-        # Oversample the 4 real VAL venues modestly (never touching TEST!)
+        # Oversample the real VAL venues modestly (never touching TEST!)
         from torch.utils.data import ConcatDataset
         real_ds = KeypointDataset(real_val_only * 20, real_root, DEFAULT_INPUT_HW, augment=True)
         train_ds = ConcatDataset([train_ds, real_ds])
-        print(f"Mixed {len(real_val_only)} real VAL frames (x20) — 5 TEST venues remain strictly untouched", flush=True)
+        print(f"Mixed {len(real_val_only)} real VAL frames (x20) — TEST venues remain strictly untouched", flush=True)
 
     loader = DataLoader(
         train_ds, batch_size=a.batch, shuffle=True,
         num_workers=a.workers, pin_memory=True, drop_last=True, persistent_workers=a.workers > 0,
     )
 
-    from web.field.keypoints_2026 import keypoints_for_season
-    season_kps = keypoints_for_season(a.season)
-    num_kps = len(season_kps)
+    if not len(loader):
+        ap.error("No training batches. Reduce --batch or render more images.")
     model = FieldKeypointNet(
         num_keypoints=num_kps,
         backbone_name=a.backbone,
@@ -425,11 +455,14 @@ def main() -> None:
         ck = torch.load(a.init_ckpt, map_location="cpu", weights_only=False)
         src_sd = ck.get("ema_state_dict") or ck["state_dict"]
         cur_sd = model.state_dict()
-        # Allow cross-season warm-start (e.g. 2026 K=55 -> 2027 K=N) by skipping only shape-mismatched head weights
-        compat = {k: v for k, v in src_sd.items() if k in cur_sd and cur_sd[k].shape == v.shape}
+        # An equal channel count can still describe a different set of landmarks.
+        cfg = ck.get("config", {})
+        same_layout = cfg.get("season", SEASON_2026) == a.season and cfg.get("keypoint_names", names) == names
+        compat = {k: v for k, v in src_sd.items() if k in cur_sd and cur_sd[k].shape == v.shape
+                  and (same_layout or not k.startswith("hm_head."))}
         skipped = sorted(set(cur_sd) - set(compat))
         model.load_state_dict(compat, strict=False)
-        print(f"Initialized {len(compat)}/{len(cur_sd)} tensors from {a.init_ckpt} (skipped shape-mismatched: {skipped})", flush=True)
+        print(f"Initialized {len(compat)}/{len(cur_sd)} tensors from {a.init_ckpt} (skipped: {skipped})", flush=True)
 
     ema_model = copy.deepcopy(model).eval()
     for p in ema_model.parameters():
@@ -505,49 +538,53 @@ def main() -> None:
         nb = max(len(loader), 1)
         tr = {k: round(v / nb, 4) for k, v in acc.items()}
 
-        # Evaluate on real VAL venues every epoch (strictly never selecting on TEST!)
-        eval_splits = ("val",)
-        rv = evaluate_real_benchmark(ema_model, real_recs, real_root, device, DEFAULT_INPUT_HW, splits=eval_splits, only_medians=True)
-        # Selection score: prioritize PnP pass rate (<0.5m), then low ground error & px error
-        sel = rv["pnp_pass_05m"] * 20.0 + rv["pnp_solved"] * 5.0 - min(rv["gnd_med_m"], 5.0) * 10.0 - min(rv["kp_med_px"], 100.0) * 0.25
-
-        dt = time.time() - t0
-        print(
-            f"ep {ep:02d}/{a.epochs} ({dt:.0f}s) | tr_loss={tr['total']:.3f} px={tr['coord_px']:.1f} vis={tr['vis']:.3f} | "
-            f"REAL_VAL({rv['n_frames']}): kp_med={rv['kp_med_px']:.1f}px p90={rv['kp_p90_px']:.1f}px visF1={rv['vis_f1']:.3f} "
-            f"PnP={rv['pnp_solved']}/{rv['n_frames']} pass<0.5m={rv['pnp_pass_05m']} gnd_med={rv['gnd_med_m']:.3f}m",
-            flush=True,
-        )
-        history.append({"epoch": ep, "train": tr, "real_val": {k: v for k, v in rv.items() if k != "rows"}})
+        if real_recs:
+            rv = evaluate_real_benchmark(ema_model, real_recs, real_root, device, DEFAULT_INPUT_HW, season=a.season)
+            # Prioritize PnP pass rate, then ground and pixel error. Never select on TEST.
+            sel = (rv["pnp_pass_05m"] * 20.0 + rv["pnp_solved"] * 5.0
+                   - min(rv["gnd_med_m"], 5.0) * 10.0 - min(rv["kp_med_px"], 100.0) * 0.25)
+            validation = {"real_val": {k: v for k, v in rv.items() if k != "rows"}}
+        else:
+            sel = -synthetic_val_loss(ema_model, val_loader, device)
+            validation = {"synthetic_val_loss": -sel}
+        print(f"ep {ep:02d}/{a.epochs} ({time.time() - t0:.0f}s) | tr_loss={tr['total']:.3f} | {validation}", flush=True)
+        history.append({"epoch": ep, "train": tr, **validation})
 
         ckpt = {
             "epoch": ep,
             "config": {
                 "season": a.season,
                 "num_keypoints": num_kps,
-                "keypoint_names": [kp.name for kp in season_kps],
+                "keypoint_names": names,
                 "backbone": a.backbone,
                 "fpn_dim": a.fpn_dim,
                 "input_hw": list(DEFAULT_INPUT_HW),
             },
             "state_dict": model.state_dict(),
             "ema_state_dict": ema_model.state_dict(),
-            "real_val": rv,
+            **validation,
         }
         torch.save(ckpt, out / "last.pt")
         if sel > best_score:
             best_score = sel
             torch.save(ckpt, out / "best.pt")
 
+    if not real_recs:
+        best = min(history, key=lambda row: row["synthetic_val_loss"])
+        report = {"season": a.season, "best_epoch": best["epoch"], "history": history}
+        (out / "report.json").write_text(json.dumps(report, indent=2))
+        return
+
     # Final one-shot evaluation on BOTH real VAL and strictly held-out real TEST venues
     best = torch.load(out / "best.pt", map_location="cpu", weights_only=False)
     ema_model.load_state_dict(best["ema_state_dict"], strict=True)
-    res_val = evaluate_real_benchmark(ema_model, real_recs, real_root, device, DEFAULT_INPUT_HW, splits=("val",), only_medians=True)
-    res_test = evaluate_real_benchmark(ema_model, real_recs, real_root, device, DEFAULT_INPUT_HW, splits=("test",), only_medians=True)
-    res_test_live = evaluate_real_benchmark(ema_model, real_recs, real_root, device, DEFAULT_INPUT_HW, splits=("test",), only_medians=False)
-    report = {"best_epoch": best["epoch"], "real_val_medians": res_val, "real_test_medians": res_test, "real_test_all": res_test_live, "history": history}
+    res_val = evaluate_real_benchmark(ema_model, real_recs, real_root, device, DEFAULT_INPUT_HW, season=a.season, splits=("val",), only_medians=True)
+    res_test = evaluate_real_benchmark(ema_model, real_recs, real_root, device, DEFAULT_INPUT_HW, season=a.season, splits=("test",), only_medians=True)
+    res_test_live = evaluate_real_benchmark(ema_model, real_recs, real_root, device, DEFAULT_INPUT_HW, season=a.season, splits=("test",), only_medians=False)
+    report = {"season": a.season, "best_epoch": best["epoch"], "real_val_medians": res_val,
+              "real_test_medians": res_test, "real_test_all": res_test_live, "history": history}
     (out / "report.json").write_text(json.dumps(report, indent=2))
-    print("\n=== FINAL HELD-OUT REAL TEST (5 UNSEEN VENUES, ZERO TAG DECODES) ===")
+    print("\n=== FINAL HELD-OUT REAL TEST (ZERO TAG DECODES) ===")
     print(json.dumps({k: v for k, v in res_test.items() if k != "rows"}, indent=2), flush=True)
     for r in res_test["rows"]:
         print(" ", r, flush=True)

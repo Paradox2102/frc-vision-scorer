@@ -175,3 +175,101 @@ def test_explicit_processing_break_between_adjacent_samples():
     assert result["frames"][7]["robots"][-1]["source"] == "motion_estimate"
     s["summary"]["processing_ranges"] = [[0, 21], [24, 63]]
     assert bridge.review(s, net) == s
+
+
+def test_replacement_models_use_exact_fused_keys_and_preserve_names(
+    tmp_path, monkeypatch
+):
+    from scripts.robot_motion import vision
+    from web.field.hindsight import learned
+
+    monkeypatch.setattr(learned, "MODELS", tmp_path)
+    for tag, cls in [
+        ("vision", vision.VisionNet),
+        ("motion", motion.MotionNet),
+        ("refine", refine.Refiner),
+        ("linker", reconnect.Linker),
+    ]:
+        net = cls().eval()
+        if tag != "vision":
+            for p in net.parameters():
+                p.data.zero_()
+        if tag == "motion":
+            net.head.bias.data[4:] = torch.tensor([4.0, -4.0])
+        if tag == "linker":
+            net.score[-1].bias.data.fill_(4.0)
+        torch.save({tag: net.state_dict()}, tmp_path / (tag + ".pt"))
+    monkeypatch.setattr("web.device.best_device", lambda: "cpu")
+    encoder = learned.Appearance()
+    vector = encoder.embed_crops([np.zeros((40, 50, 3), np.uint8)])
+    assert vector.shape == (1, 64)
+    s = snapshot()
+    for f in s["frames"]:
+        for j, r in enumerate(f["robots"]):
+            r["source"] = f"fused/{j}"
+    s["frames"][6]["robots"][0]["state"] = "estimated"
+    s["frames"][6]["robots"][0]["source"] = None
+    s["frames"][7]["robots"].pop(0)
+    for j in (2, 1):
+        s["frames"][8]["robots"].pop(j)
+    old = deepcopy(s)
+    packed = {"keys": [(0, 0), (3, 1)], "vectors": np.repeat(vector, 2, axis=0)}
+    aligned = learned.align(s, packed, replays.arrays(s)[1])
+    np.testing.assert_array_equal(aligned[0, 0], vector[0])
+    np.testing.assert_array_equal(aligned[1, 1], vector[0])
+    np.testing.assert_array_equal(aligned[1, 0], 0.0)
+    result, info = learned.replace_positions(s, packed, True)
+    assert info["matched_vectors"] == 2 and info["linked_estimates"] == 1
+    assert result["frames"][6]["robots"][0]["source"] == "learned_interpolation"
+    assert result["frames"][7]["robots"][-1]["source"] == "motion_estimate"
+    assert old == s
+    for f, a in zip(s["frames"], result["frames"], strict=True):
+        for r, new in zip(f["robots"], a["robots"], strict=False):
+            assert (r["state"], r["team_number"]) == (new["state"], new["team_number"])
+            assert np.linalg.norm(np.array(r["field_pos"]) - new["field_pos"]) <= 0.35
+
+
+def test_refinement_only_preserves_credit_evidence(monkeypatch):
+    from web.field.hindsight import learned
+    from web.field.hindsight.delivery import build
+
+    s = snapshot()
+    before = deepcopy(s)
+
+    # Move every output 30 cm right. This would take team 1 beyond
+    # the 60 cm live-slot threshold if the new positions were used.
+    def correction(net, xy, visible, frames):
+        step = np.zeros_like(xy)
+        step[..., 0] = 0.30
+        return step, np.zeros_like(visible, dtype=float)
+
+    monkeypatch.setattr(refine, "load", lambda path: None)
+    monkeypatch.setattr(refine, "predict", correction)
+    out, info = learned.refine_paths(s, {"seconds": 0, "added": 0, "status": "complete"})
+    assert s == before and info["refined"] == len(s["frames"]) * 6
+    assert out["frames"][0]["robots"][0]["field_pos"][0] == pytest.approx(0.3)
+    roster = {r["team_number"]: r["alliance"] for r in s["frames"][0]["robots"]}
+    live = [
+        {
+            "frame_num": f["frame_num"],
+            "robots": [{"slot": "B1", "alliance": "blue", "field_pos": [-0.5, 1.0]}],
+        }
+        for f in s["frames"]
+    ]
+    trace = [{"frame": f["frame_num"], "det_to_slot": {}} for f in live]
+
+    def deliver(data):
+        return build(
+            live,
+            [{"frame_num": 2, "slot": "B1", "alliance": "blue"}],
+            data["frames"],
+            trace,
+            roster,
+            [],
+            30,
+        )
+
+    first, second = deliver(s), deliver(out)
+    assert first.fuel_frames == second.fuel_frames
+    assert first.events == second.events and second.events[0]["team_number"] == "1"
+    assert second.frames[0]["robots"][0]["tracking_slot"] == "B1"

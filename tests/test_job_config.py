@@ -17,6 +17,8 @@ def test_defaults_without_env(monkeypatch):
     assert cfg.whole_match is True
     assert cfg.whole_match_reuse is True
     assert cfg.whole_match_motion is True
+    assert cfg.whole_match_models == "refine"
+    assert JobConfig({"whole_match_models": "standard"}).whole_match_models == "standard"
     assert cfg.sam2_model_size == "small"
     assert cfg.sam3_track_fps == 10.0      # 5 -> 10 Nov 17 2026
     assert cfg.sam3_export_scale == 0.5

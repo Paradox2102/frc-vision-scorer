@@ -255,7 +255,7 @@ def optimize(times, xy, offsets, scores):
             allowed[i, winner] = scores[i, winner]
 
 
-def solve(meta, trace, roster, fps, packed=None, panels=None, *, gap=2):
+def solve(meta, trace, roster, fps, packed=None, panels=None, *, smooth=True, gap=2):
     """Solve team paths without modifying the input frames."""
     summary = meta["summary"]
     frames = meta["frames"]
@@ -321,7 +321,7 @@ def solve(meta, trace, roster, fps, packed=None, panels=None, *, gap=2):
         chosen = optimize(times[sl], xy[sl], offsets[a : b + 1] - sl.start, scores[sl])
         for k, team in enumerate(teams):
             path = np.flatnonzero(chosen[:, k]) + sl.start
-            append_path(result, fn, team, roster[team], nodes, ix, xy, times, path, gap, period_index)
+            append_path(result, fn, team, roster[team], nodes, ix, xy, times, path, gap, period_index, smooth=smooth)
     if panels:
         for frame in result:
             remove_overlapping_estimates(frame, panels.get(frame["frame_num"], ()))
@@ -355,7 +355,7 @@ def remove_overlapping_estimates(frame, reads):
     ]
 
 
-def append_path(result, fn, team, side, nodes, ix, xy, times, path, gap, period_index=0):
+def append_path(result, fn, team, side, nodes, ix, xy, times, path, gap, period_index=0, *, smooth=True):
     """Split unreachable jumps. Never let an estimate seed another estimate."""
     # A processing break always ends a segment, even between adjacent samples.
     segment = period_index * len(fn)
@@ -385,7 +385,7 @@ def append_path(result, fn, team, side, nodes, ix, xy, times, path, gap, period_
                     emit(h, (1 - f) * xy[last] + f * xy[j], None)
         # Dampen camera jitter only between consecutive, reachable measurements.
         pos = xy[j]
-        if 0 < n < len(path) - 1:
+        if smooth and 0 < n < len(path) - 1:
             nxt = path[n + 1]
             if (
                 ix[last] + 1 == i == ix[nxt] - 1

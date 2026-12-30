@@ -235,7 +235,7 @@ def test_reuse_failure_releases_models_and_retries_video(tmp_path, monkeypatch):
     calls = []
 
     class Failed:
-        def __init__(self, roster):
+        def __init__(self, roster, models):
             pass
 
         def add(self, *args):
@@ -268,7 +268,8 @@ def test_reuse_overlaps_one_batch_and_flushes_exact_boundary(monkeypatch):
     calls, threads = [], set()
 
     class Collector:
-        def __init__(self, roster):
+        def __init__(self, roster, models):
+            assert models == "appearance"
             threads.add(get_ident())
 
         def add(self, update, image, active):
@@ -287,7 +288,7 @@ def test_reuse_overlaps_one_batch_and_flushes_exact_boundary(monkeypatch):
 
     monkeypatch.setattr(job, "Evidence", Collector)
     image = np.zeros((1, 1, 1), dtype=np.uint8)
-    stream = job.AnalysisEvidence(ROSTER, image.shape)
+    stream = job.AnalysisEvidence(ROSTER, image.shape, "appearance")
     trace = [{"frame": n} for n in range(job.PANEL_BATCH * 2)]
 
     def feed(update):
@@ -319,7 +320,7 @@ def test_reuse_discards_failed_batch_and_skips_remaining_work(monkeypatch, count
     calls = []
 
     class Broken:
-        def __init__(self, roster):
+        def __init__(self, roster, models):
             pass
 
         def add(self, *args):

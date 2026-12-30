@@ -49,7 +49,7 @@ def trials(xy, visible, frames, vectors):
 
 
 @torch.inference_mode()
-def infer(net, xy, visible, frames, vectors=None):
+def infer(net, xy, visible, frames, vectors=None, *, linker=None):
     groups = list(trials(xy, visible, frames, vectors))
     if not groups:
         return []
@@ -57,7 +57,27 @@ def infer(net, xy, visible, frames, vectors=None):
     dt = torch.tensor([(j - i) / 10 for i, j, *_ in groups], dtype=torch.float32)
     _, link, err = net(x, dt, torch.full_like(dt, 0.5))
     best = {}
-    scores = link.numpy() + 4 * np.array([r[5] for r in groups])
+    similarity = np.array([r[5] for r in groups])
+    if linker is None:
+        scores = link.numpy() + 4 * similarity
+    else:
+        # Compare each continuation to both the alternatives and the learned
+        # no-return logit (zero). Never use that ranking to rename a path.
+        jump = x[:, 1, 0] - x[:, 0, 0]
+        v = (x[:, :, 0] - x[:, :, -1]) / 0.5
+        residual = jump + (v[:, 1] - v[:, 0]) * dt[:, None] / 2
+        features = torch.stack(
+            [
+                jump.norm(dim=1),
+                residual.norm(dim=1),
+                torch.as_tensor(similarity, dtype=x.dtype),
+                dt,
+                link.clamp(-10, 10),
+                err,
+            ],
+            1,
+        )
+        scores = linker.score(features).flatten().numpy()
     for k, (i, j, team, other, *_) in enumerate(groups):
         if team != other:
             best[i, j, team] = max(best.get((i, j, team), -np.inf), scores[k])
@@ -70,7 +90,10 @@ def infer(net, xy, visible, frames, vectors=None):
             0
         ].numpy()
         line = xy[i, t] + u.numpy()[:, None] * (xy[j, t] - xy[i, t])
-        margin = scores[k] - best.get((i, j, t), -np.inf)
+        competing = best.get((i, j, t), -np.inf)
+        if linker is not None:
+            competing = max(0.0, competing)
+        margin = scores[k] - competing
         results.append(
             (t, i, j, pos, line, float(link[k].sigmoid()), float(err[k]), margin, n)
         )
@@ -138,6 +161,11 @@ def review(snapshot, net, vectors=None, policy="fill"):
         or abs(fps / np.median(np.diff(frames)) - 10) > 0.05
     ):
         raise ValueError("Expected ordered 10 Hz paths with source fps")
+    clock = inference_clock(snapshot, frames)
+    return apply(snapshot, grid, infer(net, xy, visible, clock, vectors), policy)
+
+
+def inference_clock(snapshot, frames):
     # Adjacent processing ranges can have consecutive frame numbers. Give the
     # inference clock an explicit break so neither history can span the cut.
     clock = frames
@@ -145,7 +173,7 @@ def review(snapshot, net, vectors=None, policy="fill"):
     if len(ranges) > 1:
         period = np.searchsorted([end for _, end in ranges], frames)
         clock = frames + period
-    return apply(snapshot, grid, infer(net, xy, visible, clock, vectors), policy)
+    return clock
 
 
 def refine_snapshot(snapshot, net, mode="learned"):
@@ -169,7 +197,7 @@ def refine_snapshot(snapshot, net, mode="learned"):
                     )
         risk = np.zeros(visible.shape)
     else:
-        delta, risk = predict(net, xy, visible, frames)
+        delta, risk = predict(net, xy, visible, inference_clock(snapshot, frames))
     if mode == "protected":
         # Preserve geometry in contested areas. Moving a track near another
         # robot can change which team gets the closest measurement.

@@ -2,7 +2,7 @@
 
 30 December 2026 · [Code](../scripts/robot_motion/) · [Per-match results](../benchmarks/robot_motion/) · [Matched baseline](../scripts/lineup/matched.py)
 
-**New whole-match jobs use motion-only gap filling by default.** The current solver still makes all team assignments. The model estimates missing positions between measured anchors without replacing a single existing row. Appearance, path refinement, identity proposals and heading recovery remain offline experiments.
+**New whole-match jobs use S4, motion-only gap filling and protected position refinement.** The [full-match comparison](robot-model-full-runs-2026-12-30.md) led to the new default. The original coordinates still govern scoring and shooter attribution. The gap-filling results below describe the earlier pipeline.
 
 ## Default integration check
 
@@ -96,7 +96,7 @@ The gap filter requires two observations per side, a motion score of at least 0.
 
 ## Review a saved replay
 
-The strict weights ship through Git LFS in `models/robot_motion/`. A standard clone fetches the motion model. For experimental modes fetch the other three with `git lfs pull -I "models/robot_motion/*.pt" -X ""`. Training ran on the local RTX 3090 with no Vast spend. These commands require local data and new output filenames. Use a full six-team `whole_match.json` on the original source clock. Matching 1080p video and calibration enable visual similarity and link proposals. The generic review command checks the dimensions and frame rate, so the caller still needs to supply the correct recording and camera version.
+The strict weights ship through Git LFS in `models/robot_motion/`. A standard clone fetches the motion and refinement models. For experimental modes fetch the other two with `git lfs pull -I "models/robot_motion/*.pt" -X ""`. Training ran on the local RTX 3090 with no Vast spend. These commands require local data and new output filenames. Use a full six-team `whole_match.json` on the original source clock. Matching 1080p video and calibration enable visual similarity and link proposals. The generic review command checks the dimensions and frame rate, so the caller still needs to supply the correct recording and camera version.
 
 ```bash
 models=models/robot_motion

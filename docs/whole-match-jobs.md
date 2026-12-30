@@ -1,12 +1,27 @@
 # Whole-match scoring and optional SAM 3 overlays
 
-New jobs use detector tracking and solve team paths after the last frame. Select a calibrated match with a six-team roster. The live preview is provisional. Once finalization completes, the replay, team scoring events, autonomous paths, fuel attribution and scouting exports all use the solved team paths. An existing replay keeps the result it recorded.
+New jobs use detector tracking, solve team paths with S4 after the last frame and refine their positions. Scoring and shooter attribution use the original evidence. Select a calibrated match with a six-team roster. The live preview is provisional. Once finalization completes, the replay, team scoring events, autonomous paths, fuel attribution and scouting exports all use the solved team paths. An existing replay keeps the result it recorded.
 
 ## Fill missing robot positions
 
 After the solver assigns team names, the [motion model](robot-motion-2026-12-30.md) fills high-confidence gaps between observations up to three seconds apart on six-team, 10 Hz paths. It preserves all measurements and existing estimates and stops at processing breaks. Added rows appear in the replay and autonomous paths with `state=estimated` and `source=motion_estimate`. They do not supply evidence for scoring events or shooter attribution. This CPU step does not decode the video again.
 
-Inspect `summary.whole_match.motion_fill` for status, added positions and duration in seconds. Unsupported paths are skipped. If inference fails, the original solution is used and the error is recorded. The launcher installs `models/robot_motion/motion.pt` through Git LFS. To compare against the original solution, set `{"whole_match_motion":false}` per job, disable `whole_match_motion` in Debug Settings or start with `WHOLE_MATCH_MOTION=0`.
+Inspect `summary.whole_match.motion_fill` for status, added positions and duration in seconds. Unsupported paths are skipped. If inference fails, the original solution is used and the error is recorded. The launcher installs `motion.pt` and `refine.pt` from `models/robot_motion/` through Git LFS. To disable gap filling alone, set `{"whole_match_motion":false}` per job, disable `whole_match_motion` in Debug Settings or start with `WHOLE_MATCH_MOTION=0`.
+
+## Compare whole-match models
+
+The `whole_match_models` setting selects the models for final paths. All four modes use the same detector settings, live tracker, digit reader, judge and whole-match team assignment algorithm. Changing the appearance vectors can still change which team wins an assignment. The cross-match gallery is separate.
+
+| Mode | Appearance in the whole-match solver | Position treatment |
+|---|---|---|
+| `standard` | S4 | Three-point smoothing and motion-only filling of missing rows |
+| `appearance` | VisionNet | Same as standard |
+| `learned` | VisionNet | Linker checks gaps, MotionNet can replace linear estimates, protected Refiner replaces the three-point smoother |
+| `refine` (default) | S4 | Start with standard paths and apply protected Refiner. Keep the original positions for live-slot matching, event credit and shooter attribution |
+
+To keep S4 and turn off refinement, set `{"whole_match_models":"standard"}`. Use `git lfs pull -I "models/robot_motion/*.pt" -X ""` for the experimental weights. Restart the scorer after code changes. For a paired run, see the [full-match study](robot-model-full-runs-2026-12-30.md). The two Refiner modes require solved 10 Hz paths for six teams. Setting `whole_match_motion=false` turns off gap filling and adjustment in all modes. The selected position smoother still runs.
+
+Check `summary.whole_match.models`, `embedding_dim` and `motion_fill` on the completed replay. For `refine`, each row retains its original coordinates in `attribution_field_pos`. If an experimental model fails, the scorer retries the standard solver and records `requested_models` and `model_error`. Named development runs reject such a fallback.
 
 ## Choose a robot detector batch size
 

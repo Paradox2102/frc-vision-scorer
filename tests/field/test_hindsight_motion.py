@@ -56,7 +56,7 @@ def test_write_uses_default_and_keeps_live_credits(monkeypatch, tmp_path):
 
     monkeypatch.setattr(motion_fill, "_predict", predict)
     monkeypatch.setattr(job, "evidence", lambda *a: ({"keys": []}, {}))
-    monkeypatch.setattr(job, "solve", lambda *a: paths)
+    monkeypatch.setattr(job, "solve", lambda *a, **kwargs: paths)
     frames = [{"frame_num": f["frame_num"], "robots": []} for f in paths["frames"]]
     frames[7]["robots"].append(
         {"slot": "B1", "alliance": "blue", "field_pos": [2.0, 2.0]}
@@ -123,3 +123,104 @@ def test_optional_model_preserves_the_solve(case, monkeypatch):
     result, info = motion_fill.fill_missing(snapshot)
     assert result is snapshot and info["added"] == 0
     assert info["status"] == ("failed" if case == "no_model" else "skipped")
+
+
+@pytest.mark.parametrize("models", ["standard", "appearance", "learned", "refine"])
+def test_model_selection_uses_same_solver_and_explicit_smoothing(
+    monkeypatch, tmp_path, models
+):
+    import numpy as np
+
+    from web.field.hindsight import learned
+
+    s = solved()
+    roster = {r["team_number"]: r["alliance"] for r in s["frames"][0]["robots"]}
+    calls = []
+
+    def collect(*args):
+        calls.append(("encoder", args[-1]))
+        return {
+            "keys": [(0, 0)],
+            "vectors": np.ones((1, 128 if args[-1] in ("standard", "refine") else 64)),
+        }, {}
+
+    def solve(*args, **kwargs):
+        calls.append(("smooth", kwargs.get("smooth", True)))
+        return deepcopy(s)
+
+    def gated(snapshot, packed, enabled):
+        calls.append(("refiner", enabled))
+        return snapshot, {"status": "complete", "added": 0}
+
+    monkeypatch.setattr(job, "evidence", collect)
+    monkeypatch.setattr(job, "solve", solve)
+    monkeypatch.setattr(learned, "replace_positions", gated)
+    monkeypatch.setattr(learned, "refine_paths", lambda s, info: gated(s, None, True))
+    monkeypatch.setattr(motion_fill, "_predict", lambda s: s)
+    info = job.write(
+        tmp_path,
+        job_id="models",
+        match="test_qm1",
+        frames=s["frames"],
+        summary=dict(s["summary"], tracking_backend_used="detector"),
+        roster=roster,
+        trace=[{"frame": f["frame_num"]} for f in s["frames"]],
+        video=None,
+        fps=30,
+        views_at=None,
+        models=models,
+    )
+    assert calls == [("encoder", models), ("smooth", models != "learned")] + (
+        [("refiner", True)] if models in ("learned", "refine") else []
+    )
+    assert info["models"] == models
+    assert info["embedding_dim"] == (128 if models in ("standard", "refine") else 64)
+
+
+def test_missing_experimental_model_falls_back_to_original_whole_match(
+    monkeypatch, tmp_path
+):
+    import numpy as np
+
+    from web.field.hindsight import learned
+
+    s = solved()
+
+    def collect(*args):
+        return {
+            "keys": [(0, 0)],
+            "vectors": np.ones((1, 128 if args[-1] in ("standard", "refine") else 64)),
+        }, {}
+
+    calls = []
+
+    def solve(*args, **kwargs):
+        calls.append((args[4]["vectors"].shape[1], kwargs.get("smooth", True)))
+        return deepcopy(s)
+
+    def failed(*args):
+        raise FileNotFoundError("missing trained weights")
+
+    monkeypatch.setattr(job, "solve", solve)
+    monkeypatch.setattr(job, "evidence", collect)
+    monkeypatch.setattr(learned, "replace_positions", failed)
+    info = job.write(
+        tmp_path,
+        job_id="models",
+        match="test_qm1",
+        frames=s["frames"],
+        summary=dict(s["summary"], tracking_backend_used="detector"),
+        roster={r["team_number"]: r["alliance"] for r in s["frames"][0]["robots"]},
+        trace=[{"frame": f["frame_num"]} for f in s["frames"]],
+        video=None,
+        fps=30,
+        views_at=None,
+        models="learned",
+        motion_fill=False,
+    )
+    assert calls == [(64, False), (128, True)]
+    assert info["requested_models"] == "learned" and info["models"] == "standard"
+    assert (
+        info["status"] == "complete"
+        and info["model_error"] == "missing trained weights"
+    )

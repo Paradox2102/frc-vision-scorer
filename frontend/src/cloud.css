@@ -1,0 +1,191 @@
+.cloud-scope,
+.cloud-cost,
+.cloud-options {
+  display: grid;
+  gap: 12px;
+  align-items: center;
+  grid-template-columns: 1fr auto;
+}
+.cloud-cost,
+.cloud-scope {
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--subtle);
+}
+.cloud-cost {
+  grid-template-columns: 1fr 1fr minmax(106px, 1fr);
+}
+.cloud-options {
+  grid-template-columns: 1fr 1fr;
+  align-items: stretch;
+}
+.cloud-options button {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  text-align: left;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.cloud-options button[aria-pressed="true"] {
+  background: var(--selection);
+  box-shadow: inset 0 0 0 1px var(--accent);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.cloud-options span {
+  font-size: 13px;
+  color: var(--muted);
+}
+.cloud-history {
+  margin-top: 16px;
+  overflow-wrap: anywhere;
+}
+.cloud-history td[data-field="Status"] {
+  max-width: 220px;
+}
+.cloud-history td[data-field="Actions"] {
+  text-align: right;
+}
+.cloud-submit {
+  height: auto;
+  min-height: 40px;
+  padding-block: 8px;
+}
+.cloud-submit span {
+  white-space: normal;
+  line-height: 1.35;
+}
+@media (max-width: 1050px) {
+  .cloud-history table,
+  .cloud-history tbody {
+    display: block;
+  }
+  .cloud-history thead {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+  .cloud-history tbody tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    border: 1px solid var(--line);
+    padding: 14px;
+    margin-bottom: 12px;
+    border-radius: 12px;
+  }
+  .cloud-history tbody td[data-field] {
+    padding: 0;
+    max-width: none;
+    text-align: left;
+  }
+  .cloud-history td.pool-matches,
+  .cloud-history td[data-field="Status"],
+  .cloud-history td[data-field="Actions"] {
+    grid-column: 1/-1;
+  }
+  .cloud-history td[data-field="Status"] {
+    background: var(--page);
+    border-radius: 6px;
+    padding: 10px !important;
+  }
+  .cloud-history td:not([data-field="Actions"])::before {
+    content: attr(data-field);
+    display: block;
+    color: var(--muted);
+    font-size: 11px;
+    text-transform: uppercase;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+  }
+  .cloud-history td:empty {
+    display: none;
+  }
+}
+@media (max-width: 520px) {
+  .cloud-cost {
+    grid-template-columns: 1fr 1fr;
+  }
+  .cloud-cost > :last-child {
+    grid-column: 1/-1;
+  }
+  .cloud-options {
+    grid-template-columns: 1fr;
+  }
+  .cloud-scope {
+    padding: 10px;
+    gap: 6px;
+  }
+}
+.watch-funds {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  padding: 8px 0;
+}
+.watch-funds strong,
+.watch-funds small {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.watch-funds strong {
+  font-size: 17px;
+}
+.watch-funds small {
+  color: var(--muted);
+  font-size: 12px;
+}
+.watch-results summary {
+  cursor: pointer;
+  color: var(--accent);
+  font-weight: 600;
+}
+.watch-results a {
+  display: inline-block;
+  padding: 6px 12px 4px 0;
+}
+@media (max-width: 520px) {
+  .watch-funds {
+    grid-template-columns: 1fr;
+  }
+  .watch-funds div {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+}
+.watch-keys {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(138px, 1fr));
+  max-height: 12rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  gap: 6px;
+  padding: 8px 0;
+  font-size: 13px;
+}
+
+.gpu-price {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  background: var(--subtle);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.gpu-price > :nth-child(2) {
+  width: 140px;
+}
+@media (max-width: 580px) {
+  .gpu-price {
+    grid-template-columns: 1fr;
+  }
+}

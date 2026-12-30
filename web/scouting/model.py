@@ -14,6 +14,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Optional
 
+from web.scouting.clock import MatchClock
+
 
 @dataclass(frozen=True)
 class Sample:
@@ -35,6 +37,7 @@ class Sample:
     # or where unknown): robot detector box confidence and SAM3 tracker score.
     det_conf: Optional[float] = None
     tracker_prob: Optional[float] = None
+    evidence: str = "unknown"  # replay position and identity support, independent of confidence
 
 
 @dataclass
@@ -115,6 +118,7 @@ class MatchData:
                 "set_number": self.set_number, "match_number": self.match_number,
                 "replay_id": self.replay_id, "replay_created_at": self.replay_created_at,
                 "legacy_labels": self.legacy_labels,
+                "clock_periods": list(MatchClock(self.periods).periods),
                 **({"path_source": self.path_source} if self.path_source else {})}
 
     def station_of(self, team: int) -> tuple:

@@ -153,3 +153,19 @@ def test_hud_static_is_json_ready():
                               "masks": [[250, 0, 70, 20]]}
     assert st["panel_max_width"] == 720 and st["reference_paths"][0]["team_number"] == "3128"
     assert (st["event_key"], st["camera"], st["calibration_version"]) == ("2026cur", "main", "v1")
+
+
+def test_batch_no_preview_records_identical_instructions(monkeypatch):
+    """Compare trails across successive frames, not only the initial state."""
+    live, a = scene()
+    batch, b = scene()
+    def unexpected_render(*args, **kwargs):
+        pytest.fail("status-only job rendered radar pixels")
+    monkeypatch.setattr(batch.radar, "render", unexpected_render)
+    before = b["overhead_frame"].copy()
+    for _ in range(4):
+        expected, actual = {}, {}
+        live._live_hud(**a, draw_line=expected)
+        assert batch._live_hud(**b, draw_line=actual, preview=False) is None
+        assert actual == expected
+    assert (before == b["overhead_frame"]).all()

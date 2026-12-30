@@ -25,12 +25,14 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/pod_env.sh"
 
 START=1
+WAIT_INPUTS=0
 PREFETCH=1
 VLLM=1
 JUDGE=1
 for arg in "$@"; do
   case "$arg" in
     --no-start) START=0 ;;
+    --wait-for-inputs) WAIT_INPUTS=1 ;;
     --no-prefetch) PREFETCH=0 ;;
     --no-vllm) VLLM=0 ;;
     --no-judge) JUDGE=0 ;;
@@ -65,10 +67,15 @@ echo "tesseract: $(tesseract --version 2>&1 | head -1)"
 
 # ---------------------------------------------------------------- 2. uv + deno
 step "uv $UV_VERSION + deno $DENO_VERSION"
+# Download to a file so a retry never concatenates a partial archive into tar.
+fetch_tool() {
+  curl -fsSL --connect-timeout 15 --max-time 120 --speed-time 25 --speed-limit 1024 \
+    --retry 3 --retry-delay 2 --retry-all-errors -o "$1" "$2"
+}
 if ! "$FRC_TOOLS/bin/uv" --version 2>/dev/null | grep -q "$UV_VERSION"; then
   tmp="$(mktemp -d)"
-  curl -fsSL "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-x86_64-unknown-linux-gnu.tar.gz" \
-    | tar -xz -C "$tmp"
+  fetch_tool "$tmp/uv.tar.gz" "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-x86_64-unknown-linux-gnu.tar.gz"
+  tar -xzf "$tmp/uv.tar.gz" -C "$tmp"
   install -m 755 "$tmp"/uv-x86_64-unknown-linux-gnu/uv "$tmp"/uv-x86_64-unknown-linux-gnu/uvx "$FRC_TOOLS/bin/"
   rm -rf "$tmp"
 fi
@@ -76,7 +83,7 @@ uv --version
 if ! "$FRC_TOOLS/deno/bin/deno" --version 2>/dev/null | grep -q "deno $DENO_VERSION"; then
   mkdir -p "$FRC_TOOLS/deno/bin"
   tmp="$(mktemp -d)"
-  curl -fsSL -o "$tmp/deno.zip" \
+  fetch_tool "$tmp/deno.zip" \
     "https://github.com/denoland/deno/releases/download/v$DENO_VERSION/deno-x86_64-unknown-linux-gnu.zip"
   unzip -q -o "$tmp/deno.zip" -d "$FRC_TOOLS/deno/bin"
   chmod +x "$FRC_TOOLS/deno/bin/deno"
@@ -120,7 +127,7 @@ if [ "$PREFETCH" = 1 ]; then
   step "person detector"
   "$PY" "$HERE/ensure_person_detector.py"
   step "prefetch model weights into $FRC_CACHE"
-  "$PY" - <<'PYEOF' || echo "[bootstrap] WARNING: prefetch had failures (see above); first job will retry the downloads"
+  "$PY" - "$WAIT_INPUTS" <<'PYEOF' || echo "[bootstrap] WARNING: prefetch had failures (see above); first job will retry the downloads"
 import os, sys, traceback
 from pathlib import Path
 from dotenv import load_dotenv
@@ -158,18 +165,23 @@ def easyocr_models():
     import easyocr
     easyocr.Reader(["en"], gpu=False, verbose=False)
 
-attempt("SAM3 checkpoint (facebook/sam3, gated)", sam3)
-try:
-    sam3_1()
-    print("  ok   SAM3.1 multiplex checkpoint (facebook/sam3.1, gated; tune arm M)")
-except Exception as e:
-    print(f"  WARN SAM3.1 multiplex checkpoint (tune arm M will fail): {type(e).__name__}: {str(e)[:200]}")
+if sys.argv[1] == "1":
+    # Studio transfers and verifies SAM 3 separately. The worker has no Hub token.
+    print("  SAM3 checkpoint supplied by Studio after verification")
+else:
+    attempt("SAM3 checkpoint (facebook/sam3, gated)", sam3)
+    try:
+        sam3_1()
+        print("  ok   SAM3.1 multiplex checkpoint (facebook/sam3.1, gated; tune arm M)")
+    except Exception as e:
+        print(f"  WARN SAM3.1 multiplex checkpoint (tune arm M will fail): {type(e).__name__}: {str(e)[:200]}")
 attempt("DINOv3 ViT-S (S4 backbone fallback / dinov3 embedder)", dinov3)
 attempt("EasyOCR en", easyocr_models)
-if not ok:
+if not ok and sys.argv[1] != "1":
     print("  hint: SAM3 403/401 = HF_TOKEN lacks access to facebook/sam3 -> request access on huggingface.co "
           "with that account, then `runpod_cli.py secrets` + `runpod_cli.py ssh -- bash "
           "/workspace/frc/deploy/runpod/bootstrap.sh`")
+if not ok:
     sys.exit(1)
 PYEOF
 fi
@@ -198,6 +210,13 @@ if [ "$JUDGE" = 1 ]; then
 fi
 
 # ---------------------------------------------------------------- 5. smoke test
+# The dedicated cloud worker overlaps setup and asset transfer. FD 3 is
+# reserved for a one-line readiness signal so installers cannot consume it.
+if [ "$WAIT_INPUTS" = 1 ]; then
+  step "waiting for verified inputs"
+  IFS= read -r -t 2400 signal <&3 && [ "$signal" = ready ] || exit 1
+  exec 3<&-
+fi
 step "import smoke test"
 "$PY" - <<'PYEOF'
 import sys, time

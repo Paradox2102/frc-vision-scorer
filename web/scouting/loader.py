@@ -28,6 +28,7 @@ from web.field.season import season_for_event
 from web.scouting.clock import MatchClock
 from web.scouting.geometry import to_alliance
 from web.scouting.model import MatchData, Sample, TeamMatch
+from web.scouting.motion import position_evidence
 from web.scouting.provenance import identity_segments, match_cameras
 
 REPO = Path(__file__).resolve().parents[2]
@@ -204,12 +205,12 @@ def build_match(event_key: str, match_key: str, replay: dict, meta: dict, legacy
             tm = md.teams[team] = TeamMatch(team=team, alliance=alliance, station=station)
         return tm
 
-    def sample(fn, at, xy, alliance, confirmed=False, slot=None, rec=None) -> Sample:
+    def sample(fn, at, xy, alliance, confirmed=False, slot=None, rec=None, evidence="unknown") -> Sample:
         period, t, remaining = at
         ax, ay = to_alliance(xy[0], xy[1], alliance, year)
         return Sample(frame_num=int(fn), t_match=t, period=period, remaining=remaining,
                       x=float(xy[0]), y=float(xy[1]), ax=ax, ay=ay, dt=dt,
-                      confirmed=bool(confirmed), slot=slot, alliance=alliance,
+                      confirmed=bool(confirmed), evidence=evidence, slot=slot, alliance=alliance,
                       det_conf=_conf(rec, "det_conf"),
                       tracker_prob=_conf(rec, "tracker_prob"))
 
@@ -221,11 +222,14 @@ def build_match(event_key: str, match_key: str, replay: dict, meta: dict, legacy
         if at is None:
             continue
         period = at[0]
+        robots = [r for r in fr.get("robots") or [] if isinstance(r, dict)]
+        counts = Counter(_team_int(r.get("team_number")) for r in robots)
         seen: dict = {}
         labels: list = []
-        for rb in fr.get("robots") or []:
+        for rb in robots:
             xy = rb.get("field_pos")
-            if not xy or len(xy) < 2:
+            if (not isinstance(xy, (list, tuple)) or len(xy) < 2
+                    or not all(type(v) in (float, int) and math.isfinite(v) for v in xy[:2])):
                 continue
             md.tracked_s[period] += dt
             slot = rb.get("slot")
@@ -257,7 +261,8 @@ def build_match(event_key: str, match_key: str, replay: dict, meta: dict, legacy
             alliance = roster.get(team) or rb.get("alliance") or "blue"
             team_match(team, alliance).samples.append(
                 sample(fr["frame_num"], at, rb["field_pos"], alliance,
-                       rb.get("confirmed"), rb.get("slot"), rb))
+                       rb.get("confirmed"), rb.get("slot"), rb,
+                       position_evidence(rb, alliance, counts[team] > 1)))
             md.labelled_s[period] += dt
         if labels:
             md.frame_labels[int(fr["frame_num"])] = tuple(labels)

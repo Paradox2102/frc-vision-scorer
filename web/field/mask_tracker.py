@@ -281,10 +281,14 @@ def mask_to_box(mask: np.ndarray) -> tuple[int, int, int, int] | None:
     x2 and y2 are exclusive maxima (one past the last pixel), consistent with
     Python slice notation.  Returns None if the mask contains no True pixels.
     """
-    ys, xs = np.where(mask)
-    if xs.size == 0:
+    # SAM calls this for every object and frame. Reduce along each axis
+    # without allocating two int64 arrays for every foreground pixel.
+    ys = np.flatnonzero(np.any(mask, axis=1))
+    if not ys.size:
         return None
-    return (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+    top, bottom = int(ys[0]), int(ys[-1]) + 1
+    xs = np.flatnonzero(np.any(mask[top:bottom], axis=0))
+    return int(xs[0]), top, int(xs[-1]) + 1, bottom
 
 
 def largest_connected_component(mask: np.ndarray) -> np.ndarray:
@@ -501,13 +505,12 @@ def mask_bottom_center(
 
     Returns None for an empty mask.
     """
-    ys, xs = np.where(mask)
-    if xs.size == 0:
+    occupied = np.flatnonzero(np.any(mask, axis=1))
+    if not occupied.size:
         return None
-    ymax = int(ys.max())
-    band_lo = ymax - (rows - 1)  # inclusive lowest row of the band
-    in_band = ys >= band_lo
-    return (float(xs[in_band].mean()), float(ymax))
+    ymax = int(occupied[-1])
+    _, xs = np.nonzero(mask[max(0, ymax + 1 - rows):ymax + 1])
+    return float(xs.mean()), float(ymax)
 
 
 def box_motion_energy(prev_gray: np.ndarray, cur_gray: np.ndarray,

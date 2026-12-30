@@ -497,6 +497,22 @@ def camera_panel(name: str, panel: np.ndarray, entries, flags: HudFlags,
     return out
 
 
+def _resize_panel(src: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+    """Use OpenCV's generic fixed-point linear kernel for BGR HUD panels."""
+    h, w = src.shape[:2]
+    if size == (w, h):
+        return src
+    if (size[0] * 2, size[1] * 2) == (w, h):
+        # OpenCV uses a rounded 2x2 box average for exact half-size BGR.
+        return cv2.resize(src, size, interpolation=cv2.INTER_AREA)
+    # ARM's specialized 1–4 channel kernels round differently from the generic
+    # kernel. Two unused channels select the same arithmetic on both CPUs
+    # without changing OpenCV's global optimization settings for other jobs.
+    padding = np.zeros((*src.shape[:2], 2), dtype=src.dtype)
+    padded = cv2.merge((src, padding))
+    return cv2.resize(padded, size, interpolation=cv2.INTER_LINEAR)[:, :, :3]
+
+
 def dashboard_layout(aw, ah, radar_size, panels):
     """Return the actual map and panel rectangles in dashboard pixels.
 
@@ -554,7 +570,7 @@ def compose(annotated_frame, radar_img, camera_panels) -> np.ndarray:
     def paste_fit(src, rect):
         if rect:
             x, y, w, h = rect
-            dash[y:y + h, x:x + w] = cv2.resize(src, (w, h))
+            dash[y:y + h, x:x + w] = _resize_panel(src, (w, h))
 
     cv2.putText(dash, "FIELD MAP", (12, 33), cv2.FONT_HERSHEY_SIMPLEX,
                 0.7, (235, 235, 235), 1, cv2.LINE_AA)

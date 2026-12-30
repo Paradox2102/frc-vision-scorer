@@ -1,0 +1,107 @@
+.position-review {
+  --measured: var(--brand-blue);
+  --tentative: #cb7c14;
+  --estimated: #7761ae;
+  --unknown: var(--track);
+  border-top: 1px solid var(--line);
+  margin-top: 14px;
+  padding-top: 12px;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.position-head,
+.position-counts,
+.position-cues {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+.position-head,
+.position-counts {
+  justify-content: space-between;
+}
+.position-head span,
+.position-counts,
+.position-review details {
+  color: var(--muted);
+  font-size: 12px;
+}
+.position-teams {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 4px;
+  margin: 8px 0 12px;
+}
+.position-teams button {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 0;
+  font-weight: 650;
+}
+.position-teams button[aria-pressed="true"] {
+  background: var(--mantine-color-blue-6);
+  color: white;
+  border-color: var(--mantine-color-blue-6);
+}
+.position-track {
+  position: relative;
+  height: 14px;
+  border-radius: 3px;
+  margin-bottom: 8px;
+}
+.position-track i {
+  position: absolute;
+  top: -4px;
+  width: 3px;
+  height: 22px;
+  background: #0a0e1a;
+  box-shadow: 0 0 0 1px white;
+}
+.position-counts i {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  margin-right: 5px;
+}
+.position-counts b {
+  color: var(--ink);
+}
+.position-review p {
+  color: var(--warning-ink);
+  background: var(--warning-bg);
+  padding: 8px 10px;
+  border-radius: 6px;
+  margin: 8px 0;
+}
+.position-cues {
+  margin: 8px 0;
+  gap: 6px;
+}
+.position-cues button {
+  padding: 7px 9px;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--selection);
+  font-size: 12px;
+  border-radius: 6px;
+}
+.position-review button:hover {
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.position-review summary {
+  cursor: pointer;
+}
+@media (max-width: 580px) {
+  .position-counts {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+  .position-teams button {
+    font-size: 12px;
+  }
+  .position-cues button {
+    flex-grow: 1;
+  }
+}

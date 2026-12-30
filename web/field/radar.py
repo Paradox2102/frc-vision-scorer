@@ -24,6 +24,33 @@ from web.field.occlusion import hub_prisms
 from web.field.overlay_geometry import structure_footprints
 
 
+def _area_axis(src: np.ndarray, length: int) -> np.ndarray:
+    """Average overlapping source pixels along the first axis of a BGR image."""
+    step = len(src) / length
+    positions = np.arange(length + 1) * step
+    start, stop = positions[:-1], positions[1:]
+    first = np.floor(start).astype(np.intp)
+    result = np.zeros((length, *src.shape[1:]), np.float32)
+    for offset in range(int(np.ceil(step)) + 1):
+        index = first + offset
+        overlap = np.minimum(stop, index + 1) - np.maximum(start, index)
+        weight = (np.maximum(overlap, 0) / step).astype(np.float32)
+        # Round products to float32 before adding. Fused multiply-add on ARM
+        # otherwise moves some half-integer averages across a rounding tie.
+        product = src[np.minimum(index, len(src) - 1)] * weight[:, None, None]
+        result += product
+    return result
+
+
+def _resize_field(src: np.ndarray, width: int, height: int) -> np.ndarray:
+    """Scale the static map once, preserving the HUD's area rounding."""
+    h, w = src.shape[:2]
+    if width > w or height > h or (w % width == 0 and h % height == 0):
+        return cv2.resize(src, (width, height), interpolation=cv2.INTER_AREA)
+    horizontal = _area_axis(src.swapaxes(0, 1), width).swapaxes(0, 1)
+    return np.rint(_area_axis(horizontal, height)).astype(np.uint8)
+
+
 @dataclass
 class RadarTrack:
     pos: tuple
@@ -147,7 +174,7 @@ class Radar:
             return None
         w = round((x1 - x0) * self.s / kx)
         h = round((y1 - y0) * self.s / ky)
-        img = cv2.resize(src[y0:y1, x0:x1], (w, h), interpolation=cv2.INTER_AREA)
+        img = _resize_field(src[y0:y1, x0:x1], w, h)
         # Canvas px per image px (== s/k up to rounding), so the offsets are exact.
         self.ox = (tlx - x0) * w / (x1 - x0)
         self.oy = (tly - y0) * h / (y1 - y0)

@@ -24,7 +24,7 @@ def _samples(xy, t0=20.0, slot="B1"):
         period = "auto" if t < 20.0 else "teleop"
         rem = (20.0 - t) if period == "auto" else (160.0 - t)
         out.append(Sample(frame_num=i, t_match=round(t, 6), period=period, remaining=round(rem, 6),
-                          x=float(x), y=float(y), ax=float(x), ay=float(y), dt=DT, slot=slot))
+                          x=float(x), y=float(y), ax=float(x), ay=float(y), dt=DT, evidence="measured", confirmed=True, slot=slot))
     return out
 
 

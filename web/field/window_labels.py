@@ -39,7 +39,8 @@ MIN_ERRORS_TO_ABORT_EARLY = 20
 STAGE_TIMEOUT_S = 360.0
 REQUEST_BATCH = 32
 RANK_DIGITS, RANK_LINEUP, RANK_FILL, RANK_ELIM = 2, 1, 0, -1
-SOURCE = {RANK_DIGITS: "window_digits", RANK_LINEUP: "window_lineup",
+RANK_CONTINUITY = -2
+SOURCE = {RANK_CONTINUITY: "window_continuity", RANK_DIGITS: "window_digits", RANK_LINEUP: "window_lineup",
           RANK_FILL: "window_fill", RANK_ELIM: "window_elim"}
 SOURCE_NONE = "window_none"
 LETTERS = "ABCDEF"

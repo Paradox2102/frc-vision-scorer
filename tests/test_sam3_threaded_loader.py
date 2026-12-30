@@ -64,6 +64,43 @@ def test_threaded_loader_byte_identical(tmp_path, _restore_loader):
     assert (got_h, got_w) == (ref_h, ref_w) == (48, 64)
 
 
+def test_inference_batch_preserves_frame_order_and_propagates_failure(
+    tmp_path, _restore_loader, monkeypatch
+):
+    import sys
+    import threading
+
+    from PIL import Image
+
+    # Importing the web app installs Ultralytics' global HEIF auto-installer.
+    # A corrupt JPEG must exercise the original Pillow error in either order.
+    patches = sys.modules.get("ultralytics.utils.patches")
+    if patches and Image.open is getattr(patches, "image_open", None):
+        monkeypatch.setattr(Image, "open", patches._image_open)
+
+    _write_frames(tmp_path, n=5)
+    ref, h, w = _load(_restore_loader, tmp_path)
+    load_one = io_utils._load_img_as_tensor
+    second = threading.Event()
+
+    def out_of_order(path, size):
+        if path.endswith("00000000.jpg"):
+            assert second.wait(timeout=5)
+        else:
+            second.set()
+        return load_one(path, size)
+
+    monkeypatch.setattr(io_utils, "_load_img_as_tensor", out_of_order)
+    assert install_threaded_frame_loader(4)
+    with torch.inference_mode():
+        result, height, width = _load(io_utils.load_video_frames_from_image_folder, tmp_path)
+        assert (height, width) == (h, w)
+        assert torch.equal(result, ref)
+        (tmp_path / "00000002.jpg").write_bytes(b"invalid jpeg")
+        with pytest.raises(OSError):
+            _load(io_utils.load_video_frames_from_image_folder, tmp_path)
+
+
 def test_patched_global_is_what_load_resource_calls(tmp_path, _restore_loader):
     # The real session path: load_resource_as_video_frames -> load_video_frames
     # -> load_video_frames_from_image_folder via module globals.

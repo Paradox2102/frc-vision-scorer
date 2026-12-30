@@ -35,7 +35,7 @@ label jumping between robots) are set to unknown and counted.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional
 
 import numpy as np
@@ -128,7 +128,7 @@ def _to_absolute(ax: np.ndarray, ay: np.ndarray, alliance: str, year: int) -> tu
 
 
 def clean_track(samples: list, alliance: str, year: int,
-                params: Optional[dict] = None) -> Track:
+                params: Optional[dict] = None, *, continuous: bool = False) -> Track:
     """Clean one TeamMatch's samples (see the module docstring)."""
     p = motion_params(params)
     ss = sorted(samples, key=lambda s: s.t_match)
@@ -154,6 +154,9 @@ def clean_track(samples: list, alliance: str, year: int,
         cut[0] = True
         if len(vi) > 1:
             cut[1:] = np.diff(tv) > p["gap_s"]
+            if continuous:
+                # Measured speed windows cannot straddle a missing sample or the period break.
+                cut[1:] |= (np.diff(tv) > dt[vi[:-1]] * 1.5 + 1e-9) | (np.diff(teleop[vi]))
             for j in range(1, len(vi)):
                 if slots[vi[j]] != slots[vi[j - 1]]:
                     cut[j] = True
@@ -222,3 +225,63 @@ def sustained_max(track: Track, sustain_s: float, mask: Optional[np.ndarray] = N
                 if best is None or v > best:
                     best = v
     return best
+
+
+KINDS = ("measured", "tentative", "estimated", "coasting", "unknown")
+
+
+def position_evidence(robot, alliance, duplicate):
+    if duplicate or (robot.get("alliance") and robot["alliance"] != alliance):
+        return "unknown"
+    xy = robot["field_pos"]
+    if len(xy) != 2 or not all(type(x) in (int, float) and math.isfinite(x) for x in xy):
+        return "unknown"
+    state = robot.get("state")
+    if state == "visible":
+        return "measured" if robot.get("confirmed") is True else "tentative"
+    return state if state in ("coasting", "estimated") else "unknown"
+
+
+class Evidence:
+    """Clip support to the next sample and game boundaries, never across a gap."""
+
+    def __init__(self, samples, alliance, year, params=None):
+        from web.scouting.ranking import expected_seconds
+
+        duration = expected_seconds(year)
+        self.end = duration["all"]
+        self.intervals = []
+        measured = []
+        ordered = sorted(samples, key=lambda s: s.t_match)
+        for i, s in enumerate(ordered):
+            end = duration["auto"] if s.period == "auto" else self.end
+            if i + 1 < len(ordered):
+                end = min(end, ordered[i + 1].t_match)
+            dt = min(s.dt, end - s.t_match)
+            if dt <= 0 or s.t_match < 0:
+                continue
+            self.intervals.append((s.t_match, s.t_match + dt, s.evidence))
+            if s.evidence == "measured":
+                measured.append(s if dt == s.dt else replace(s, dt=dt))
+        self.measured = measured
+        self.track = clean_track(measured, alliance, year, params, continuous=True)
+        self.speeds = [(s.t_match, s.t_match + s.dt, speed)
+                       for s, speed in zip(measured, self.track.speed) if math.isfinite(speed)]
+
+    def seconds(self, start, end, threshold=0.5):
+        known = moving = 0.0
+        for a, b, speed in self.speeds:
+            dt = max(0, min(b, end) - max(a, start))
+            known += dt
+            if speed >= threshold:
+                moving += dt
+        return round(known, 8), round(moving, 8)
+
+    def summary(self, start, end):
+        totals = dict.fromkeys(KINDS, 0.0)
+        for a, b, kind in self.intervals:
+            if kind != "unknown":
+                totals[kind] += max(0, min(b, end) - max(a, start))
+        totals["unknown"] = max(0.0, end - start - sum(totals.values()))
+        return {**{k + "_s": round(v, 2) for k, v in totals.items()},
+                "observed_s": round(self.seconds(start, end)[0], 2)}

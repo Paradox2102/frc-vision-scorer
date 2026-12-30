@@ -48,3 +48,54 @@ class FrameWriter:
         if not cancel:
             while self._pending:
                 self._pending.popleft().result()
+
+
+class FrameReader:
+    """Read ahead on a single decoder, preserving every source frame in order.
+
+    The caller owns the capture, seeks before starting and closes this reader
+    before releasing it. One producer and a small bounded buffer per match.
+    """
+
+    def __init__(self, capture, depth=6, *, record_position=False):
+        from queue import Queue
+        from threading import Event, Thread
+
+        if depth < 1:
+            raise ValueError("Frame buffer must be bounded")
+        self._frames = Queue(maxsize=depth)
+        self._record_position = record_position
+        self.position = None
+        self._stop = Event()
+        self._thread = Thread(target=self._run, args=(capture,), name="analysis-decode")
+        self._thread.start()
+
+    def _run(self, capture):
+        from queue import Full
+
+        while not self._stop.is_set():
+            position = None
+            try:
+                result = capture.read()
+                if self._record_position and result[0]:
+                    position = capture.get(cv2.CAP_PROP_POS_FRAMES)
+            except Exception as error:
+                result = error
+            while not self._stop.is_set():
+                try:
+                    self._frames.put((result, position), timeout=0.05)
+                    break
+                except Full:
+                    continue
+            if isinstance(result, Exception) or not result[0]:
+                break
+
+    def read(self):
+        result, self.position = self._frames.get()
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    def close(self):
+        self._stop.set()
+        self._thread.join()

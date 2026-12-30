@@ -850,7 +850,38 @@ The only metric-level extra is `legend`.
  "start": [3.7, 6.74], "end": [2.91, 5.95], "duration_s": 19.62}
 ```
 
-### `movement` (2026, metric_version 1): "Time moving"
+### `movement` (2026, metric_version 2)
+
+Version 2 requires a unique, alliance-consistent team observation with a finite
+position, visible state and confirmed ID. Each match row reports `evidence`
+in game seconds. `measured_s`, `tentative_s` (visible, unconfirmed),
+`estimated_s`, `coasting_s` and `unknown_s` partition the scheduled match
+up to rounding. Missing time, conflicts and legacy positions without a state
+are unknown. A confirmed ID alone cannot establish a measured position.
+
+`tracked_s` counts measured positions after the frozen-track filter.
+`observed_s` is the subset with usable speed. Smoothing stops at period,
+slot and missing-sample boundaries. Both team and match `observed_frac`
+divide observed seconds by scheduled seconds, including uncounted appearances.
+The movement threshold `min_tracked_s` now requires at least that many seconds
+with speed and always requires some observed speed. When teleop is unobserved
+its moving and stationary seconds are null. Earlier v1 exports counted all
+named positions and remain readable. Compare like versions only.
+
+The team ratings API marks these results with `ratings_version: 3`. Phase
+evidence uses the same time rules. Under 50% observed leaves all four grades
+null. A provisional inactivity grade requires at least 80% observed, under
+0.5 seconds of motion and no detected contribution. Version 3 also withholds
+both inactivity grades if two distinct pairs of measured positions on one
+slot disagree by at least 1 m within 1 second. Each pair requires adjacent
+measurements. The optional `inactivity_conflict` records four source frames
+and the minimum separation. This can indicate motion or an identity break.
+The check adds no time and never interpolates speed. Pressure uses overlapping
+speed time and crossings need 80% speed coverage. These checks concern the
+selected team only. They cannot verify the opposing ID or prove a mechanical
+failure. Scout edits keep the same browser keys. Importing a replay does not
+rewrite its positions, official scores or edits. Other metrics keep their
+own evidence rules.
 
 This metric measures how much of the match each robot spends driving, and how
 fast. A robot is moving when its smoothed speed is at least
@@ -943,7 +974,7 @@ and `conf` summaries.
 |---|---|---|---|
 | `schema_version` | top level | 3 | The whole-file layout: header, `camera_legend`, `cameras`, `matches[]`, `skipped[]`, `envelopes[]`. Version 2 added the header and `matches[]`; version 3 added camera and identity provenance. |
 | `schema_version` | each envelope | 1 | The envelope's common keys (`frame`, `sources`, `teams` keyed by team, …). |
-| `metric_version` | each envelope | shift_heatmap 2, auto_paths 2, movement 1, cycles 1, defense 1 | That metric's own payload (team entries and extras). |
+| `metric_version` | each envelope | shift_heatmap 2, auto_paths 2, movement 2, cycles 1, defense 1 | That metric's own payload (team entries and extras). |
 | `timeline_version` | each timeline | 1 | The `timeline` block. |
 | `robots_version` | each match | 3 | The `robots` and `unidentified` blocks and the paths' columns (and the top-level `path_frame` / `camera_legend`). Version 3 added `det_conf`, `tracker_prob` and `conf`. |
 

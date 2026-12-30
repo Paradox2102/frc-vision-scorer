@@ -336,7 +336,16 @@ def test_detector_experiment_requires_timing_and_file(local):
     path.write_text(json.dumps({"summary": data}))
     with pytest.raises(ValueError, match="Missing whole-match"):
         dev.verify(job, record)
+    # A cloud transfer must be complete in its own staging folder.
+    staging = dev.ROOT / "incoming"
+    staging.mkdir()
+    (staging / "meta.json").write_text(path.read_text())
+    (staging / "whole_match.json").write_text("{}")
+    assert dev.verify(job, record, replay_dir=staging) == data
+    (staging / "whole_match.json").unlink()
     path.with_name("whole_match.json").write_text("{}")
+    with pytest.raises(ValueError, match="Missing whole-match"):
+        dev.verify(job, record, replay_dir=staging)
     assert dev.verify(job, record) == data
     record["settings"]["whole_match_reuse"] = True
     with pytest.raises(ValueError, match="no matching analysis evidence"):

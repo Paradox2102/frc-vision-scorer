@@ -1,0 +1,68 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Parallax · Blind review</title>
+<style>
+body{background:#101723;color:#edf4ff;font:16px system-ui;margin:1rem auto;max-width:1920px;padding:0 1rem}
+header,footer{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap}
+button,label{background:#26364e;color:white;font:inherit;padding:.6rem;border:0;border-radius:.4rem;cursor:pointer}
+strong{font-size:1.4rem}button:hover,label:hover{background:#38517a}
+#save{background:#a6e4cc;color:#102331}#stage{overflow:auto;max-height:72vh}
+canvas{width:100%;display:block;cursor:crosshair}p{color:#c3cfe2}
+</style>
+<header><strong id="team"></strong><span id="progress"></span>
+<button id="prev">← Back</button><button id="next">Next →</button>
+<button id="zoom">Zoom</button><button id="unknown">Unobservable (U)</button>
+<button id="clearLabel">Clear</button></header>
+<p>Click the center of the requested robot at bumper height. Use any calibrated panel. If identity or position is uncertain, press U. Click again to correct. Press → to advance.</p>
+<div id="stage"><canvas></canvas></div>
+<footer><button id="save">Export labels</button><label>Resume from JSON<input type="file" hidden accept=".json"></label>
+<span id="status"></span> · Export before closing. This page works offline.</footer>
+<script>
+const packet=/*PACKET*/, $=id=>document.getElementById(id);
+const canvas=document.querySelector('canvas'),ctx=canvas.getContext('2d');
+let labels={},index=0,ready=false;
+function draw(){
+  const row=packet.items[index],current=index,img=new Image();
+  ready=false;
+  $('team').textContent=row.alliance.toUpperCase()+' '+row.team;
+  $('team').style.color=row.alliance==='blue'?'#95c9ff':'#ffa694';
+  $('progress').textContent=packet.match+' · '+packet.kind+' · frame '+row.frame+' · '+(index+1)+' / '+packet.items.length;
+  $('status').textContent=Object.keys(labels).length+' answered · '+(labels[index]===null?'Unobservable':labels[index]?'Marked':'Pending');
+  img.onload=()=>{
+    if(current!==index)return;
+    canvas.width=img.width;canvas.height=img.height;ctx.drawImage(img,0,0);
+    const point=labels[index];
+    if(point){ctx.beginPath();ctx.arc(...point,12,0,Math.PI*2);ctx.lineWidth=3;ctx.strokeStyle='#00ffac';ctx.stroke()}
+    ready=true;
+  };
+  img.src='data:image/jpeg;base64,'+packet.images[row.frame];
+}
+canvas.onclick=e=>{
+  if(!ready)return;
+  const r=canvas.getBoundingClientRect();
+  labels[index]=[(e.clientX-r.left)*canvas.width/r.width,(e.clientY-r.top)*canvas.height/r.height];draw();
+};
+$('zoom').onclick=()=>canvas.style.width=canvas.style.width==='200%'?'100%':'200%';
+$('prev').onclick=()=>{index=Math.max(0,index-1);draw()};
+$('next').onclick=()=>{index=Math.min(packet.items.length-1,index+1);draw()};
+$('unknown').onclick=()=>{labels[index]=null;$('next').click()};
+$('clearLabel').onclick=()=>{delete labels[index];draw()};
+document.onkeydown=e=>{
+  const key={ArrowRight:'next',ArrowLeft:'prev',u:'unknown'}[e.key];
+  if(key){e.preventDefault();$(key).click()}
+};
+$('save').onclick=()=>{
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([JSON.stringify({id:packet.id,labels})],{type:'application/json'}));
+  a.download=packet.match+'-'+packet.kind+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+};
+document.querySelector('input').onchange=async e=>{
+  try{
+    const data=JSON.parse(await e.target.files[0].text());
+    if(data.id!==packet.id||!data.labels)throw Error();
+    labels=data.labels;index=packet.items.findIndex((_,i)=>!(i in labels));if(index<0)index=0;draw();
+  }catch{alert('Choose a label export from this packet.')}
+};
+draw();
+</script>

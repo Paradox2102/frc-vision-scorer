@@ -14,7 +14,7 @@
 | [Scouting import examples](scouting-export/README.md) | Missing teams, distance counted across tracking gaps or outdated example output |
 | Release and community data | A malformed version, invalid timing, unexpected report field, or stale comparison table |
 
-Run the same tests from the repository root. Use a Python 3.12 virtual environment with Git, Git LFS, Node and Docker Compose available.
+Run the same tests from the repository root. Use a Python 3.12 virtual environment with Git, Git LFS, Node 24 and Docker Compose available.
 
 ```bash
 uv venv --python 3.12 .venv-ci
@@ -22,6 +22,15 @@ uv pip install --python .venv-ci/bin/python -r tests/requirements-ci.txt
 source .venv-ci/bin/activate
 python -m playwright install --only-shell chromium
 bash tests/cpu.sh
+npm --prefix frontend ci
+npm --prefix frontend run check
+npm --prefix frontend test
+npm --prefix frontend run build
+(cd frontend && node cloud.browser.cjs)
+archive=$(mktemp)
+COPYFILE_DISABLE=1 tar -czf "$archive" -C frontend/dist/client _shell.html assets
+STUDIO_PACKAGE="$archive" python -m pytest -q tests/test_studio_package.py
+rm "$archive"
 python -m benchmarks --check
 python -m scripts.contributor_docs --check
 node --check launcher/launcher.js

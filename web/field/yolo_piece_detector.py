@@ -125,20 +125,13 @@ class YOLOPieceDetector:
             from web.device import place_detector
             self._model = place_detector(YOLO(str(p)))
 
-    def detect(
-        self,
-        view_frames: Mapping[str, np.ndarray],
-        robot_boxes: Optional[Mapping[str, Sequence]] = None,
-        person_boxes: Optional[Mapping[str, Sequence]] = None,
-    ) -> tuple[list[tuple[float, float, float]], Optional[np.ndarray]]:
-        robot_boxes = robot_boxes or {}
-        person_boxes = person_boxes or {}
+    def predict_views(self, view_frames):
+        """Only the image-dependent part. Copy boxes to CPU on the producing thread."""
         vnames = [vn for vn in view_frames if vn in self.views and view_frames[vn] is not None]
         if not vnames:
-            return [], None
+            return view_frames, []
 
         imgs = []
-        scales = []
         for vn in vnames:
             vspec = self.views[vn]
             w, h = vspec.cal.image_size
@@ -146,7 +139,6 @@ class YOLOPieceDetector:
             if im.shape[1] != w or im.shape[0] != h:
                 im = cv2.resize(im, (w, h), interpolation=cv2.INTER_AREA)
             imgs.append(im)
-            scales.append((w, h))
 
         _t = time.perf_counter()
         imgsz = self.cfg.imgsz
@@ -155,17 +147,36 @@ class YOLOPieceDetector:
         results = self._model.predict(
             imgs, imgsz=imgsz, conf=self.cfg.conf, iou=self.cfg.iou, verbose=False,
         )
-        _t = perf_tick(self.perf, "tracker.piece_yolo_predict", _t)
+        rows = []
+        for vn, res in zip(vnames, results or ()):
+            if res is not None and res.boxes is not None and len(res.boxes):
+                rows.append((vn, res.boxes.xyxy.cpu().numpy(), res.boxes.conf.cpu().numpy()))
+        perf_tick(self.perf, "tracker.piece_yolo_predict", _t)
+        return view_frames, rows
 
+    def detect(
+        self,
+        view_frames: Mapping[str, np.ndarray],
+        robot_boxes: Optional[Mapping[str, Sequence]] = None,
+        person_boxes: Optional[Mapping[str, Sequence]] = None,
+        *, prediction=None,
+    ) -> tuple[list[tuple[float, float, float]], Optional[np.ndarray]]:
+        robot_boxes = robot_boxes or {}
+        person_boxes = person_boxes or {}
+        _t = time.perf_counter()
+        if prediction is None:
+            _, rows = self.predict_views(view_frames)
+            _t = time.perf_counter()
+        else:
+            source, rows = prediction.result()
+            if source is not view_frames:
+                raise ValueError("Game piece predictions belong to another frame")
+            _t = perf_tick(self.perf, "tracker.piece_yolo_wait", _t)
         raw_dets: list[tuple[float, float, float, str]] = []  # (conf, x, y, view)
-        for vn, res, (w, h) in zip(vnames, results or (), scales):
-            if res is None or res.boxes is None or len(res.boxes) == 0:
-                continue
+        for vn, xyxy, confs in rows:
             vspec = self.views[vn]
             excl = list(robot_boxes.get(vn) or ()) + list(person_boxes.get(vn) or ())
             masks = list(getattr(vspec.cal, "masks", ()) or ()) + list(vspec.masks or ())
-            xyxy = res.boxes.xyxy.cpu().numpy()
-            confs = res.boxes.conf.cpu().numpy()
             for box, cf in zip(xyxy, confs):
                 u = 0.5 * float(box[0] + box[2])
                 v = 0.5 * float(box[1] + box[3])

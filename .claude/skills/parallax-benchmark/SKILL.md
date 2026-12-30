@@ -3,6 +3,8 @@ name: parallax-benchmark
 description: Benchmark Parallax on the user's GPU, reproduce the standardized SAM 3 presets and prepare a hardware report for review.
 ---
 
+Before selecting benchmark compute, automatically run `./parallax dev gpu inference --json` under the GPU selection rules in AGENTS.md. Preserve any requested hardware target. Use only measurements of the same benchmark and preset for speed comparisons.
+
 Use benchmarks/README.md. Stay on the selected hardware. A provider flag only labels the report.
 
 1. Check `./parallax config` and `./parallax doctor --models` for the intended runtime. Avoid competing jobs. Distinguish launch or reader failures from the tracker checks needed here.

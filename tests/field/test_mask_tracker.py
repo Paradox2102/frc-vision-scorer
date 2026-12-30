@@ -3688,3 +3688,18 @@ def test_late_seed_backfill_overlap_guard_drops_double_counted_mask():
     # Every OTHER backfilled frame (no overlap there) still recovers obj 3.
     for f in (0, 2, 3, 4):
         assert 3 in result[f], f"expected object 3 recovered at frame {f}"
+
+
+@pytest.mark.parametrize("rows", [1, 3, 80])
+def test_reduced_mask_geometry_matches_pixel_coordinates(rows):
+    rng = np.random.default_rng(2102)
+    for density in (0.0, 0.001, 0.2, 1.0):
+        base = rng.random((48, 100)) < density
+        for mask in (base, base.T, base[::-2, ::2], base.astype(np.uint8)):
+            ys, xs = np.where(mask)
+            if not xs.size:
+                assert mask_to_box(mask) is mask_bottom_center(mask, rows=rows) is None
+                continue
+            assert mask_to_box(mask) == (xs.min(), ys.min(), xs.max() + 1, ys.max() + 1)
+            contact = xs[ys >= ys.max() + 1 - rows]
+            assert mask_bottom_center(mask, rows=rows) == (contact.mean(), ys.max())

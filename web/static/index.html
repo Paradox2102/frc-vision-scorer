@@ -33,9 +33,15 @@
                               background: rgba(239, 68, 68, 0.12); }
         @keyframes calibChipPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.55; } }
     </style>
+<style>
+    body.live-monitor { --background:#102035;--card:#152942;--primary:#14ad96;--border:#31485e; }
+    body.live-monitor header,body.live-monitor #matchSetupSection {display:none!important}
+    body.live-monitor .container {padding:12px;max-width:none}
+</style>
 </head>
 <body data-mode="standard">
     <div class="container">
+        <script>if(new URLSearchParams(location.search).get('monitor')==='1') document.body.classList.add('live-monitor')</script>
         <header>
             <h1><img class="brand-wordmark" src="/static/brand/wordmark-header.svg" alt="Parallax"></h1>
             <button type="button" class="job-pill" id="jobPill" style="display:none;"></button>
@@ -43,6 +49,7 @@
                 <button class="nav-btn active" data-view="scorer">Scorer</button>
                 <button class="nav-btn" data-view="replays">Replays</button>
                 <button class="nav-btn" data-view="history">Match History</button>
+                <a class="nav-btn" href="/">Matches</a>
                 <a class="nav-btn" href="/scouting" style="text-decoration:none">Scouting</a>
                 <button class="nav-btn debug-only" data-view="gallery">Gallery</button>
                 <button class="nav-btn debug-only" data-view="settings">Settings</button>
@@ -636,6 +643,6 @@
 
     </div>
 
-    <script src="/static/app.js?v=20261228b"></script>
+    <script src="/static/app.js?v=studio2"></script>
 </body>
 </html>

@@ -15,6 +15,17 @@ Use this guide on the computer that will process video. For a rental managed fro
 | Apple Silicon | [Homebrew packages](#native-installs), then Native and hosted Jev | [Metal](#apple-silicon-macs) |
 | SSH and headless Linux | [Forward both ports](../launcher/README.md#ssh-and-headless-machines) | Use the CLI below |
 
+## Studio for event watch and cloud runs
+
+Install Studio in the host checkout before starting the scorer, including for Docker. For a release, use the [matching Studio archive](releases.md#studio-client). For a development checkout, use Node 24 and run from the repository root
+
+```bash
+npm --prefix frontend ci
+npm --prefix frontend run build
+```
+
+Rebuild or replace the archive after updates. Restart the scorer when idle and open [Admin](http://localhost:8004/admin). **Event watch** confirms Studio loaded. The classic scorer appears when the build is missing. See [cloud operation](cloud-reliability.md) before approving a rental.
+
 ## CLI setup
 
 After installing system tools and cloning, run these commands in the checkout. Replace `native` with `docker` on a Docker host. Add `--reader hosted` to setup for AMD or Apple Silicon. Skip the hosted token prompt for local NVIDIA.
@@ -99,6 +110,14 @@ in the launcher or run `./parallax benchmark --apply` to save the result.
 ### Choose the reader and set the keys
 
 The launcher saves keys under **Credentials**. If you use manual setup or direct Compose, edit `.env` in the repository root instead. Keep both private.
+Create the root file with `cp -n .env.example .env` to preserve any existing values.
+Leave the tracked template blank. Restart the server after changing its environment.
+Keep keys out of browser code, URLs, and `VITE_` variables.
+
+For [Jarvis Labs GPU runs](../deploy/runpod/JARVIS.md), install the Jarvis CLI
+and run `jl setup` on the scorer host. Alternatively, set `JL_API_KEY` in the
+private root `.env`. The CLI environment variable takes precedence over the
+saved login. Only the local scorer needs this credential.
 
 1. Set `TBA_API_KEY` to a [TBA read key](https://www.thebluealliance.com/account).
 2. For optional replay masks or SAM tracking, request access to [facebook/sam3](https://huggingface.co/facebook/sam3).

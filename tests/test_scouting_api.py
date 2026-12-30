@@ -1,5 +1,8 @@
 """/api/scouting router: synthetic matches + a fake metric, no app import, no real DB reads."""
 import sqlite3
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import replace
 
 import pytest
 from fastapi import FastAPI
@@ -70,6 +73,8 @@ def client(monkeypatch, tmp_path):
 
     db = tmp_path / "s.db"
     conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE events (event_key TEXT, event_name TEXT, start_date TEXT)")
+    conn.execute("CREATE TABLE matches (tba_match_key TEXT, tba_red_score INTEGER, tba_blue_score INTEGER)")
     conn.execute("CREATE TABLE replays (id TEXT, event_key TEXT, match_key TEXT, status TEXT, "
                  "created_at TEXT, meta_path TEXT)")
     conn.executemany("INSERT INTO replays VALUES (?,?,?,?,?,?)", [
@@ -159,6 +164,51 @@ def test_metric_cache_is_bounded(client, monkeypatch):
     assert len(registry._CACHE) <= 3
 
 
+def test_source_reports_only_valid_clock_periods():
+    period = {"label": "auto", "start_frame": 0, "end_frame": 600,
+              "start_seconds": 20, "end_seconds": 0}
+    match = replace(MATCHES[0], periods=[period, {"label": "teleop"}])
+    assert match.source_ref()["clock_periods"] == ["auto"]
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_scouting_requests_share_one_cold_load(client, monkeypatch, fails):
+    entered = threading.Event()
+    waiting = threading.Event()
+    calls = []
+
+    class WaitingFuture(Future):
+        def result(self, timeout=None):
+            waiting.set()
+            return super().result(timeout=5)
+
+    def load(event, db):
+        calls.append(event)
+        entered.set()
+        assert waiting.wait(timeout=5)
+        if fails:
+            raise ValueError("unreadable replay")
+        return MATCHES, SKIPPED
+
+    monkeypatch.setattr(registry, "Future", WaitingFuture)
+    monkeypatch.setattr(loader, "load_event", load)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        roster = pool.submit(api._teams_sync, "2026tst")
+        assert entered.wait(timeout=5)
+        chart = pool.submit(registry.run_metric, "2026tst", "fake_metric", db_path=api.DB_PATH)
+        if fails:
+            for req in [roster, chart]:
+                with pytest.raises(ValueError, match="unreadable replay"):
+                    req.result(timeout=6)
+        else:
+            assert roster.result(timeout=6)["n_matches"] == 2
+            assert len(chart.result(timeout=6)["sources"]) == 2
+    assert calls == ["2026tst"]
+    assert not registry._LOADING
+    monkeypatch.setattr(loader, "load_event", lambda event, db: (MATCHES, SKIPPED))
+    assert api._teams_sync("2026tst")["n_matches"] == 2
+
+
 def test_unknown_metric_404_and_wrong_year_400(client):
     assert client.get("/api/scouting/2026tst/metric/nope").status_code == 404
     r = client.get("/api/scouting/2026tst/metric/fake_2025_only")
@@ -181,6 +231,10 @@ def test_field_image_2026(client):
     m = meta.json()
     assert "path" not in m and m["field_top_left_px"] and m["field_bottom_right_px"]
     assert m["url"] == "/api/scouting/field-image/2026"
+    from web.scouting.field_rules import auto_rules
+
+    rules = auto_rules(2026)
+    assert m["alliance_zone_fraction"] == rules.alliance_zone_x / rules.field_m[0]
     img = client.get("/api/scouting/field-image/2026")
     assert img.status_code == 200 and img.headers["content-type"] == "image/jpeg"
     assert client.get("/api/scouting/field-image/1999/meta").status_code == 404
@@ -219,3 +273,44 @@ def test_match_endpoint_and_team_filter(client):
     miss = client.get("/api/scouting/2026tst/match/2026tst_qm3")
     assert miss.status_code == 404 and "no match clock" in miss.json()["detail"]
     assert client.get("/api/scouting/2026tst/match/2026tst_qm99").status_code == 404
+
+def test_missing_provenance_unassessed_in_reports(client):
+    rows = client.get("/api/scouting/2026tst/ratings/1").json()
+    assert len(rows) == 2
+    assert rows[0]["ratings_version"] == 3
+    for phase in rows[0]["ratings"]:
+        assert phase["performance"]["value"] is None
+        assert phase["evidence"]["unknown_s"] == phase["end"] - phase["start"]
+    metric = client.get("/api/scouting/2026tst/metric/movement?team=1").json()
+    assert metric["metric_version"] == 2
+    assert metric["teams"]["1"]["observed_frac"] == 0
+    assert metric["teams"]["1"]["avg_speed_mps"] is None
+
+
+def test_concurrent_replay_team_reports_compute_event_once(client, monkeypatch):
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    barrier = threading.Barrier(6)
+    computed = []
+
+    class Defense(FakeMetric):
+        key = "defense_types"
+
+        def compute(self, matches, params):
+            computed.append(self.key)
+            time.sleep(0.05)
+            return {"teams": {str(t): {"team": t} for t in range(1, 7)}}
+
+    monkeypatch.setitem(registry._REGISTRY, "defense_types", Defense())
+    monkeypatch.setattr(registry, "available_metrics", lambda year: [Defense()])
+
+    def ratings(team):
+        barrier.wait(timeout=5)
+        _, metrics = api._ratings_inputs("2026tst", team)
+        return metrics["defense_types"]["team"]
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        assert list(pool.map(ratings, range(1, 7))) == list(range(1, 7))
+    assert computed == ["defense_types"]

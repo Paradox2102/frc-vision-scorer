@@ -1,0 +1,74 @@
+Transform: AWS::Serverless-2016-10-31
+Parameters:
+  JarvisSecretArn:
+    Type: String
+    AllowedPattern: 'arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[a-zA-Z0-9/_+=.@-]+'
+Resources:
+  Check:
+    Type: AWS::Serverless::Function
+    Properties:
+      Runtime: python3.12
+      Handler: handler.handler
+      CodeUri: worker/
+      Timeout: 90
+      MemorySize: 256
+      Environment:
+        Variables:
+          JARVIS_SECRET_ARN: {Ref: JarvisSecretArn}
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: {Ref: JarvisSecretArn}
+  Guard:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Type: STANDARD
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: {Fn::GetAtt: [Check, Arn]}
+      Definition:
+        StartAt: Verify
+        States:
+          Verify:
+            Type: Task
+            Resource: {Fn::GetAtt: [Check, Arn]}
+            Parameters:
+              action: preflight
+              state.$: $
+            Next: Deadline
+          Deadline:
+            Type: Wait
+            TimestampPath: $.deadline
+            Next: Release
+          Release:
+            Type: Task
+            Resource: {Fn::GetAtt: [Check, Arn]}
+            Parameters:
+              action: release
+              state.$: $
+            Retry:
+              - ErrorEquals: [States.ALL]
+                IntervalSeconds: 5
+                BackoffRate: 2
+                MaxDelaySeconds: 60
+                MaxAttempts: 999999
+            Next: Confirm
+          Confirm:
+            Type: Choice
+            Choices:
+              - Variable: $.done
+                IsPresent: true
+                Next: Released
+            Default: Recheck
+          Recheck:
+            Type: Wait
+            Seconds: 5
+            Next: Release
+          Released:
+            Type: Succeed
+Outputs:
+  GuardArn:
+    Value: {Ref: Guard}

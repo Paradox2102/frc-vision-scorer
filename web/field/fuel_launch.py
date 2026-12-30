@@ -296,6 +296,11 @@ def _exceeds_by_more_than_14(d_inter: np.ndarray, d_edge: np.ndarray) -> np.ndar
     return cv2.subtract(d_inter, d_edge) > np.uint8(14)
 
 
+def moving_pixels(mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Row-major indices of a sparse motion mask without a 2-D nonzero scan."""
+    return np.divmod(np.flatnonzero(mask), mask.shape[1])
+
+
 def _absdiff_max(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     """Bit-identical, ~19x faster OpenCV SIMD equivalent of ``cv2.absdiff(a, b).max(axis=2)``."""
     c0, c1, c2 = cv2.split(cv2.absdiff(a, b))
@@ -484,7 +489,7 @@ def extract_field_tracklets(
     # always satisfies R>=55, G>=50, R>B+10, G>B+8; skips ~95% of non-yellow motion pixels!
     moving = ge_u8(diff, cfg.motion_diff_min) & (allow > 0)
     moving &= _yellow_candidates(a) | _yellow_candidates(b)
-    my_i, mx_i = np.nonzero(moving)
+    my_i, mx_i = moving_pixels(moving)
     if len(mx_i) == 0:
         return [], dt_s
 

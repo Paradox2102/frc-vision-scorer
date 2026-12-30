@@ -130,6 +130,7 @@ def project_read(r, i, camera, size, roster, *, on_grid=True):
         "color": r["color"],
         "ref": i,
         "exact": bool(team and r["text"] == team),
+        **({"p": r["p"]} if "p" in r else {}),
         "confidence": r["confidence"],
         **({"body": r["box"]} if body else {}),
     }

@@ -1,5 +1,6 @@
 """Local reference matches. Reuse the server, job driver and hand-track scorer."""
 
+import argparse
 import asyncio
 import importlib.util
 import json
@@ -29,6 +30,58 @@ MATCHES = {
 def add_commands(parser):
     cmds = parser.add_subparsers(dest="task", required=True)
     cmds.add_parser("list", help="List reference matches and hand labels")
+    plan = cmds.add_parser("gpu", help="Compare live GPU offers without renting")
+    plan.add_argument("workload", choices=("inference", "evaluation", "training"))
+    plan.add_argument(
+        "--provider", choices=("auto", "jarvis", "lambda", "vast", "runpod"), default="auto"
+    )
+    plan.add_argument(
+        "--min-vram", type=int, help="Minimum GB (default 24, training 48)"
+    )
+    plan.add_argument("--max-hourly", type=float, help="Maximum USD per hour")
+    plan.add_argument("--jarvis-vm", action="store_true", help="Compare Jarvis VMs instead of containers")
+    plan.add_argument(
+        "--allow-spot", action="store_true", help="Include interruptible GPUs"
+    )
+    plan.add_argument(
+        "--match", help="Restrict standard full-match history to this match"
+    )
+    plan.add_argument(
+        "--training-profile", help="Use a named model and batch profile for training"
+    )
+    plan.add_argument(
+        "--seconds",
+        action="append",
+        default=[],
+        metavar="DEVICE=SECONDS",
+        help="Measured rental time for this workload, repeat per device",
+    )
+    plan.add_argument(
+        "--mode",
+        choices=("development", "production"),
+        default="development",
+        help="Production prioritizes comparable hand-label accuracy",
+    )
+    plan.add_argument(
+        "--min-correct", type=float, help="Minimum correct ID fraction (0 to 1)"
+    )
+    plan.add_argument(
+        "--max-wrong", type=float, help="Maximum wrong ID fraction (0 to 1)"
+    )
+    plan.add_argument("--goal", choices=("cost", "speed"), default="cost")
+    plan.add_argument("--json", action="store_true")
+    train = cmds.add_parser(
+        "train", help="Run and time a training command on existing compute"
+    )
+    train.add_argument(
+        "--device",
+        required=True,
+        help="Actual provider/GPU-or-SKU/GB from dev gpu training",
+    )
+    train.add_argument(
+        "--training-profile", help="Same model, data, batch and schedule as the plan"
+    )
+    train.add_argument("command", nargs=argparse.REMAINDER, help="-- COMMAND [ARG ...]")
     prep = cmds.add_parser(
         "prepare", help="Find, copy or download footage by match key"
     )
@@ -172,6 +225,26 @@ def request(base, route, body=None):
         ) from None
 
 
+def calibration_ready(status, versions):
+    return (
+        bool(versions)
+        and not status["running"]
+        and not any(
+            camera.get("status") in ("running", "ready", "failed")
+            for camera in status["cameras"].values()
+        )
+    )
+
+
+def check_calibration(base, event):
+    status = request(base, f"/api/calibration/auto/status?event={event}")
+    versions = request(base, f"/api/calibration/versions?event={event}")["versions"]
+    if not calibration_ready(status, versions):
+        raise ValueError(
+            f"Finish calibration for {event} at {base}/calibrate, check all views and retry."
+        )
+
+
 def ready(base, match):
     event = match.split("_")[0]
     if request(base, "/api/job/active").get("job_id"):
@@ -187,19 +260,7 @@ def ready(base, match):
         raise ValueError(
             f"Missing match or roster for {match}. Check the event in the scorer."
         )
-    status = request(base, f"/api/calibration/auto/status?event={event}")
-    versions = request(base, f"/api/calibration/versions?event={event}")["versions"]
-    if (
-        status["running"]
-        or not versions
-        or any(
-            camera.get("status") in ("running", "ready", "failed")
-            for camera in status["cameras"].values()
-        )
-    ):
-        raise ValueError(
-            f"Finish calibration for {event} at {base}/calibrate, check all views and retry."
-        )
+    check_calibration(base, event)
     return {k["name"]: k["effective"] for k in request(base, "/api/settings")["knobs"]}
 
 
@@ -318,11 +379,14 @@ def replay_issues(summary):
         yield "Degraded final labels. Check reader access and the replay summary."
 
 
-def verify(job, record):
+def verify(job, record, *, meta=None, replay_dir=None):
     if job["status"] != "done" or job["match_key"] != record["match"]:
         raise ValueError("No completed job for this match.")
-    meta = ROOT / "web/replays" / job["job_id"] / "meta.json"
-    summary = read(meta)["summary"]
+    if replay_dir is None:
+        replay_dir = ROOT / "web/replays" / job["job_id"]
+    if meta is None:
+        meta = read(replay_dir / "meta.json")
+    summary = meta["summary"]
     if (
         job["replay"].get("status") != "complete"
         or job["replay"].get("match_key") != record["match"]
@@ -356,7 +420,7 @@ def verify(job, record):
         from web.field.hindsight import FILENAME
 
         paths = summary.get("whole_match", {})
-        if paths.get("status") != "complete" or not meta.with_name(FILENAME).is_file():
+        if paths.get("status") != "complete" or not (replay_dir / FILENAME).is_file():
             raise ValueError("Missing whole-match result. Check the replay summary.")
         requested_models = record["settings"].get("whole_match_models", "standard")
         if paths.get("models", "standard") != requested_models:
@@ -492,6 +556,10 @@ def comparison(a, b, *, whole_match=False, measured_only=False):
 
 
 def dispatch(args, argv):
+    if args.task == "train":
+        from deploy.runpod import training_times
+
+        return training_times.run(ROOT, args)
     if args.task == "list":
         for match, note in MATCHES.items():
             print(f"{match:20} {labels(match)} labelled · {note}")
@@ -502,6 +570,8 @@ def dispatch(args, argv):
         raise ValueError("Expected a TBA match key such as 2026cur_qm8.")
     # Docker-only checkouts have no inference Python on the host.
     packages = ["cv2", "scipy", "pupil_apriltags"]
+    if args.task == "gpu":
+        packages = ["httpx"] if args.workload == "training" else ["httpx", "scipy"]
     if args.task == "prepare" and not args.video:
         packages.extend(("httpx", "yt_dlp"))
     if args.task == "run" and not args.dry_run:
@@ -531,6 +601,10 @@ def dispatch(args, argv):
             ],
             env={**os.environ, "PARALLAX_DEV_CLIENT": "1"},
         )
+    if args.task == "gpu":
+        from deploy.runpod.gpu_plan import display
+
+        return display(args)
     if args.task in ("evaluate", "compare") and args.whole_match and not args.json:
         print(
             "Whole-match paths",

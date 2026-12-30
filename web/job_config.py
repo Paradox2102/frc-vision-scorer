@@ -1176,6 +1176,8 @@ KNOBS = [
     Knob("whole_match", "WHOLE_MATCH", bool, True, section="Identity & votes"),
     # Collect native evidence during analysis. Fall back to decoding on incomplete input.
     Knob("whole_match_reuse", "WHOLE_MATCH_REUSE", bool, True, section="Identity & votes"),
+    # Estimate missing robot positions between measurements. Preserve existing paths.
+    Knob("whole_match_motion", "WHOLE_MATCH_MOTION", bool, True, section="Identity & votes"),
     # Record immutable evidence for offline evaluation only. No extra inference.
     Knob("hindsight_capture", "HINDSIGHT_CAPTURE", bool, False, status="Experimental", section="Identity & votes"),
     # Event lineup store (docs/code-map.md):

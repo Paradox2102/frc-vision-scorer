@@ -137,6 +137,7 @@ Status describes the control, independent of whether it starts enabled. Supporte
 | `window_labels_reader` | `WINDOW_LABELS_READER` | str | `student_only` | jev, student, student_only | Supported | — |
 | `whole_match` | `WHOLE_MATCH` | bool | `true` | — | Supported | — |
 | `whole_match_reuse` | `WHOLE_MATCH_REUSE` | bool | `true` | — | Supported | — |
+| `whole_match_motion` | `WHOLE_MATCH_MOTION` | bool | `true` | — | Supported | — |
 | `hindsight_capture` | `HINDSIGHT_CAPTURE` | bool | `false` | — | Experimental | — |
 | `event_lineup` | `EVENT_LINEUP` | bool | `false` | — | Experimental | — |
 | `robot_embedder` | `ROBOT_EMBEDDER` | str | `s4` | dinov3, s4 | Supported | — |

@@ -242,7 +242,8 @@ class AnalysisEvidence:
 
 
 def write(
-    directory, *, job_id, match, frames, summary, trace, roster, video, fps, views_at, events=None, analysis=None
+    directory, *, job_id, match, frames, summary, trace, roster, video, fps, views_at,
+    events=None, analysis=None, motion_fill=True,
 ):
     """Write the independent evidence file. With events, prepare the final replay too."""
     start = time.monotonic()
@@ -263,6 +264,10 @@ def write(
     ready = time.monotonic()
     result = solve(meta, trace, roster, fps, packed, projected)
     solved = time.monotonic()
+    from .motion_fill import fill_missing
+
+    result["summary"]["source_fps"] = fps
+    result, motion_info = fill_missing(result, motion_fill)
     counts = Counter(r["state"] for f in result["frames"] for r in f["robots"])
     if not counts["visible"]:
         raise ValueError("Whole-match solver found no paths")
@@ -277,6 +282,7 @@ def write(
         "panels": sum(map(len, projected.values())),
         "prepare_s": round(ready - start, 3),
         "solve_s": round(solved - ready, 3),
+        "motion_fill": motion_info,
     }
     if analysis is not None:
         info.update(reused=reuse, analysis_evidence_s=round(analysis.seconds, 3),

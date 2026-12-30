@@ -7429,7 +7429,8 @@ class InferenceJob:
                 write, REPLAYS_DIR / self.job_id, job_id=self.job_id,
                 match=self.match_key, frames=rec.frames, summary=dict(summary, fps=rec.fps),
                 trace=trace, roster=roster, video=_camera_video(self),
-                fps=self.video_fps, views_at=self._frame_views, events=rec.events, analysis=analysis)
+                fps=self.video_fps, views_at=self._frame_views, events=rec.events, analysis=analysis,
+                motion_fill=self.config.whole_match_motion)
             rec.frames, rec.events = delivery.frames, delivery.events
             self.autonomous_paths = delivery.auto
             summary.update(whole_match=info, path_source="whole_match", slot_labels=delivery.labels,

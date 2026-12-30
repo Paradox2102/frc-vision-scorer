@@ -2,6 +2,12 @@
 
 New jobs use detector tracking and solve team paths after the last frame. Select a calibrated match with a six-team roster. The live preview is provisional. Once finalization completes, the replay, team scoring events, autonomous paths, fuel attribution and scouting exports all use the solved team paths. An existing replay keeps the result it recorded.
 
+## Fill missing robot positions
+
+After the solver assigns team names, the [motion model](robot-motion-2026-12-30.md) fills high-confidence gaps between observations up to three seconds apart on six-team, 10 Hz paths. It preserves all measurements and existing estimates and stops at processing breaks. Added rows appear in the replay and autonomous paths with `state=estimated` and `source=motion_estimate`. They do not supply evidence for scoring events or shooter attribution. This CPU step does not decode the video again.
+
+Inspect `summary.whole_match.motion_fill` for status, added positions and duration in seconds. Unsupported paths are skipped. If inference fails, the original solution is used and the error is recorded. The launcher installs `models/robot_motion/motion.pt` through Git LFS. To compare against the original solution, set `{"whole_match_motion":false}` per job, disable `whole_match_motion` in Debug Settings or start with `WHOLE_MATCH_MOTION=0`.
+
 ## Choose a robot detector batch size
 
 For a single match, choose **Robot detector batch size** on the upload form. The server default is **1**. Sizes 1–8 are available for detector tracking. The form returns to the server setting after submission. For multiple matches, use **Debug → Settings → Tracking backend → detector_batch_size** until restart, or set `DETECTOR_BATCH_SIZE` at launch. A per-job override such as `{"detector_batch_size":8}` takes precedence.

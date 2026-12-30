@@ -30,7 +30,9 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import threading
 from datetime import datetime, timezone
+from functools import lru_cache
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Request
@@ -330,16 +332,29 @@ async def push_roborecon(event_key: str, metrics: Optional[str] = None):
         raise HTTPException(502, str(e))
 
 
+@lru_cache(maxsize=32)
+def _ratings_lock(event_key: str):
+    # Each replay requests six team reports concurrently. Share the expensive
+    # first event load and metric computations through the registry cache.
+    return threading.Lock()
+
+
+def _ratings_inputs(event_key: str, team: int):
+    with _ratings_lock(event_key):
+        matches, _ = _load(event_key)
+        available = {m.key for m in registry.available_metrics(_year(event_key))}
+        metrics = {}
+        for key in ("defense_types", "announcer"):
+            if key in available:
+                env = registry.run_metric(event_key, key, db_path=DB_PATH)
+                metrics[key] = env["teams"].get(str(team), {})
+        return matches, metrics
+
+
 def _ratings_sync(event_key: str, team: int) -> list:
     from web.scouting.ratings import RATINGS_VERSION, card
 
-    matches, _ = _load(event_key)
-    available = {m.key for m in registry.available_metrics(_year(event_key))}
-    metrics = {}
-    for key in ("defense_types", "announcer"):
-        if key in available:
-            env = registry.run_metric(event_key, key, db_path=DB_PATH)
-            metrics[key] = env["teams"].get(str(team), {})
+    matches, metrics = _ratings_inputs(event_key, team)
     rows = {key: {r["match_key"]: r for r in data.get("matches", [])}
             for key, data in metrics.items()}
     notes = metrics.get("announcer", {}).get("notes", [])

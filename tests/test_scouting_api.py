@@ -233,3 +233,32 @@ def test_missing_provenance_unassessed_in_reports(client):
     assert metric["metric_version"] == 2
     assert metric["teams"]["1"]["observed_frac"] == 0
     assert metric["teams"]["1"]["avg_speed_mps"] is None
+
+
+def test_concurrent_replay_team_reports_compute_event_once(client, monkeypatch):
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    barrier = threading.Barrier(6)
+    computed = []
+
+    class Defense(FakeMetric):
+        key = "defense_types"
+
+        def compute(self, matches, params):
+            computed.append(self.key)
+            time.sleep(0.05)
+            return {"teams": {str(t): {"team": t} for t in range(1, 7)}}
+
+    monkeypatch.setitem(registry._REGISTRY, "defense_types", Defense())
+    monkeypatch.setattr(registry, "available_metrics", lambda year: [Defense()])
+
+    def ratings(team):
+        barrier.wait(timeout=5)
+        _, metrics = api._ratings_inputs("2026tst", team)
+        return metrics["defense_types"]["team"]
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        assert list(pool.map(ratings, range(1, 7))) == list(range(1, 7))
+    assert computed == ["defense_types"]

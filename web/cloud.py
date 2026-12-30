@@ -302,13 +302,38 @@ def retry_cleanup(job):
     runs.launch(job)
 
 
+def retry_import(job):
+    """Called under submit.lock. Schedule only the local half of a released job."""
+    directory = runs.BASE / job["id"]
+    try:
+        with runs.lock(directory / "worker.lock"):
+            if json.loads((directory / "job.json").read_text()) != job:
+                return False
+            if (
+                not runs.pending_import(job)
+                or job.get("key_pending")
+                or not job.get("released")
+            ):
+                return False
+            job.pop("finished", None)
+            runs.save(job, stage=runs.WAIT_IMPORT, import_retry_at=time.time() + 30)
+        runs.launch(job)
+        return True
+    except BlockingIOError:
+        return False
+
+
 def tick():
     if not runs.BASE.is_dir():
         return
     with runs.lock(runs.BASE / "submit.lock", wait=True):
         pending = ready_queue()
         for job in pending:
-            retry_cleanup(job)
+            if job["stage"] == runs.WAIT_IMPORT:
+                if time.time() >= job.get("import_retry_at", 0):
+                    retry_import(job)
+            else:
+                retry_cleanup(job)
         waiting = [j for j in pending if j["stage"] == WAITING]
         if not waiting or len(pending) - len(waiting) >= waiting[0]["slots"]:
             return
@@ -431,8 +456,8 @@ def submit(body: dict, idempotency_key: ApprovalKey = None):
         if prior := prior_job(receipt):
             return prior
         active = [j for j in jobs() if j["stage"] not in runs.END]
-        if sum(len(runs.matches(j)) for j in active) + len(keys) > MAX_OPEN or any(
-            set(runs.matches(j)).intersection(keys) or j["stage"] == "Cleanup required"
+        if sum(len(runs.open_matches(j)) for j in active) + len(keys) > MAX_OPEN or any(
+            runs.open_matches(j).intersection(keys) or j["stage"] == "Cleanup required"
             for j in active
         ):
             raise HTTPException(
@@ -519,6 +544,8 @@ def enqueue(
             if policy:
                 job["watch"] = policy["id"]
                 job["expires"] = policy["expires"]
+                if policy.get("reuse_gpu"):
+                    job.update(reuse_gpu=True, idle_minutes=policy["idle_minutes"])
             if receipt and not created:
                 receipt.reserve(name)
             runs.save(job)
@@ -551,6 +578,21 @@ def stop_watch(body: dict):
     return watch.disable(body.get("id"))
 
 
+@router.post("/jobs/{name}/import")
+def import_only(name: str):
+    if not runs.BASE.is_dir():
+        raise HTTPException(404, "No GPU runs.")
+    with runs.lock(runs.BASE / "submit.lock", wait=True):
+        job = next((j for j in jobs() if j["id"] == name), None)
+        if (
+            job
+            and job["stage"] in ("Failed", "Cancelled", runs.WAIT_IMPORT)
+            and retry_import(job)
+        ):
+            return job
+        raise HTTPException(409, "No released archive available for import.")
+
+
 @router.post("/jobs/{name}/stop")
 def stop(name: str):
     if not runs.BASE.is_dir():
@@ -559,6 +601,8 @@ def stop(name: str):
         job = next((j for j in jobs() if j["id"] == name), None)
         if not job or job["stage"] in runs.END:
             raise HTTPException(409, "No active job.")
+        if job["stage"] in (runs.WAIT_IMPORT, "Importing results"):
+            raise HTTPException(409, "GPU released. Local import is pending.")
         if job["stage"] == WAITING:
             runs.save(job, stage="Cancelled", finished=time.time())
         elif job["stage"] == "Cleanup required":

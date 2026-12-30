@@ -6,6 +6,7 @@ const { chromium } = require("playwright"),
   const browser = await chromium.launch({ executablePath: process.env.CHROME });
   const errors = [],
     posts = [];
+  let multiple = false;
   let missing = false,
     failure = "";
   const page = await browser.newPage({
@@ -62,6 +63,22 @@ const { chromium } = require("playwright"),
     const url = new URL(r.request().url()),
       p = url.pathname;
     if (url.origin !== "http://127.0.0.1:19299") return r.abort();
+    if (multiple) {
+      if (p === "/api/replays")
+        return r.fulfill({
+          json: ["auto", "full"].map((id) => ({
+            id,
+            match_key: "2026cur_qm8",
+            status: "complete",
+            video_url: "/fixture",
+          })),
+        });
+      if (p.endsWith("/metrics"))
+        return r.fulfill({
+          json: { sources: [{ match_key: "2026cur_qm8", replay_id: "full" }] },
+        });
+      if (p === "/api/replays/full") return r.fulfill({ json: { frames: [] } });
+    }
     if (!p.startsWith("/api/")) {
       if (!["/analyze", "/admin", "/"].includes(p) && !p.startsWith("/assets/"))
         return r.abort();
@@ -405,6 +422,31 @@ const { chromium } = require("playwright"),
   await button("Stop watching").waitFor();
   await shot("restarted");
   assert.equal(posts.length, 6);
+  missing = false;
+  multiple = true;
+  await page.setViewportSize({ width: 1250, height: 840 });
+  const full = page.waitForRequest("**/api/replays/full");
+  await go("/?match=2026cur_qm8");
+  await full;
+  assert.match(
+    await page.getByRole("combobox", { name: "Replay" }).inputValue(),
+    /Scouting.*full/,
+  );
+  await go("/?match=2026cur_qm8&replay=auto");
+  await page.getByText(/Scouting grades and timing belong/).waitFor();
+  assert.equal(await page.locator("video").getAttribute("src"), "/fixture");
+  multiple = false;
+  Object.assign(jobs[2], {
+    config: { auto_period_only: false },
+    cleanup_failed: true,
+    rental_start: now - 8120,
+    released: now - 50,
+    deadline: now - 4520,
+  });
+  await go("/analyze?match=2026cur_qm10");
+  await button("Process video").first().click();
+  await page.getByText(/Example · 45 min each/).waitFor();
+  assert.equal(await page.getByText(/Average rental/).count(), 0);
   assert.deepEqual(errors, []);
   console.log("Passed isolated cloud UI checks");
   await browser.close();

@@ -260,6 +260,33 @@ assert.match(base, /^http:\/\/127\.0\.0\.1:\d+$/);
     await button("Stop watching").waitFor();
     assert.equal(posts[0].slots, 2);
     assert.equal(posts[0].budget_cents, 88);
+  } else if (step === "reuse") {
+    await button(/Existing \+ new/).click();
+    await page.getByPlaceholder("Choose an available GPU").click();
+    await page.getByRole("option").first().click();
+    await page.getByRole("checkbox", { name: /Allow local SAM/ }).check();
+    await page
+      .getByRole("checkbox", { name: /Reuse GPUs between matches/ })
+      .check();
+    await page.getByRole("combobox", { name: "Maximum GPUs" }).click();
+    await page.getByRole("option", { name: "4", exact: true }).click();
+    await page.getByLabel("Idle minutes before release").fill("5");
+    await page.getByLabel("Budget (USD)").fill("1.75");
+    assert.ok(await button("Review automation").isDisabled());
+    await page.getByLabel("Budget (USD)").fill("1.76");
+    await show();
+    await button("Review automation").click();
+    const modal = page.getByRole("dialog");
+    await modal.getByText(/4 simultaneous rentals/).waitFor();
+    await modal.getByText(/\$1.76\/hr combined/).waitFor();
+    await modal.getByText(/up to 5 minutes per gap/).waitFor();
+    assert.equal(posts.length, 0);
+    await button(/Enable watch/).click();
+    await button("Stop watching").waitFor();
+    assert.equal(posts[0].slots, 4);
+    assert.equal(posts[0].reuse_gpu, true);
+    assert.equal(posts[0].idle_minutes, 5);
+    assert.equal(posts[0].budget_cents, 176);
   } else if (step === "dual-active") {
     await page.getByText(/2 of 2 automatic slots reserved/).waitFor();
     await page.getByText(/Check run · 2026cur_qm4/).waitFor();

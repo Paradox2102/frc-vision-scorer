@@ -101,6 +101,22 @@ def test_match_history(monkeypatch, inventory, tmp_path):
         [
             job,
             dict(job, released=300),
+            dict(
+                job,
+                released=450,
+                config={
+                    "tracking_backend": "sam3",
+                    "auto_period_only": False,
+                    "field_wireframe_overlay": False,
+                    "parallel_analysis": False,
+                },
+            ),
+            dict(job, released=600, config={"tracking_backend": "detector"}),
+            dict(
+                job,
+                released=600,
+                config={"tracking_backend": "sam3", "parallel_analysis": True},
+            ),
             dict(job, stage="Failed"),
             dict(job, analysis_mode="batch"),
             dict(job, tasks=[{"match": "2026cur_qm8"}, {"match": "2026cur_qm9"}]),
@@ -112,7 +128,7 @@ def test_match_history(monkeypatch, inventory, tmp_path):
         folder.mkdir(parents=True)
         (folder / "job.json").write_text(json.dumps(sample))
     result = plan("inference", "--match", job["match"], "--goal", "speed")
-    assert result["recommendation"]["seconds"] == 150
+    assert result["recommendation"]["seconds"] == 200
     with pytest.raises(ValueError):
         plan("training", "--match", job["match"])
 

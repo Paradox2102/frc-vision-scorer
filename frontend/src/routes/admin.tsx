@@ -26,7 +26,7 @@ import {
   IconLock,
 } from "@tabler/icons-react";
 import { Workspace, useCalibration, cameraName } from "../Workspace";
-import { api, type Competition } from "../model";
+import { api, reviewUrl, type Competition } from "../model";
 import {
   price,
   tier,
@@ -56,6 +56,10 @@ type Watch = {
   active?: string;
   in_flight?: string[];
   slots?: number;
+  reuse_gpu?: boolean;
+  idle_minutes?: number;
+  reserved_slots?: number;
+  idle?: number;
   checked?: number;
   message: string;
   pending?: string[];
@@ -74,6 +78,7 @@ type Watch = {
   allow_local_sam3?: boolean;
 };
 type Preview = {
+  supports_reuse?: boolean;
   queued?: string[];
   waiting_video?: string[];
   ready: number;
@@ -126,7 +131,8 @@ function Admin({ event }: { event: Competition }) {
     !!cal.data &&
     !cal.error &&
     !cal.data.running &&
-    cameras.some((c) => c.status === "confirmed") &&
+    (cal.data.watch_ready ??
+      cameras.some((c) => ["confirmed", "verified"].includes(c.status))) &&
     !cameras.some((c) => ["running", "ready", "failed"].includes(c.status));
   const [provider, setProvider] = useState("Jarvis Labs");
   const rates = useRates(provider, !enabled);
@@ -139,7 +145,15 @@ function Admin({ event }: { event: Competition }) {
   const [minutes, setMinutes] = useState("60"),
     [hours, setHours] = useState("24");
   const [parallel, setParallel] = useState(false);
-  const slots = parallel ? 2 : 1;
+  const [reuse, setReuse] = useState(false);
+  const [poolSize, setPoolSize] = useState("1");
+  const [idle, setIdle] = useState<number | string>(10);
+  const slots = reuse ? Number(poolSize) : parallel ? 2 : 1;
+  const validIdle =
+    typeof idle === "number" &&
+    Number.isInteger(idle) &&
+    idle >= 0 &&
+    idle <= 30;
   const [backlog, setBacklog] = useState(false);
   const [reviewId, setReviewId] = useState<string | null>(null);
   const confirm = reviewId !== null;
@@ -176,6 +190,7 @@ function Admin({ event }: { event: Competition }) {
             minutes: Number(minutes),
             hours: Number(hours),
             budget_cents: cap,
+            ...(reuse ? { reuse_gpu: true, idle_minutes: idle } : {}),
             slots,
             offer,
             backlog,
@@ -192,6 +207,9 @@ function Admin({ event }: { event: Competition }) {
       setSelected(null);
       setBacklog(false);
       setParallel(false);
+      setReuse(false);
+      setPoolSize("1");
+      setIdle(10);
       setFallback(false);
       client.invalidateQueries({ queryKey: ["cloud"] });
       client.invalidateQueries({ queryKey: ["preview", eventKey] });
@@ -211,6 +229,7 @@ function Admin({ event }: { event: Competition }) {
     !!offer &&
     cap <= 1000000 &&
     limit >= slots &&
+    (!reuse || (validIdle && counts.supports_reuse === true)) &&
     !rates.isFetching &&
     !rates.error &&
     !state.error &&
@@ -308,7 +327,8 @@ function Admin({ event }: { event: Competition }) {
                       </Group>
                       <Text size="sm">
                         {tier(policy.offer)} · {price(policy.offer)}/hr ·{" "}
-                        {policy.minutes} min per match ·{" "}
+                        {policy.minutes} min per{" "}
+                        {policy.reuse_gpu ? "rental" : "match"} ·{" "}
                         {policy.allow_local_sam3
                           ? "Local upload allowed"
                           : "Download required"}
@@ -342,14 +362,22 @@ function Admin({ event }: { event: Competition }) {
                           </Text>
                         )}
                       <Text size="sm">
-                        {policy.in_flight?.length ?? (policy.active ? 1 : 0)} of{" "}
-                        {policy.slots ?? 1} automatic slots reserved ·{" "}
+                        {policy.reserved_slots ??
+                          policy.in_flight?.length ??
+                          (policy.active ? 1 : 0)}{" "}
+                        of {policy.slots ?? 1} automatic slots reserved ·{" "}
                         {price(
                           policy.offer,
                           (policy.slots ?? 1) * policy.offer.rate,
                         )}
                         /hr maximum compute rate
                       </Text>
+                      {policy.reuse_gpu && (
+                        <Text size="sm" fw={600}>
+                          GPU reuse · {policy.idle ?? 0} idle ·{" "}
+                          {policy.idle_minutes} min idle limit
+                        </Text>
+                      )}
                       {(
                         policy.in_flight ??
                         (policy.active ? [policy.active] : [])
@@ -445,7 +473,7 @@ function Admin({ event }: { event: Competition }) {
                           {Object.keys(policy.replays!).map((key) => (
                             <a
                               key={key}
-                              href={"/?match=" + encodeURIComponent(key)}
+                              href={reviewUrl(key, policy.replays?.[key])}
                             >
                               {key} →
                             </a>
@@ -559,6 +587,8 @@ function Admin({ event }: { event: Competition }) {
                         onChange={(v) => {
                           setProvider(v);
                           setParallel(false);
+                          setReuse(false);
+                          setPoolSize("1");
                           setMinutes("60");
                           setFallback(false);
                           setSelected(null);
@@ -608,7 +638,7 @@ function Admin({ event }: { event: Competition }) {
                               onChange={(v) => v && setHours(v)}
                             />
                             <Select
-                              label="Match timeout"
+                              label={reuse ? "Rental timeout" : "Match timeout"}
                               data={limits.map((value) => ({
                                 value,
                                 label: value + " min",
@@ -630,7 +660,47 @@ function Admin({ event }: { event: Competition }) {
                               onChange={setBudget}
                             />
                           </SimpleGrid>
-                          {offer && (
+                          {offer && counts?.supports_reuse && (
+                            <Checkbox
+                              label="Reuse GPUs between matches"
+                              description="Set up once per rental. Each GPU processes one match at a time and takes another when free."
+                              checked={reuse}
+                              onChange={(e) => {
+                                setReuse(e.currentTarget.checked);
+                                setParallel(false);
+                                setPoolSize("1");
+                              }}
+                            />
+                          )}
+                          {offer && reuse && (
+                            <>
+                              <SimpleGrid cols={{ base: 1, sm: 2 }}>
+                                <Select
+                                  label="Maximum GPUs"
+                                  data={["1", "2", "3", "4"]}
+                                  allowDeselect={false}
+                                  value={poolSize}
+                                  onChange={(v) => v && setPoolSize(v)}
+                                />
+                                <NumberInput
+                                  label="Idle minutes before release"
+                                  value={idle}
+                                  onChange={setIdle}
+                                  allowDecimal={false}
+                                  min={0}
+                                  max={30}
+                                  error={!validIdle && "Choose 0–30 minutes"}
+                                />
+                              </SimpleGrid>
+                              <Text size="sm">
+                                Idle time is billed. Set 0 to release when the
+                                queue empties. Setup, transfers and all matches
+                                share one rental timer. An idle GPU can release
+                                early when another match is unlikely to fit.
+                              </Text>
+                            </>
+                          )}
+                          {offer && !reuse && (
                             <Checkbox
                               label="Allow two simultaneous rentals"
                               description={
@@ -649,11 +719,22 @@ function Admin({ event }: { event: Competition }) {
                           {offer && (
                             <Text size="sm" fw={600}>
                               {price(offer, reserve / 100)} reserved per start ·
-                              up to {limit} {limit === 1 ? "match" : "matches"}{" "}
+                              up to {limit}{" "}
+                              {reuse
+                                ? limit === 1
+                                  ? "rental"
+                                  : "rentals"
+                                : limit === 1
+                                  ? "match"
+                                  : "matches"}{" "}
                               ·{" "}
-                              {parallel
-                                ? "two GPUs at once"
-                                : "one GPU at a time"}{" "}
+                              {reuse
+                                ? slots +
+                                  (slots === 1 ? " GPU" : " GPUs") +
+                                  " at once"
+                                : parallel
+                                  ? "two GPUs at once"
+                                  : "one GPU at a time"}{" "}
                               · {price(offer, slots * offer.rate)}/hr maximum
                               compute rate
                             </Text>
@@ -681,13 +762,16 @@ function Admin({ event }: { event: Competition }) {
                             <Alert color="orange">
                               Set a budget of at least{" "}
                               {price(offer, (slots * reserve) / 100)} for{" "}
-                              {parallel
-                                ? "two simultaneous starts or switch back to one slot"
-                                : "one match"}
+                              {reuse
+                                ? slots + " rental timers"
+                                : parallel
+                                  ? "two simultaneous starts or switch back to one slot"
+                                  : "one match"}
                               .
                             </Alert>
                           )}
                           {offer &&
+                            !reuse &&
                             backlog &&
                             counts &&
                             limit > 0 &&
@@ -742,7 +826,8 @@ function Admin({ event }: { event: Competition }) {
                                     )
                                     .join(" ")}
                               <a href="/calibrate">
-                                Confirm the cameras before enabling →
+                                Check all cameras and save a main view before
+                                enabling →
                               </a>
                             </Text>
                           )}
@@ -856,14 +941,14 @@ function Admin({ event }: { event: Competition }) {
                     ↗
                   </a>
                   <Text size="sm">
-                    Keep this Mac awake, online and running Parallax. You can
+                    Keep the scorer awake, online and running Parallax. You can
                     close the browser. The watch stays pinned to its event if
                     you browse another one.
                   </Text>
                   <Text size="sm">
-                    Manual jobs take priority. Each automatic match reserves one
-                    slot through import, including video retries. Failed or
-                    cancelled automatic runs stop the watch for review.
+                    Manual jobs take priority. A reservation covers one rental
+                    through import, including video retries. Failed or cancelled
+                    automatic runs stop the watch for review.
                   </Text>
                   <Text size="sm" c="dimmed">
                     Provider credentials stay on this machine. Configure Jarvis
@@ -923,18 +1008,34 @@ function Admin({ event }: { event: Competition }) {
                 : "Require verified SAM 3 download."}
             </Text>
             {offer.provider === "Lambda Cloud" && <LambdaWarning />}
-            {parallel ? (
-              <Alert color="orange" title="Two simultaneous rentals">
-                Up to {price(offer, 2 * offer.rate)}/hr combined. Both matches
-                can start before the first finishes. Each reserves{" "}
+            {reuse && (
+              <Alert color="teal" title="Reuse GPUs between matches">
+                Up to {slots} {slots === 1 ? "GPU" : "GPUs"} at a time. Each
+                rental can process multiple recordings for up to {minutes}{" "}
+                minutes including setup. Idle time is billed for up to {idle}{" "}
+                minutes per gap. Stopping the watch lets current matches finish
+                and releases idle GPUs.
+              </Alert>
+            )}
+            {slots > 1 ? (
+              <Alert
+                color="orange"
+                title={
+                  slots === 2
+                    ? "Two simultaneous rentals"
+                    : slots + " simultaneous rentals"
+                }
+              >
+                Up to {price(offer, slots * offer.rate)}/hr combined. All
+                rentals can start before the first finishes. Each reserves{" "}
                 {price(offer, reserve / 100)} from the same allowance. Stopping
-                the watch leaves active rentals running.
+                the watch leaves active matches running.
                 {fallback && !!rates.data?.models.checkpoint_bytes && (
                   <>
                     {" "}
-                    Two concurrent local uploads need at least{" "}
+                    Concurrent local uploads need at least{" "}
                     {Math.ceil(
-                      (2 * rates.data.models.checkpoint_bytes * 8) /
+                      (slots * rates.data.models.checkpoint_bytes * 8) /
                         rates.data.models.local_timeout /
                         1e5,
                     ) / 10}{" "}
@@ -947,15 +1048,21 @@ function Admin({ event }: { event: Competition }) {
             )}
             {counts && (
               <Alert color="teal">
-                {backlog
-                  ? "Up to " +
-                    Math.min(limit, counts.eligible.length) +
-                    " of " +
-                    counts.eligible.length +
-                    " existing videos can start within this allowance."
-                  : "Videos available at activation will be skipped."}{" "}
-                New arrivals use any remaining starts. Counts may change before
-                activation.
+                {backlog && reuse
+                  ? counts.eligible.length +
+                    " existing videos are eligible. How many fit depends on processing time."
+                  : backlog
+                    ? "Up to " +
+                      Math.min(limit, counts.eligible.length) +
+                      " of " +
+                      counts.eligible.length +
+                      " existing videos can start within this allowance."
+                    : "Videos available at activation will be skipped."}{" "}
+                New arrivals use{" "}
+                {reuse
+                  ? "available rental time or remaining starts"
+                  : "any remaining starts"}
+                . Counts may change before activation.
               </Alert>
             )}
             <Text size="sm">

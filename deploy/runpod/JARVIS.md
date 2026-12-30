@@ -311,8 +311,8 @@ loopback ports, databases and replays. They share the GPU, installed packages,
 recordings and one resident Gemma judge. Each free process takes the next
 match after its prior result is downloaded. The worker terminates the GPU
 after the batch, on cancellation or on timeout. There is no idle rental
-between submissions. Use separate rentals for different events. Automatic
-event monitoring retains its existing one-match budget and release policy.
+between submissions. Use separate rentals for different events. For recordings that arrive over time, use the separate
+[reusable event watch](../../docs/cloud-reliability.md#reuse-gpus-between-matches).
 
 ### Measure parallel throughput
 
@@ -482,7 +482,12 @@ score later can still qualify. A completed local replay excludes that match.
 The running scorer checks The Blue Alliance every two minutes for final scores
 on both sides, three teams per alliance and a YouTube recording. It updates
 saved results for the watched event even when another event is selected.
-Each automatic job uses the regular queue and one dedicated GPU. It waits for
+By default each automatic job uses a dedicated GPU for one match. Enable
+**Reuse GPUs between matches** to let one to four separate rentals consume the
+event queue. Each runs one scorer sequentially until the shared rental timer
+runs low, the idle limit is reached or the watch stops. Each instance stages
+the models once. The limit applies to the number of simultaneous rentals.
+The allowance counts rental starts. The queue checks available capacity before adding a rental. It waits for
 manual work to clear and for the same provider, GPU, region, purchase option,
 currency and rate. It downloads and checks the recording before renting.
 Setup overlaps the remaining file upload. The scorer starts only after all
@@ -500,7 +505,7 @@ and resumes after a restart until its approval expires.
 **Stop watching** prevents new starts. A running match can finish or be
 stopped in **Scorer → GPU runs**. A failed or cancelled automatic job stops
 the watch for review. Re-enable it explicitly to try again. A feed outage or
-unavailable GPU leaves it waiting without a rental.
+unavailable GPU delays new starts. A warm GPU can remain billable during the idle window.
 
 # One reference match on Jarvis Labs
 

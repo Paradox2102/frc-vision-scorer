@@ -57,13 +57,15 @@ class FrameReader:
     before releasing it. One producer and a small bounded buffer per match.
     """
 
-    def __init__(self, capture, depth=6):
+    def __init__(self, capture, depth=6, *, record_position=False):
         from queue import Queue
         from threading import Event, Thread
 
         if depth < 1:
             raise ValueError("Frame buffer must be bounded")
         self._frames = Queue(maxsize=depth)
+        self._record_position = record_position
+        self.position = None
         self._stop = Event()
         self._thread = Thread(target=self._run, args=(capture,), name="analysis-decode")
         self._thread.start()
@@ -72,13 +74,16 @@ class FrameReader:
         from queue import Full
 
         while not self._stop.is_set():
+            position = None
             try:
                 result = capture.read()
+                if self._record_position and result[0]:
+                    position = capture.get(cv2.CAP_PROP_POS_FRAMES)
             except Exception as error:
                 result = error
             while not self._stop.is_set():
                 try:
-                    self._frames.put(result, timeout=0.05)
+                    self._frames.put((result, position), timeout=0.05)
                     break
                 except Full:
                     continue
@@ -86,7 +91,7 @@ class FrameReader:
                 break
 
     def read(self):
-        result = self._frames.get()
+        result, self.position = self._frames.get()
         if isinstance(result, Exception):
             raise result
         return result

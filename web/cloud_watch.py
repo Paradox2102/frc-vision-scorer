@@ -22,6 +22,7 @@ from deploy.runpod.jarvis import MATCH
 from web import tba
 
 INTERVAL = 120
+IDLE_STAGE = "Waiting for next match"
 
 
 def completed_result(row, event):
@@ -191,6 +192,17 @@ async def completed_replays(event):
     return await asyncio.to_thread(_full_matches, rows)
 
 
+def already_done(match):
+    """Check on the worker's thread before committing a paid or reused start."""
+    return match in completed_jobs(runs.history()) or match in asyncio.run(
+        completed_replays(match.split("_")[0])
+    )
+
+
+def reservations(jobs, name):
+    return [j for j in jobs if j.get("watch") == name and j["stage"] != "Skipped"]
+
+
 async def feed(event):
     if not isinstance(event, str) or not re.fullmatch(
         r"[0-9]{4}[a-zA-Z0-9]{1,40}", event
@@ -223,8 +235,11 @@ async def preview(event):
     ready, done, waiting = await feed(event)
     jobs = runs.history()
     done.update(completed_jobs(jobs))
-    active = {m for j in jobs if j["stage"] not in runs.END for m in runs.matches(j)}
+    active = {
+        m for j in jobs if j["stage"] not in runs.END for m in runs.open_matches(j)
+    }
     return {
+        "supports_reuse": True,
         "ready": len(ready),
         "processed": len(ready.keys() & done),
         "eligible": [k for k in ready if k not in done and k not in active],
@@ -271,7 +286,19 @@ def status():
         return p
     if p["enabled"] and time.time() >= p["expires"]:
         p.update(enabled=False, message="Approval expired")
-    jobs = [j for j in runs.history() if j.get("watch") == p["id"]]
+    jobs = reservations(runs.history(), p["id"])
+    live = [j for j in jobs if j["stage"] not in runs.END]
+    in_flight = [
+        j["tasks"][-1]["match"] if j.get("tasks") else j["match"]
+        for j in live
+        if j["stage"] != IDLE_STAGE
+    ]
+    imported = {
+        t["match"]: t["replay"]
+        for j in jobs
+        for t in j.get("tasks") or [j]
+        if t.get("replay")
+    }
     # A cleanup retry can finish importing after the watch has stopped.
     # Keep the stop reason on disk and never resume paid starts here.
     if (
@@ -293,15 +320,19 @@ def status():
     return {
         **{k: v for k, v in p.items() if k not in ("skip", "synced")},
         "slots": p.get("slots", 1),
-        "in_flight": [j["match"] for j in jobs if j["stage"] not in runs.END],
+        "in_flight": in_flight,
+        "reserved_slots": len(live),
+        "idle": sum(j["stage"] == IDLE_STAGE for j in live),
         "submitted": len(jobs),
         "remaining_cents": max(0, p["budget_cents"] - allocated(p, jobs)),
         "failed": sum(j["stage"] in ("Failed", "Cleanup required") for j in jobs),
         "cancelled": sum(j["stage"] == "Cancelled" for j in jobs),
-        "replays": {j["match"]: j["replay"] for j in jobs if j.get("replay")},
-        "completed": sum(j["stage"] == "Complete" for j in jobs),
+        "replays": imported,
+        "completed": len(imported)
+        if p.get("reuse_gpu")
+        else sum(j["stage"] == "Complete" for j in jobs),
         "reported": sum(j.get("session_cost") or 0 for j in jobs),
-        "active": next((j["match"] for j in jobs if j["stage"] not in runs.END), None),
+        "active": next(iter(in_flight), None),
     }
 
 
@@ -329,8 +360,19 @@ async def enable(body, offers, receipt=None):
         if prior := check_generation(receipt, expected):
             return prior
     slots = body.get("slots", 1)
-    if type(slots) is not int or slots not in (1, 2):
-        raise HTTPException(400, "Choose one or two automatic GPU slots.")
+    reuse = body.get("reuse_gpu", False)
+    idle = body.get("idle_minutes", 10 if reuse else 0)
+    if (
+        type(reuse) is not bool
+        or type(slots) is not int
+        or not 1 <= slots <= (4 if reuse else 2)
+        or type(idle) is not int
+        or not 0 <= idle <= (30 if reuse else 0)
+    ):
+        raise HTTPException(
+            400,
+            "Choose one to four reusable GPUs and 0–30 idle minutes, or one to two separate rentals.",
+        )
     event, cap = body.get("event"), body.get("budget_cents")
     minutes, hours = body.get("minutes"), body.get("hours")
     offer = body.get("offer")
@@ -366,7 +408,7 @@ async def enable(body, offers, receipt=None):
         )
     )
     if reserve <= 0 or cap < reserve * slots:
-        raise HTTPException(400, "Allow one full match timer per selected slot.")
+        raise HTTPException(400, "Allow one full rental timer per selected slot.")
     with runs.lock(runs.BASE / "submit.lock", wait=True):
         if prior := check_generation(receipt, expected):
             return prior
@@ -388,6 +430,8 @@ async def enable(body, offers, receipt=None):
                 "reserve_cents": reserve,
                 "limit": cap // reserve,
                 "slots": slots,
+                "reuse_gpu": reuse,
+                "idle_minutes": idle,
                 "backlog": backlog,
                 "allow_local_sam3": body.get("allow_local_sam3") is True,
                 "skip": [] if backlog else list(ready),
@@ -428,7 +472,7 @@ STOP_STAGES = {"Failed", "Cancelled", "Cleanup required"}
 
 def room(p, jobs):
     """Reservations include preflight, deferred retries and local import."""
-    own = [j for j in jobs if j.get("watch") == p["id"]]
+    own = reservations(jobs, p["id"])
     active = [j for j in jobs if j["stage"] not in runs.END]
     if any(j.get("watch") != p["id"] for j in active) or any(
         j["stage"] in STOP_STAGES or j.get("failed_at") for j in own
@@ -437,7 +481,7 @@ def room(p, jobs):
     return max(
         0,
         min(
-            min(2, p.get("slots", 1)) - len(active),
+            min(4 if p.get("reuse_gpu") else 2, p.get("slots", 1)) - len(active),
             p["limit"] - len(own),
             (p["budget_cents"] - allocated(p, own)) // p["reserve_cents"],
         ),
@@ -450,19 +494,75 @@ def authorized_start(job):
     if not p:
         return False
     jobs = runs.history()
-    own = [j for j in jobs if j.get("watch") == p["id"]]
+    own = reservations(jobs, p["id"])
     active = [j for j in own if j["stage"] not in runs.END]
     return (
         job["id"] in {j["id"] for j in active}
         and job["minutes"] == p["minutes"]
         and job["offer"] == p["offer"]
         and job["slots"] == p.get("slots", 1)
-        and len(active) <= job["slots"] <= 2
+        and job.get("reuse_gpu", False) == p.get("reuse_gpu", False)
+        and job.get("idle_minutes", 0) == p.get("idle_minutes", 0)
+        and len(active) <= job["slots"] <= (4 if p.get("reuse_gpu") else 2)
         and len(own) <= p["limit"]
         and allocated(p, own) <= p["budget_cents"]
         and not any(j["stage"] in STOP_STAGES or j.get("failed_at") for j in own)
         and not any(j["stage"] == "Cleanup required" for j in jobs)
     )
+
+
+def claim_next(job, idle_until, required):
+    """A worker owns its job file. Serialize claims with polling and paid starts.
+
+    Return a new task, None to wait, or False to drain this rental. The
+    durable task list wins over stale poll snapshots or an interrupted write.
+    """
+    with runs.lock(runs.BASE / "submit.lock", wait=True):
+        p = current(job["watch"])
+        now = time.time()
+        if (
+            not p
+            or not p.get("reuse_gpu")
+            or not job.get("rental_start")
+            or job.get("released")
+            or (job["stage"] == IDLE_STAGE and now >= idle_until)
+            or now + required >= job["deadline"]
+            or not authorized_start(job)
+        ):
+            return False
+        jobs = runs.history()
+        if any(j["stage"] not in runs.END and j.get("watch") != p["id"] for j in jobs):
+            return False
+        claimed = {
+            m
+            for j in jobs
+            if j["stage"] != "Skipped"
+            and (j.get("watch") == p["id"] or j["stage"] not in runs.END)
+            for m in runs.matches(j)
+        }
+        had_pending = bool(p["pending"])
+        while p["pending"]:
+            key = p["pending"].pop(0)
+            if key in claimed or already_done(key):
+                continue
+            task = {
+                "match": key,
+                "id": job["id"] + "-" + uuid.uuid4().hex[:12],
+                "wave": 1,
+            }
+            job["tasks"].append(task)
+            job.pop("idle_until", None)
+            runs.save(job, stage="Preparing next match")
+            write(p)
+            return task
+        if had_pending:
+            # Every pending video was claimed or completed since the last poll.
+            write(p)
+        if now >= idle_until:
+            return False
+        if job["stage"] != IDLE_STAGE:
+            runs.save(job, stage=IDLE_STAGE, idle_until=idle_until)
+        return None
 
 
 def finish_check(name, fields, enqueue, rates=None):
@@ -473,7 +573,7 @@ def finish_check(name, fields, enqueue, rates=None):
             return
         p.update(fields, checked=time.time())
         jobs = runs.history()
-        own = [j for j in jobs if j.get("watch") == name]
+        own = reservations(jobs, name)
         live = [j for j in own if j["stage"] not in runs.END]
         claimed = completed_jobs(jobs) | {key for j in own for key in runs.matches(j)}
         p["pending"] = [k for k in dict.fromkeys(p["pending"]) if k not in claimed]
@@ -499,17 +599,31 @@ def finish_check(name, fields, enqueue, rates=None):
             available = next(
                 (o.get("available", 1) for o in rates if quote(o) == offer), 0
             )
-            count = min(seats, available - sum(not j.get("machine") for j in live))
+            # The same detached process takes the next match on a warm GPU.
+            # Only pay for capacity beyond those available workers.
+            idle = sum(
+                j["stage"] == IDLE_STAGE and j.get("idle_until", 0) > time.time()
+                for j in live
+            )
+            count = min(
+                seats,
+                available - sum(not j.get("machine") for j in live),
+                len(p["pending"]) - idle,
+            )
             if count <= 0:
-                p.update(message="Waiting for the selected GPU and rate")
+                p.update(
+                    message="Reusing available GPUs"
+                    if idle
+                    else "Waiting for the selected GPU and rate"
+                )
             else:
-                keys = p["pending"][:count]
+                keys = p["pending"][idle : idle + count]
                 enqueue(
                     keys, offer, rates, p["minutes"], p.get("slots", 1), {}, policy=p
                 )
                 p.update(
                     message="Submitted " + ", ".join(keys),
-                    pending=p["pending"][len(keys) :],
+                    pending=[k for k in p["pending"] if k not in keys],
                 )
         write(p)
 
@@ -539,7 +653,7 @@ async def poll(app, offers, enqueue):
         done.update(
             match
             for j in jobs
-            if j.get("watch") == p["id"]
+            if j.get("watch") == p["id"] and j["stage"] != "Skipped"
             for match in runs.matches(j)
         )
         pending = [key for key in ready if key not in done and key not in p["skip"]]

@@ -107,7 +107,11 @@ export type Camera = {
   timestamp?: number;
   method?: string;
 };
-export type Calibration = { running: boolean; cameras: Record<string, Camera> };
+export type Calibration = {
+  running: boolean;
+  cameras: Record<string, Camera>;
+  watch_ready?: boolean;
+};
 export function useCalibration(key: string) {
   return useQuery({
     queryKey: ["cameras", key],

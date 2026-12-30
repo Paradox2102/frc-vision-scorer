@@ -26,6 +26,7 @@ import {
 import { Workspace, useCalibration, cameraName } from "../Workspace";
 import {
   api,
+  reviewUrl,
   trackingMessage,
   type Match,
   type Competition,
@@ -258,7 +259,7 @@ function Scorer({ event }: { event: Competition }) {
                     <em>{r.status}</em>
                   </div>
                   <div className="buttons">
-                    <a href={"/?match=" + r.match_key}>Review match ↗</a>
+                    <a href={reviewUrl(r.match_key, r.id)}>Review match ↗</a>
                     <a href={r.video_url}>Video</a>
                     <a href={"/api/replays/" + r.id + "/download/data"}>Data</a>
                   </div>

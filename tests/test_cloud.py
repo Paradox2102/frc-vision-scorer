@@ -1872,3 +1872,49 @@ def test_benchmark_ocr_version_is_numeric_only(tmp_path):
     assert scoreboard_version(path) is None
     path.write_text("unrelated\ntesseract: tesseract 4.1.1 extra\n")
     assert scoreboard_version(path) == "4.1.1"
+
+
+def test_refresh_sends_new_footage_and_roster_without_bootstrap(monkeypatch, tmp_path):
+    import tarfile
+    from types import SimpleNamespace
+
+    from launcher import dev
+
+    match = "2026cur_qm42"
+    files = [
+        "data/videos/" + match + ".mp4",
+        "web/uploads/calibration_2026cur_main.json",
+    ]
+    for name in files:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"fixture")
+
+    async def roster(event, *, live):
+        assert live and event == "2026cur"
+        return {"matches": [result(42)]}
+
+    monkeypatch.setattr(runs, "ROOT", tmp_path)
+    monkeypatch.setattr(runs, "roster", roster)
+    monkeypatch.setattr(dev, "check_calibration", lambda *a: None)
+    monkeypatch.setattr(dev, "prepare", lambda *a: None)
+    monkeypatch.setattr(
+        "web.field.auto_calibrate.local_video_for", lambda key: tmp_path / files[0]
+    )
+    sent = []
+
+    def upload(ssh, paths):
+        for p in paths:
+            with tarfile.open(p) as tar:
+                sent.extend(tar.getnames())
+
+    monkeypatch.setattr(runs, "upload_inputs", upload)
+    calls = []
+    monkeypatch.setattr(
+        runs, "subprocess", SimpleNamespace(run=lambda cmd, **kw: calls.append(cmd))
+    )
+    runs.refresh_match({"watch": "w"}, {"match": match}, [], tmp_path)
+    assert sorted(sent) == sorted(
+        "frc/" + name for name in files + ["data/local_events/2026cur.json"]
+    )
+    assert len(calls) == 1 and "/api/event/load" in calls[0][-1]

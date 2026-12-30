@@ -8,6 +8,7 @@ import {
   CopyButton,
   Button,
   TextInput,
+  Select,
   Loader,
   SegmentedControl,
   FileButton,
@@ -29,6 +30,7 @@ export const Route = createFileRoute("/")({
   validateSearch: (s: Record<string, unknown>) => ({
     match: s.match ? String(s.match) : undefined,
     team: s.team ? String(s.team) : undefined,
+    replay: s.replay ? String(s.replay) : undefined,
   }),
 });
 function Studio() {
@@ -73,7 +75,9 @@ function Studio() {
       setKey("");
       const loaded = client.getQueryData<Competition>(["event"]);
       if (loaded?.event_key !== search.match?.split("_")[0])
-        nav({ search: { match: undefined, team: undefined } });
+        nav({
+          search: { match: undefined, team: undefined, replay: undefined },
+        });
     },
   });
   const requested = search.match?.split("_")[0];
@@ -107,9 +111,28 @@ function Studio() {
   }, [m?.key]);
   useEffect(() => {
     if (m && !search.match && !replays.isPending)
-      nav({ search: { match: m.key, team: undefined }, replace: true });
+      nav({
+        search: { match: m.key, team: undefined, replay: undefined },
+        replace: true,
+      });
   }, [m?.key, search.match, replays.isPending]);
-  const replay = m && ready(m);
+  const versions = (replays.data ?? []).filter(
+    (r) => r.match_key === m?.key && r.status === "complete",
+  );
+  const sources = useQuery({
+    queryKey: ["review-source", event?.event_key, versions.map((v) => v.id)],
+    enabled: !!event && versions.length > 1,
+    queryFn: async () => {
+      const response = await api<{
+        sources: { match_key: string; replay_id: string }[];
+      }>("/api/scouting/" + event!.event_key + "/metrics");
+      return (
+        response.sources.find((r) => r.match_key === m?.key)?.replay_id ?? null
+      );
+    },
+  });
+  const chosen = search.replay ?? sources.data;
+  const replay = chosen ? versions.find((r) => r.id === chosen) : versions[0];
   const process = useMutation({
     mutationFn: async (file?: File) => {
       if (!m || archived) throw Error("Select an active match");
@@ -157,7 +180,9 @@ function Studio() {
           setKey("");
           setTerm("");
           setFilter("All");
-          nav({ search: { match: undefined, team: undefined } });
+          nav({
+            search: { match: undefined, team: undefined, replay: undefined },
+          });
         }}
       />
       {load.error && <Alert color="red">{load.error.message}</Alert>}
@@ -225,7 +250,13 @@ function Studio() {
                           return;
                         e.preventDefault();
                         process.reset();
-                        nav({ search: { match: x.key, team: undefined } });
+                        nav({
+                          search: {
+                            match: x.key,
+                            team: undefined,
+                            replay: undefined,
+                          },
+                        });
                       }}
                     >
                       <b>{x.label}</b>
@@ -295,6 +326,9 @@ function Studio() {
                           "/?" +
                             new URLSearchParams({
                               match: m.key,
+                              ...(search.replay
+                                ? { replay: search.replay }
+                                : {}),
                               ...(search.team ? { team: search.team } : {}),
                             }),
                           window.location.origin,
@@ -373,8 +407,49 @@ function Studio() {
                     Preparing video on this scorer. Keep this tab open.
                   </Alert>
                 )}
-                {replays.isPending ? (
+                {versions.length > 1 && (
+                  <Select
+                    label="Replay"
+                    value={replay?.id ?? null}
+                    allowDeselect={false}
+                    data={versions.map((r, i) => ({
+                      value: r.id,
+                      label:
+                        (r.id === sources.data ? "Scouting · " : "") +
+                        (i === 0 ? "Newest · " : "") +
+                        r.id,
+                    }))}
+                    onChange={(id) =>
+                      nav({
+                        search: {
+                          ...search,
+                          match: m.key,
+                          replay: id ?? undefined,
+                        },
+                      })
+                    }
+                  />
+                )}
+                {replays.isPending ||
+                (versions.length > 1 && sources.isPending) ? (
                   <Loader />
+                ) : chosen && !replay ? (
+                  <Alert>
+                    Requested replay is unavailable.{" "}
+                    <a href={"/?match=" + m.key}>Open the match</a>
+                  </Alert>
+                ) : replay && sources.data && sources.data !== replay.id ? (
+                  <>
+                    <Alert>
+                      Scouting grades and timing belong to a different run.{" "}
+                      <a href={"/?match=" + m.key}>Open scouting replay</a>
+                    </Alert>
+                    <video
+                      controls
+                      src={replay.video_url}
+                      style={{ width: "100%" }}
+                    />
+                  </>
                 ) : replay ? (
                   <Review
                     key={replay.id}
@@ -384,7 +459,7 @@ function Studio() {
                     team={search.team}
                     choose={(team) =>
                       nav({
-                        search: { match: m.key, team },
+                        search: { ...search, match: m.key, team },
                         replace: true,
                         resetScroll: false,
                       })

@@ -19,6 +19,8 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState, useEffect, useRef } from "react";
 import {
   api,
+  eligibleTiming,
+  reviewUrl,
   stamp,
   type Match,
   scorerProgress,
@@ -44,10 +46,14 @@ type Run = ScorerProgress & {
   created: number;
   reason?: string;
   final_labels?: boolean;
+  downloaded?: boolean;
+  reuse_gpu?: boolean;
+  idle_until?: number;
   replay?: string;
   retry_after?: number;
   video_retries?: number;
   key_pending?: boolean;
+  cleanup_failed?: boolean;
   cleanup_retry_at?: number;
   native_account?: string;
   started?: number;
@@ -93,7 +99,7 @@ type Run = ScorerProgress & {
   processing_end?: number;
 };
 const active = (j: Run) =>
-  !["Complete", "Cancelled", "Failed"].includes(j.stage);
+  !["Complete", "Cancelled", "Failed", "Skipped"].includes(j.stage);
 export const price = (o: Offer, n = o.rate) =>
   new Intl.NumberFormat("en-US", {
     style: "currency",
@@ -111,8 +117,8 @@ const clock = (s?: number) => (s === undefined ? "—" : stamp(Math.round(s)));
 export const providers = ["Jarvis Labs", "Lambda Cloud"];
 export function LambdaWarning() {
   return (
-    <Alert color="orange" title="Lambda cleanup requires this Mac">
-      If this Mac sleeps, disconnects or stops running Parallax, billing can
+    <Alert color="orange" title="Lambda cleanup requires the local scorer">
+      If the host sleeps, disconnects or stops running Parallax, billing can
       continue past the timer. Check the Lambda console and confirm the instance
       and temporary SSH key are gone.
     </Alert>
@@ -354,7 +360,9 @@ function ChooseGPU({
   const ids = running.map((j) => j.id).sort();
   const count = more.length + 1;
   const busyKeys = new Set(
-    running.flatMap((j) => j.tasks?.map((t) => t.match) ?? [j.match]),
+    running.flatMap(
+      (j) => j.tasks?.filter((t) => !t.replay).map((t) => t.match) ?? [j.match],
+    ),
   );
   const waiting = running.filter((j) => j.stage === "Waiting");
   const occupied = running.length - waiting.length;
@@ -391,8 +399,7 @@ function ChooseGPU({
         j.offer.sku === offer?.sku &&
         j.config?.auto_period_only === auto &&
         (j.analysis_mode ?? "standard") === mode &&
-        j.released &&
-        j.rental_start,
+        eligibleTiming(j),
     ) ?? [];
   const minutes = samples.length
     ? samples.reduce((sum, j) => sum + j.released! - j.rental_start!, 0) /
@@ -626,9 +633,9 @@ function ChooseGPU({
                 )}
                 Estimates exclude storage and cleanup delays. Each timer starts
                 when its slot opens. Waiting is free. Queue approval expires
-                after 24 hours. Keep this Mac online until release is confirmed.
-                This sends the recording, event roster, models, scorer and
-                calibration to a temporary instance.
+                after 24 hours. Keep the scorer online until release is
+                confirmed. This sends the recording, event roster, models,
+                scorer and calibration to a temporary instance.
               </Text>
               {provider === "Lambda Cloud" && <LambdaWarning />}
               {rates.data && <TransferHint models={rates.data.models} />}
@@ -815,11 +822,22 @@ export function CloudHistory() {
       api("/api/cloud/jobs/" + id + "/stop", post({})),
     onSuccess: () => jobs.refetch(),
   });
+  const retryImport = useMutation({
+    mutationFn: (id: string) =>
+      api("/api/cloud/jobs/" + id + "/import", post({})),
+    onSuccess: () => jobs.refetch(),
+  });
   const all = jobs.data ?? [];
   const waiting = all.filter((j) => j.stage === "Waiting").reverse();
   const running = all.filter((j) => active(j) && j.stage !== "Waiting");
   const list = [...running, ...waiting, ...all.filter((j) => !active(j))];
-  const completed = list.filter((j) => j.stage === "Complete").length;
+  const completed = list.reduce(
+    (total, j) =>
+      total +
+      (j.tasks?.filter((t) => !!t.replay).length ??
+        Number(j.stage === "Complete")),
+    0,
+  );
   useEffect(() => {
     if (completed) client.invalidateQueries({ queryKey: ["replays"] });
   }, [completed, client]);
@@ -835,11 +853,16 @@ export function CloudHistory() {
             : jobs.isPending
               ? "Checking queue…"
               : running.length +
-                " of 2 slots in use · " +
+                " of " +
+                Math.max(2, ...running.map((j) => j.slots ?? 1)) +
+                " slots in use · " +
                 waiting.length +
                 " waiting"}
         </Badge>
       </div>
+      {retryImport.error && (
+        <Alert color="red">{retryImport.error.message}</Alert>
+      )}
       {running.some((j) => j.stage === "Cleanup required") && (
         <Alert color="red" title="Cleanup unconfirmed">
           New rentals are blocked. Check the GPU and temporary key with the
@@ -890,6 +913,12 @@ export function CloudHistory() {
                   ? (j.released ?? end) - j.rental_start
                   : undefined;
                 const cleanup = j.stage === "Cleanup required";
+                const deferred = j.stage === "Waiting for local scorer";
+                const canImport =
+                  j.released &&
+                  !j.key_pending &&
+                  (deferred || ["Failed", "Cancelled"].includes(j.stage)) &&
+                  (j.tasks ?? [j]).some((t) => t.downloaded && !t.replay);
                 const tracking =
                   !!j.processing_start &&
                   active(j) &&
@@ -907,12 +936,17 @@ export function CloudHistory() {
                       {j.tasks ? (
                         <Stack gap={4}>
                           <Badge variant="light">
-                            1 GPU · {j.workers}{" "}
-                            {j.workers === 1 ? "worker" : "workers"}
+                            1 GPU ·{" "}
+                            {j.reuse_gpu
+                              ? "reusable"
+                              : j.workers +
+                                (j.workers === 1 ? " worker" : " workers")}
                           </Badge>
                           {j.tasks.map((t) => (
                             <Stack key={t.id} gap={1}>
-                              <a href={"/?match=" + t.match}>{t.match}</a>
+                              <a href={reviewUrl(t.match, t.replay)}>
+                                {t.match}
+                              </a>
                               <Text size="xs" c={t.error ? "red" : "dimmed"}>
                                 {j.tasks!.at(-1)!.wave > 1 &&
                                   "W" + t.wave + " · "}
@@ -937,7 +971,7 @@ export function CloudHistory() {
                           ))}
                         </Stack>
                       ) : (
-                        <a href={"/?match=" + j.match}>{j.match}</a>
+                        <a href={reviewUrl(j.match, j.replay)}>{j.match}</a>
                       )}
                       <Text size="xs">
                         {new Date(j.created * 1000).toLocaleString()}
@@ -980,6 +1014,18 @@ export function CloudHistory() {
                             : "Video delayed"
                           : j.stage}
                       </Text>
+                      {j.stage === "Waiting for next match" && j.idle_until && (
+                        <Text size="xs">
+                          Billed idle time · release in{" "}
+                          {clock(Math.max(0, j.idle_until - now))}
+                        </Text>
+                      )}
+                      {deferred && (
+                        <Text size="xs">
+                          GPU released. Import retries automatically when the
+                          scorer is idle.
+                        </Text>
+                      )}
                       {queued && (
                         <Text size="xs">
                           {j.reason || "Up to " + j.slots + " at a time"}
@@ -1125,7 +1171,18 @@ export function CloudHistory() {
                       </Text>
                     </Table.Td>
                     <Table.Td data-field="Actions">
+                      {canImport && (
+                        <Button
+                          variant="light"
+                          size="xs"
+                          disabled={retryImport.isPending}
+                          onClick={() => retryImport.mutate(j.id)}
+                        >
+                          Retry import only
+                        </Button>
+                      )}
                       {active(j) &&
+                        !deferred &&
                         !j.stage.startsWith("Releasing") &&
                         j.stage !== "Importing results" && (
                           <Button
@@ -1155,11 +1212,10 @@ export function CloudHistory() {
                           </Button>
                         )}
                       {!j.tasks && j.stage === "Complete" && (
-                        <a href={"/?match=" + encodeURIComponent(j.match)}>
-                          Open match →
-                        </a>
+                        <a href={reviewUrl(j.match, j.replay)}>Open match →</a>
                       )}
                       {!j.tasks &&
+                        !canImport &&
                         ["Failed", "Cancelled"].includes(j.stage) && (
                           <a
                             href={

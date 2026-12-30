@@ -1,4 +1,4 @@
-"""Local detached worker. Prepare before renting and release before local import."""
+"""Detached worker. Prepare before renting and always reconcile the rental."""
 
 import asyncio
 import fcntl
@@ -14,15 +14,18 @@ import sys
 import tarfile
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, suppress
 from pathlib import Path
+from subprocess import CalledProcessError
 from urllib.parse import urlsplit
 
 from .cloud_provider import PROVIDERS
-from .jarvis import ROOT, pull, remote_cmd
+from .jarvis import ROOT, ScorerBusy, pull, remote_cmd
 
 BASE = ROOT / ".parallax-dev/cloud"
-END = {"Complete", "Cancelled", "Failed"}
+END = {"Complete", "Cancelled", "Failed", "Skipped"}
+WAIT_IMPORT = "Waiting for local scorer"
 MODULE = "deploy.runpod.cloud_run"
 
 
@@ -147,6 +150,11 @@ def matches(job):
     return list(dict.fromkeys(t["match"] for t in job.get("tasks") or [job]))
 
 
+def open_matches(job):
+    """Imported tasks remain visible in a session's history, outside the queue."""
+    return {t["match"] for t in job.get("tasks") or [job] if not t.get("replay")}
+
+
 class VideoPending(Exception):
     """A TBA recording can appear before it is downloadable."""
 
@@ -185,9 +193,9 @@ def check_bundle(members, checkpoint):
             raise ValueError(f"Missing scorer runtime file: {rel}")
 
 
-def prepare(job, directory):
+def match_inputs(job, directory):
+    """Recheck current roster, calibration and footage for every match."""
     from launcher import dev
-    from web.field.sam3_checkpoint import resolve_sam3_checkpoint
 
     match = job["match"]
     event = match.split("_")[0]
@@ -249,6 +257,18 @@ def prepare(job, directory):
         videos[f"frc/data/videos/{key}.mp4"] = video
     fixture = directory / "event.json"
     fixture.write_text(json.dumps(data))
+    videos[f"frc/data/local_events/{event}.json"] = fixture
+    for p in calibration_files(event):
+        if p.is_symlink():
+            raise ValueError("Unexpected input link")
+        videos["frc/" + str(p.relative_to(ROOT))] = p
+    return videos
+
+
+def prepare(job, directory):
+    from web.field.sam3_checkpoint import resolve_sam3_checkpoint
+
+    videos = match_inputs(job, directory)
     checkpoint = Path(resolve_sam3_checkpoint(multiplex=False)).resolve()
     # Only tracked application files and this match's inputs. Never send .env,
     # credentials, local replay archives, the checkout history or the local DB.
@@ -285,7 +305,6 @@ def prepare(job, directory):
         .decode()
         .split("\0")
     )
-    cameras = calibration_files(event)
     members = {}
     for rel in set(
         files
@@ -317,11 +336,6 @@ def prepare(job, directory):
         ):
             members["frc/" + rel] = p
     members.update(videos)
-    for p in cameras:
-        if p.is_symlink():
-            raise ValueError("Unexpected input link")
-        members["frc/" + str(p.relative_to(ROOT))] = p
-    members[f"frc/data/local_events/{event}.json"] = fixture
     check_bundle(members, checkpoint)
     bundle = stage_inputs(directory, members)
     with checkpoint.open("rb") as weights:
@@ -571,6 +585,10 @@ def process(job, ssh, bundle, update):
         from .cloud_pool import process_pool
 
         return process_pool(job, ssh, update, ENV)
+    process_one(job, ssh, update)
+
+
+def process_one(job, ssh, update):
     from .cloud_pool import progress_fields
 
     update(
@@ -610,22 +628,27 @@ def process(job, ssh, bundle, update):
     pull(ssh, job["match"], job["id"])
 
 
-def import_result(job, parent=None):
+def import_result(job, parent=None, *, persist=True):
     name = job["id"]
     with lock(BASE / "import.lock", wait=True):
-        subprocess.run(
-            [
-                sys.executable,
-                "deploy/runpod/jarvis.py",
-                "import",
-                "--name",
-                name,
-                "--expected-match",
-                job["match"],
-            ],
-            check=True,
-            timeout=900,
-        )
+        try:
+            subprocess.run(
+                [
+                    sys.executable,
+                    "deploy/runpod/jarvis.py",
+                    "import",
+                    "--name",
+                    name,
+                    "--expected-match",
+                    job["match"],
+                ],
+                check=True,
+                timeout=900,
+            )
+        except CalledProcessError as exc:
+            if exc.returncode == 75:
+                raise ScorerBusy("Local scorer busy") from exc
+            raise
         report = json.loads(
             (ROOT / ".parallax-dev/runs" / name / "job.json").read_text()
         )
@@ -639,7 +662,8 @@ def import_result(job, parent=None):
             inference=report.get("wall_final_s"),
             peak_memory=report.get("peak_vram_mib"),
         )
-        save(parent or job)
+        if persist:
+            save(parent or job)
         match = job["match"]
         for kind in ("announcer", "robot_height"):
             path = Path("data") / kind / match.split("_")[0] / (match + ".json")
@@ -652,6 +676,146 @@ def import_result(job, parent=None):
                 tmp = dest.with_suffix(".tmp")
                 shutil.copyfile(source, tmp)
                 tmp.replace(dest)
+        return job
+
+
+def refresh_match(job, task, ssh, directory):
+    """A live scorer caches the loaded event. Refresh it after sending only
+    this recording and current event inputs, including newly scheduled playoffs.
+    """
+    inputs = match_inputs({"match": task["match"], "watch": job["watch"]}, directory)
+    upload_inputs(ssh, pack_inputs(directory, inputs))
+    event = task["match"].split("_")[0]
+    reload_event = (
+        "from launcher.dev import request; "
+        f"request('http://127.0.0.1:8004', '/api/event/load', {{'event_key': {event!r}}})"
+    )
+    subprocess.run(
+        remote_cmd(ssh, ENV + shlex.join([".venv/bin/python", "-c", reload_event])),
+        check=True,
+        timeout=310,
+    )
+
+
+def collect_imports(pending, *, wait=False):
+    """Only the rental worker publishes job.json, even during background import."""
+    for task, future in pending.copy():
+        if not wait and not future.done():
+            continue
+        pending.remove((task, future))
+        try:
+            task.update(future.result())
+        except ScorerBusy:
+            # The durable, local-only retry takes over after release.
+            pass
+        except Exception:  # noqa: BLE001 - preserve other completed imports on failure
+            task["error"] = "Import failed"
+            traceback.print_exc()
+
+
+def process_session(job, ssh, bundle, update, executor, pending):
+    """One approved rental, one persistent scorer, sequential match inputs."""
+    from web import cloud_watch as watch
+
+    directory = BASE / job["id"]
+    setup(ssh, bundle, update)
+    task = {"id": job["id"], "match": job["match"], "wave": 1}
+    update(tasks=[task], workers=1, processing_start=time.time())
+    slowest = 0
+
+    def progress(**fields):
+        stage = fields.pop("stage", "Processing match")
+        task.update(fields)
+        update(stage=stage)
+
+    while True:
+        task["started"] = time.time()
+        task["config"] = job["config"]
+        process_one(task, ssh, progress)
+        task.update(ended=time.time(), downloaded=True)
+        update(stage="Replay downloaded")
+        slowest = max(slowest, task["ended"] - task["started"])
+        pending.append(
+            (task, executor.submit(import_result, task.copy(), persist=False))
+        )
+        # Leave headroom for another transfer and a slower match. The hard
+        # deadline (including setup) never moves, even with a full backlog.
+        required = max(300, slowest * 1.2 + 60)
+        idle_until = min(
+            time.time() + job["idle_minutes"] * 60,
+            job["deadline"] - required,
+            job["expires"],
+        )
+        while True:
+            collect_imports(pending)
+            if any(t.get("error") for t in job["tasks"]):
+                raise RuntimeError("Import failed during session")
+            update()
+            task = watch.claim_next(job, idle_until, required)
+            if task is False:
+                update(processing_end=time.time())
+                return
+            if task is not None:
+                break
+            time.sleep(min(5, max(0, idle_until - time.time())))
+        # No second bootstrap, model download or provider create. If the
+        # recording is delayed, let a later poll prepare it before paying.
+        try:
+            refresh_match(job, task, ssh, directory)
+        except VideoPending:
+            job["tasks"].pop()
+            update(processing_end=time.time(), reason="Next recording delayed")
+            return
+        collect_imports(pending)
+        if (
+            time.time() + required >= job["deadline"]
+            or not watch.authorized_start(job)
+            or watch.already_done(task["match"])
+            or any(t.get("error") for t in job["tasks"])
+        ):
+            job["tasks"].pop()
+            update(processing_end=time.time())
+            return
+
+
+def pending_import(job):
+    return any(
+        t.get("downloaded") and not t.get("replay") for t in job.get("tasks") or [job]
+    )
+
+
+def finish_imports(job):
+    """No provider operations here. Recover one or many local archives."""
+    for task in job.get("tasks") or [job]:
+        if not task.get("downloaded") or task.get("replay"):
+            continue
+        save(job, stage="Importing results")
+        try:
+            task.pop("error", None)
+            if task is job:
+                import_result(job)
+            else:
+                import_result(task, job)
+        except ScorerBusy:
+            save(job, stage=WAIT_IMPORT, import_retry_at=time.time() + 30)
+            return
+        except Exception:  # noqa: BLE001 - always publish a terminal job status
+            traceback.print_exc()
+            task["error"] = "Import failed"
+            save(job, failed_at="Importing results")
+    if (
+        all(t.get("replay") for t in job["tasks"])
+        if job.get("tasks")
+        else job.get("downloaded") and not job.get("error")
+    ):
+        save(job, stage="Complete", progress=100, finished=time.time())
+        return
+    cancelled = (BASE / job["id"] / "cancel").exists()
+    save(job, stage="Cancelled" if cancelled else "Failed", finished=time.time())
+
+
+class Skipped(BaseException):
+    """An automatic job became redundant before the rental started."""
 
 
 class Stopped(BaseException):
@@ -660,7 +824,15 @@ class Stopped(BaseException):
 
 def work(job):
     directory = BASE / job["id"]
+    if (
+        job["stage"] in (WAIT_IMPORT, "Importing results")
+        and not job.get("key_pending")
+        and (job.get("released") or not job.get("rental_start"))
+    ):
+        return finish_imports(job)
     provider = PROVIDERS[job["offer"]["provider"]](job, directory)
+    executor = None
+    pending = []
 
     def approved():
         if not job.get("watch"):
@@ -681,11 +853,13 @@ def work(job):
                     job["failed_at"] = "Queue approval expired"
                     raise Stopped()
                 if job.get("watch"):
-                    from web.cloud_watch import authorized_start
+                    from web.cloud_watch import already_done, authorized_start
 
                     if not authorized_start(job):
                         (directory / "cancel").touch()
                         raise Stopped()
+                    if already_done(job["match"]):
+                        raise Skipped()
                 save(job, **fields)
             return
         save(job, **fields)
@@ -712,6 +886,11 @@ def work(job):
         signal.signal(signal.SIGALRM, check)
         check()
         approved()
+        if job.get("watch") and job.get("video_retries"):
+            from web.cloud_watch import already_done
+
+            if already_done(job["match"]):
+                raise Skipped()
         try:
             bundle = prepare(job, directory)
         except VideoPending:
@@ -735,8 +914,17 @@ def work(job):
         update(stage="Checking availability and rate")
         approved()
         ssh = provider.create(update)
-        process(job, ssh, bundle, update)
-        update(downloaded=True)
+        if job.get("reuse_gpu"):
+            executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="replay-import"
+            )
+            process_session(job, ssh, bundle, update, executor, pending)
+        else:
+            process(job, ssh, bundle, update)
+        if not job.get("tasks"):
+            update(downloaded=True)
+    except Skipped:
+        update(redundant=True, reason="Full replay already available")
     except (Stopped, Exception):  # noqa: BLE001 - record worker failure and always release
         traceback.print_exc()
         update(failed_at=job.get("failed_at", job["stage"]))
@@ -766,35 +954,16 @@ def work(job):
                     cleanup_failed=True,
                     cleanup_retry_at=time.time() + 60,
                 )
+    if executor is not None:
+        executor.shutdown(wait=True)
+        collect_imports(pending, wait=True)
+        update()
     if job["stage"] == "Cleanup required":
         return
-    if job.get("tasks"):
-        for task in job["tasks"]:
-            if not task.get("downloaded") or task.get("replay"):
-                continue
-            update(stage="Importing results")
-            try:
-                import_result(task, job)
-            except (OSError, ValueError, KeyError, subprocess.SubprocessError):
-                traceback.print_exc()
-                task["error"] = "Import failed"
-                update(failed_at="Importing results")
-        if all(t.get("replay") for t in job["tasks"]):
-            update(stage="Complete", progress=100, finished=time.time())
-            return
-    elif job.get("downloaded"):
-        update(stage="Importing results")
-        try:
-            import_result(job)
-            update(stage="Complete", progress=100, finished=time.time())
-            return
-        except Exception:  # noqa: BLE001 - persist terminal state for the dashboard
-            traceback.print_exc()
-            update(failed_at="Importing results")
-    update(
-        stage="Cancelled" if (directory / "cancel").exists() else "Failed",
-        finished=time.time(),
-    )
+    if job.get("redundant") and not job.get("rental_start"):
+        update(stage="Skipped", finished=time.time())
+        return
+    finish_imports(job)
 
 
 if __name__ == "__main__":

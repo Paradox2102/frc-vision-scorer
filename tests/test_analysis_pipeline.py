@@ -13,6 +13,35 @@ from web.field.yolo_piece_detector import YOLOPieceDetector
 from web.video_io import FrameReader
 
 
+def test_prefetched_positions_belong_to_each_frame():
+    from threading import Event
+
+    ahead = Event()
+
+    class Capture:
+        pos = 17
+
+        def read(self):
+            self.pos += 1
+            if self.pos == 24:
+                ahead.set()
+            return (True, self.pos - 1) if self.pos <= 25 else (False, None)
+
+        def get(self, prop):
+            return self.pos
+
+    reader = FrameReader(Capture(), record_position=True)
+    try:
+        assert ahead.wait(3)
+        for frame in range(17, 25):
+            assert reader.read() == (True, frame)
+            assert reader.position == frame + 1
+        assert reader.read() == (False, None)
+        assert reader.position is None
+    finally:
+        reader.close()
+
+
 def test_reader_order_eof_and_failure():
     frames = iter([(True, n) for n in range(14)] + [(False, None)])
     reader = FrameReader(SimpleNamespace(read=frames.__next__), depth=2)
@@ -67,6 +96,7 @@ def test_early_detection_filters_current_frame_exactly_once():
         calls.append(len(images))
         boxes = torch.tensor([[1.0, 2, 3, 4], [6, 2, 8, 4]])
         result = SimpleNamespace(xyxy=boxes, conf=torch.tensor([0.9, 0.8]))
+
         # Supply the boxes interface used by the real detector.
         class Boxes:
             xyxy, conf = result.xyxy, result.conf

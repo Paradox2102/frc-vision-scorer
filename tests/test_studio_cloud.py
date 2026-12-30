@@ -66,7 +66,11 @@ def test_scout_cloud(offline_fixture, tmp_path, monkeypatch):  # noqa: F811
 
     @outer.get("/api/calibration/auto/status")
     def reviewed():
-        return {"running": False, "cameras": {"main": {"status": "confirmed"}}}
+        return {
+            "running": False,
+            "watch_ready": True,
+            "cameras": {"main": {"status": "verified"}},
+        }
 
     outer.mount("/", scorer.app)
     with f.client() as api, socket.socket() as sock:
@@ -208,6 +212,11 @@ def test_scout_cloud(offline_fixture, tmp_path, monkeypatch):  # noqa: F811
             f.worker()
             f.worker()
             assert f.poll(api)["completed"] == 2 and not f.queue
+            browser("reuse")
+            policy = cloud.watch.status()
+            assert policy["slots"] == 4 and policy["reuse_gpu"]
+            assert policy["idle_minutes"] == 5 and policy["limit"] == 4
+            assert not f.queue
         finally:
             server.should_exit = True
             thread.join(5)

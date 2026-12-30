@@ -225,17 +225,21 @@ def request(base, route, body=None):
         ) from None
 
 
-def check_calibration(base, event):
-    status = request(base, f"/api/calibration/auto/status?event={event}")
-    versions = request(base, f"/api/calibration/versions?event={event}")["versions"]
-    if (
-        status["running"]
-        or not versions
-        or any(
+def calibration_ready(status, versions):
+    return (
+        bool(versions)
+        and not status["running"]
+        and not any(
             camera.get("status") in ("running", "ready", "failed")
             for camera in status["cameras"].values()
         )
-    ):
+    )
+
+
+def check_calibration(base, event):
+    status = request(base, f"/api/calibration/auto/status?event={event}")
+    versions = request(base, f"/api/calibration/versions?event={event}")["versions"]
+    if not calibration_ready(status, versions):
         raise ValueError(
             f"Finish calibration for {event} at {base}/calibrate, check all views and retry."
         )

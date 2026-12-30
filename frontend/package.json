@@ -5,7 +5,7 @@
   "scripts": {
     "build": "vite build",
     "check": "tsc --noEmit",
-    "test": "node --test sync.test.mjs"
+    "test": "node --test sync.test.mjs history.test.mjs"
   },
   "dependencies": {
     "@fontsource-variable/inter": "^6.0.0",

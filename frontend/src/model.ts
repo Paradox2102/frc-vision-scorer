@@ -20,6 +20,34 @@ export type Replay = {
   thumb_url: string;
   video_url: string;
 };
+
+export function reviewUrl(match: string, replay?: string) {
+  return "/?" + new URLSearchParams({ match, ...(replay ? { replay } : {}) });
+}
+
+export function eligibleTiming(job: {
+  reuse_gpu?: boolean;
+  failed_at?: string;
+  cleanup_failed?: boolean;
+  key_pending?: boolean;
+  released?: number;
+  rental_start?: number;
+  deadline?: number;
+  minutes: number;
+}) {
+  const start = job.rental_start,
+    end = job.released;
+  return (
+    !!start &&
+    !!end &&
+    end > start &&
+    !job.reuse_gpu &&
+    !job.failed_at &&
+    !job.cleanup_failed &&
+    !job.key_pending &&
+    end <= (job.deadline ?? start + job.minutes * 60)
+  );
+}
 export type Frame = {
   robots?: import("./position").RobotSample[];
   frame_num: number;

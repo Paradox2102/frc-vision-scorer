@@ -167,6 +167,10 @@ def extract(archive, dest):
             bundle.extract(member, dest, filter="data")
 
 
+class ScorerBusy(ValueError):
+    """The downloaded archive can be retried without renting again."""
+
+
 def import_run(name, *, expected_match=None):
     """Use the existing transactional swarm importer, keeping the source video local."""
     import swarm
@@ -176,10 +180,10 @@ def import_run(name, *, expected_match=None):
 
     directory = ROOT / ".parallax-dev" / "jarvis" / name
     target = ROOT / ".parallax-dev" / "runs" / name
-    if target.exists() or swarm.local_active_job():
-        raise ValueError(
-            "Choose an unused local name and wait for any active scorer job"
-        )
+    if target.exists() and not expected_match:
+        raise ValueError("Choose an unused local name")
+    if swarm.local_active_job():
+        raise ScorerBusy("Wait for the active scorer job")
     db = ROOT / "frc_scorer.db"
     replays = ROOT / "web/replays"
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
@@ -210,6 +214,23 @@ def import_run(name, *, expected_match=None):
             if match != expected_match or job.get("wall_final_s") is None:
                 raise ValueError("Expected final results for the requested match")
             verify(job, record, replay_dir=rdir / rid)
+        if target.exists():
+            # A worker can exit between the database commit and publication
+            # of its local job receipt. Only accept this exact verified replay.
+            import sqlite3
+
+            if (
+                json.loads((target / "job.json").read_text()) == job
+                and json.loads((target / "input.json").read_text()) == record
+                and (replays / rid / "meta.json").is_file()
+            ):
+                with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
+                    if conn.execute(
+                        "SELECT 1 FROM replays WHERE id=? AND match_key=? AND status='complete'",
+                        (rid, match),
+                    ).fetchone():
+                        return
+            raise ValueError("Choose an unused local name")
         swarm.cli.mark_pulled_replays(rdir, [rid], source / "frc_scorer.db", False)
         state = {
             "members": [{"pod_id": "jarvis"}],
@@ -284,7 +305,10 @@ def main():
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", args.name):
         parser.error("Invalid development run name")
     if args.action == "import":
-        import_run(args.name, expected_match=args.expected_match)
+        try:
+            import_run(args.name, expected_match=args.expected_match)
+        except ScorerBusy:
+            sys.exit(75)  # EX_TEMPFAIL. Other validation errors remain terminal.
         return
     if not MATCH.fullmatch(args.match):
         parser.error("Expected a TBA match key")

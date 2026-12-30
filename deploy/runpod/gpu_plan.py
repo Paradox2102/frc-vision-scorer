@@ -116,7 +116,9 @@ def timings(args):
                 or (args.match and job["match"] != args.match)
                 or job.get("analysis_mode", "standard") != "standard"
                 or not isinstance(config, dict)
-                or any(config.values())
+                or config.get("tracking_backend", "sam3") != "sam3"
+                or any(v for k, v in config.items() if k != "tracking_backend")
+                or job.get("benchmark")
             ):
                 continue
             score = gpu_accuracy.cached_score(

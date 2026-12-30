@@ -4,7 +4,7 @@ Use Node 24. From this directory run `npm ci`, `npm run build`, `npm run check` 
 Start or restart the Python scorer after the first build. FastAPI serves the
 TanStack Start SPA at `/` with the same API origin and WebSocket connection.
 The built app includes Matches at `/`, Scouting at `/scouting`, Calibration
-at `/calibrate` and Scorer at `/analyze`. All four pages share a Blue Alliance
+at `/calibrate`, Scorer at `/analyze` and Admin at `/admin`. These pages share a Blue Alliance
 event picker. Choose a competition year, search by name, location or event
 key, then select **Load event** to change the server's active event.
 
@@ -19,11 +19,15 @@ Open **Scorer → Process video** for a Blue Alliance recording. Compare Jarvis 
 
 **Watch event** or **Admin** opens automatic processing. Confirm the cameras first. Choose **New videos only** to skip eligible recordings already present at activation or **Existing + new videos** to include the backlog. The feed checks every two minutes for scored matches with six roster entries and a YouTube recording. Completed local matches are skipped. Approval covers one GPU at a time by default. An explicit two-slot approval allows two concurrent rentals under the same total starts and compute limits. Each start consumes a full timer's allocation. The budget shortcut only fills the field. Review and confirm separately. Storage, rounding and release delays can increase charges.
 
-Keep the scorer running and the computer awake. **Stop watching** cancels waiting watch jobs. Active jobs continue until stopped separately. Check **GPU runs** at `/analyze#cloud` even after a restart. Wait for Complete before opening the replay. Failed or cancelled automatic jobs stop the watch. **Review & retry** returns to match setup without authorizing another rental. If cleanup blocks the queue, check the provider and use **Retry cleanup**. Verify release.
+For sequential reuse across arriving videos, choose **Reuse GPUs between matches**. Choose one to four GPUs and 0–30 idle minutes. The allowance counts rentals. Setup and all matches share the same deadline. The GPU runs view shows idle time, transfers and individual imports. See [reuse and recovery](../docs/cloud-reliability.md#reuse-gpus-between-matches).
+
+Keep the scorer running and the computer awake. **Stop watching** cancels waiting watch jobs. Active jobs continue until stopped separately. Check **GPU runs** at `/analyze#cloud` even after a restart. Open individual imported replays during a session. A busy local scorer retries a downloaded import automatically after release. **Retry import only** never opens a new rental. Failed or cancelled automatic jobs stop the watch. **Review & retry** returns to match setup without authorizing another rental. If cleanup blocks the queue, check the provider and use **Retry cleanup**. Verify release.
 
 ### Isolated browser regression
 
 After building, run `npx playwright install --only-shell chromium` and `node cloud.browser.cjs`. The Node and Python CI tests share the same Chromium version. Optionally set `CHROME` to an existing Chromium executable and `SHOTS` to an existing screenshot directory. The test intercepts requests and serves the built client with synthetic data. It checks single-match queue approval, duplicate blocking, both watch scopes, stop and cleanup requests, and desktop and phone layouts. No scorer, credentials or live capacity are required.
+
+For matches with several completed replays, Studio uses Scouting’s preferred replay by default. History links preserve a specific run with `?match=KEY&replay=ID`. Other runs can be viewed as annotated video without borrowing the preferred run’s timing or grades.
 
 For a processed match, playback uses source video seconds and maps the
 HUD through each saved frame's source frame number and the source FPS.

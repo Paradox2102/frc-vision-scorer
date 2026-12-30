@@ -13049,7 +13049,7 @@ class InferenceJob:
             tr = getattr(self, "_floor_fuel_tracker", None)
             piece_detector = getattr(tr, "_yolo_piece_det", None)
             if pipeline:
-                reader = video_io.FrameReader(cap)
+                reader = video_io.FrameReader(cap, record_position=analysis_evidence is not None)
                 self.timings["video_io.decode_depth"] = 6
                 if piece_detector is not None:
                     piece_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="piece-yolo")
@@ -13453,7 +13453,8 @@ class InferenceJob:
                             use_whole_match = False
                     if use_whole_match and analysis_evidence is not None:
                         analysis_evidence.add(self._path_trace[-1], frame,
-                                              cap.get(cv2.CAP_PROP_POS_FRAMES), self._frame_views)
+                                              reader.position if reader else cap.get(cv2.CAP_PROP_POS_FRAMES),
+                                              self._frame_views)
                     if TRACKER_TRACE:
                         ft = self.field_tracker
                         self._tracker_trace = getattr(self, "_tracker_trace", [])
@@ -16365,7 +16366,10 @@ async def calibration_auto_status(event: str):
                 event, cam, status="failed",
                 reason="interrupted (server restarted mid-run) — re-run") or rec
         cams[cam] = _auto_calib_public(rec)
-    return {"event": event, "running": running, "cameras": cams}
+    from launcher.dev import calibration_ready
+    status = {"event": event, "running": running, "cameras": cams}
+    status["watch_ready"] = calibration_ready(status, field_store.load_versions(event, "main"))
+    return status
 
 
 def _predicted_tags(cal, fm, image_size) -> dict:

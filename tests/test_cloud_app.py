@@ -990,3 +990,324 @@ def test_watch_backfills_auto_only_but_skips_full_replays(offline, source):
         f.worker()
         assert f.poll(api)["completed"] == 1 and not f.queue
         assert not api.get(f"/api/cloud/watch/{EVENT}/preview").json()["eligible"]
+
+
+def test_late_full_replay_releases_unpaid_watch_reservation(offline, tmp_path):
+    f = offline
+    f.rows = [row(1), row(2)]
+    with f.client() as api:
+        api.portal.call(database.upsert_event, EVENT, "Test", 2026)
+        assert start(api, JARVIS, budget_cents=44).is_success
+        f.poll(api)
+        f.video_pending = True
+        f.worker()
+        job = cloud.jobs()[0]
+        assert job["stage"] == "Waiting"
+        meta = tmp_path / "local.json"
+        meta.write_text(
+            json.dumps(
+                {
+                    "summary": {
+                        "config": {"auto_period_only": False},
+                        "periods": [{"label": "teleop"}],
+                    }
+                }
+            )
+        )
+        with sqlite3.connect(database.DB_PATH) as db:
+            db.execute(
+                "INSERT INTO replays(id,match_key,meta_path,status) VALUES(?,?,?,'complete')",
+                (str(uuid.uuid4()), job["match"], str(meta)),
+            )
+        f.poll(api)
+        runs.save(job, retry_after=1)
+        f.video_pending = False
+        cloud.tick()
+        f.worker()
+        assert f.calls == [] and cloud.jobs()[0]["stage"] == "Skipped"
+        assert cloud.watch.status()["remaining_cents"] == 44
+        assert f.poll(api)["active"] == EVENT + "_qm2"
+        f.worker()
+        assert f.calls == [("create", EVENT + "_qm2"), ("release", EVENT + "_qm2")]
+
+
+@pytest.mark.parametrize("retry", ["restart", "tick", "button"])
+def test_busy_import_never_rerents(offline, monkeypatch, retry):
+    import swarm
+
+    f = offline
+    f.rows = [row(1)]
+    with f.client() as api:
+        api.portal.call(database.upsert_event, EVENT, "Test", 2026)
+        assert start(api, JARVIS).is_success
+        f.poll(api)
+        monkeypatch.setattr(swarm, "local_active_job", lambda: "busy")
+        f.worker()
+        job = cloud.jobs()[0]
+        assert job["stage"] == runs.WAIT_IMPORT and job["released"]
+        assert f.poll(api)["enabled"]
+        monkeypatch.setattr(swarm, "local_active_job", lambda: None)
+        url = "/api/cloud/jobs/" + job["id"] + "/import"
+        if retry == "restart":
+            cloud.recover()
+        elif retry == "button":
+            assert api.post(url, json={}).is_success
+        else:
+            runs.save(job, import_retry_at=1)
+            cloud.tick()
+        assert f.queue == [job["id"]]
+        f.worker()
+        assert cloud.jobs()[0]["stage"] == "Complete"
+        assert len(api.get("/api/replays").json()) == 1
+        assert api.post(url, json={}).status_code == 409
+        assert len(f.calls) == 2 and not f.queue
+        assert f.poll(api)["completed"] == 1
+
+
+@pytest.fixture
+def warm(offline, monkeypatch, tmp_path):
+    f = offline
+    f.setups = []
+    f.scored = []
+    f.refreshes = []
+
+    def process_one(task, ssh, update):
+        f.scored.append(task["match"])
+        update(stage="Processing match", phase="Tracking pipeline", progress=20)
+        archive(tmp_path, task, f.labels)
+
+    def refresh(job, task, ssh, directory):
+        f.refreshes.append(task["match"])
+
+    def run(cmd, **kwargs):
+        # A session publishes each result independently of the rental's lifetime.
+        assert cmd[1:4] == ["deploy/runpod/jarvis.py", "import", "--name"]
+        jarvis.import_run(cmd[4], expected_match=cmd[6])
+
+    monkeypatch.setattr(runs.subprocess, "run", run)
+    monkeypatch.setattr(runs, "setup", lambda *args: f.setups.append("setup"))
+    monkeypatch.setattr(runs, "refresh_match", refresh)
+    monkeypatch.setattr(runs, "process_one", process_one)
+    return f
+
+
+@pytest.mark.parametrize("offer", [JARVIS, LAMBDA])
+def test_reuse_one_setup_and_budget_for_multiple_replays(warm, offer):
+    f = warm
+    f.rows = [row(n) for n in range(1, 5)]
+    with f.client() as api:
+        api.portal.call(database.upsert_event, EVENT, "Test", 2026)
+        assert start(
+            api,
+            offer,
+            reuse_gpu=True,
+            idle_minutes=0,
+            budget_cents=round(offer["rate"] * 100),
+        ).is_success
+        assert f.poll(api)["submitted"] == 1
+        f.worker()
+        status = f.poll(api)
+        assert f.scored == [r["key"] for r in f.rows]
+        assert f.refreshes == f.scored[1:]
+        assert len(f.calls) == 2 and len(f.setups) == 1
+        assert status["completed"] == 4 and status["submitted"] == 1
+        assert status["remaining_cents"] == 0 and not status["pending"]
+        assert sorted(status["replays"]) == f.scored
+        assert len(api.get("/api/replays").json()) == 4
+        assert cloud.jobs()[0]["stage"] == "Complete"
+
+
+def test_reuse_prefers_idle_worker_for_late_playoff_then_stops(warm, monkeypatch):
+    f = warm
+    f.rows = [row(1)]
+    with f.client() as api:
+        api.portal.call(database.upsert_event, EVENT, "Test", 2026)
+        policy = start(api, JARVIS, slots=2, reuse_gpu=True).json()
+        f.poll(api)
+        calls = []
+
+        def wake(_):
+            assert cloud.watch.status()["idle"] == 1
+            if not calls:
+                f.rows.append(row(1, level="sf"))
+                assert f.poll(api)["submitted"] == 1
+            else:
+                assert api.post(
+                    "/api/cloud/watch/stop", json={"id": policy["id"]}
+                ).is_success
+            calls.append(1)
+
+        monkeypatch.setattr(runs, "time", SimpleNamespace(time=time.time, sleep=wake))
+        f.worker()
+        assert len(calls) == 2
+        assert f.scored == [r["key"] for r in f.rows]
+        assert not f.queue and len(f.calls) == 2
+        assert not cloud.watch.status()["enabled"]
+
+
+def test_reuse_four_slots_and_unique_claims(warm, monkeypatch):
+    f = warm
+    f.rows = [row(n) for n in range(1, 9)]
+    monkeypatch.setattr(cloud, "offers", lambda *a: [JARVIS | {"available": 10}])
+    with f.client() as api:
+        api.portal.call(database.upsert_event, EVENT, "Test", 2026)
+        for opts in (
+            {"idle_minutes": 31},
+            {"idle_minutes": -1},
+            {"reuse_gpu": "True"},
+            {"slots": 5},
+            {"slots": 4, "budget_cents": 175},
+        ):
+            assert start(api, JARVIS, **({"reuse_gpu": True} | opts)).status_code == 400
+        assert start(
+            api, JARVIS, slots=4, reuse_gpu=True, idle_minutes=0, budget_cents=176
+        ).is_success
+        assert f.poll(api)["submitted"] == 4 and len(f.queue) == 4
+        for _ in range(4):
+            f.worker()
+        status = f.poll(api)
+        assert status["completed"] == 8
+        assert sorted(f.scored) == sorted(r["key"] for r in f.rows)
+        assert len(f.calls) == 8 and len(f.setups) == 4
+        assert not f.queue
+
+
+def test_reuse_removes_new_local_replays_from_pending(warm):
+    f = warm
+    f.rows = [row(1), row(2)]
+    with f.client() as api:
+        api.portal.call(database.upsert_event, EVENT, "Test", 2026)
+        assert start(api, JARVIS, reuse_gpu=True, idle_minutes=0).is_success
+        assert f.poll(api)["pending"] == [f.rows[1]["key"]]
+        with sqlite3.connect(database.DB_PATH) as db:
+            db.execute(
+                "INSERT INTO replays(id,match_key,status) VALUES(?,?,'complete')",
+                (str(uuid.uuid4()), f.rows[1]["key"]),
+            )
+        f.worker()
+        assert f.scored == [f.rows[0]["key"]]
+        assert cloud.watch.status()["pending"] == []
+        assert len(f.calls) == 2
+
+
+def test_reuse_drain_when_next_match_will_not_fit(warm):
+    f = warm
+    f.rows = [row(1), row(2)]
+    with f.client() as api:
+        api.portal.call(database.upsert_event, EVENT, "Test", 2026)
+        assert start(api, JARVIS, reuse_gpu=True, idle_minutes=0).is_success
+        f.poll(api)
+        runs.save(cloud.jobs()[0], deadline=time.time() + 180)
+        f.worker()
+        assert f.scored == [EVENT + "_qm1"] and len(f.calls) == 2
+        assert f.poll(api)["submitted"] == 2
+        f.worker()
+        assert len(f.setups) == 2 and len(f.calls) == 4
+
+
+@pytest.mark.parametrize("cause", ["stop", "delayed", "failure", "expiry"])
+def test_warm_drain_preserves_earlier_imports(warm, monkeypatch, cause):
+    f = warm
+    f.rows = [row(1), row(2)]
+    with f.client() as api:
+        api.portal.call(database.upsert_event, EVENT, "Test", 2026)
+        policy = start(api, JARVIS, reuse_gpu=True, idle_minutes=0).json()
+        f.poll(api)
+
+        def interrupt(job, task, *args):
+            assert task["match"] == EVENT + "_qm2"
+            if cause == "stop":
+                cloud.watch.disable(policy["id"])
+            elif cause == "delayed":
+                raise runs.VideoPending()
+            elif cause == "expiry":
+                cloud.watch.write(cloud.watch.read() | {"expires": 1})
+            else:
+                raise RuntimeError("transfer failed")
+
+        monkeypatch.setattr(runs, "refresh_match", interrupt)
+        f.worker()
+        job = cloud.jobs()[0]
+        assert job["released"] and len(f.calls) == 2
+        assert f.scored == [EVENT + "_qm1"]
+        assert job["tasks"][0]["replay"]
+        assert len(api.get("/api/replays").json()) == 1
+        assert job["stage"] == ("Failed" if cause == "failure" else "Complete")
+        if cause == "delayed":
+            assert f.poll(api)["active"] == EVENT + "_qm2"
+        else:
+            assert not f.poll(api)["enabled"] and not f.queue
+
+
+def test_watch_late_completion_during_preflight(offline, monkeypatch, tmp_path):
+    f = offline
+    f.rows = [row(1)]
+    with f.client() as api:
+        api.portal.call(database.upsert_event, EVENT, "Test", 2026)
+        assert start(api, JARVIS).is_success
+        f.poll(api)
+        prepare = runs.prepare
+
+        def complete(job, folder):
+            with sqlite3.connect(database.DB_PATH) as db:
+                db.execute(
+                    "INSERT INTO replays(id,match_key,status) VALUES(?,?,'complete')",
+                    (str(uuid.uuid4()), job["match"]),
+                )
+            return prepare(job, folder)
+
+        monkeypatch.setattr(runs, "prepare", complete)
+        f.worker()
+        assert cloud.jobs()[0]["stage"] == "Skipped"
+        assert not f.calls and f.poll(api)["submitted"] == 0
+
+
+def test_import_receipt_recovered_after_db_commit(offline):
+    f = offline
+    f.rows = [row(1)]
+    with f.client() as api:
+        api.portal.call(database.upsert_event, EVENT, "Test", 2026)
+        assert start(api, JARVIS).is_success
+        f.poll(api)
+        f.worker()
+        job = cloud.jobs()[0]
+        original = job.pop("replay")
+        runs.save(job, stage="Importing results")
+        cloud.recover()
+        f.worker()
+        assert cloud.jobs()[0]["replay"] == original
+        assert len(f.calls) == 2 and len(api.get("/api/replays").json()) == 1
+
+
+def test_watch_claims_are_serialized(warm, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    f = warm
+    f.rows = [row(i) for i in range(1, 8)]
+    monkeypatch.setattr(cloud, "offers", lambda *a: [JARVIS | {"available": 4}])
+    with f.client() as api:
+        api.portal.call(database.upsert_event, EVENT, "Test", 2026)
+        assert start(api, JARVIS, slots=4, reuse_gpu=True).is_success
+        f.poll(api)
+        jobs = runs.history()
+        assert len(jobs) == 4
+        for j in jobs:
+            runs.save(
+                j,
+                rental_start=time.time(),
+                tasks=[{"match": j["match"], "id": j["id"]}],
+            )
+        barrier = Barrier(4)
+
+        def claim(job):
+            barrier.wait(timeout=5)
+            return cloud.watch.claim_next(job, time.time() + 60, 300)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            claimed = list(pool.map(claim, jobs))
+        assert sorted(t["match"] for t in claimed if t) == [
+            r["key"] for r in f.rows[4:]
+        ]
+        assert len({m for j in runs.history() for m in runs.matches(j)}) == 7
+        assert not f.poll(api)["pending"]

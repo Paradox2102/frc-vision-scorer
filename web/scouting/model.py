@@ -14,6 +14,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Optional
 
+from web.scouting.clock import MatchClock
+
 
 @dataclass(frozen=True)
 class Sample:
@@ -116,6 +118,7 @@ class MatchData:
                 "set_number": self.set_number, "match_number": self.match_number,
                 "replay_id": self.replay_id, "replay_created_at": self.replay_created_at,
                 "legacy_labels": self.legacy_labels,
+                "clock_periods": list(MatchClock(self.periods).periods),
                 **({"path_source": self.path_source} if self.path_source else {})}
 
     def station_of(self, team: int) -> tuple:

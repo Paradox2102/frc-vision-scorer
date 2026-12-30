@@ -78,6 +78,12 @@ async def field_image_meta(year: int):
     if not fi:
         raise HTTPException(404, f"no field image for {year}")
     out = {k: v for k, v in fi.items() if k != "path"}
+    from web.scouting.field_rules import auto_rules
+
+    rules = auto_rules(year)
+    if rules and rules.alliance_zone_x > 0:
+        # Same alliance-relative coordinates as the normalized team paths.
+        out["alliance_zone_fraction"] = rules.alliance_zone_x / rules.field_m[0]
     out["year"] = int(year)
     out["url"] = f"/api/scouting/field-image/{int(year)}"
     return out

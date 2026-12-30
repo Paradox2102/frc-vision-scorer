@@ -43,12 +43,17 @@ corresponds to HUD 4.5 s. At 30.8 s the broadcast fills the tracking gap.
 Source 114.4 s corresponds to HUD 109.5 s. Select the 1:59 commentary cue
 and verify audio continues when switching views. Final should read 443–264.
 
-The Scouting tab opens `/scouting`. The selected event anchors the team list
-and comparison table. All events compares the chosen team across processed
-events from that season. Change is latest minus earliest by event start date,
-excluding missing measurements and events with no counted matches. Coverage
-and role-dependent measures show direction only. The classic charts and
-corrections remain available at `/scouting/classic`.
+### Scouting charts
+
+Open `/scouting` and choose an event and team. The [FRC Vision Scout dashboard](https://github.com/jonathannorris/frc-vision-scout/blob/main/dashboard/README.md) inspired the match distributions, side-by-side bars and zone breakdown. The charts use Parallax’s local metric records, field geometry and replay links.
+
+- Expand the count below **Scouting** to compare this scorer’s saved schedule with the matches used for charts. It lists missing replays, skipped replays and partial match clocks. Reruns count once. Individual statistics may have fewer observations.
+- **Box plot** shows one dot per measured match. Whiskers reach the lowest and highest values, including extremes. The line inside the box is the median. The box edges are the 25th and 75th percentiles, linearly interpolated between sorted observations. A single match shows one dot. Two or three measurements get a small-sample warning. Select a team to read exact values below the chart. The right column shows the current sort statistic. The default is the saved event measure, which can pool tracked seconds, shots or cycles. Missing observations have no dot.
+- **Compare teams** adds up to three teams to the selected one. Each measure shares a scale with the other teams in its chart. The line marks the median of available team values across the event. **Copy link** includes the selected teams, event, view, measure and scope. **Table** keeps the sortable event totals. Commentary uses event counts only.
+- Pick a team measure to see its matches. The default scoring bars split estimated hub points into auto and teleop. Select a bar to open its replay. With six or more measured qualifications, the scoring view compares equally sized first and last groups, dropping the middle match for odd counts. **All events** groups matches by event and compares the earliest and latest dated events that have measurements and counted matches.
+- **Time in each zone** follows the same match and phase filters as the heatmap. The two alliance zones use the near faces of the hubs in the 2026 field model. The middle includes the barriers. The denominator is tracked time, so gaps do not imply the robot stayed still.
+
+Classic charts and corrections remain at `/scouting/classic`. Run `node scouting.browser.cjs` after building for an isolated comparison, mobile layout and replay link check.
 
 ### Position evidence in a completed replay
 

@@ -35,6 +35,7 @@ import copy
 import math
 import threading
 from collections import OrderedDict
+from concurrent.futures import Future
 from typing import Optional
 
 _REGISTRY: dict = {}
@@ -43,6 +44,7 @@ _LOAD_CACHE: "OrderedDict" = OrderedDict() # LRU of loaded events
 _CACHE_MAX = 64
 _LOAD_CACHE_MAX = 8
 _CACHE_LOCK = threading.Lock()
+_LOADING: dict[tuple, Future] = {}
 
 
 class Metric:
@@ -210,9 +212,25 @@ def _load_cached(event_key, fp, db_path, load_event) -> tuple:
         if hit is not None:
             _LOAD_CACHE.move_to_end(k)
             return hit
-    out = load_event(event_key, db_path)
-    with _CACHE_LOCK:
-        for old in [o for o in _LOAD_CACHE if o[0] == event_key]:
-            _LOAD_CACHE.pop(old, None)
-        _lru_put(_LOAD_CACHE, k, out, _LOAD_CACHE_MAX)
-    return out
+        # Team list, charts and paths can request the same large event together.
+        # Only the first request reads it. Other events can still load in parallel.
+        pending = _LOADING.get(k)
+        first = pending is None
+        if first:
+            pending = _LOADING[k] = Future()
+    if not first:
+        return pending.result()
+    try:
+        out = load_event(event_key, db_path)
+        with _CACHE_LOCK:
+            for old in [o for o in _LOAD_CACHE if o[0] == event_key and o[2] == k[2]]:
+                _LOAD_CACHE.pop(old, None)
+            _lru_put(_LOAD_CACHE, k, out, _LOAD_CACHE_MAX)
+        pending.set_result(out)
+        return out
+    except BaseException as exc:
+        pending.set_exception(exc)
+        raise
+    finally:
+        with _CACHE_LOCK:
+            del _LOADING[k]

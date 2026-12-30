@@ -5,15 +5,17 @@ export type Measure = {
   direction: Direction;
   percent?: boolean;
 };
+export type MetricMatch = Record<string, unknown> & {
+  match_key: string;
+  counted?: boolean;
+  total_points?: number;
+  auto_points?: number;
+  teleop_points?: number;
+};
 export type MetricRow = Record<string, unknown> & {
   n_counted?: number;
   low_data?: boolean;
-  matches?: {
-    match_key: string;
-    total_points?: number;
-    auto_points?: number;
-    teleop_points?: number;
-  }[];
+  matches?: MetricMatch[];
 };
 export type EventInfo = {
   event_key: string;

@@ -3,18 +3,9 @@ import { useQuery, useQueries } from "@tanstack/react-query";
 import { Alert, Loader, Select, SegmentedControl } from "@mantine/core";
 import { api, type Competition } from "./model";
 import type { EventInfo } from "./trends";
-type Track = {
-  match: string;
-  alliance: string;
-  auto: number;
-  endgame: number;
-  period: number;
-  points: [number, number, number][];
-  segments: [number, number][];
-  seen: { auto: number; teleop: number };
-  jumps: number;
-};
+import { visitPositions, zones, type PathTrack as Track } from "./scoutStats";
 type Field = {
+  alliance_zone_fraction?: number;
   url: string;
   field_top_left_px: number[];
   field_bottom_right_px: number[];
@@ -58,53 +49,36 @@ function render(
     c.lineJoin = "round";
     c.lineCap = "round";
     let start = true;
-    for (const [a, b] of track.segments) {
-      c.beginPath();
-      let last = "";
-      for (let i = a; i <= b; i++) {
-        const [t, x, y] = track.points[i],
-          p =
-            t < track.auto ? "Auto" : t < track.endgame ? "Teleop" : "Endgame";
-        if (phase !== "All phases" && phase !== p) continue;
-        const u = w * x,
-          v = h * (1 - y);
-        if (x < 0 || x > 1 || y < 0 || y > 1) {
-          last = "";
-          continue;
-        }
-        if (heat) {
-          const dt =
-            i < b
-              ? Math.min(track.period, track.points[i + 1][0] - t)
-              : track.period;
-          const cx = x * (cols - 1),
-            cy = (1 - y) * (rows - 1);
+    c.beginPath();
+    visitPositions(track, phase, (x, y, dt, newSegment) => {
+      const u = w * x,
+        v = h * (1 - y);
+      if (heat) {
+        const cx = x * (cols - 1),
+          cy = (1 - y) * (rows - 1);
+        for (
+          let r = Math.max(0, Math.floor(cy) - 3);
+          r <= Math.min(rows - 1, Math.ceil(cy) + 3);
+          r++
+        )
           for (
-            let r = Math.max(0, Math.floor(cy) - 3);
-            r <= Math.min(rows - 1, Math.ceil(cy) + 3);
-            r++
+            let k = Math.max(0, Math.floor(cx) - 3);
+            k <= Math.min(cols - 1, Math.ceil(cx) + 3);
+            k++
           )
-            for (
-              let k = Math.max(0, Math.floor(cx) - 3);
-              k <= Math.min(cols - 1, Math.ceil(cx) + 3);
-              k++
-            )
-              bins[r * cols + k] +=
-                Math.max(0, dt) *
-                Math.exp(-((r - cy) ** 2 + (k - cx) ** 2) / 3);
-        } else {
-          if (start) {
-            c.fillStyle = "#fff";
-            c.fillRect(u - 6, v - 6, 12, 12);
-            start = false;
-          }
-          if (p !== last) c.moveTo(u, v);
-          else c.lineTo(u, v);
-          last = p;
+            bins[r * cols + k] +=
+              Math.max(0, dt) * Math.exp(-((r - cy) ** 2 + (k - cx) ** 2) / 3);
+      } else {
+        if (start) {
+          c.fillStyle = "#fff";
+          c.fillRect(u - 6, v - 6, 12, 12);
+          start = false;
         }
+        if (newSegment) c.moveTo(u, v);
+        else c.lineTo(u, v);
       }
-      if (!heat) c.stroke();
-    }
+    });
+    if (!heat) c.stroke();
   });
   if (heat) {
     const max = Math.max(...bins);
@@ -123,6 +97,53 @@ function render(
     c.drawImage(layer, 0, 0, w, h);
   }
 }
+function ZoneTime({
+  tracks,
+  phase,
+  boundary,
+}: {
+  tracks: Track[];
+  phase: string;
+  boundary: number;
+}) {
+  const seconds = zones(tracks, phase, boundary);
+  const total = seconds.reduce((a, b) => a + b, 0);
+  if (!total) return <p>No tracked time for this phase.</p>;
+  return (
+    <div className="zone-time">
+      <div className="line">
+        <b>Time in each zone</b>
+        <small>
+          {Math.round(total).toLocaleString()} s tracked · {phase}
+        </small>
+      </div>
+      <div className="zone-band" aria-hidden="true">
+        {seconds.map((s, i) => (
+          <i key={i} style={{ width: (100 * s) / total + "%" }} />
+        ))}
+      </div>
+      <div className="zone-labels">
+        {["Home", "Middle", "Opponent"].map((label, i) => (
+          <div key={label}>
+            <b>
+              <i />
+              {label}
+            </b>{" "}
+            <span>{((seconds[i] / total) * 100).toFixed(1)}%</span>
+            <small>
+              {seconds[i].toLocaleString("en-US", { maximumFractionDigits: 1 })}{" "}
+              s
+            </small>
+          </div>
+        ))}
+      </div>
+      <small>
+        Share of tracked time only. The middle includes both barriers.
+      </small>
+    </div>
+  );
+}
+
 function MapCanvas({
   field,
   tracks,
@@ -272,6 +293,13 @@ export function FieldViews({
                 heat
               />
             </div>
+            {field.data?.alliance_zone_fraction && (
+              <ZoneTime
+                tracks={tracks}
+                phase={phase}
+                boundary={field.data.alliance_zone_fraction}
+              />
+            )}
           </>
         ) : (
           <p>No tracked positions for this team.</p>

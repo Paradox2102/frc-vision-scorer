@@ -1,3 +1,9 @@
+import {
+  MatchSpread,
+  CompareTeams,
+  EventProfile,
+  MatchBars,
+} from "../ScoutCharts";
 import { EventPicker } from "../EventPicker";
 import { FieldViews } from "../FieldViews";
 import { createFileRoute } from "@tanstack/react-router";
@@ -36,13 +42,96 @@ export const Route = createFileRoute("/scouting")({
   validateSearch: (s: Record<string, unknown>) => ({
     event: s.event ? String(s.event) : undefined,
     team: s.team ? String(s.team) : undefined,
+    view: s.view === "compare" || s.view === "table" ? s.view : undefined,
+    versus:
+      typeof s.versus === "string" || typeof s.versus === "number"
+        ? String(s.versus)
+        : undefined,
     scope: s.scope === "season" ? "season" : undefined,
     measure: s.measure ? String(s.measure) : undefined,
     metric: s.metric ? String(s.metric) : undefined,
   }),
 });
 type Team = { team_number: number; n_matches: number };
-type Envelope = { teams: Record<string, MetricRow> };
+type Envelope = {
+  teams: Record<string, MetricRow>;
+  sources?: { match_key: string; clock_periods?: string[] }[];
+  skipped?: { match_key: string; reason: string }[];
+};
+
+function MatchCoverage({
+  event,
+  metric,
+}: {
+  event: EventInfo;
+  metric?: Envelope;
+}) {
+  // Reuse the same saved schedule as the field views, including for shared URLs
+  // where the active scorer may be set to a different event.
+  const schedule = useQuery({
+    queryKey: ["saved", event.event_key],
+    queryFn: () =>
+      api<Competition>(
+        "/api/event/saved/" + encodeURIComponent(event.event_key),
+      ),
+    retry: false,
+  });
+  if (!metric?.sources || !schedule.data?.matches.length) return null;
+  const scheduled = new Map(
+    schedule.data.matches.map((m) => [m.key, m.label || m.key]),
+  );
+  const loaded = new Set(metric.sources.map((m) => m.match_key));
+  const skipped = new Map(metric.skipped?.map((m) => [m.match_key, m.reason]));
+  const missing = [...scheduled.keys()].filter(
+    (key) => !loaded.has(key) && !skipped.has(key),
+  );
+  const count = [...scheduled.keys()].filter((key) => loaded.has(key)).length;
+  const extra = loaded.size - count;
+  const partial = metric.sources.filter((m) => m.clock_periods?.length === 1);
+  return (
+    <details className="match-coverage">
+      <summary>
+        {count} of {scheduled.size} scheduled{" "}
+        {scheduled.size === 1 ? "match" : "matches"}{" "}
+        {count === 1 ? "has" : "have"} scouting data
+      </summary>
+      <div>
+        {missing.length > 0 && (
+          <p>
+            <b>No completed replay</b> ·{" "}
+            {missing.map((key) => scheduled.get(key)).join(", ")}
+          </p>
+        )}
+        {[...skipped].map(([key, reason]) => (
+          <p key={key}>
+            <b>{scheduled.get(key) || key}</b> · Replay skipped (
+            {reason === "no match clock (summary.periods)"
+              ? "no match clock"
+              : reason}
+            )
+          </p>
+        ))}
+        {partial.map(({ match_key, clock_periods }) => (
+          <p key={match_key}>
+            <b>{scheduled.get(match_key) || match_key}</b> · Only the{" "}
+            {clock_periods?.[0] === "auto" ? "autonomous" : "teleop"} clock was
+            detected
+          </p>
+        ))}
+        {extra > 0 && (
+          <p>
+            {extra} additional {extra === 1 ? "match is" : "matches are"}{" "}
+            outside the saved schedule.
+          </p>
+        )}
+        <p>
+          Each match counts once, even after a rerun. A team's chart only
+          includes matches with a measurement for the selected statistic.
+        </p>
+      </div>
+    </details>
+  );
+}
 function number(n: number | null, suffix = "") {
   return n == null
     ? "—"
@@ -110,7 +199,17 @@ function Scouts() {
   const rows = metric.data?.teams || {};
   const data = rows[team];
   const name = (t: string) =>
-    current.data?.event_key === eventKey ? current.data?.teams[t]?.name : "";
+    current.data?.event_key === eventKey
+      ? current.data?.teams?.[t]?.name
+      : undefined;
+  const allIds = teams.map(id);
+  const others = [...new Set(search.versus?.split(",") || [])]
+    .filter((t) => t !== team && allIds.includes(t))
+    .slice(0, 3);
+  const focus =
+    group.fields.find((f) => f.key === search.measure) || group.fields[0];
+  const spread = group.key !== "announcer";
+  const view = search.view || (spread ? "spread" : "table");
   const list = teams.filter((t) =>
     (id(t) + " " + (name(id(t)) || ""))
       .toLowerCase()
@@ -129,12 +228,18 @@ function Scouts() {
       search: { ...search, event: eventKey, team, ...options },
       resetScroll: false,
     });
+  const selectTeam = (next: string) => {
+    const swap = others
+      .map((t) => (t === next ? team : t))
+      .filter((t) => t !== next && allIds.includes(t));
+    set({ team: next, versus: swap.join(",") || undefined });
+  };
   useEffect(() => {
     document.title = "Parallax · Scouting";
     document
       .querySelector("#teamList [aria-current=true]")
       ?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [team]);
+  }, [team, roster.isPending]);
   const matchLink = (key: string) =>
     "/?" + new URLSearchParams({ match: key, team });
   const active = ev?.event_name || current.data?.event_name || eventKey;
@@ -169,6 +274,7 @@ function Scouts() {
             event,
             team: undefined,
             scope: undefined,
+            versus: undefined,
             metric: undefined,
             measure: undefined,
           });
@@ -210,7 +316,7 @@ function Scouts() {
                 <button
                   key={id(t)}
                   aria-current={team === id(t)}
-                  onClick={() => set({ team: id(t) })}
+                  onClick={() => selectTeam(id(t))}
                 >
                   <div className="line">
                     <b>{id(t)}</b>
@@ -228,10 +334,13 @@ function Scouts() {
             <div className="line heading">
               <div>
                 <small>
-                  {ev.event_name} · {ev.year} / {ev.n_matches} processed{" "}
-                  {ev.n_matches === 1 ? "match" : "matches"}
+                  {ev.event_name} · {ev.year} / {ev.n_matches}{" "}
+                  {ev.n_matches === 1
+                    ? "match with a replay"
+                    : "matches with replays"}
                 </small>
                 <h1>Scouting</h1>
+                <MatchCoverage event={ev} metric={metric.data} />
               </div>
               <div className="buttons">
                 <CopyButton
@@ -242,12 +351,10 @@ function Scouts() {
                       event: ev.event_key,
                       team,
                       metric: group.label,
-                      ...(season
-                        ? {
-                            scope: "season",
-                            measure: search.measure || group.fields[0].key,
-                          }
-                        : {}),
+                      measure: focus.key,
+                      ...(season ? { scope: "season" } : {}),
+                      ...(search.view ? { view: search.view } : {}),
+                      ...(others.length ? { versus: others.join(",") } : {}),
                     })
                   }
                 >
@@ -275,9 +382,28 @@ function Scouts() {
               <Alert>This season has no comparison metrics yet.</Alert>
             ) : (
               <>
-                <section className="board">
+                <section
+                  className={view === "spread" ? "board plot-board" : "board"}
+                >
                   <div className="line">
                     <h2>Event comparison</h2>
+                    <SegmentedControl
+                      size="xs"
+                      aria-label="Event view"
+                      value={view}
+                      data={[
+                        ...(spread
+                          ? [{ value: "spread", label: "Box plot" }]
+                          : []),
+                        { value: "compare", label: "Compare teams" },
+                        { value: "table", label: "Table" },
+                      ]}
+                      onChange={(v) =>
+                        set({ view: v === "spread" ? undefined : v })
+                      }
+                    />
+                  </div>
+                  <div className="scout-controls">
                     <Select
                       aria-label="Compare metric"
                       allowDeselect={false}
@@ -289,11 +415,51 @@ function Scouts() {
                         set({ metric: v || undefined, measure: undefined });
                       }}
                     />
+                    {view === "spread" && (
+                      <Select
+                        aria-label="Chart measure"
+                        allowDeselect={false}
+                        data={group.fields.map((f) => ({
+                          value: f.key,
+                          label: f.label,
+                        }))}
+                        value={focus.key}
+                        onChange={(v) => set({ measure: v || undefined })}
+                      />
+                    )}
                   </div>
                   {metric.error ? (
                     <Alert color="red">Metric unavailable</Alert>
                   ) : metric.isPending ? (
-                    <Loader m="lg" />
+                    <p className="chart-loading" role="status">
+                      <Loader size="sm" />
+                      Loading {group.label.toLowerCase()} for {ev.n_matches}{" "}
+                      {ev.n_matches === 1 ? "match" : "matches"}…
+                    </p>
+                  ) : view === "spread" ? (
+                    <MatchSpread
+                      followTeam={!!search.team}
+                      key={ev.event_key + focus.key}
+                      field={focus}
+                      teams={list.map(id)}
+                      rows={rows}
+                      team={team}
+                      name={name}
+                      select={selectTeam}
+                    />
+                  ) : view === "compare" ? (
+                    <CompareTeams
+                      teams={allIds}
+                      rows={rows}
+                      team={team}
+                      name={name}
+                      select={selectTeam}
+                      fields={group.fields}
+                      others={others}
+                      setOthers={(ids) =>
+                        set({ versus: ids.join(",") || undefined })
+                      }
+                    />
                   ) : (
                     <div className="boardscroll">
                       <table>
@@ -342,7 +508,7 @@ function Scouts() {
                               <tr
                                 key={n}
                                 aria-selected={team === n}
-                                onClick={() => set({ team: n })}
+                                onClick={() => selectTeam(n)}
                               >
                                 <td>
                                   <button>{n}</button> <small>{name(n)}</small>
@@ -365,10 +531,12 @@ function Scouts() {
                       </table>
                     </div>
                   )}
-                  <small>
-                    Counted matches / processed matches. Select a team in the
-                    sidebar or table. Values are estimates.
-                  </small>
+                  {view === "table" && (
+                    <small>
+                      Counted matches / processed matches. Select a team in the
+                      sidebar or table. Values are estimates.
+                    </small>
+                  )}
                 </section>
                 {unprocessed && (
                   <section className="board">
@@ -402,6 +570,7 @@ function Scouts() {
                     events={events.data || []}
                     group={group}
                     data={data}
+                    rows={rows}
                     season={season}
                     measure={search.measure}
                     setMeasure={(measure) => set({ measure })}
@@ -425,6 +594,7 @@ function Profile({
   events,
   group,
   data,
+  rows,
   season,
   setSeason,
   measure,
@@ -438,6 +608,7 @@ function Profile({
   events: EventInfo[];
   group: (typeof groups)[number];
   data?: MetricRow;
+  rows: Record<string, MetricRow>;
   season: boolean;
   setSeason: (s: boolean) => void;
   measure?: string;
@@ -579,14 +750,16 @@ function Profile({
             )}
           </>
         ) : (
-          <div className="figures">
-            {group.fields.map((f) => (
-              <div key={f.key}>
-                <small>{f.label}</small>
-                <strong>{number(value(data, f), f.percent ? "%" : "")}</strong>
-              </div>
-            ))}
-          </div>
+          <EventProfile
+            team={team}
+            rows={rows}
+            fields={group.fields}
+            focus={focus}
+            choose={setMeasure}
+          />
+        )}
+        {(!season || !related.some((q) => q.isPending)) && (
+          <MatchBars history={history} focus={focus} matchLink={matchLink} />
         )}
       </section>
       <FieldViews team={team} events={scoped} matchLink={matchLink} />
@@ -716,7 +889,15 @@ function Season({
           <div className="barline" key={e.event_key}>
             <a
               href={
-                "/scouting?" + new URLSearchParams({ event: e.event_key, team })
+                "/scouting?" +
+                new URLSearchParams({
+                  event: e.event_key,
+                  team,
+                  metric:
+                    groups.find((g) => g.fields.includes(focus))?.label ||
+                    "Scoring",
+                  measure: focus.key,
+                })
               }
             >
               {e.event_name}

@@ -51,7 +51,7 @@ jobs:
           npm --prefix frontend run check
           npm --prefix frontend test
           npm --prefix frontend run build
-          (cd frontend && node cloud.browser.cjs)
+          (cd frontend && node cloud.browser.cjs && node scouting.browser.cjs)
           tar -czf parallax-studio.tar.gz -C frontend/dist/client _shell.html assets
           STUDIO_PACKAGE=parallax-studio.tar.gz python -m pytest -q tests/test_studio_package.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Alert,
@@ -36,6 +36,40 @@ type Account = {
 type Accounts = { accounts: Account[]; preview: boolean };
 type Action = "save" | "remove" | "check";
 
+function useAccounts(enabled: boolean) {
+  return useQuery({
+    queryKey: ["cloud-accounts"],
+    queryFn: async (): Promise<Accounts> => {
+      const r = await fetch(url, { cache: "no-store" });
+      if (!r.ok)
+        throw Error(
+          "Open Studio on the scorer and check its private file permissions.",
+        );
+      return r.json();
+    },
+    enabled,
+    refetchOnWindowFocus: false,
+    retry: false,
+  });
+}
+
+// Start with the first saved account. Never switch providers underneath
+// a selection, an open confirmation or an in-flight approval.
+export function useGpuProvider() {
+  const accounts = useAccounts(true);
+  const [choice, choose] = useState<string | null>(null);
+  const saved = accounts.data?.accounts?.filter((a) => a.saved) ?? [];
+  const provider = choice ?? saved[0]?.provider ?? providers[0];
+  useEffect(() => {
+    if (!accounts.isPending && !choice) choose(provider);
+  }, [accounts.isPending, choice, provider]);
+  return {
+    provider,
+    setProvider: choose,
+    ready: !!choice || !accounts.isPending,
+  };
+}
+
 export function CloudAccounts({
   provider = providers[0],
   compact = false,
@@ -46,19 +80,7 @@ export function CloudAccounts({
   const [open, setOpen] = useState(false);
   const [choice, setChoice] = useState(provider);
   const [busy, setBusy] = useState<Action | null>(null);
-  const settings = useQuery({
-    queryKey: ["cloud-accounts"],
-    queryFn: async (): Promise<Accounts> => {
-      const r = await fetch(url, { cache: "no-store" });
-      if (!r.ok)
-        throw Error(
-          "Open Studio on the scorer and check its private file permissions.",
-        );
-      return r.json();
-    },
-    enabled: open,
-    retry: false,
-  });
+  const settings = useAccounts(open);
   const selected = settings.data?.accounts.find((a) => a.provider === choice);
   return (
     <>
@@ -139,8 +161,8 @@ export function CloudAccounts({
               )}
               {settings.data.preview && (
                 <Alert color="blue" variant="light">
-                  Preview on port 8005. Keys are saved for this checkout.
-                  Rentals are disabled here.
+                  Replay preview. Keys are saved for this checkout. Rentals are
+                  disabled here.
                 </Alert>
               )}
             </>

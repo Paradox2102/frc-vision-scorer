@@ -25,7 +25,7 @@ import {
   IconRefresh,
   IconLock,
 } from "@tabler/icons-react";
-import { CloudAccounts } from "../CloudAccounts";
+import { CloudAccounts, useGpuProvider } from "../CloudAccounts";
 import { Workspace, useCalibration, cameraName } from "../Workspace";
 import { api, reviewUrl, type Competition } from "../model";
 import {
@@ -135,8 +135,8 @@ function Admin({ event }: { event: Competition }) {
     (cal.data.watch_ready ??
       cameras.some((c) => ["confirmed", "verified"].includes(c.status))) &&
     !cameras.some((c) => ["running", "ready", "failed"].includes(c.status));
-  const [provider, setProvider] = useState("Jarvis Labs");
-  const rates = useRates(provider, !enabled);
+  const { provider, setProvider, ready: providerReady } = useGpuProvider();
+  const rates = useRates(provider, providerReady && !enabled);
   const [fallback, setFallback] = useState(false);
   const options = rates.data?.offers ?? [];
   const limits = rates.data?.timers.watch.map(String) ?? [];
@@ -954,8 +954,8 @@ function Admin({ event }: { event: Competition }) {
                     automatic runs stop the watch for review.
                   </Text>
                   <Text size="sm" c="dimmed">
-                    Open GPU accounts to save a provider key or check access.
-                    Review the rate and budget before enabling event watch.
+                    This scorer starts rentals after approval and downloads each
+                    replay over SSH. Open GPU accounts to check access.
                   </Text>
                 </Stack>
               </section>

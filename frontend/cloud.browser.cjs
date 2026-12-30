@@ -307,7 +307,19 @@ const { chromium } = require("playwright"),
   await button("Process video").first().click();
   await page.getByText(/is already in the queue/).waitFor();
   assert.ok(await button(/Queue 1 match/).isDisabled());
+  accounts[2].saved = accounts[3].saved = true;
   await go("/admin");
+  const providerInput = page.getByRole("combobox", {
+    name: "Provider",
+    exact: true,
+  });
+  await page.waitForFunction(
+    () => document.querySelector('input[value="Vast.ai"]') !== null,
+  );
+  assert.equal(await providerInput.inputValue(), "Vast.ai");
+  await providerInput.click();
+  await page.getByRole("option", { name: "Jarvis Labs" }).click();
+  accounts[2].saved = accounts[3].saved = false;
   await button("GPU accounts").click();
   await button(/Vast.ai/).click();
   await page.getByText(/VASTAI_API/).waitFor();

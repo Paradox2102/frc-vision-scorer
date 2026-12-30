@@ -15,7 +15,7 @@ import {
   Badge,
 } from "@mantine/core";
 import "./cloud.css";
-import { CloudAccounts, providers } from "./CloudAccounts";
+import { CloudAccounts, providers, useGpuProvider } from "./CloudAccounts";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState, useEffect, useRef } from "react";
 import {
@@ -374,8 +374,8 @@ function ChooseGPU({
     [sharing, setSharing] = useState("separate"),
     [slots, setSlots] = useState("1"),
     [more, setMore] = useState<string[]>([]);
-  const [provider, setProvider] = useState("Jarvis Labs");
-  const rates = useRates(provider);
+  const { provider, setProvider, ready } = useGpuProvider();
+  const rates = useRates(provider, ready);
   const [fallback, setFallback] = useState(false);
   const [mode, setMode] = useState("standard");
   const jobs = useCloud();

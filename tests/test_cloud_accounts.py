@@ -133,7 +133,7 @@ def test_explicit_read_only_access_checks(api, monkeypatch):
     def get(method, url, **opts):
         assert method == "GET" and not opts["follow_redirects"]
         assert opts["headers"]["Authorization"] == "Bearer " + SECRET
-        if url.endswith("/instances"):
+        if url == "https://console.vast.ai/api/v1/instances/":
             return httpx.Response(200, json={"instances": [], "next_token": None})
         if url.endswith("/pods"):
             return httpx.Response(
@@ -157,6 +157,25 @@ def test_explicit_read_only_access_checks(api, monkeypatch):
     )
     response = api.post(API + "/vast", json={"action": "check"})
     assert response.status_code == 503 and SECRET not in response.text
+    assert "permissions" in response.json()["detail"]
+
+
+def test_vast_redirect_is_not_followed_or_reported_as_capacity(api, monkeypatch):
+    keys.store("vast", SECRET)
+    calls = []
+
+    def redirect(method, url, **opts):
+        calls.append((method, url))
+        assert opts["follow_redirects"] is False
+        return httpx.Response(
+            301, headers={"Location": "https://example.invalid/" + SECRET}
+        )
+
+    monkeypatch.setattr(httpx, "request", redirect)
+    response = api.post(API + "/vast", json={"action": "check"})
+    assert calls == [("GET", "https://console.vast.ai/api/v1/instances/")]
+    assert response.status_code == 503 and SECRET not in response.text
+    assert "redirected" in response.text and "capacity" not in response.text
 
 
 @pytest.fixture(params=["vast", "runpod"])
@@ -234,7 +253,7 @@ def rental(request, monkeypatch):
         if method == "GET":
             # Target lives on page two. Keep unrelated rentals out of cleanup.
             if slug == "vast":
-                assert path == "/v1/instances"
+                assert path == "/v1/instances/"
                 if not params:
                     return ok(
                         instances=[{"label": "other", "id": 42}], next_token="next"
@@ -279,7 +298,7 @@ def rental(request, monkeypatch):
             if not state.fail_delete:
                 state.visible = False
             return httpx.Response(204)
-        if path == "/v0/instances/123/ssh":
+        if path == "/v0/instances/123/ssh/":
             assert json == {"ssh_key": "ssh-ed25519 fixture"}
             return ok(success=True)
         assert state.job.get("rental_start")

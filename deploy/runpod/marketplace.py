@@ -36,9 +36,20 @@ def request(slug, method, path, *, body=None, params=None, create=None):
             headers={"Authorization": "Bearer " + secret},
             follow_redirects=False,
         )
+        if response.is_redirect:
+            # Never forward the bearer token or replay a paid request.
+            raise Unavailable(
+                f"{name} redirected the API request (HTTP {response.status_code}). "
+                "Check the provider endpoint in Studio."
+            )
         if not response.is_success:
             if create and response.status_code in {400, 401, 403, 404, 422}:
                 create(create_rejected=True)
+            if response.status_code in {401, 403}:
+                raise Unavailable(
+                    f"{name} denied access (HTTP {response.status_code}). "
+                    "Check the API key and its permissions."
+                )
             raise Unavailable(
                 f"{name} returned HTTP {response.status_code}. Check account access and capacity."
             )
@@ -57,7 +68,7 @@ def instances(slug):
             page = request(
                 slug,
                 "GET",
-                "/v1/instances",
+                "/v1/instances/",
                 params={"after_token": cursor} if cursor else None,
             )
             if page.get("success") is False:
@@ -306,7 +317,7 @@ def launch(slug, name, key, offer, deadline, update):
                         result = request(
                             slug,
                             "POST",
-                            f"/v0/instances/{mid}/ssh",
+                            f"/v0/instances/{mid}/ssh/",
                             body={"ssh_key": public},
                         )
                         if result.get("success") is not True:

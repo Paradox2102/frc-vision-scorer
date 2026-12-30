@@ -184,13 +184,10 @@ def readable_size(path):
 @router.get("/model-preflight")
 def model_preflight():
     """Local stat checks only. Never sign a URL, download or return a path."""
-    from deploy.runpod.runpod_cli import WEIGHTS
-
     sizes = []
-    for spec in WEIGHTS:
-        if spec.required:
-            path = runs.ROOT / spec.rel
-            sizes.append(0 if path.is_symlink() else readable_size(path))
+    for rel in runs.CLOUD_WEIGHTS:
+        path = runs.ROOT / rel
+        sizes.append(0 if path.is_symlink() else readable_size(path))
     blocked = []
     if any(n < 4096 for n in sizes):
         blocked.append("weights")

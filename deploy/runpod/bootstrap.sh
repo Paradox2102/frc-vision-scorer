@@ -127,7 +127,7 @@ if [ "$PREFETCH" = 1 ]; then
   step "person detector"
   "$PY" "$HERE/ensure_person_detector.py"
   step "prefetch model weights into $FRC_CACHE"
-  "$PY" - <<'PYEOF' || echo "[bootstrap] WARNING: prefetch had failures (see above); first job will retry the downloads"
+  "$PY" - "$WAIT_INPUTS" <<'PYEOF' || echo "[bootstrap] WARNING: prefetch had failures (see above); first job will retry the downloads"
 import os, sys, traceback
 from pathlib import Path
 from dotenv import load_dotenv
@@ -165,18 +165,23 @@ def easyocr_models():
     import easyocr
     easyocr.Reader(["en"], gpu=False, verbose=False)
 
-attempt("SAM3 checkpoint (facebook/sam3, gated)", sam3)
-try:
-    sam3_1()
-    print("  ok   SAM3.1 multiplex checkpoint (facebook/sam3.1, gated; tune arm M)")
-except Exception as e:
-    print(f"  WARN SAM3.1 multiplex checkpoint (tune arm M will fail): {type(e).__name__}: {str(e)[:200]}")
+if sys.argv[1] == "1":
+    # Studio transfers and verifies SAM 3 separately. The worker has no Hub token.
+    print("  SAM3 checkpoint supplied by Studio after verification")
+else:
+    attempt("SAM3 checkpoint (facebook/sam3, gated)", sam3)
+    try:
+        sam3_1()
+        print("  ok   SAM3.1 multiplex checkpoint (facebook/sam3.1, gated; tune arm M)")
+    except Exception as e:
+        print(f"  WARN SAM3.1 multiplex checkpoint (tune arm M will fail): {type(e).__name__}: {str(e)[:200]}")
 attempt("DINOv3 ViT-S (S4 backbone fallback / dinov3 embedder)", dinov3)
 attempt("EasyOCR en", easyocr_models)
-if not ok:
+if not ok and sys.argv[1] != "1":
     print("  hint: SAM3 403/401 = HF_TOKEN lacks access to facebook/sam3 -> request access on huggingface.co "
           "with that account, then `runpod_cli.py secrets` + `runpod_cli.py ssh -- bash "
           "/workspace/frc/deploy/runpod/bootstrap.sh`")
+if not ok:
     sys.exit(1)
 PYEOF
 fi

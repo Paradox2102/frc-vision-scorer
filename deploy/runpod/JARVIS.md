@@ -34,8 +34,11 @@ Vast.ai uses verified on-demand hosts with a direct SSH port. The quote
 includes 120 GB of disk. Data transfers cost extra. RunPod uses Secure Cloud
 on-demand pods with a 120 GB container disk and no persistent volume.
 Studio requests a stop time at the rental deadline and separately requests
-termination during cleanup. Both workers verify the assigned hardware
-and compute rate before uploading match data. The host must stay online.
+termination during cleanup. RunPod can report a running pod before SSH
+is ready. Studio checks the individual pod for its direct SSH port and
+keeps showing **Provisioning GPU** until it connects. Both workers verify
+the assigned hardware and compute rate before uploading match data.
+The host must stay online.
 Check the original provider console after a timeout or connection failure.
 An uncertain start blocks new rentals until cleanup can verify the outcome.
 
@@ -297,7 +300,9 @@ starting the next match. Pending approvals expire after 24 hours. Restarting
 the server resumes authorized waiting jobs. Keep the scorer running.
 The worker attempts a checksum-verified model download using a temporary
 file-specific Hugging Face CDN link over SSH stdin. The Hub token stays
-local. A failed direct download falls back to sending the local weights.
+local. A failed direct download falls back to sending the local weights
+only if you selected **Allow local SAM 3 upload**. Otherwise Studio releases
+the rental. Check **GPU runs** for the reason and release confirmation.
 
 **Scorer → GPU runs** shows progress, inference time, rental window, elapsed
 time, and the last available provider session cost or a compute estimate.

@@ -286,6 +286,12 @@ def launch(slug, name, key, offer, deadline, update, approval=None):
         )
     for _ in range(90):
         row = find(slug, name, mid)
+        if row and slug == "runpod" and row["status"] == "RUNNING":
+            # The v2 list can return RUNNING with null SSH and runtime fields.
+            # Only the individual pod exposes the assigned direct TCP port.
+            row = request(slug, "GET", f"/pods/{mid}")
+            if row.get("id") != mid or row.get("name") != name:
+                raise RuntimeError("RunPod returned a different rental")
         if row:
             state = row["actual_status"] if slug == "vast" else row["status"]
             if state in {"error", "offline", "stopped", "EXITED", "FAILED"}:

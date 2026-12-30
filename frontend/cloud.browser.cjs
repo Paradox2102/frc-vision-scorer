@@ -413,6 +413,37 @@ const { chromium } = require("playwright"),
   await page.getByText(/15.8 Mbps/).waitFor();
   await page.getByRole("progressbar", { name: "SAM 3 upload" }).waitFor();
   await shot("upload");
+  const failed = jobs[3];
+  jobs[3] = {
+    ...failed,
+    failed_at: "Processing match",
+    timed_out: true,
+    minutes: 45,
+  };
+  await page.reload();
+  await page.getByText(/45 min limit reached/).waitFor();
+  jobs[3] = {
+    ...failed,
+    failed_at: "Processing match",
+    scorer_error: "Check Git LFS before retrying.",
+  };
+  await page.reload();
+  await page.getByText(/Check Git LFS before retrying/).waitFor();
+  jobs[3] = {
+    ...failed,
+    failed_at: "Provisioning GPU",
+    create_rejected: true,
+    machine: undefined,
+    rental_start: now - 60,
+    released: now - 52,
+  };
+  await page.reload();
+  const rejected = page.getByText(/Provider declined the request/);
+  await rejected.waitFor();
+  const row = page.locator("tr").filter({ has: rejected });
+  assert.equal(await row.locator('[data-field="Cost"]').innerText(), "—");
+  assert.equal(await row.getByText(/Release confirmed/).count(), 0);
+  jobs[3] = failed;
   jobs[1] = {
     ...jobs[1],
     stage: "Processing on one GPU · wave 1",

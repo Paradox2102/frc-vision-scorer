@@ -84,13 +84,17 @@ type Run = ScorerProgress & {
   failed_at?: string;
   minutes: number;
   machine?: number | string;
+  create_rejected?: boolean;
   analysis_mode?: "standard" | "batch" | "parallel";
   config?: { auto_period_only?: boolean };
 
   deadline?: number;
+  timed_out?: boolean;
   upload_start?: number;
   upload_end?: number;
   model_source?: string;
+  sam3_download_error?: string;
+  scorer_error?: string;
   sam3_bytes?: number;
   sam3_total?: number;
   sam3_mbps?: number | null;
@@ -624,10 +628,12 @@ function ChooseGPU({
                   </strong>
                 )}
                 Estimates exclude storage and cleanup delays. Each timer starts
-                when its slot opens. Waiting is free. Queue approval expires
-                after 24 hours. Keep the scorer online until release is
-                confirmed. This sends the recording, event roster, models,
-                scorer and calibration to a temporary instance.
+                when its slot opens and includes setup, scoring and replay
+                transfer. Unfinished work is lost when the timer expires.
+                Waiting is free. Queue approval expires after 24 hours. Keep the
+                scorer online until release is confirmed. This sends the
+                recording, event roster, models, scorer and calibration to a
+                temporary instance.
               </Text>
               <RentalWarning offer={offer} />
               {rates.data && <TransferHint models={rates.data.models} />}
@@ -705,8 +711,43 @@ function ChooseGPU({
   );
 }
 
+function declined(j: Run) {
+  return j.create_rejected && !j.machine && !!j.released;
+}
+
 function SetupStatus({ job: j, now }: { job: Run; now: number }) {
   const stage = j.failed_at ?? j.stage;
+  if (declined(j))
+    return (
+      <Text size="xs">Provider declined the request. No rental started.</Text>
+    );
+  if (
+    j.stage === "Failed" &&
+    stage === "Checking availability and rate" &&
+    !j.rental_start &&
+    !j.timed_out
+  )
+    return (
+      <Text size="xs">
+        No rental started. Refresh rates and check availability.
+      </Text>
+    );
+  if (
+    j.timed_out ||
+    (j.stage === "Failed" &&
+      stage === "Processing match" &&
+      j.deadline != null &&
+      j.processing_end != null &&
+      j.processing_end >= j.deadline)
+  )
+    return (
+      <Text size="xs" c="orange">
+        {j.minutes} min limit reached. Allow more time for setup, scoring and
+        replay transfer.
+      </Text>
+    );
+  if (stage === "Processing match" && j.scorer_error)
+    return <Text size="xs">{j.scorer_error}</Text>;
   const local = stage === "Sending local SAM 3 checkpoint";
   if (stage === "Verifying SAM 3 download before rental")
     return (
@@ -719,7 +760,8 @@ function SetupStatus({ job: j, now }: { job: Run; now: number }) {
   if (stage === "Remote SAM 3 download failed")
     return (
       <Text size="xs">
-        The GPU could not verify the model. Local upload was not authorized.
+        {j.sam3_download_error ?? "The GPU could not verify the model."} Local
+        upload was not authorized.
       </Text>
     );
   const setup =
@@ -902,9 +944,10 @@ export function CloudHistory() {
               {list.map((j) => {
                 const end = j.finished ?? now;
                 const queued = j.stage === "Waiting";
-                const rental = j.rental_start
-                  ? (j.released ?? end) - j.rental_start
-                  : undefined;
+                const rental =
+                  j.rental_start && !declined(j)
+                    ? (j.released ?? end) - j.rental_start
+                    : undefined;
                 const cleanup = j.stage === "Cleanup required";
                 const deferred = j.stage === "Waiting for local scorer";
                 const canImport =
@@ -1107,7 +1150,9 @@ export function CloudHistory() {
                               : "Label status unavailable"}
                         </Text>
                       )}
-                      {!!j.released && <Text size="xs">Release confirmed</Text>}
+                      {!!j.released && !declined(j) && (
+                        <Text size="xs">Release confirmed</Text>
+                      )}
                       {cleanup && j.key_pending && (
                         <Text size="xs" c="red">
                           Temporary key removal pending

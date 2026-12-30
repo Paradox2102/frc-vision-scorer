@@ -191,6 +191,7 @@ def rental(request, monkeypatch):
         timeout=False,
         fail_delete=False,
         after_price=None,
+        pod_details={},
         name=JOB,
         ip="8.8.8.8",
         machine=123 if slug == "vast" else "pod-123",
@@ -271,13 +272,11 @@ def rental(request, monkeypatch):
                     "dph_total": state.after_price or state.price,
                 }
                 return ok(instances=[row] if state.visible else [], next_token=None)
-            assert path == "/pods"
-            if not params:
+            if path == "/pods" and not params:
                 return ok(
                     pods=[{"name": "other", "id": "abc"}],
                     pagination={"hasNextPage": True, "nextCursor": "next"},
                 )
-            assert params == {"cursor": "next"}
             row = {
                 "id": state.machine,
                 "name": state.name,
@@ -286,8 +285,19 @@ def rental(request, monkeypatch):
                 "cloud": "SECURE",
                 "dataCenterId": "US-KS-2",
                 "cost": state.after_price or state.price,
-                "ssh": {"direct": {"host": state.ip, "port": 16000}},
+                "ssh": {"direct": None, "proxy": None},
+                "runtime": None,
             }
+            if path == "/pods/pod-123":
+                assert state.visible and not params
+                return ok(
+                    **(
+                        row
+                        | {"ssh": {"direct": {"host": state.ip, "port": 16000}}}
+                        | state.pod_details
+                    )
+                )
+            assert path == "/pods" and params == {"cursor": "next"}
             return ok(
                 pods=[row] if state.visible else [],
                 pagination={"hasNextPage": False, "nextCursor": None},
@@ -349,6 +359,18 @@ def test_marketplace_lifecycle(rental):
     r.release()
     assert len(r.creates) == len(r.deletes) == 1
     assert r.job["released"] and not r.job["key_pending"] and not r.worker.key.exists()
+
+
+@pytest.mark.parametrize("rental", ["runpod"], indirect=True)
+@pytest.mark.parametrize(
+    "change", [{"id": "unrelated"}, {"name": "another-run"}, {"cost": 1.0}]
+)
+def test_runpod_checks_identity_and_rate_on_detail_response(rental, change):
+    rental.pod_details = change
+    with pytest.raises(RuntimeError, match="different rental|rate changed"):
+        rental.worker.create(rental.job.update)
+    rental.release()
+    assert rental.deletes == ["/pods/pod-123"]
 
 
 def test_reprice_before_or_after_launch(rental):

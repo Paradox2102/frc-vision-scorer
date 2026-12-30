@@ -20,6 +20,8 @@ from pathlib import Path
 from subprocess import CalledProcessError
 from urllib.parse import urlsplit
 
+from launcher.weights import required_weights
+
 from .cloud_provider import PROVIDERS
 from .jarvis import ROOT, ScorerBusy, pull, remote_cmd
 
@@ -27,6 +29,12 @@ BASE = ROOT / ".parallax-dev/cloud"
 END = {"Complete", "Cancelled", "Failed", "Skipped"}
 WAIT_IMPORT = "Waiting for local scorer"
 MODULE = "deploy.runpod.cloud_run"
+# Studio sends the current checkout, unlike the separate legacy pod CLI bundle.
+# These are also the only model files needed in the upload.
+CLOUD_WEIGHTS = frozenset(required_weights(local=True)) | {
+    "models/fuel_yolo26s.pt",
+    "models/fuel_launch_net.pt",
+}
 
 
 def save(job, **fields):
@@ -169,10 +177,8 @@ def scorer_url():
 
 def check_bundle(members, checkpoint):
     """Reject missing runtime files and Git LFS placeholders before renting."""
-    from .runpod_cli import WEIGHTS
-
-    required = ["frc/" + w.rel for w in WEIGHTS if w.required]
-    for name in required:
+    for rel in sorted(CLOUD_WEIGHTS):
+        name = "frc/" + rel
         path = members.get(name)
         if not path or not path.is_file() or path.stat().st_size < 4096:
             raise ValueError(f"Missing or unhydrated model: {name}")
@@ -286,10 +292,8 @@ def prepare(job, directory):
                 "deploy/runpod",
                 "scripts",
                 "tools",
-                "models",
-                "runs",
                 "data/field",
-                "data/teacher/models",
+                *sorted(CLOUD_WEIGHTS),
                 "pyproject.toml",
             ],
             cwd=ROOT,
@@ -425,6 +429,20 @@ def verify_download(inputs, allow_local, update):
 
 
 LOCAL_UPLOAD_TIMEOUT = 2400
+# The multi-GB checkpoint competes with the scorer installer for bandwidth.
+# Give an active download time to finish, but stop a stalled transfer early.
+CDN_TIMEOUT = 900
+CDN_ERRORS = {
+    6: "The GPU could not resolve the model host.",
+    7: "The GPU could not connect to the model host.",
+    18: "The model download was incomplete.",
+    22: "The model host rejected the GPU download.",
+    23: "The GPU could not save the model.",
+    28: "The GPU download stalled or timed out.",
+    60: "The GPU could not verify the model host certificate.",
+    90: "The downloaded model failed verification or installation.",
+    255: "The SSH connection failed during model download.",
+}
 
 
 def upload_checkpoint(ssh, checkpoint, verify, update):
@@ -487,11 +505,15 @@ def send_inputs(ssh, inputs, update):
     fetch = None
     try:
         if url:
+            started = time.monotonic()
             fetch = subprocess.Popen(
                 remote_cmd(
                     ssh,
-                    "umask 077; curl -qsf --max-time 240 --config - -o /home/sam3.cdn && "
-                    + verify("/home/sam3.cdn"),
+                    "umask 077; curl -qsf --proto =https --connect-timeout 20 "
+                    "--speed-time 60 --speed-limit 32768 --retry 2 --retry-max-time 90 "
+                    f"--max-time {CDN_TIMEOUT} --config - -o /home/sam3.cdn || exit $?; "
+                    + verify("/home/sam3.cdn")
+                    + " || exit 90",
                 ),
                 stdin=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -501,11 +523,19 @@ def send_inputs(ssh, inputs, update):
         upload_inputs(ssh, bundle)
         if fetch:
             try:
-                if fetch.wait(timeout=300) == 0:
+                remaining = CDN_TIMEOUT + 60 - (time.monotonic() - started)
+                code = fetch.wait(timeout=max(0, remaining))
+                if code == 0:
                     update(model_source="Verified CDN", sam3_verified=True)
                     return
             except subprocess.TimeoutExpired:
-                pass
+                code = 28
+            # Emit only a local diagnostic, never curl output or the signed URL.
+            update(
+                sam3_download_error=CDN_ERRORS.get(
+                    code, "Remote model download failed."
+                )
+            )
     finally:
         if fetch and fetch.poll() is None:
             fetch.kill()
@@ -592,6 +622,24 @@ def process(job, ssh, bundle, update):
     process_one(job, ssh, update)
 
 
+def scorer_failure(record):
+    """Only expose local messages. Remote errors can include private inputs."""
+    error = str(record.get("error", "")).lower() if isinstance(record, dict) else ""
+    if "invalid load key" in error:
+        return "The scorer could not load model weights. Check Git LFS before retrying."
+    if "cuda out of memory" in error:
+        return "The GPU ran out of memory. Try a GPU with more VRAM."
+    if error.startswith("submit failed"):
+        return "The remote scorer could not start the video submission."
+    if error.startswith("event load failed"):
+        return "The remote scorer could not load the event."
+    if error.startswith("server busy"):
+        return "The remote scorer was busy with another match."
+    if isinstance(record, dict) and record.get("status") == "done":
+        return "The remote run ended but its result could not be verified."
+    return "The remote scorer stopped before returning a verified result."
+
+
 def process_one(job, ssh, update):
     from .cloud_pool import progress_fields
 
@@ -603,6 +651,15 @@ def process_one(job, ssh, update):
         ENV
         + f"./parallax dev run {job['match']} --name {job['id']} --config-json {config}"
     )
+
+    def read_record():
+        raw = subprocess.check_output(
+            remote_cmd(ssh, f"cat /home/frc/.parallax-dev/runs/{job['id']}/job.json"),
+            timeout=10,
+            stderr=subprocess.DEVNULL,
+        )
+        return json.loads(raw)
+
     # Poll the same atomic job record used by the reference CLI. Monitoring
     # can fail independently of the match (e.g. before the first record).
     with subprocess.Popen(remote_cmd(ssh, cmd)) as remote:
@@ -612,18 +669,17 @@ def process_one(job, ssh, update):
                     remote.wait(timeout=15)
                 except subprocess.TimeoutExpired:
                     try:
-                        raw = subprocess.check_output(
-                            remote_cmd(
-                                ssh,
-                                f"cat /home/frc/.parallax-dev/runs/{job['id']}/job.json",
-                            ),
-                            timeout=10,
-                        )
-                        fields = progress_fields(job, json.loads(raw))
+                        fields = progress_fields(job, read_record())
                     except (ValueError, subprocess.SubprocessError, OSError):
                         fields = {"poll_failed": True}
                     update(**fields)
             if remote.returncode:
+                # Submission can fail before the first 15-second progress poll.
+                try:
+                    record = read_record()
+                except (ValueError, subprocess.SubprocessError, OSError):
+                    record = None
+                update(scorer_error=scorer_failure(record))
                 raise RuntimeError("Remote scorer failed")
         finally:
             if remote.poll() is None:
@@ -874,7 +930,10 @@ def work(job):
             update(**fields)
 
     def check(*_):
-        if (directory / "cancel").exists() or time.time() >= job["deadline"]:
+        if (directory / "cancel").exists():
+            raise Stopped()
+        if time.time() >= job["deadline"]:
+            job["timed_out"] = True
             raise Stopped()
         signal.alarm(2)
 

@@ -101,6 +101,7 @@ def test_lifecycle(api, monkeypatch, outcome):
     if outcome == "timeout":
         job["deadline"] = 0
     runs.work(job)
+    assert runs.history()[0].get("timed_out", False) == (outcome == "timeout")
     assert (
         events
         == (
@@ -1095,22 +1096,27 @@ def test_cloud_origin_is_loopback_and_uses_scorer_port(monkeypatch, api, watcher
 
 
 def test_bundle_blocks_missing_files_and_lfs_pointers(tmp_path):
-    from deploy.runpod.runpod_cli import WEIGHTS
-
     real = tmp_path / "hydrated"
     real.write_bytes(b"x" * 4096)
     pointer = tmp_path / "pointer"
     pointer.write_text("version https://git-lfs.github.com/spec/v1\n")
-    members = {"frc/" + w.rel: real for w in WEIGHTS if w.required}
+    members = {"frc/" + rel: real for rel in runs.CLOUD_WEIGHTS}
     with pytest.raises(ValueError, match="runtime file"):
         runs.check_bundle(members, real)
     with pytest.raises(ValueError, match="SAM 3"):
         runs.check_bundle(members, pointer)
-    key = "frc/data/teacher/models/frc_judge_e4b_v3.tar"
-    for missing in [None, pointer]:
-        members[key] = missing
-        with pytest.raises(ValueError, match="frc_judge_e4b_v3"):
-            runs.check_bundle(members, real)
+    for rel in (
+        "runs/train/det_v5_yolo26l_1280/weights/best.pt",
+        "runs/train/det_v5_rtdetrl_1024/weights/best.pt",
+        "data/teacher/models/frc_judge_e4b_v3.tar",
+        "models/fuel_yolo26s.pt",
+        "models/fuel_launch_net.pt",
+    ):
+        key = "frc/" + rel
+        assert key in members
+        for missing in [None, pointer]:
+            with pytest.raises(ValueError, match="unhydrated model"):
+                runs.check_bundle(members | {key: missing}, real)
 
 
 def test_swarm_import_uses_isolated_scorer_port(monkeypatch):
@@ -1328,8 +1334,6 @@ def test_interrupted_receipt_never_creates_replacement(api, monkeypatch):
 def test_preflight_local_only(api, monkeypatch, tmp_path):
     import huggingface_hub
 
-    from deploy.runpod.runpod_cli import WEIGHTS
-
     endpoint = "/api/cloud/model-preflight"
     monkeypatch.setattr(runs, "ROOT", tmp_path)
     monkeypatch.setattr(runs, "model_url", lambda *_: pytest.fail("signed a download"))
@@ -1340,14 +1344,18 @@ def test_preflight_local_only(api, monkeypatch, tmp_path):
     monkeypatch.delenv("SAM3_CHECKPOINT", raising=False)
     monkeypatch.setenv("HF_HUB_OFFLINE", "true")
     assert api.get(endpoint).json()["blocked"] == ["weights", "checkpoint"]
-    for spec in WEIGHTS:
-        if spec.required:
-            weight = tmp_path / spec.rel
-            weight.parent.mkdir(parents=True, exist_ok=True)
-            weight.write_bytes(bytes(4096))
+    for rel in runs.CLOUD_WEIGHTS:
+        weight = tmp_path / rel
+        weight.parent.mkdir(parents=True, exist_ok=True)
+        weight.write_bytes(bytes(4096))
     monkeypatch.setenv("HF_HUB_OFFLINE", "0")
     assert api.get(endpoint).json()["blocked"] == []
     assert not api.get(endpoint).json()["cache_ready"]
+    for detector in ("det_v5_yolo26l_1280", "det_v5_rtdetrl_1024"):
+        weight = tmp_path / "runs/train" / detector / "weights/best.pt"
+        weight.write_text("version https://git-lfs.github.com/spec/v1\n")
+        assert api.get(endpoint).json()["blocked"] == ["weights"]
+        weight.write_bytes(bytes(4096))
     secret = tmp_path / "never-return-path.pt"
     monkeypatch.setenv("SAM3_CHECKPOINT", str(secret))
     result = api.get(endpoint)
@@ -1358,7 +1366,7 @@ def test_preflight_local_only(api, monkeypatch, tmp_path):
     ready = api.get(endpoint).json()
     assert ready["blocked"] == [] and ready["offline"] and ready["cache_ready"]
     assert ready["checkpoint_bytes"] == 8192
-    assert ready["weights_bytes"] == 4096 * sum(w.required for w in WEIGHTS)
+    assert ready["weights_bytes"] == 4096 * len(runs.CLOUD_WEIGHTS)
     monkeypatch.delenv("SAM3_CHECKPOINT")
     monkeypatch.setattr(
         huggingface_hub,
@@ -1444,6 +1452,41 @@ def test_sam3_probe(tmp_path, monkeypatch, outcome):
         assert packets == [
             ("GET", {"Range": "bytes=0-65535", "Accept-Encoding": "identity"})
         ]
+
+
+@pytest.mark.parametrize("code", [22, 28, 90, 255, 17])
+def test_cdn_failure_only_reports_safe_diagnostic(tmp_path, monkeypatch, code):
+    import sys
+
+    def local_child(ssh, command):
+        assert "private-fixture" not in command
+        assert "--max-time 900" in command and "--speed-time 60" in command
+        assert "--retry 2" in command and "sha256sum --check" in command
+        return [
+            sys.executable,
+            "-c",
+            (
+                "import sys; assert b'private-fixture' in "
+                f"sys.stdin.buffer.read(); sys.exit({code})"
+            ),
+        ]
+
+    monkeypatch.setattr(runs, "remote_cmd", local_child)
+    status = {}
+    inputs = (
+        [],
+        tmp_path / "unused",
+        "digest",
+        "https://cdn.hf.co/file?private-fixture",
+        False,
+    )
+    with pytest.raises(RuntimeError, match="fallback not approved"):
+        runs.send_inputs([], inputs, status.update)
+    assert status["stage"] == "Remote SAM 3 download failed"
+    assert status["sam3_download_error"] == runs.CDN_ERRORS.get(
+        code, "Remote model download failed."
+    )
+    assert "private-fixture" not in str(status)
 
 
 @pytest.mark.parametrize("outcome", ["timeout", "checksum", "cancel"])
@@ -1537,6 +1580,36 @@ def test_scorer_progress_scales_and_stale_polls(monkeypatch):
     monkeypatch.setattr(pool.subprocess, "check_output", failed)
     pool.poll([], active)
     assert task["poll_failed"]
+
+
+@pytest.mark.parametrize(
+    ("record", "hint"),
+    [
+        ('{"error":"submit failed: invalid load key private-data"}', "Git LFS"),
+        ('{"error":"submit failed: private-data"}', "video submission"),
+        ('{"error":"CUDA out of memory private-data"}', "VRAM"),
+        ('{"status":"done"}', "could not be verified"),
+        ("private-data", "stopped"),
+        (None, "stopped"),
+    ],
+)
+def test_fast_failure_reports_only_safe_diagnostics(monkeypatch, record, hint):
+    import sys
+
+    def read(*args, **kwargs):
+        if record is None:
+            raise subprocess.TimeoutExpired("private-data", 10)
+        return record
+
+    monkeypatch.setattr(
+        runs, "remote_cmd", lambda *_: [sys.executable, "-c", "raise SystemExit(1)"]
+    )
+    monkeypatch.setattr(runs.subprocess, "check_output", read)
+    job = {"match": "2026cur_qm8", "id": "test", "config": {}}
+    with pytest.raises(RuntimeError, match="Remote scorer failed"):
+        runs.process_one(job, [], job.update)
+    assert hint in job["scorer_error"]
+    assert "private-data" not in str(job)
 
 
 def test_single_monitor_preserves_phase_on_missing_poll(monkeypatch):

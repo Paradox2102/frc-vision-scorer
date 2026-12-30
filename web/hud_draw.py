@@ -492,6 +492,22 @@ def camera_panel(name: str, panel: np.ndarray, entries, flags: HudFlags,
     return out
 
 
+def _resize_panel(src: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+    """Use OpenCV's generic fixed-point linear kernel for BGR HUD panels."""
+    h, w = src.shape[:2]
+    if size == (w, h):
+        return src
+    if (size[0] * 2, size[1] * 2) == (w, h):
+        # OpenCV uses a rounded 2x2 box average for exact half-size BGR.
+        return cv2.resize(src, size, interpolation=cv2.INTER_AREA)
+    # ARM's specialized 1–4 channel kernels round differently from the generic
+    # kernel. Two unused channels select the same arithmetic on both CPUs
+    # without changing OpenCV's global optimization settings for other jobs.
+    padding = np.zeros((*src.shape[:2], 2), dtype=src.dtype)
+    padded = cv2.merge((src, padding))
+    return cv2.resize(padded, size, interpolation=cv2.INTER_LINEAR)[:, :, :3]
+
+
 def compose(annotated_frame, radar_img, camera_panels) -> np.ndarray:
     """Stack a larger field/corner-camera dashboard below the main view."""
     ah, aw = annotated_frame.shape[:2]
@@ -507,7 +523,7 @@ def compose(annotated_frame, radar_img, camera_panels) -> np.ndarray:
         if sh <= 0 or sw <= 0 or w <= 0 or h <= 0:
             return
         scale = min(w / sw, h / sh, max_upscale)
-        out = cv2.resize(src, (max(1, int(sw * scale)), max(1, int(sh * scale))))
+        out = _resize_panel(src, (max(1, int(sw * scale)), max(1, int(sh * scale))))
         ox = x + max(0, (w - out.shape[1]) // 2)
         oy = y + max(0, (h - out.shape[0]) // 2)
         dst[oy:oy + out.shape[0], ox:ox + out.shape[1]] = out

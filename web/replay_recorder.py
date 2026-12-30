@@ -92,13 +92,18 @@ class ReplayRecorder:
             writer.release()
         raise RuntimeError("Could not open ffmpeg or an OpenCV VideoWriter (avc1/mp4v)")
 
-    def add_frame(self, frame: np.ndarray, record: dict, draw: Optional[dict] = None) -> None:
+    def add_frame(self, frame: Optional[np.ndarray], record: dict, draw: Optional[dict] = None) -> None:
         """Encode ``frame`` (unless metadata-only), append ``record`` to the
         meta frames and, when given, ``draw`` as this frame's draw-list line
         (its ``"i"`` is set to the replay frame index)."""
         if not self.is_open:
             raise RuntimeError("add_frame called before open_lazy")
-        if frame.shape[:2] != (self.height, self.width):
+        # After the two thumbnail candidates, a post-render job only
+        # needs the draw list. A live encoder must always receive pixels.
+        if frame is None:
+            if self.record_video or len(self.frames) < 2 or draw is None:
+                raise ValueError("Missing required replay frame")
+        elif frame.shape[:2] != (self.height, self.width):
             frame = cv2.resize(frame, (self.width, self.height))
         if not self.record_video:
             pass

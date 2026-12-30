@@ -43,6 +43,7 @@ from web.field.fuel_launch import (
     _yellow_candidates,
     ge_u8,
     interlace_vote,
+    moving_pixels,
     is_interlaced_frame,
     sparse_components,
 )
@@ -773,7 +774,7 @@ class AirborneBallTracker:
 
         # Fast uint8 BGR yellow superset pre-filter before full HSV+Lab scoring
         moving = ge_u8(diff, cfg.motion_diff_min) & (allow > 0) & _yellow_candidates(b_roi)
-        my_i, mx_i = np.nonzero(moving)
+        my_i, mx_i = moving_pixels(moving)
         if len(mx_i) == 0:
             return []
 

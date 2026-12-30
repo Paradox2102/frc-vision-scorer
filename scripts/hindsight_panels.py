@@ -78,6 +78,7 @@ def add_corner_reads(packet, extra):
     if (
         packet["version"] != 1
         or extra["version"] != 2
+        or packet.get("sampled_frames") != extra.get("sampled_frames")
         or extra.get("corner_search") != CORNER_SEARCH
         or extra["views"] != {k: packet["views"][k] for k in VIEWS if k != "main"}
         or not same_fps(extra["fps"], packet["fps"])
@@ -179,6 +180,7 @@ def extract(
     step=6,
     device="cuda",
     corner_search=False,
+    source_frames=None,
     coverage_frames=None,
     robot_weights=None,
 ):
@@ -200,6 +202,16 @@ def extract(
     }
     options = {}
     target = None
+    if source_frames is not None:
+        target = set(source_frames)
+        if (
+            coverage_frames is not None
+            or not target
+            or any(type(t) is not int or t < 0 for t in target)
+            or sorted(target) != source_frames
+        ):
+            raise ValueError("Expected ordered tracker frames for native panel reads")
+        info.update(sampled_frames=source_frames)
     if coverage_frames is not None:
         # The tracker may restart its stride at a nonzero offset in each period.
         target = set(coverage_frames)
@@ -221,7 +233,7 @@ def extract(
     if robot_weights is not None:
         from ultralytics import YOLO
 
-        if target is None or not robot_weights.is_file():
+        if coverage_frames is None or not robot_weights.is_file():
             raise ValueError("Use a local robot checkpoint with a coverage scan")
         info["robot_weights"] = h.file_hash(robot_weights)
         detector = YOLO(str(robot_weights))
@@ -279,7 +291,7 @@ def main():
     p.add_argument("--out", type=h.private, required=True)
     p.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     a = p.parse_args()
-    m, _ = capture.load_bundle(a.bundle)
+    m, bundle = capture.load_bundle(a.bundle)
     if h.file_hash(a.video) != m["video_sha256"]:
         raise ValueError("wrong video")
     roster = {
@@ -292,6 +304,7 @@ def main():
         a.out,
         step=m["skip"],
         device=a.device,
+        source_frames=[row["frame_num"] for row in bundle["delivered"][0]],
     )
 
 

@@ -39,6 +39,7 @@ def add_commands(parser):
         "--min-vram", type=int, help="Minimum GB (default 24, training 48)"
     )
     plan.add_argument("--max-hourly", type=float, help="Maximum USD per hour")
+    plan.add_argument("--jarvis-vm", action="store_true", help="Compare Jarvis VMs instead of containers")
     plan.add_argument(
         "--allow-spot", action="store_true", help="Include interruptible GPUs"
     )
@@ -214,6 +215,22 @@ def request(base, route, body=None):
         ) from None
 
 
+def check_calibration(base, event):
+    status = request(base, f"/api/calibration/auto/status?event={event}")
+    versions = request(base, f"/api/calibration/versions?event={event}")["versions"]
+    if (
+        status["running"]
+        or not versions
+        or any(
+            camera.get("status") in ("running", "ready", "failed")
+            for camera in status["cameras"].values()
+        )
+    ):
+        raise ValueError(
+            f"Finish calibration for {event} at {base}/calibrate, check all views and retry."
+        )
+
+
 def ready(base, match):
     event = match.split("_")[0]
     if request(base, "/api/job/active").get("job_id"):
@@ -229,19 +246,7 @@ def ready(base, match):
         raise ValueError(
             f"Missing match or roster for {match}. Check the event in the scorer."
         )
-    status = request(base, f"/api/calibration/auto/status?event={event}")
-    versions = request(base, f"/api/calibration/versions?event={event}")["versions"]
-    if (
-        status["running"]
-        or not versions
-        or any(
-            camera.get("status") in ("running", "ready", "failed")
-            for camera in status["cameras"].values()
-        )
-    ):
-        raise ValueError(
-            f"Finish calibration for {event} at {base}/calibrate, check all views and retry."
-        )
+    check_calibration(base, event)
     return {k["name"]: k["effective"] for k in request(base, "/api/settings")["knobs"]}
 
 

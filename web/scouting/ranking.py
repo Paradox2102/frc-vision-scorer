@@ -44,8 +44,8 @@ def expected_seconds(year: int) -> dict:
             "all": float(s.auto_s) + float(s.teleop_s)}
 
 
-def team_tracks(matches: list, params: dict):
-    """Yield (md, team, alliance, station, Track | None) for every lineup team of
+def team_rows(matches: list):
+    """Yield (md, team, alliance, station, TeamMatch | None) for every lineup team of
     every match (None = in the lineup but never labelled). Builds each team's OWN
     rows only, so a team in ``md.excluded_teams`` (registry exclude_dead) is
     skipped; the match keeps it for everything else."""
@@ -57,10 +57,13 @@ def team_tracks(matches: list, params: dict):
             la, ls = md.station_of(team)
             alliance = (tm.alliance if tm else None) or la
             station = (tm.station if tm else None) or ls
-            tr = None
-            if tm is not None and tm.samples:
-                tr = cached_track(tm, alliance or "blue", md.year, params)
-            yield md, team, alliance, station, tr
+            yield md, team, alliance, station, tm
+
+
+def team_tracks(matches: list, params: dict):
+    for md, team, alliance, station, tm in team_rows(matches):
+        tr = cached_track(tm, alliance or "blue", md.year, params) if tm and tm.samples else None
+        yield md, team, alliance, station, tr
 
 
 def cached_track(tm, alliance: str, year: int, params: dict):
@@ -129,12 +132,12 @@ MOTION_LEGEND = (
     "positions longer than {held_s:g} s are stalled tracking: if the robot is "
     "still within {held_settle_m:g} m of that spot when tracking resumes it sat "
     "still (counted as stationary), otherwise those seconds are unknown and "
-    "excluded. A match counts only with >= {min_tracked_s:g} s of valid "
-    "tracking; fewer than {min_matches} counted matches = low data.")
+    "excluded. A match counts only with >= {min_tracked_s:g} s of {support}. "
+    "Fewer than {min_matches} counted matches = low data.")
 
 
-def motion_legend(params: dict) -> str:
+def motion_legend(params: dict, *, observed=False) -> str:
     p = {**COMMON_DEFAULTS, **params}
-    return MOTION_LEGEND.format(**{k: p[k] for k in ("smooth_s", "speed_window_s", "gap_s",
+    return MOTION_LEGEND.format(support="observed speed" if observed else "valid tracking", **{k: p[k] for k in ("smooth_s", "speed_window_s", "gap_s",
                                                     "held_s", "held_settle_m", "min_tracked_s",
                                                     "min_matches")})

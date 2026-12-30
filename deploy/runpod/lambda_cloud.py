@@ -78,11 +78,14 @@ def throttle(path):
         json.dump([now, now if path == LAUNCH else launch], file)
 
 
-def request(method, path, body=None, params=None):
+def request(method, path, body=None, params=None, *, before_send=None):
     secret = token()
     if not secret:
         raise Unavailable("Set LAMBDA_API_KEY in the private root .env file.")
     throttle(path)
+    # Waiting for another worker's launch slot can outlast approval.
+    if before_send:
+        before_send()
     try:
         response = httpx.request(
             method,
@@ -167,15 +170,19 @@ def verify(row, name, offer, mid=None):
 
 def launch(name, key, offer, update):
     pub = key.with_suffix(".pub").read_text().strip()
-    registered = request("POST", "/ssh-keys", {"name": name, "public_key": pub})["data"]
+    registered = request(
+        "POST",
+        "/ssh-keys",
+        {"name": name, "public_key": pub},
+        before_send=lambda: update(lambda_registering=True),
+    )["data"]
     if registered["name"] != name:
         raise ValueError("Unexpected Lambda SSH key")
-    update(lambda_key=resource_id(registered["id"]))
+    update(lambda_key=resource_id(registered["id"]), lambda_registering=False)
     if not any(
         offer == {k: v for k, v in row.items() if k != "available"} for row in rates()
     ):
         raise ValueError("Lambda Cloud price or capacity changed")
-    update(stage="Provisioning GPU", rental_start=time.time())
     # Never retry a POST after a lost response. Recovery looks up the unique name and key.
     reply = request(
         "POST",
@@ -186,6 +193,7 @@ def launch(name, key, offer, update):
             "instance_type_name": offer["sku"],
             "ssh_key_names": [name],
         },
+        before_send=lambda: update(stage="Provisioning GPU", rental_start=time.time()),
     )
     (mid,) = reply["data"]["instance_ids"]
     update(machine=resource_id(mid))
@@ -215,8 +223,28 @@ def instances():
         params["page_token"] = page["page_token"]
 
 
-def terminate(job, update):
+def matching_keys(job, pub):
+    keys = [
+        row for row in request("GET", "/ssh-keys")["data"] if row["name"] == job["id"]
+    ]
+    if len(keys) > 1:
+        raise ValueError("Ambiguous Lambda SSH key")
+    for row in keys:
+        kid = resource_id(row["id"])
+        parts = pub.read_text().split()
+        if (
+            kid != job.get("lambda_key", kid)
+            or len(parts) < 2
+            or row["public_key"].split()[:2] != parts[:2]
+        ):
+            raise ValueError("Lambda SSH key ownership mismatch")
+    return keys
+
+
+def terminate(job, update, pub):
     name, mid = job["id"], job.get("machine")
+    stopping = bool(mid and job.get("lambda_stopping") == mid)
+    requested = False
     empty = 0
     for _ in range(30):
         try:
@@ -227,19 +255,32 @@ def terminate(job, update):
             ]
             if not matches:
                 empty += 1
-                if empty >= (2 if mid else 8):
+                # Launch can become visible well after a POST timeout. An
+                # empty account/list is only evidence after a verified stop.
+                if stopping and empty >= 2:
                     update(released=time.time())
                     return
+                if empty >= 8:
+                    raise RuntimeError("Lambda launch outcome still unknown")
             else:
                 empty = 0
                 (row,) = matches
-                mid = verify(row, name, job["offer"], mid)
+                candidate = verify(row, name, job["offer"], mid)
+                if not mid and not matching_keys(job, pub):
+                    raise ValueError("Cannot verify Lambda launch identity")
+                mid = candidate
                 update(machine=mid)
                 if row["status"] in {"terminated", "preempted"}:
                     update(released=time.time())
                     return
-                if row["status"] != "terminating":
+                # If a previous cleanup pass timed out and the verified VM
+                # is still active, allow one more stop on this pass.
+                if row["status"] != "terminating" and not requested:
                     request("POST", TERMINATE, {"instance_ids": [mid]})
+                    requested = True
+                if not stopping:
+                    update(lambda_stopping=mid)
+                    stopping = True
         except Unavailable:
             empty = 0
         time.sleep(5)
@@ -247,21 +288,27 @@ def terminate(job, update):
 
 
 def release(job, key, update):
+    pub = key.with_suffix(".pub")
     if job.get("rental_start") and not job.get("released"):
-        terminate(job, update)
+        terminate(job, update, pub)
     if job.get("key_pending"):
         name = job["id"]
-        pub = key.with_suffix(".pub")
-        for row in request("GET", "/ssh-keys")["data"]:
-            if row["name"] != name:
-                continue
+        keys = matching_keys(job, pub)
+        if not keys and (
+            job.get("lambda_registering")
+            or (
+                job.get("lambda_key") and job["lambda_key"] != job.get("lambda_deleted")
+            )
+        ):
+            raise RuntimeError("Lambda key registration outcome still unknown")
+        for row in keys:
             kid = resource_id(row["id"])
-            if (
-                kid != job.get("lambda_key", kid)
-                or row["public_key"].split()[:2] != pub.read_text().split()[:2]
-            ):
-                raise ValueError("Lambda SSH key ownership mismatch")
+            if not job.get("lambda_key"):
+                update(lambda_key=kid, lambda_registering=False)
             request("DELETE", "/ssh-keys/" + kid)
+            update(lambda_deleted=kid)
+        if any(row["name"] == name for row in request("GET", "/ssh-keys")["data"]):
+            raise RuntimeError("Lambda key removal pending")
         update(key_pending=False)
     key.unlink(missing_ok=True)
     key.with_suffix(".pub").unlink(missing_ok=True)

@@ -66,7 +66,7 @@ def _samples(xy, alliance, seed):
         t = round(20.0 + i * DT, 6)
         ax, ay = (L - x, W - y) if alliance == "red" else (x, y)
         out.append(Sample(frame_num=1000 + i, t_match=t, period="teleop", remaining=round(160.0 - t, 6),
-                          x=float(x), y=float(y), ax=float(ax), ay=float(ay), dt=DT,
+                          x=float(x), y=float(y), ax=float(ax), ay=float(ay), dt=DT, evidence="measured", confirmed=True,
                           slot=("R" if alliance == "red" else "B") + "1", alliance=alliance))
     return out
 

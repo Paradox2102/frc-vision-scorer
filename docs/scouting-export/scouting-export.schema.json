@@ -1709,6 +1709,10 @@
         "team_number": {
           "type": "integer"
         },
+        "observed_frac": {
+          "$ref": "#/$defs/nullableFraction",
+          "description": "v2 share of game time with usable speed across included matches."
+        },
         "tracked_s_per_match": {
           "$ref": "#/$defs/nullableNumber",
           "description": "Valid tracked seconds per counted match."
@@ -1744,6 +1748,15 @@
               "held_s"
             ],
             "properties": {
+              "observed_frac": {
+                "$ref": "#/$defs/nullableFraction"
+              },
+              "evidence": {
+                "type": "object",
+                "description": "v2 game seconds by position evidence. Observed seconds are the subset of measured time with usable speed.",
+                "required": ["measured_s", "tentative_s", "estimated_s", "coasting_s", "unknown_s", "observed_s"],
+                "additionalProperties": {"type": "number", "minimum": 0}
+              },
               "tracked_s": {
                 "type": "number",
                 "minimum": 0,
@@ -1788,10 +1801,10 @@
                 ],
                 "properties": {
                   "moving_s": {
-                    "type": "number"
+                    "$ref": "#/$defs/nullableNumber"
                   },
                   "stationary_s": {
-                    "type": "number"
+                    "$ref": "#/$defs/nullableNumber"
                   },
                   "moving_frac": {
                     "$ref": "#/$defs/nullableFraction"
@@ -1845,7 +1858,7 @@
       ],
       "properties": {
         "metric_version": {
-          "const": 1
+          "enum": [1, 2]
         },
         "score_key": {
           "const": "avg_speed_mps"

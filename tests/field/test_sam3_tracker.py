@@ -306,6 +306,10 @@ def test_sam3_adapter_translates_box_and_stream_contract(tmp_path):
     assert frame_idx == 0
     assert obj_ids.tolist() == [7]
     assert tuple(masks.shape) == (1, 8, 10)
+    assert masks.element_size() == 1
+    expected = np.zeros((1, 8, 10), dtype=bool)
+    expected[0, 2:6, 3:8] = True
+    np.testing.assert_array_equal((masks > 0).cpu().numpy(), expected)
     assert masks[0, 2:6, 3:8].all()
     # Observed mask refreshed the carry-over box for chunk-boundary re-seeds.
     seen_idx, bbox = state["last_box"][7]
@@ -1100,6 +1104,31 @@ def _skip_state(n=4):
     import torch
     return {"input_batch": _ns(img_batch=torch.zeros(n, 3, 4, 4)),
             "feature_cache": {}}
+
+
+def test_shared_encoder_uses_identical_cache_contract_in_both_directions():
+    from web.field.sam3_tracker import install_skip_detector_heads
+
+    model = _SkipModel()
+    calls = []
+
+    def encode(owner, state, index, reverse):
+        assert owner is model
+        calls.append((index, reverse))
+        return model._fpn, model._pos
+
+    model._frc_shared_encoder = _ns(frame=encode)
+    assert install_skip_detector_heads(model)
+    st = _skip_state()
+    for frame, reverse in [(0, False), (1, False), (1, False), (0, True)]:
+        model._prepare_backbone_feats(st, frame, reverse)
+        assert list(st["feature_cache"]) == [frame]
+        output = st["feature_cache"][frame][1]["tracker_backbone_out"]
+        assert output["vision_features"] is model._fpn[-1]
+        assert output["backbone_fpn"] is model._fpn
+        assert output["vision_pos_enc"] is model._pos
+    assert calls == [(0, False), (1, False), (0, True)]
+    assert not model.forward_calls and not model.orig_calls
 
 
 def test_skip_detector_heads_install_matches_upstream_cache_entry():

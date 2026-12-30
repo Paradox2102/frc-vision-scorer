@@ -82,7 +82,7 @@ import numpy as np
 
 from web.device import best_device, gpu_memory_used_gib
 from web.field import sam3_mps
-from web.field.mask_tracker import MaskFieldTracker
+from web.field.mask_tracker import MaskFieldTracker, mask_to_box
 
 # A Mac has an Apple GPU only. This must run before the first `import sam3`.
 if sys.platform == "darwin":
@@ -486,6 +486,19 @@ def install_skip_detector_heads(model: Any) -> bool:
         if frame_idx in feature_cache:
             return
         img = input_batch.img_batch[frame_idx]
+        shared = getattr(model, "_frc_shared_encoder", None)
+        if shared is not None:
+            levels, positions = shared.frame(model, inference_state, frame_idx, reverse)
+            feature_cache[frame_idx] = (
+                img,
+                {"tracker_backbone_out": {
+                    "vision_features": levels[-1],
+                    "vision_pos_enc": positions,
+                    "backbone_fpn": levels,
+                }},
+            )
+            feature_cache.pop(frame_idx + (1 if reverse else -1), None)
+            return
         image = img.unsqueeze(0).to(dtype=torch.float32, device=model.device)
         bb = model.detector.backbone.forward_image(image)
         sam2_out = bb.get("sam2_backbone_out") if isinstance(bb, dict) else None
@@ -602,15 +615,23 @@ def _make_threaded_loader(orig: Any, workers: int) -> Any:
         img_mean = torch.tensor(img_mean, dtype=torch.float16)[:, None, None]
         img_std = torch.tensor(img_std, dtype=torch.float16)[:, None, None]
 
-        images = torch.zeros(num_frames, 3, image_size, image_size,
+        # Each task owns one destination slice. Returning just the dimensions
+        # prevents an early slow JPEG from queuing a chunk of float32 tensors
+        # behind it. The caller only normalizes after every copy has completed.
+        images = torch.empty(num_frames, 3, image_size, image_size,
                              dtype=torch.float16)
         video_height, video_width = None, None
         pool = _frame_load_pool(workers)
         load_one = io_utils._load_img_as_tensor
-        for n, (img, video_height, video_width) in enumerate(
-            pool.map(lambda p: load_one(p, image_size), img_paths)
-        ):
-            images[n] = img
+
+        @torch.inference_mode()  # the caller's context is thread-local
+        def load_into(n):
+            img, height, width = load_one(img_paths[n], image_size)
+            images[n].copy_(img)
+            return height, width
+
+        for video_height, video_width in pool.map(load_into, range(num_frames)):
+            pass  # keep the last frame's dimensions, as upstream does
         if not offload_video_to_cpu:
             gpu = best_device()
             images = images.to(gpu)
@@ -689,10 +710,10 @@ def _probe_image_size(path: str) -> tuple[int, int]:
 
 def _mask_bbox(mask: np.ndarray) -> tuple[float, float, float, float] | None:
     """xyxy bbox of a binary mask, or None when empty."""
-    ys, xs = np.nonzero(mask)
-    if ys.size == 0:
+    box = mask_to_box(mask)
+    if box is None:
         return None
-    return float(xs.min()), float(ys.min()), float(xs.max() + 1), float(ys.max() + 1)
+    return float(box[0]), float(box[1]), float(box[2]), float(box[3])
 
 
 class Sam3PredictorAdapter:
@@ -1191,10 +1212,14 @@ class Sam3PredictorAdapter:
                 if bbox is not None:
                     state["last_box"][int(oid)] = (global_idx, bbox)
 
+            # SAM 3 already returns binary masks on CPU. All consumers
+            # threshold at zero, so avoid expanding every pixel to float32.
+            # Use uint8 rather than bool for torch's scalar comparison.
+            mask_dtype = torch.uint8 if masks.dtype == np.bool_ else torch.float32
             yield (
                 global_idx,
                 obj_ids,
-                torch.as_tensor(masks, dtype=torch.float32),
+                torch.as_tensor(masks, dtype=mask_dtype),
                 probs,
             )
 
@@ -1298,11 +1323,17 @@ class Sam3FieldTracker(MaskFieldTracker):
             else:
                 from sam3.model_builder import build_sam3_video_predictor
 
-                predictor = build_on_fresh_thread(
-                    build_sam3_video_predictor,
-                    checkpoint_path=checkpoint,
-                    compile=compile_model,
-                )
+                if os.environ.get("FRC_SAM3_SHARED") == "1":
+                    from deploy.runpod.shared_sam3 import client
+                    if client is None or device != "cuda" or compile_model or not skip_detector_heads:
+                        raise RuntimeError("Shared SAM 3 needs the CUDA instance-prompt pool")
+                    predictor = build_on_fresh_thread(client.predictor)
+                else:
+                    predictor = build_on_fresh_thread(
+                        build_sam3_video_predictor,
+                        checkpoint_path=checkpoint,
+                        compile=compile_model,
+                    )
                 # Instance-tracking capacity is a model attribute, not a
                 # builder arg; raise it so re-prompting can exceed the demo
                 # default.

@@ -169,3 +169,22 @@ def test_metadata_only_close_video_returns_none(tmp_path):
     rec.open_lazy(_frame(), fps=8.0, out_dir=tmp_path)
     rec.add_frame(_frame(), {})
     assert rec.close_video() is None
+
+
+def test_post_render_requires_pixels_only_for_thumbnail(tmp_path):
+    import gzip
+
+    rec = ReplayRecorder(record_video=False)
+    rec.open_lazy(_frame(), fps=10, out_dir=tmp_path)
+    for i in range(2):
+        with pytest.raises(ValueError, match="Missing required"):
+            rec.add_frame(None, {}, draw={})
+        rec.add_frame(_frame(), {"frame_num": i}, draw={})
+    with pytest.raises(ValueError, match="Missing required"):
+        rec.add_frame(None, {})
+    rec.add_frame(None, {"frame_num": 2}, draw={"radar": []})
+    rec.finalize(status="complete", summary={})
+    assert (tmp_path / "thumb.jpg").exists()
+    with gzip.open(tmp_path / "draw.jsonl.gz", "rt") as fh:
+        assert [json.loads(line) for line in fh] == [{"i": 0}, {"i": 1}, {"i": 2, "radar": []}]
+    assert rec.frames[2]["t"] == 0.2

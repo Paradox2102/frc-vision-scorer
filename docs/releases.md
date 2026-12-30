@@ -27,6 +27,17 @@ The launcher and scorer share the same checkout. Quit and reopen the launcher af
 
 The updater checks the official origin, numeric version, GitHub commit ID, downloaded tag and project metadata. It fetches LFS objects before a fast-forward. It refuses tracked edits, feature branches, divergent history and file conflicts. It never resets your checkout. For a fork, a shallow clone without common history, or an older release, use a separate clone and keep your existing checkout and match data. Back up your SQLite database and uploads before switching versions.
 
+## Studio client
+
+For tags that publish `parallax-studio.tar.gz`, download it from the GitHub release matching the checkout. Extract it from the checkout root while the scorer is stopped. The archive contains the tested browser shell and static assets. No Node runtime is needed to serve them.
+
+```bash
+mkdir -p frontend/dist/client
+tar -xzf parallax-studio.tar.gz -C frontend/dist/client
+```
+
+The launcher updater does not refresh ignored build output. Replace Studio after each update or [build it locally](installation.md#studio-for-event-watch-and-cloud-runs) from matching source. Start the scorer and verify that `/admin` opens **Event watch**.
+
 ## GPU runtime images
 
 The [Docker guide](../deploy/docker/README.md) covers local builds and GPU setup. For a published release, use its exact image tag. In the tagged checkout, choose the export matching your GPU.

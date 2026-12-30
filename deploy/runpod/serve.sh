@@ -12,9 +12,11 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=pod_env.sh
 source "$HERE/pod_env.sh"
-LOG="$FRC_LOGS/server.log"
-PIDF="$FRC_LOGS/server.pid"
-PORT=8004
+PORT="${FRC_PORT:-8004}"
+name=server
+if [ "$PORT" != 8004 ]; then name=server-$PORT; fi
+LOG="$FRC_LOGS/$name.log"
+PIDF="$FRC_LOGS/$name.pid"
 mkdir -p "$FRC_LOGS"
 
 is_running() {

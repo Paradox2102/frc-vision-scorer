@@ -73,15 +73,16 @@ class Dedicated:
 
 class Jarvis(Dedicated):
     @staticmethod
-    def rates():
+    def rates(*, vm=False):
         currency = jl("status")["currency"]
         rows = jl("gpus")
         choices = []
         for spot in (True, False):
-            for price, row in offers(rows, spot):
+            for price, row in offers(rows, spot, vm=vm):
                 choices.append(
                     {
                         "provider": "Jarvis Labs",
+                        **({"workload_type": "vm"} if vm else {}),
                         "currency": currency,
                         "gpu": row["gpu_type"],
                         "region": row["region"],
@@ -108,7 +109,9 @@ class Jarvis(Dedicated):
         self.generate_key(update)
         jl("ssh-key", "add", self.key.with_suffix(".pub"), "--name", self.name)
         o = self.offer
-        if quote(o) not in [quote(rate) for rate in self.rates()]:
+        vm = o.get("workload_type") == "vm"
+        rates = self.rates(vm=True) if vm else self.rates()
+        if quote(o) not in [quote(rate) for rate in rates]:
             raise ValueError("Offer expired")
         if guard != "native":
             jarvis_guard.arm(guard, self.name, self.deadline)
@@ -136,6 +139,7 @@ class Jarvis(Dedicated):
             "--name",
             self.name,
             "--yes",
+            *(["--vm"] if vm else []),
             *(["--spot"] if o["spot"] else []),
         )
         machine = int(instance["machine_id"])
@@ -147,7 +151,7 @@ class Jarvis(Dedicated):
             or bool(instance["is_spot"]) != o["spot"]
         ):
             raise RuntimeError("Instance mismatch")
-        host = endpoint(instance, machine)
+        host = endpoint(instance, machine, vm=vm)
         return self.connect(host)
 
     def release(self, job, update, *, locked_recovery=False):

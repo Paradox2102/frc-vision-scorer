@@ -102,7 +102,7 @@ def _fill(row: dict, team: str) -> None:
     row["confirmed"] = False
 
 
-def fill_bracketed(frames: list, run_of: dict) -> tuple:
+def fill_bracketed(frames: list, run_of: dict, *, unique_teams=False) -> tuple:
     """Bracketed mode, in place. Returns (fills, stats): fills are
     (frame index, robot index, team) in the order written."""
     seq: dict = defaultdict(list)                 # run id -> [(fi, ri)] in time order
@@ -113,7 +113,7 @@ def fill_bracketed(frames: list, run_of: dict) -> tuple:
         for r in f.get("robots") or []:
             team = team_or_none(r.get("team_number"))
             if team:
-                shown[(fi, r.get("alliance"))].add(team)
+                shown[(fi, None if unique_teams else r.get("alliance"))].add(team)
     fills: list = []
     stretches = blocked = 0
     for rid in sorted(seq):                       # = order of each run's first row
@@ -133,7 +133,7 @@ def fill_bracketed(frames: list, run_of: dict) -> tuple:
                 stretches += 1
                 for fi, ri in pts[i:j]:
                     row = frames[fi]["robots"][ri]
-                    on_screen = shown[(fi, row.get("alliance"))]
+                    on_screen = shown[(fi, None if unique_teams else row.get("alliance"))]
                     if before in on_screen:
                         blocked += 1
                         continue
@@ -197,7 +197,7 @@ def fill_persist(frames: list, run_of: dict, top_share: float = TOP_SHARE) -> tu
     return fwd + bwd, {"filled_forward": len(fwd), "filled_backward": len(bwd)}
 
 
-def apply_label_fill(frames: list, mode: str) -> tuple:
+def apply_label_fill(frames: list, mode: str, *, unique_teams=False) -> tuple:
     """Run ``mode`` over ``frames`` in place. Returns (fills, stats): fills
     are (frame index, slot label, team) for every row named; stats carry
     mode, runs, unnamed_robot_frames (rows in runs unnamed before the pass),
@@ -210,7 +210,7 @@ def apply_label_fill(frames: list, mode: str) -> tuple:
     unnamed = sum(1 for fi, ri in run_of
                   if team_or_none(frames[fi]["robots"][ri].get("team_number")) is None)
     if mode == "bracketed":
-        raw, extra = fill_bracketed(frames, run_of)
+        raw, extra = fill_bracketed(frames, run_of, unique_teams=unique_teams)
     else:
         raw, extra = fill_persist(frames, run_of)
     fills = [(fi, frames[fi]["robots"][ri].get("slot"), team) for fi, ri, team in raw]

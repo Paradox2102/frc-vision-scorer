@@ -1,0 +1,414 @@
+// Exercise the built SPA with intercepted requests. No live scorer or provider.
+const assert = require("node:assert/strict");
+const { chromium } = require("playwright"),
+  path = require("path");
+(async () => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROME });
+  const errors = [],
+    posts = [];
+  let missing = false,
+    failure = "";
+  const page = await browser.newPage({
+    serviceWorkers: "block",
+    viewport: { width: 1250, height: 830 },
+  });
+  page.setDefaultTimeout(4000);
+  const offer = {
+    provider: "Jarvis Labs",
+    gpu: "RTX-PRO6000",
+    vram: 96,
+    region: "IN2",
+    rate: 2.19,
+    currency: "USD",
+    spot: false,
+  };
+  const now = Date.now() / 1000;
+  const matches = [8, 9, 10, 11].map((n) => ({
+    key: "2026cur_qm" + n,
+    label: "Qualification " + n,
+    blue_teams: ["2102", "254", "118"],
+    red_teams: ["1678", "971", "2056"],
+    blue_score: 148,
+    red_score: 121,
+    video_key: "abcdefghi12",
+  }));
+  const jobs = [
+    "Waiting",
+    "Tracking robots and analyzing commentary",
+    "Complete",
+    "Failed",
+  ].map((stage, i) => ({
+    id: "id" + i,
+    offer,
+    match: matches[i].key,
+    stage,
+    created: now - 1000,
+    started: i ? now - 900 : null,
+    rental_start: i ? now - 870 : null,
+    released: i > 1 ? now - 30 : null,
+    finished: i > 1 ? now - 20 : null,
+    processing_start: i === 1 ? now - 860 : undefined,
+    progress: i === 1 ? 100 : undefined,
+    phase: i === 1 ? "Waiting for final labels and replay" : undefined,
+    polled_at: now,
+    minutes: 90,
+    slots: 1,
+    config: {},
+    failed_at: i === 3 ? "Checking availability and rate" : undefined,
+  }));
+  let watch = { enabled: false };
+  page.on("pageerror", (e) => errors.push(e.message));
+  await page.route("**/*", async (r) => {
+    const url = new URL(r.request().url()),
+      p = url.pathname;
+    if (url.origin !== "http://127.0.0.1:19299") return r.abort();
+    if (!p.startsWith("/api/")) {
+      if (!["/analyze", "/admin", "/"].includes(p) && !p.startsWith("/assets/"))
+        return r.abort();
+      return r.fulfill({
+        path: path.resolve(
+          "dist/client" + (p.startsWith("/assets/") ? p : "/_shell.html"),
+        ),
+      });
+    }
+    if (failure && p.endsWith("/" + failure))
+      return r.fulfill({
+        status: 503,
+        json: { detail: "Unavailable " + failure },
+      });
+    if (failure === "partial" && p.includes("/calibration"))
+      return r.fulfill({
+        json: {
+          running: false,
+          cameras: {
+            main: { status: "confirmed" },
+            corner_left: { status: "failed" },
+          },
+        },
+      });
+    if (p.endsWith("/model-preflight"))
+      return r.fulfill({
+        json: {
+          blocked: failure === "models" ? ["weights", "checkpoint"] : [],
+          offline: false,
+          checkpoint_bytes: 3450062241,
+          local_timeout: 2400,
+          cache_ready: true,
+          weights_bytes: 359000000,
+        },
+      });
+    if (p.endsWith("/timeouts"))
+      return r.fulfill({
+        json:
+          failure === "guard"
+            ? { guard: "unconfigured", jobs: [], watch: [] }
+            : { guard: "native", jobs: [45, 60], watch: [60] },
+      });
+    if (missing && p.endsWith("/current"))
+      return r.fulfill({ status: 404, json: {} });
+    if (r.request().method() === "POST") {
+      const body = r.request().postDataJSON();
+      posts.push({ p, body });
+      if (p.endsWith("/watch"))
+        watch = {
+          ...body,
+          id: "watch1",
+          enabled: true,
+          pending: ["2026cur_qm8"],
+          expires: now + 3600,
+          submitted: 0,
+          completed: 0,
+          reported: 0,
+          limit: 1,
+          message: "Checking for videos",
+        };
+      if (p.endsWith("/watch/stop")) watch = { ...watch, enabled: false };
+      return r.fulfill({ json: p.includes("/watch") ? watch : { ok: true } });
+    }
+    return r.fulfill({
+      json: p.endsWith("/current")
+        ? {
+            event_key: "2026cur",
+            event_name: "Curie Division",
+            matches,
+            teams: {},
+          }
+        : p.includes("/calibration")
+          ? { running: false, cameras: { main: { status: "confirmed" } } }
+          : p.endsWith("/watch")
+            ? watch
+            : p.endsWith("/preview")
+              ? {
+                  ready: 48,
+                  processed: 45,
+                  eligible: matches.slice(0, 3).map((m) => m.key),
+                }
+              : p.endsWith("/jobs")
+                ? jobs
+                : p.endsWith("/offers")
+                  ? [offer]
+                  : p.endsWith("/active")
+                    ? { job_id: null }
+                    : [],
+    });
+  });
+  for (const [name, url] of [
+    ["admin", "/admin"],
+    ["queue", "/analyze#cloud"],
+    ["single", "/analyze?match=2026cur_qm10"],
+  ]) {
+    await page.goto("http://127.0.0.1:19299" + url);
+    await page.waitForTimeout(500);
+    if (name === "single")
+      await page
+        .getByText("Process video", { exact: true })
+        .first()
+        .click({ timeout: 3000 });
+    for (const width of [1250, 390]) {
+      await page.setViewportSize({ width, height: 840 });
+      await page.waitForTimeout(420);
+      assert.equal(await page.evaluate(() => document.body.scrollWidth), width);
+      if (name === "queue")
+        assert.ok(
+          await page
+            .getByText("Waiting for final labels and replay")
+            .isVisible(),
+        );
+      if (process.env.SHOTS)
+        await page.screenshot({
+          path: process.env.SHOTS + "/" + name + width + ".png",
+          fullPage: name !== "single",
+        });
+    }
+    await page.setViewportSize({ width: 1250, height: 840 });
+  }
+  const button = (name) => page.getByRole("button", { name });
+  const go = async (path) => {
+    await page.goto("http://127.0.0.1:19299" + path);
+  };
+  const shot = async (name) => {
+    if (process.env.SHOTS) {
+      await page.waitForTimeout(350);
+      await page.screenshot({
+        path: process.env.SHOTS + "/" + name + ".png",
+        fullPage: true,
+      });
+    }
+  };
+  assert.equal(posts.length, 0);
+  await page.getByRole("combobox", { name: "Limit per match" }).click();
+  assert.equal(await page.getByRole("option").count(), 2);
+  await page.keyboard.press("Escape");
+  await button(/Queue 1 match/).evaluate((el) => {
+    el.click();
+    el.click();
+  });
+  await page.waitForURL("**/analyze?match=2026cur_qm10#cloud");
+  assert.equal(posts[0].p, "/api/cloud/jobs");
+  assert.deepEqual(posts[0].body, {
+    match: matches[2].key,
+    offer,
+    minutes: 60,
+    alongside: ["id0", "id1"],
+    more: [],
+    slots: 1,
+    auto: false,
+    analysis_mode: "standard",
+    overlay: false,
+  });
+  await go("/analyze?match=2026cur_qm8");
+  await button("Process video").first().click();
+  await page.getByText(/is already in the queue/).waitFor();
+  assert.ok(await button(/Queue 1 match/).isDisabled());
+  await go("/admin");
+  await button(/Existing \+ new/).click();
+  await page.getByPlaceholder("Choose an available GPU").click();
+  await page.getByRole("option").first().click();
+  await page.getByText(/could use all/).waitFor();
+  await page.getByRole("combobox", { name: "Match timeout" }).click();
+  assert.equal(await page.getByRole("option").count(), 1);
+  await page.keyboard.press("Escape");
+  await shot("backlog");
+  await button("Review automation").click();
+  await page.getByText(/Authorize automatic/).waitFor();
+  assert.equal(posts.length, 1);
+  await button(/Enable watch/).click();
+  await button("Stop watching").waitFor();
+  assert.deepEqual(posts[1].body, {
+    expected_watch_id: null,
+    event: "2026cur",
+    minutes: 60,
+    hours: 24,
+    budget_cents: 300,
+    offer,
+    backlog: true,
+    slots: 1,
+    authorize: true,
+  });
+  await shot("watch");
+  await button("Stop watching").click();
+  await button(/New videos only/).waitFor();
+  assert.deepEqual(posts[2], {
+    p: "/api/cloud/watch/stop",
+    body: { id: "watch1" },
+  });
+  await page.getByPlaceholder("Choose an available GPU").click();
+  await page.getByRole("option").first().click();
+  await button("Review automation").click();
+  await button(/Enable watch/).click();
+  await button("Stop watching").waitFor();
+  assert.equal(posts[3].body.backlog, false);
+  await button("Stop watching").click();
+  await button(/New videos only/).waitFor();
+  missing = true;
+  jobs[1].stage = "Cleanup required";
+  jobs[2].failed_at = "Cleanup required";
+  await page.setViewportSize({ width: 390, height: 840 });
+  await go("/analyze#cloud");
+  await button("Retry cleanup").waitFor();
+  await page.getByText("Cleanup recovered", { exact: true }).waitFor();
+  assert.equal(
+    await page.getByText("Cleanup required", { exact: true }).count(),
+    1,
+  );
+  assert.equal(
+    await page.getByText("Waiting for final labels and replay").count(),
+    0,
+  );
+  await shot("cleanup");
+  await button("Retry cleanup").click();
+  await page.getByText(/Request sent/).waitFor();
+  assert.equal(posts[5].p, "/api/cloud/jobs/id1/stop");
+  assert.equal(posts.length, 6);
+  missing = false;
+  jobs[1] = {
+    ...jobs[1],
+    stage: "Sending local SAM 3 checkpoint",
+    processing_start: undefined,
+    upload_start: now - 450,
+    deadline: now + 270,
+    model_source: "Local",
+    sam3_total: 3450062241,
+    sam3_bytes: 1725031121,
+    sam3_mbps: 15.75,
+  };
+  jobs[3].failed_at = "Sending local SAM 3 checkpoint";
+  await page.reload();
+  await page.getByText(/Processing pending/).waitFor();
+  await page.getByText(/Check Hub access and upload speed/).waitFor();
+  assert.equal(await page.getByText(/100%/).count(), 0);
+  assert.equal(
+    await page.getByRole("progressbar", { name: "Tracking progress" }).count(),
+    0,
+  );
+  await page.getByText(/15.8 Mbps/).waitFor();
+  await page.getByRole("progressbar", { name: "SAM 3 upload" }).waitFor();
+  await shot("upload");
+  jobs[1] = {
+    ...jobs[1],
+    stage: "Processing on one GPU · wave 1",
+    processing_start: now - 370,
+    progress: 55,
+    workers: 3,
+    tasks: [
+      {
+        id: "a",
+        match: "2026cur_qm5",
+        started: now - 250,
+        wave: 1,
+        phase: "Reader startup reported · awaiting analysis",
+        progress: 55,
+        polled_at: now,
+      },
+      {
+        id: "b",
+        match: "2026cur_qm6",
+        started: now - 250,
+        wave: 1,
+        phase: "Tracking pipeline",
+        progress: 97,
+        polled_at: now - 115,
+      },
+      {
+        id: "c",
+        match: "2026cur_qm7",
+        started: now - 250,
+        wave: 1,
+        phase: "Transferring replay",
+      },
+    ],
+  };
+  await page.reload();
+  await page.getByText(/Reader startup reported/).waitFor();
+  await page.getByText(/Update delayed.*97%/).waitFor();
+  await page.getByText("Transferring replay").waitFor();
+  assert.equal(await page.getByText(/55%/).count(), 0);
+  assert.equal(await page.evaluate(() => document.body.scrollWidth), 390);
+  await shot("phases");
+  failure = "jobs";
+  await page.reload();
+  await button("Retry queue").waitFor();
+  await page.getByText("Queue unknown", { exact: true }).waitFor();
+  assert.equal(await page.getByText(/No runs launched/).count(), 0);
+  failure = "watch";
+  await go("/admin");
+  await page.getByText("Status unknown", { exact: true }).waitFor();
+  assert.equal(await page.getByText("Automation off").count(), 0);
+  failure = "preview";
+  await button("Retry status").click();
+  await button("Review automation").waitFor();
+  await go("/admin");
+  await page.getByText("Unavailable preview").waitFor();
+  failure = "";
+  await button("Check feed").click();
+  await page.getByText("Available outside queue").waitFor();
+  failure = "offers";
+  await go("/admin");
+  await page.getByText("Unavailable offers").waitFor();
+  assert.equal(await button("Review automation").count(), 0);
+  failure = "models";
+  await go("/admin");
+  await page.getByText("Model setup required").waitFor();
+  assert.equal(await button("Review automation").count(), 0);
+  await shot("blocked");
+  failure = "guard";
+  await go("/admin");
+  await page.getByText(/Configure Jarvis AutoPause/).waitFor();
+  assert.equal(await button("Review automation").count(), 0);
+  failure = "partial";
+  await go("/admin");
+  await page.getByPlaceholder("Choose an available GPU").click();
+  await page.getByRole("option").first().click();
+  await page.getByText(/Left corner .*failed/).waitFor();
+  assert.ok(await button("Review automation").isDisabled());
+  await shot("partial");
+  failure = "";
+  await go("/admin");
+  await page.getByPlaceholder("Choose an available GPU").click();
+  await page.getByRole("option").first().click();
+  await button("Review automation").click();
+  await button(/Enable watch/).waitFor();
+  watch = {
+    ...watch,
+    id: "watch2",
+    enabled: true,
+    message: "Waiting for the selected GPU and rate",
+  };
+  await page
+    .getByText(/event watch changed during review/)
+    .waitFor({ timeout: 9000 });
+  assert.ok(await button(/Enable watch/).isDisabled());
+  await page.keyboard.press("Escape");
+  await page.getByText(/Only the approved GPU/).waitFor();
+  missing = true;
+  await go("/admin");
+  await button("Stop watching").waitFor();
+  await shot("restarted");
+  assert.equal(posts.length, 6);
+  assert.deepEqual(errors, []);
+  console.log("Passed isolated cloud UI checks");
+  await browser.close();
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

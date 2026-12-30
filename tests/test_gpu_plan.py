@@ -103,6 +103,7 @@ def test_match_history(monkeypatch, inventory, tmp_path):
             dict(job, released=300),
             dict(job, stage="Failed"),
             dict(job, analysis_mode="batch"),
+            dict(job, tasks=[{"match": "2026cur_qm8"}, {"match": "2026cur_qm9"}]),
             dict(job, match="2026cur_qm9"),
             dict(job, config={"auto_period_only": True}),
         ]

@@ -241,7 +241,10 @@ def plan(args):
             if provider == "lambda" and not lambda_cloud.token():
                 status[provider] = "Set LAMBDA_API_KEY in the private scorer .env"
                 continue
-            offers = PROVIDERS[name].rates()
+            if provider == "jarvis" and getattr(args, "jarvis_vm", False):
+                offers = PROVIDERS[name].rates(vm=True)
+            else:
+                offers = PROVIDERS[name].rates()
             eligible = [
                 offer
                 for offer in offers

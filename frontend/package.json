@@ -1,0 +1,31 @@
+{
+  "name": "parallax-studio",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "check": "tsc --noEmit",
+    "test": "node --test sync.test.mjs"
+  },
+  "dependencies": {
+    "@fontsource-variable/inter": "^6.0.0",
+    "@mantine/core": "^9.9.2",
+    "@mantine/hooks": "^9.9.2",
+    "@tabler/icons-react": "^3.62.0",
+    "@tanstack/react-query": "^5.108.10",
+    "@tanstack/react-router": "^1.172.1",
+    "@tanstack/react-start": "^1.170.3",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "playwright": "1.57.0",
+    "prettier": "^3.10.3",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6"
+  }
+}

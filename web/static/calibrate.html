@@ -148,6 +148,16 @@
 </style>
 </head>
 <body>
+<script>
+const studioMode = new URLSearchParams(location.search).get('studio');
+if (studioMode) document.body.classList.add('studio', 'studio-' + studioMode);
+</script>
+<style>
+.studio {background:#102035;padding:12px;font-family:system-ui,sans-serif}
+.studio h1,.studio-manual #autoPanel,.studio-layout #manualDetails,.studio-layout #zonesDetails{display:none}
+.studio button{border-radius:7px}
+.studio button.primary{background:#087f71;color:white}
+</style>
 
 <h1>Field Calibration — AprilTags</h1>
 
@@ -466,7 +476,7 @@ document.addEventListener('visibilitychange', () => {
   // when the event has no auto record at all (nothing to review).
   const hasMatchParam = !!new URLSearchParams(location.search).get('match');
   const noAuto = !Object.keys(autoRecords).length && !autoAnyRunning();
-  if (hasMatchParam || noAuto) openManual();
+  if (hasMatchParam || noAuto || studioMode === "manual") openManual();
   await refreshForSelection();
 })();
 

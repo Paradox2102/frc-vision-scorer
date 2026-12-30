@@ -19,6 +19,7 @@ from __future__ import annotations
 import numpy as np
 
 from web.scouting import motion, ranking
+from web.scouting.motion import Evidence
 from web.scouting.ranking import r
 from web.scouting.registry import Metric, register
 
@@ -47,8 +48,8 @@ class _Pool:
         sp = np.concatenate(self.speeds) if self.speeds else np.zeros(0)
         frac = self.moving_s / known if known > 0 else None
         mean_mv = self.speed_dt / self.moving_s if self.moving_s > 0 else None
-        return {"moving_s_per_match": r(self.moving_s / n_counted) if n_counted else None,
-                "stationary_s_per_match": r(self.stationary_s / n_counted) if n_counted else None,
+        return {"moving_s_per_match": r(self.moving_s / n_counted) if n_counted and known else None,
+                "stationary_s_per_match": r(self.stationary_s / n_counted) if n_counted and known else None,
                 "moving_frac": r(frac, 3),
                 "mean_moving_mps": r(mean_mv),
                 "median_moving_mps": r(np.median(sp)) if len(sp) else None,
@@ -61,10 +62,10 @@ class _Pool:
 class Movement(Metric):
     key = "movement"
     title = "Time moving"
-    version = 1
+    version = 2
     years = (2026,)
     description = ("Seconds moving vs stationary per match, speed while moving and the "
-                   "average speed over all tracked time (rank score), from smoothed positions.")
+                   "average speed over observed time (rank score), from smoothed positions.")
     default_params = {**ranking.COMMON_DEFAULTS, "move_speed_mps": 0.5, "sustain_s": 1.5}
     param_bounds = {**ranking.COMMON_BOUNDS, "move_speed_mps": (0.05, 3.0),
                     "sustain_s": (0.2, 10.0)}
@@ -79,15 +80,20 @@ class Movement(Metric):
         pools: dict = {}
         tops: dict = {}
         stats = {"held_s": 0.0, "held_kept_s": 0.0, "labelled_s": 0.0, "implausible_samples": 0}
-        for md, team, alliance, station, tr in ranking.team_tracks(matches, p):
+        for md, team, alliance, station, tm in ranking.team_rows(matches):
+            evidence = Evidence(tm.samples if tm else [], alliance or "blue", md.year, p)
+            tr = evidence.track
             row = ranking.match_head(md, alliance, station)
             pool = pools.setdefault(team, {"all": _Pool(), "teleop": _Pool()})
             tracked = ranking.valid_seconds(tr)
+            row["evidence"] = evidence.summary(0, exp["all"])
+            observed = evidence.seconds(0, exp["all"])[0]
+            row["observed_frac"] = r(observed / exp["all"], 3)
             row.update({"tracked_s": r(tracked, 1), "coverage": r(tracked / exp["all"], 3),
-                        "held_s": r(tr.held_s if tr else 0.0, 1)})
-            counted = tr is not None and tracked >= min_tr
+                        "held_s": r(tr.held_s, 1)})
+            counted = observed > 0 and observed >= min_tr
             row["counted"] = counted
-            if tr is not None:
+            if len(tr.t):
                 stats["held_s"] += tr.held_s
                 stats["held_kept_s"] += tr.held_kept_s
                 stats["labelled_s"] += float(tr.dt.sum())
@@ -96,7 +102,7 @@ class Movement(Metric):
                 for scope, mask in (("all", tr.valid), ("teleop", tr.valid & tr.teleop)):
                     m_s, s_s, sdt = pool[scope].add(tr, mask, thr)
                     known = m_s + s_s
-                    blk = {"moving_s": r(m_s, 1), "stationary_s": r(s_s, 1),
+                    blk = {"moving_s": r(m_s, 1) if known else None, "stationary_s": r(s_s, 1) if known else None,
                            "moving_frac": r(m_s / known, 3) if known > 0 else None,
                            "avg_speed_mps": r(sdt / known, 3) if known > 0 else None}
                     if scope == "all":
@@ -120,6 +126,7 @@ class Movement(Metric):
                 "team_number": team, "n_matches": len(rs), "n_counted": n,
                 "low_data": n < int(p["min_matches"]),
                 "tracked_s_per_match": r(tracked / n, 1) if n else None,
+                "observed_frac": r(sum(x["evidence"]["observed_s"] for x in rs) / (exp["all"] * len(rs)), 3),
                 "coverage": r(all_tracked / (exp["all"] * len(rs)), 3) if rs else None,
                 **pools[team]["all"].summary(n),
                 "max_sustained_mps": r(float(np.median(t_tops))) if t_tops else None,
@@ -138,11 +145,13 @@ class Movement(Metric):
                             "held_kept_s": r(stats["held_kept_s"], 1),
                             "implausible_speed_samples": stats["implausible_samples"]},
             "legend": (
-                f"Moving = smoothed speed >= {thr:g} m/s (a parked robot's smoothed speed "
-                f"reads below this ~98% of the time). Moving fraction = moving ÷ (moving + "
+                "Only visible positions with a unique confirmed team ID contribute to speed. "
+                "The minimum time threshold uses seconds with usable speed. "
+                "Unknown time is neither moving nor stopped. "
+                f"Moving = smoothed speed >= {thr:g} m/s. Moving fraction = moving ÷ (moving + "
                 f"stationary) seconds, pooled over counted matches; seconds per match are "
                 f"raw (they shrink with low coverage, the fraction does not). Rank score = "
-                f"average speed over all tracked time = moving fraction × mean speed while "
+                f"average speed over observed time = moving fraction × mean speed while "
                 f"moving: faster when moving and less time stopped both raise it. Top speed "
                 f"= median over matches of the highest speed held for {p['sustain_s']:g} s. "
-                + ranking.motion_legend(p))}
+                + ranking.motion_legend(p, observed=True))}

@@ -22,6 +22,32 @@ from web.field.hindsight.coverage import recover_coverage
 from web.field.hindsight.whole_match import recover_corners, solve
 
 
+def validate_native_grid(packet, frames):
+    """Legacy full-video scans can cover a superset of the requested frames."""
+    sampled = packet.get("sampled_frames")
+    step = packet.get("step")
+    if (
+        packet["version"] != 1
+        or "coverage_search" in packet
+        or type(step) is not int
+        or step < 1
+        or (
+            "sampled_frames" in packet
+            and (sampled != frames or any(type(t) is not int for t in sampled))
+        )
+    ):
+        raise ValueError(
+            "Expected a standard panel packet matching tracker frames. Regenerate --reads"
+        )
+    if sampled is None:
+        missing = sum(t % step != 0 for t in frames)
+        if missing:
+            raise ValueError(
+                f"Stale panel scan misses {missing} tracker frames. "
+                "Remove reads and supplemental scans from the plan and rerun in a fresh output directory"
+            )
+
+
 def project(match, meta, packet, roster, video, uploads, fps):
     summary = meta["summary"]
     views = layout(uploads, match)
@@ -85,7 +111,7 @@ def transitions(result, fps):
     return switches, continuations
 
 
-def evaluate(candidates, docs, match, roster, fp, fps):
+def evaluate(candidates, docs, match, roster, fp, fps, *, step=0.25, outcomes=None):
     if not docs or any(d["video"]["fingerprint"] != fp for d in docs):
         raise ValueError("Need annotations for the same video")
     samples = None
@@ -97,7 +123,8 @@ def evaluate(candidates, docs, match, roster, fp, fps):
                 docs,
                 rt,
                 match_key=match,
-                eval_step_s=0.25,
+                eval_step_s=step,
+                interp_max_gap_s=1.0 if step else 0.0,
                 details=True,
                 match_radius_m=radius,
                 period=period,
@@ -119,6 +146,21 @@ def evaluate(candidates, docs, match, roster, fp, fps):
             or any(r["alignment"] != "fingerprint" for r in res["robots"])
         ):
             raise ValueError("Different evaluation samples or alignment")
+        if outcomes is not None:
+            outcomes[name] = {
+                (r["team"], s["rf"]): (
+                    "miss"
+                    if s["dist"] is None
+                    else "unnamed"
+                    if not s["team"]
+                    else "right"
+                    if s["team"] == r["team"]
+                    else "wrong"
+                )
+                for r in res["robots"]
+                for s in r["samples"]
+                if s["processed"] and s["state"] == "visible"
+            }
         rates = gt_run_metrics(res)
         switches, continuations = transitions(res, fps)
         auto = score(1, "auto") if rt.auto else None
@@ -185,8 +227,7 @@ def captured_trace(manifest, bundle, job, meta, video):
     ]
 
 
-def main():
-    os.umask(0o077)
+def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
         "run",
@@ -240,17 +281,32 @@ def main():
         type=Path,
         help="Optional local det_v5 checkpoint for anonymous body detections during --recover-coverage",
     )
+    p.add_argument(
+        "--device",
+        choices=("cuda", "cpu"),
+        default="cuda",
+        help="Panel extraction device",
+    )
+    p.add_argument(
+        "--participation", choices=("conservative", "weighted"), default="conservative"
+    )
     p.add_argument("--gt-dir", type=Path, help="Optionally score after solving")
     p.add_argument(
         "--ablate",
         action="store_true",
         help="Also solve without S4 or without panel reads",
     )
-    a = p.parse_args()
+    a = p.parse_args(argv)
     if a.robot_weights and not a.recover_coverage:
         p.error("--robot-weights requires --recover-coverage")
     if (a.recover_coverage or a.coverage_reads) and not a.corner_reads:
         a.recover_corners = True
+
+    return a
+
+
+def run(a, *, paired=False):
+    """In paired mode keep the standard solution alongside optional recovery."""
 
     def load(key):
         return json.loads((a.run / (key + ".json")).read_bytes())
@@ -291,6 +347,7 @@ def main():
     fps = replay_from_meta(meta).src_fps
     a.out.mkdir(parents=True, exist_ok=False)
     views = layout(a.uploads, match)
+    frames = [f["frame_num"] for f in meta["frames"]]
     if a.roster:
         a.reads = a.out / "reads.json"
         roster = json.loads(a.roster.read_bytes())
@@ -300,14 +357,16 @@ def main():
             views,
             a.reads,
             step=round(fps / summary["fps"]),
+            device=a.device,
+            source_frames=frames,
         )
     packet = json.loads(a.reads.read_bytes())
-    if packet["version"] != 1 or "sampled_frames" in packet:
-        raise ValueError("Expected a standard panel packet for --reads")
+    validate_native_grid(packet, frames)
     roster = {t: side for side, teams in packet["roster"].items() for t in teams}
     if bundle_dir.is_dir() and manifest["roster"] != roster:
         raise ValueError("Capture and panel rosters differ")
     standard_count = len(packet["reads"])
+    standard = packet
     if a.recover_corners:
         a.corner_reads = a.out / "corner-reads.json"
         read_panels(
@@ -316,10 +375,22 @@ def main():
             views,
             a.corner_reads,
             step=round(fps / summary["fps"]),
+            device=a.device,
             corner_search=True,
+            source_frames=frames,
         )
     if a.corner_reads:
-        packet = add_corner_reads(packet, json.loads(a.corner_reads.read_bytes()))
+        corners = json.loads(a.corner_reads.read_bytes())
+        if "sampled_frames" not in packet and "sampled_frames" in corners:
+            # Native legacy scans have already passed the full-grid check. Keep
+            # their original read indices, including reads outside the match.
+            if corners["sampled_frames"] != frames:
+                raise ValueError("Corner scan does not match tracker frames")
+            grid = set(frames)
+            if any(r["frame"] not in grid for r in corners["reads"]):
+                raise ValueError("Unexpected corner frame")
+            del corners["sampled_frames"]
+        packet = add_corner_reads(packet, corners)
     if bundle_dir.is_dir() and not summary.get("corner_calibration"):
         if (
             views != packet["views"]
@@ -335,12 +406,12 @@ def main():
         def project_packet(data):
             return project(match, meta, data, roster, a.video, a.uploads, fps)
 
+    standard_projected = project_packet(standard) if paired and a.corner_reads else None
     projected = project_packet(packet)
     if a.corner_reads:
         projected = recover_corners(
             projected, standard_count, fps, summary["processing_ranges"]
         )
-    frames = [f["frame_num"] for f in meta["frames"]]
     if a.recover_coverage:
         a.coverage_reads = a.out / "coverage-reads.json"
         read_panels(
@@ -349,6 +420,7 @@ def main():
             views,
             a.coverage_reads,
             step=round(fps / summary["fps"]),
+            device=a.device,
             coverage_frames=frames,
             robot_weights=a.robot_weights,
         )
@@ -367,8 +439,30 @@ def main():
         )
     packed = extract(trace, a.video, by_detection=True, main_crop=views["main"])
     ready = time.monotonic()
-    paths = solve(meta, trace, roster, fps, packed, projected)
+
+    def solve_packet(data, reads):
+        result = solve(meta, trace, roster, fps, packed, reads, mode=a.participation)
+        audit = result["participation"]
+        grid = set(frames)
+        audit["off_grid_tracker_frames"] = 0  # Enforced before projection.
+        audit["panel_grid"] = "exact" if "sampled_frames" in data else "legacy_superset"
+        for team, evidence in audit["teams"].items():
+            candidates = [
+                r for r in data["reads"] if r["frame"] in grid and r["team"] == team
+            ]
+            evidence["raw_exact_boxes"] = sum(r["text"] == team for r in candidates)
+            evidence["roster_corrected_boxes"] = sum(
+                r["text"] != team for r in candidates
+            )
+        return result
+
+    paths = solve_packet(packet, projected)
     solved = time.monotonic()
+    if standard_projected is not None:
+        h.save(a.out / "extra.json", paths)
+        start_standard = time.monotonic()
+        paths = solve_packet(standard, standard_projected)
+        standard_s = time.monotonic() - start_standard
     hashes = {key: h.file_hash(a.run / (key + ".json")) for key in files}
     if bundle_dir.is_dir():
         hashes["manifest"] = h.file_hash(bundle_dir / "manifest.json")
@@ -387,7 +481,8 @@ def main():
             else None,
             "embeddings": len(packed["keys"]),
             "prepare_s": ready - start,
-            "solve_s": solved - ready,
+            "solve_s": standard_s if standard_projected is not None else solved - ready,
+            "extra_solve_s": solved - ready if standard_projected is not None else None,
         },
     )
     variants = {"delivered": meta, "whole": paths}
@@ -397,19 +492,30 @@ def main():
             ("appearance", packed, None),
             ("panels", None, projected),
         ]:
-            variants[name] = solve(meta, trace, roster, fps, features, reads)
-    variants["measured"] = dict(
+            variants[name] = solve(
+                meta, trace, roster, fps, features, reads, mode=a.participation
+            )
+    variants["measured"] = measured(paths)
+    if a.gt_dir:
+        docs = [d for d in h.gt.list_gt(match, a.gt_dir) if d.get("keyframes")]
+        rows = list(evaluate(variants, docs, match, roster, fp, fps))
+        h.save(a.out / "scores.json", rows)
+        print(json.dumps(rows, indent=2))
+
+
+def measured(paths):
+    return dict(
         paths,
         frames=[
             dict(f, robots=[r for r in f["robots"] if r["state"] == "visible"])
             for f in paths["frames"]
         ],
     )
-    if a.gt_dir:
-        docs = [d for d in h.gt.list_gt(match, a.gt_dir) if d.get("keyframes")]
-        rows = list(evaluate(variants, docs, match, roster, fp, fps))
-        h.save(a.out / "scores.json", rows)
-        print(json.dumps(rows, indent=2))
+
+
+def main():
+    os.umask(0o077)
+    run(parse_args())
 
 
 if __name__ == "__main__":

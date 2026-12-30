@@ -110,6 +110,7 @@ def project_frames(meta, delivered, packet, cameras):
                 "color": r["color"],
                 "ref": i,
                 "exact": bool(team and r["text"] == team),
+                "p": r["p"],
                 "confidence": r["confidence"],
                 **({"body": r["box"]} if body else {}),
             }

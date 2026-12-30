@@ -31,7 +31,7 @@ from typing import Optional, Sequence
 import cv2
 import numpy as np
 
-from web.field.fuel_launch import FuelLaunchConfig, _air_fuel_cfg
+from web.field.fuel_launch import FuelLaunchConfig, _absdiff_max, _air_fuel_cfg
 from web.field.floor_fuel import score_yellow_fuel
 
 CLIP_T = 5
@@ -174,17 +174,17 @@ def build_launch_clip(
             f0_rs = f0_rs[:, ::-1].copy()
             f1_rs = f1_rs[:, ::-1].copy()
 
-        diff_rgb = cv2.absdiff(f0_rs, f1_rs).max(axis=2).astype(np.float32)
-        mov = (diff_rgb >= 20.0).astype(np.float32) * allow_f
+        diff_rgb = _absdiff_max(f0_rs, f1_rs)
+        mov = (diff_rgb >= 20).astype(np.float32) * allow_f
         y0 = score_yellow_fuel(f0_rs, air_cfg)
         y1 = score_yellow_fuel(f1_rs, air_cfg)
 
         # Exclusive moving yellow: ball present in f0 & gone in f1, and vice versa
         ya = np.clip(y0 * (1.0 - y1) * mov * 1.4, 0.0, 1.0)
         yb = np.clip(y1 * (1.0 - y0) * mov * 1.4, 0.0, 1.0)
-        g0 = cv2.cvtColor(f0_rs, cv2.COLOR_BGR2GRAY).astype(np.float32)
-        g1 = cv2.cvtColor(f1_rs, cv2.COLOR_BGR2GRAY).astype(np.float32)
-        gdiff = np.clip(np.abs(g1 - g0) / 75.0, 0.0, 1.0) * allow_f
+        g0 = cv2.cvtColor(f0_rs, cv2.COLOR_BGR2GRAY)
+        g1 = cv2.cvtColor(f1_rs, cv2.COLOR_BGR2GRAY)
+        gdiff = np.clip(cv2.absdiff(g1, g0).astype(np.float32) / 75.0, 0.0, 1.0) * allow_f
 
         out[ti] = np.clip(ya * 255.0, 0, 255).astype(np.uint8)
         out[CLIP_T + ti] = np.clip(yb * 255.0, 0, 255).astype(np.uint8)

@@ -605,6 +605,12 @@ class VisionScorer {
                 this.eventData = data;
                 // Always go to match setup — calibration happens per-match before inference
                 this.showMatchSetup();
+                const key = new URLSearchParams(location.search).get('match');
+                const select = document.getElementById('matchSelect');
+                if (key && data.matches.some(m => m.key === key)) {
+                    select.value = key;
+                    select.dispatchEvent(new Event('change'));
+                }
             }
         } catch (e) {
             // No event loaded, show event form
@@ -1794,7 +1800,9 @@ class VisionScorer {
             const currentProgress = parseFloat(this.progressBar.style.width) || 0;
             this.setStatus(`Paused at frame ${data.frame_num}`, currentProgress);
         } else if (data.message) {
-            const currentProgress = data.progress !== undefined ? data.progress : (parseFloat(this.progressBar.style.width) || 0);
+            // Setup markers (especially reader startup at 55) are not percentages.
+            const tracking = /^\[[^\]]+\] (Exporting frames \(|View ')/.test(data.message);
+            const currentProgress = tracking && Number.isFinite(data.progress) ? data.progress : null;
             this.setStatus(data.message, currentProgress);
             this.appendStatusLog(data.message);
         }
@@ -2220,7 +2228,8 @@ class VisionScorer {
 
     setStatus(text, progress) {
         this.statusText.textContent = text;
-        this.progressBar.style.width = `${progress}%`;
+        this.progressBar.hidden = progress == null;
+        this.progressBar.style.width = `${progress ?? 0}%`;
 
         if (progress > 0 && progress < 100) {
             this.statusText.classList.add('processing');

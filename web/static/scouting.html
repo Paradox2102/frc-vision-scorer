@@ -8,6 +8,7 @@
 <link rel="icon" href="/static/brand/favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/static/brand/apple-touch-icon.png">
 <link rel="stylesheet" href="/static/style.css?v=20261203a">
+<link rel="stylesheet" href="/static/scouting_ratings.css">
 <style>
   /* Data colours: the dataviz reference palette, dark-surface steps (this app is
      dark-only). Categorical order is the CVD-safety mechanism, so it is fixed. */
@@ -269,6 +270,13 @@
     .sc-layout { grid-template-columns:minmax(0,1fr); }
     .sc-team-list { max-height:180px; }
   }
+  .embedded .container > header,.embedded .sc-toolbar,.embedded aside,
+  .embedded .sc-main > :not(.picked) {display:none!important}
+  .embedded .sc-layout {display:block;padding:0}
+  .embedded.all-panels .sc-toolbar {display:flex!important}
+  .embedded.all-panels .sc-toolbar :is(label,#eventSel) {display:none}
+  .embedded {--background:#102035;--card:#13273f;--primary:#35bfa8;--border:#30465e;--bg-tertiary:#20364e}
+  .embedded .container {padding:0;max-width:none}
 </style>
 </head>
 <body data-mode="standard">
@@ -276,7 +284,7 @@
   <header>
     <h1><img class="brand-wordmark" src="/static/brand/wordmark-header.svg" alt="Parallax"></h1>
     <nav>
-      <a class="nav-btn" href="/">Scorer</a>
+      <a class="nav-btn" href="/">Matches</a>
       <span class="nav-btn active">Scouting</span>
     </nav>
   </header>
@@ -297,6 +305,7 @@
     </aside>
 
     <main class="sc-main">
+      <section id="ratingsPanel" class="sc-panel" aria-label="Match ratings" hidden></section>
       <section class="sc-panel" id="rankPanel" style="display:none">
         <div class="sc-panel-head">
           <h2>Team rankings</h2>
@@ -460,6 +469,7 @@
   </div>
 </div>
 
+<script src="/static/scouting_ratings.js"></script>
 <script src="/static/scouting_fuel.js?v=20261202"></script>
 <script>
 'use strict';
@@ -618,6 +628,16 @@ async function init() {
   sel.innerHTML = S.events.map(e =>
     `<option value="${esc(e.event_key)}">${esc(e.event_key)} — ${e.n_matches} match${e.n_matches === 1 ? '' : 'es'}</option>`).join('');
   const q = new URLSearchParams(location.search);
+  const panel = q.get('panel');
+  S.linkedMatch = q.get('match');
+  if (panel === 'all') {
+    document.body.classList.add('embedded','all-panels');
+    document.querySelectorAll('.sc-main > *').forEach(el=>el.classList.add('picked'));
+  }
+  if (['rankPanel','autoPanel','heatPanel','spPanel','dtPanel','fuelRoot','ratingsPanel'].includes(panel)) {
+    document.body.classList.add('embedded');
+    $(panel).classList.add('picked');
+  }
   const want = q.get('event');
   const ev = S.events.find(e => e.event_key === want) || S.events[0];   // most matches first
   sel.value = ev.event_key;
@@ -627,6 +647,7 @@ async function init() {
 
 async function selectEvent(eventKey, wantTeam) {
   const tok = ++S.token, evTok = S.evToken = (S.evToken || 0) + 1;
+  MatchRatings.clear();
   S.event = eventKey; S.team = null; S.auto = S.heat = null; S.sel = null;
   $('rankPanel').style.display = 'none'; S.rank = {};
   const ev = S.events.find(e => e.event_key === eventKey) || {};
@@ -702,6 +723,7 @@ async function selectTeam(team) {
   const tok = ++S.token;
   S.team = team; S.sel = null; S.open = new Set();
   renderTeams(); setURL();
+  if (!document.body.classList.contains('embedded') || $('ratingsPanel').classList.contains('picked')) MatchRatings.show(S.event, team);
   window.FuelUI?.team(team);
   if ($('rankPanel').style.display !== 'none') renderRankings();
   if ($('spPanel').style.display !== 'none') renderShootingPassing();
@@ -722,6 +744,11 @@ async function selectTeam(team) {
   if (tok !== S.token) return;
   S.auto = auto; S.heat = heat;
   defaultOpen();
+  const linked = autoTeam()?.matches?.find(m => m.match_key === S.linkedMatch);
+  if (linked) {
+    S.sel = {type: 'match', key: linked.match_key};
+    if (linked.cluster != null) S.open.add(linked.cluster);
+  }
   if (heat && !heat.error && !S.buckets) S.buckets = new Set(heat.default_buckets || ['active', 'inactive', 'endgame']);
   renderAuto(); renderHeat();
 }
@@ -1385,8 +1412,10 @@ const RANK_TABS = [
      get: t => t.alliance_score_share, show: t => pct(t.alliance_score_share)},
   ]},
   {key: 'movement', label: 'Movement', cols: [
-    {id: 'score', label: 'Avg speed', title: 'Rank score: average speed over all tracked time = moving share × mean speed while moving (m/s)',
+    {id: 'score', label: 'Avg speed', title: 'Rank score: average speed over observed time = moving share × mean speed while moving (m/s)',
      get: t => t.avg_speed_mps, show: t => num(t.avg_speed_mps), score: true},
+    {id: 'observed', label: 'Speed observed', title: 'Share of scheduled game time with usable speed from visible, confirmed positions across all included matches',
+     get: t => t.observed_frac, show: t => pct(t.observed_frac)},
     {id: 'mf', label: 'Moving %', title: 'Moving seconds ÷ (moving + stationary) seconds, pooled over counted matches',
      get: t => t.moving_frac, show: t => pct(t.moving_frac)},
     {id: 'ms', label: 'Moving s/match', title: 'Raw moving seconds per counted match (shrinks with low coverage)',

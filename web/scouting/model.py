@@ -35,6 +35,7 @@ class Sample:
     # or where unknown): robot detector box confidence and SAM3 tracker score.
     det_conf: Optional[float] = None
     tracker_prob: Optional[float] = None
+    evidence: str = "unknown"  # replay position and identity support, independent of confidence
 
 
 @dataclass

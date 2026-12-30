@@ -49,7 +49,7 @@ SWARM_DIR = cli.HERE / ".swarm"
 POD_BATCH = f"{cli.POD_WS}/batch"
 POD_VIDEOS = f"{POD_BATCH}/videos"
 POD_JOBS = f"{POD_BATCH}/jobs"
-LOCAL_APP = "http://127.0.0.1:8004"
+LOCAL_APP = f"http://127.0.0.1:{int(os.environ.get('FRC_PORT', '8004'))}"
 
 # Cheap 48 GB cards: the pipeline is CPU / serial-Python bound, so a bigger
 # GPU barely helps (README "Swarm"). gpuTypeIds from the RunPod REST enum.

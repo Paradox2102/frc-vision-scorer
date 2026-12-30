@@ -100,6 +100,9 @@ jobs:
           persist-credentials: false
           sparse-checkout: /docs/releases/
           sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: studio
       - name: Publish versioned image index and stable release
         run: |
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
@@ -112,5 +115,5 @@ jobs:
           else
             notes_args=(--generate-notes --notes "Use \`$IMAGE:$VERSION\` for NVIDIA or \`$IMAGE:$VERSION-rocm\` for AMD ROCm on x86-64. See the installation guide in the tagged checkout.")
           fi
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+          gh release create "$GITHUB_REF_NAME" parallax-studio.tar.gz --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Parallax $VERSION" "${notes_args[@]}"

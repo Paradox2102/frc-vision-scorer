@@ -3486,6 +3486,9 @@ class InferenceJob:
         frames = sorted(analysis_frames)
         video_path = _camera_video(self)
 
+        skip_conversion = (getattr(self.config, "sam3_view_processes", False)
+                           or os.getenv("FRC_ANALYSIS_PIPELINE") == "1")
+
         def read_frames():
             # Seek once. Unused frames can skip BGR conversion here. The
             # analysis loop itself still needs intervening frames for fuel.
@@ -3496,7 +3499,7 @@ class InferenceJob:
                 fpos = frames[0]
                 while fpos <= frames[-1]:
                     ok, fr = read_sampled_frame(
-                        cap_pf, fpos in want, getattr(self.config, "sam3_view_processes", False))
+                        cap_pf, fpos in want, skip_conversion)
                     if not ok:
                         break
                     if fpos in want:
@@ -6605,7 +6608,8 @@ class InferenceJob:
                                             _live_hud_flags(), box)
 
     def _camera_panel(self, view, composite_frame, paired, track_outs=None, max_width=720,
-                      record: Optional[list] = None, moving: bool = False) -> np.ndarray:
+                      record: Optional[list] = None, moving: bool = False,
+                      preview: bool = True) -> Optional[np.ndarray]:
         """One corner-camera panel with live labels. ``record`` (a list, or
         None) receives the draw-list entry of every detection drawn."""
         track_outs = track_outs or []
@@ -6631,6 +6635,8 @@ class InferenceJob:
                 "box": [float(v) for v in e["box"][:4]],
                 "score": int(e["score"]) if e["score"] is not None else None,
                 "live_text": e["label"]} for e in entries)
+        if not preview:
+            return None
         panel = view.extract(composite_frame)
         if moving:      # camera_segments: this camera is between steady segments
             hud_draw.draw_note(panel, CAMERA_MOVING_NOTE)
@@ -6778,7 +6784,8 @@ class InferenceJob:
         )
 
     def _live_hud(self, overhead_frame, frame, detections, tracked_robot_boxes, track_outs,
-                  per_camera, fused, frame_num, draw_line: Optional[dict] = None) -> np.ndarray:
+                  per_camera, fused, frame_num, draw_line: Optional[dict] = None,
+                  *, preview: bool = True) -> Optional[np.ndarray]:
         """The live HUD frame: main view (wireframe, hub/ball boxes, robots,
         coasting ghosts, hubs, OCR regions) + field map + corner panels, all
         through web/hud_draw.py with live labels and the live flags.
@@ -6794,15 +6801,16 @@ class InferenceJob:
                 rec["ball_boxes"] = []
         render_radar = self._prepare_radar(track_outs, rec)
         pool = getattr(self, "_analysis_pool", None)
-        radar_task = pool.submit(render_radar) if pool is not None else None
-        annotated_frame = overhead_frame.copy()
+        radar_task = pool.submit(render_radar) if preview and pool is not None else None
+        annotated_frame = overhead_frame.copy() if preview else overhead_frame
         main = hud_draw.main_surface(annotated_frame, getattr(self, "_main_crop", None))
         # Optional verification pass: lay the reprojected field wireframe down
         # first so robot/ball/hub HUD draws on top of it (and it's baked into
         # both the live stream and the recorded replay).
-        self._maybe_draw_field_wireframe(main, frame_num)
-        if self._camera_in_gap("main", frame_num):
-            hud_draw.draw_note(annotated_frame, CAMERA_MOVING_NOTE)
+        if preview:
+            self._maybe_draw_field_wireframe(main, frame_num)
+            if self._camera_in_gap("main", frame_num):
+                hud_draw.draw_note(annotated_frame, CAMERA_MOVING_NOTE)
         main_cal = self._main_calib_at(frame_num)
         track_by_slot = {t.slot_id: t for t in track_outs}
 
@@ -6814,10 +6822,11 @@ class InferenceJob:
             if class_id == 1 or (class_id == 0 and not flags.ball_boxes):
                 continue
             box = detections.xyxy[i]
-            if class_id == 0:
-                hud_draw.draw_ball_box(annotated_frame, box)
-            else:
-                hud_draw.draw_hub_box(annotated_frame, box)
+            if preview:
+                if class_id == 0:
+                    hud_draw.draw_ball_box(annotated_frame, box)
+                else:
+                    hud_draw.draw_hub_box(annotated_frame, box)
             if rec is not None:
                 rec["ball_boxes" if class_id == 0 else "hub_boxes"].append(
                     [float(v) for v in box[:4]]
@@ -6833,10 +6842,11 @@ class InferenceJob:
             track = track_by_slot.get(slot_id)
             mask = (self._live_main_mask(slot_id, frame_num, fused, main.shape)
                     if self.use_mask_tracker else None)
-            hud_draw.draw_robot(
-                main, box, robot.alliance, label, flags, slot_id=slot_id,
-                cal=main_cal, field_pos=(track.pos if track else robot.field_position),
-                vel=track.vel if track else None, mask=mask)
+            if preview:
+                hud_draw.draw_robot(
+                    main, box, robot.alliance, label, flags, slot_id=slot_id,
+                    cal=main_cal, field_pos=(track.pos if track else robot.field_position),
+                    vel=track.vel if track else None, mask=mask)
             if rec is not None:
                 rec["main"].append({
                     "slot": self._slot_label(slot_id), "slot_id": int(slot_id),
@@ -6856,7 +6866,8 @@ class InferenceJob:
                 if robot is None:
                     continue
                 label, _ = self._team_hud_label(robot, self._slot_label(slot_id))
-                hud_draw.draw_ghost(main, gbox, robot.alliance, label)
+                if preview:
+                    hud_draw.draw_ghost(main, gbox, robot.alliance, label)
                 if rec is not None:
                     rec["main"].append({
                         "slot": self._slot_label(slot_id), "slot_id": int(slot_id),
@@ -6864,13 +6875,15 @@ class InferenceJob:
                         "ghost": True, "score": int(robot.scores), "mask_poly": None})
 
         for hub in self.hubs:
-            hud_draw.draw_hub(annotated_frame, hub.x, hub.y, hub.alliance)
+            if preview:
+                hud_draw.draw_hub(annotated_frame, hub.x, hub.y, hub.alliance)
             if rec is not None:
                 rec["hubs"].append({"alliance": hub.alliance, "x": float(hub.x),
                                     "y": float(hub.y)})
 
         # OCR score regions, so the user can verify placement.
-        hud_draw.draw_ocr_regions(annotated_frame, self.ocr_regions)
+        if preview:
+            hud_draw.draw_ocr_regions(annotated_frame, self.ocr_regions)
 
         # One panel per physical corner camera (camera_segments: the slice active
         # at this frame), recorded under the camera's name.
@@ -6878,9 +6891,11 @@ class InferenceJob:
             self._camera_panel(v, frame, per_camera.get(v.name, []), track_outs,
                                record=(rec["corners"].setdefault(_cam_of(v), [])
                                        if rec is not None else None),
-                               moving=self._camera_in_gap(_cam_of(v), frame_num))
+                               moving=self._camera_in_gap(_cam_of(v), frame_num), preview=preview)
             for v in self._panel_views(frame_num)
         ]
+        if not preview:
+            return None
         radar_img = radar_task.result() if radar_task is not None else render_radar()
         return hud_draw.compose(annotated_frame, radar_img, camera_panels)
 
@@ -7090,7 +7105,8 @@ class InferenceJob:
     def _step_floor_fuel(self, frame_num: int, frame: np.ndarray,
                          tracked_robot_boxes, per_camera, track_outs,
                          prev_frame: Optional[np.ndarray] = None,
-                         prev2_frame: Optional[np.ndarray] = None) -> None:
+                         prev2_frame: Optional[np.ndarray] = None,
+                         piece_views=None, piece_prediction=None) -> None:
         """Feed one decoded broadcast frame into the hybrid floor-fuel tracker.
 
         ``prev_frame`` / ``prev2_frame`` are source frames fi-1 / fi-2 for the
@@ -7110,9 +7126,12 @@ class InferenceJob:
             def stage_add(name, seconds):
                 InferenceJob._stage_add(self, name, seconds)
             with stage("loop.floor_fuel/views"):
-                for v in self.views:
-                    if v.name in tr.view_maps:
-                        view_frames[v.name] = v.extract(frame)
+                if piece_views is not None:
+                    view_frames = piece_views
+                else:
+                    for v in self.views:
+                        if v.name in tr.view_maps:
+                            view_frames[v.name] = v.extract(frame)
             if not view_frames:
                 return
 
@@ -7168,6 +7187,7 @@ class InferenceJob:
                         robot_boxes=rboxes, person_boxes=self._floor_fuel_persons,
                         robot_positions_m=rpos, t_match=t_match, period=period,
                         remaining=remaining,
+                        **({"piece_prediction": piece_prediction} if piece_prediction is not None else {}),
                     )
 
             # Both detectors read the same crops and boxes but own separate
@@ -7315,6 +7335,8 @@ class InferenceJob:
                 self._floor_fuel_err_logged = True
                 print(f"  [floor-fuel] step error (further errors suppressed): {e}")
         finally:
+            if piece_prediction is not None and not piece_prediction.done():
+                wait((piece_prediction,))
             # A launch failure must not let the worker race the next frame.
             if tracking is not None and not tracking.done():
                 wait((tracking,))
@@ -10317,6 +10339,8 @@ class InferenceJob:
         event_key = getattr(self, "event_key", None)
         match_key = getattr(self, "match_key", None)
         borrowed, fetch_error = {}, None
+        continuity = os.environ.get("FRC_CONTINUITY") == "1"
+        seed_key = (match_key or "|".join(red + blue)) if continuity else getattr(self, "job_id", "")
         written = {ea.KIND_DIGITS: 0, ea.KIND_ELIM: 0}
         if event_on and not (event_key and match_key):
             fetch_error = "no event_key or match_key"
@@ -10359,7 +10383,7 @@ class InferenceJob:
                 rows_alliance_only=bool(getattr(cfg, "window_labels_alliance_rows", False)),
                 reader=str(getattr(cfg, "window_labels_reader", "jev") or "jev"),
                 deadline=time.monotonic() + wl.STAGE_TIMEOUT_S,
-                seed=zlib.crc32(str(getattr(self, "job_id", "")).encode()),
+                seed=zlib.crc32(str(seed_key).encode()),
                 model_key=getattr(cfg, "jev_model", None) or jev_reader.DEFAULT_MODEL,
                 event_lineup=event_on,
                 borrowed=borrowed,
@@ -10381,6 +10405,14 @@ class InferenceJob:
                 raise
             stats = dict(result["stats"])
             if result["aborted"] is None:
+                if continuity:
+                    from web.field.identity_continuity import recover
+                    stats["continuity"] = recover(
+                        rec.frames, result["labels"], params.fps,
+                        bridge_occlusions=os.environ.get("FRC_SCHEDULED_MEMORY") == "1",
+                    )
+                    stats["continuity"]["lineup_seed"] = params.seed
+                    result["segments"] = wl.window_segments(rec.frames, result["labels"])
                 # Snapshot the fields the writes touch, so a failure part-way
                 # through leaves the replay exactly as it was.
                 events = getattr(rec, "events", None) or []
@@ -10504,7 +10536,7 @@ class InferenceJob:
                     for f in rec.frames]
         ev_snap = [{k: ev[k] for k in ev_keys if k in ev} for ev in events]
         try:
-            fills, stats = lf.apply_label_fill(rec.frames, mode)
+            fills, stats = lf.apply_label_fill(rec.frames, mode, unique_teams=os.environ.get("FRC_CONTINUITY") == "1")
             stats["events_restamped"] = lf.restamp_filled_events(rec.frames, events, fills)
             segs = getattr(self, attr, None)
             patched = (lf.patch_segments(segs, rec.frames, fills, lf.SOURCE[mode])
@@ -11111,7 +11143,9 @@ class InferenceJob:
         """Main video processing pipeline"""
         cap = None
         background_task = None
-        io_workers = video_io.worker_count(getattr(self.config, "parallel_video_io", False))
+        pipeline = os.getenv("FRC_ANALYSIS_PIPELINE") == "1"
+        reader = piece_pool = None
+        io_workers = 2 if pipeline else video_io.worker_count(getattr(self.config, "parallel_video_io", False))
         # A/B provenance: knobs differing from code defaults (env or per-job).
         _nd = self.config.non_defaults()
         print(f"  [config] {_nd if _nd else 'all defaults'}")
@@ -11764,7 +11798,7 @@ class InferenceJob:
                     last_export_frame = all_frames[-1]
                     while fpos <= last_export_frame:
                         ok, fr = read_sampled_frame(
-                            cap_pre, fpos in export_frame_set, self.config.sam3_view_processes)
+                            cap_pre, fpos in export_frame_set, pipeline or self.config.sam3_view_processes)
                         if not ok:
                             break
                         if fpos in export_frame_set:
@@ -12909,7 +12943,17 @@ class InferenceJob:
             self._inference_start_time = time.time()
 
             _loop_t0 = time.perf_counter()
+            # The cloud driver consumes status messages, never preview JPEGs.
+            # Draw the first two for recorder dimensions and thumbnail only.
+            batch_hud = self._replay_draw_list and os.getenv("FRC_BATCH_REPLAY") == "1"
             self._start_parallel_analysis()
+            tr = getattr(self, "_floor_fuel_tracker", None)
+            piece_detector = getattr(tr, "_yolo_piece_det", None)
+            if pipeline:
+                reader = video_io.FrameReader(cap)
+                self.timings["video_io.decode_depth"] = 6
+                if piece_detector is not None:
+                    piece_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="piece-yolo")
             # stream_analysis prefetch cache (None with the knob OFF: every
             # site below then takes its original inline path).
             _pf = self._analysis_prefetch
@@ -12920,7 +12964,7 @@ class InferenceJob:
             _prev2_raw_fn = -3
             while True:
                 with self._stage("loop.decode"):
-                    ret, frame = cap.read()
+                    ret, frame = (reader or cap).read()
                 if not ret:
                     break
                 if frame_num > last_processing_frame:
@@ -12942,6 +12986,14 @@ class InferenceJob:
                     frame_num += 1
                     continue
 
+                # One camera batch in flight. Projection, masking and temporal
+                # state stay on this frame after robot/person evidence arrives.
+                piece_views = piece_prediction = None
+                if piece_pool is not None:
+                    with self._stage("loop.piece_submit"):
+                        piece_views = {v.name: v.extract(frame) for v in self.views
+                                       if v.name in tr.view_maps}
+                        piece_prediction = piece_pool.submit(piece_detector.predict_views, piece_views)
                 self._evidence_frame = frame_num
                 if _pf is not None:
                     _pf.note_loop_frame(frame_num)
@@ -13606,6 +13658,7 @@ class InferenceJob:
                         frame_num, frame, tracked_robot_boxes, per_camera, track_outs,
                         prev_frame=(_prev_raw_frame if _prev_raw_fn == frame_num - 1 else None),
                         prev2_frame=(_prev2_raw_frame if _prev2_raw_fn == frame_num - 2 else None),
+                        piece_views=piece_views, piece_prediction=piece_prediction,
                     )
                 if getattr(self, "_floor_fuel_err_pending", None):
                     await self._flush_floor_fuel_warnings()
@@ -13622,7 +13675,8 @@ class InferenceJob:
                     _draw_line = {} if self._replay_draw_list else None
                     annotated_frame = self._live_hud(
                         overhead_frame, frame, detections, tracked_robot_boxes,
-                        track_outs, per_camera, fused, frame_num, draw_line=_draw_line)
+                        track_outs, per_camera, fused, frame_num, draw_line=_draw_line,
+                        preview=not batch_hud or len(self._replay.frames) < 2)
 
                 with self._stage("loop.replay"):
                     # --- Replay recording: capture the composited HUD frame + metadata
@@ -13657,7 +13711,7 @@ class InferenceJob:
                 # rows and encode only when a send is due, and never wait on
                 # the client.
                 with self._stage("loop.ws_emit"):
-                    if self.websocket and self._frame_stream_due(time.perf_counter()):
+                    if not batch_hud and self.websocket and self._frame_stream_due(time.perf_counter()):
                         robots_data = self._canonical_robot_rows()
                         events_data = self._recent_events_data()
                         _, buffer = cv2.imencode(
@@ -13840,6 +13894,10 @@ class InferenceJob:
                 "error": str(e)
             })
         finally:
+            if reader is not None:
+                reader.close()
+            if piece_pool is not None:
+                piece_pool.shutdown(wait=True, cancel_futures=True)
             self._stop_parallel_analysis()
             if background_task is not None:
                 # A stopped/failed propagation must not leave the private
@@ -14456,19 +14514,51 @@ async def startup():
         print(f"[hud-render] startup sweep failed: {e}")
 
 
+STUDIO = STATIC_DIR.parent.parent / "frontend" / "dist" / "client"
+if (STUDIO / "assets").is_dir():
+    app.mount("/assets", StaticFiles(directory=STUDIO / "assets"), name="studio-assets")
+
+
+@app.get("/admin")
 @app.get("/")
+async def studio():
+    shell = STUDIO / "_shell.html"
+    return FileResponse(shell if shell.is_file() else STATIC_DIR / "index.html")
+
+
+@app.get("/analyze")
 async def index():
-    """Serve frontend"""
+    if (STUDIO / "_shell.html").is_file():
+        return await studio()
+    return await classic_scorer()
+
+
+@app.get("/analyze/classic")
+async def classic_scorer():
     return FileResponse(STATIC_DIR / "index.html")
 
 
 @app.get("/calibrate")
 async def calibrate_page():
+    if (STUDIO / "_shell.html").is_file():
+        return await studio()
+    return await classic_calibration()
+
+
+@app.get("/calibrate/classic")
+async def classic_calibration():
     return FileResponse(STATIC_DIR / "calibrate.html")
 
 
 @app.get("/scouting")
-async def scouting_page():
+async def scouting_page(panel: Optional[str] = None):
+    if not panel and (STUDIO / "_shell.html").is_file():
+        return await studio()
+    return await classic_scouting_page()
+
+
+@app.get("/scouting/classic")
+async def classic_scouting_page():
     return FileResponse(STATIC_DIR / "scouting.html")
 
 
@@ -14479,6 +14569,10 @@ async def favicon():
 
 
 app.include_router(scouting_router)
+if sys.platform != "win32":
+    from web import cloud
+    app.include_router(cloud.router)
+    app.add_event_handler("startup", cloud.recover)
 
 
 @app.get("/api/job/active")
@@ -18663,6 +18757,59 @@ async def detect_robots(request: Request):
 
 # --- TBA Event Session Endpoints ---
 
+async def _save_event_matches(event_id, matches):
+    from database import upsert_match, upsert_match_robot
+
+    # Persist all matches and team assignments
+    for m in matches:
+        blue_hub = m.get('blue_hub', {})
+        red_hub = m.get('red_hub', {})
+
+        match_id = await upsert_match(
+            event_id=event_id,
+            tba_match_key=m['key'],
+            comp_level=m['comp_level'],
+            match_number=m['match_number'],
+            set_number=m.get('set_number', 1),
+            tba_blue_score=m.get('blue_score'),
+            tba_red_score=m.get('red_score'),
+            tba_blue_hub_total=blue_hub.get('total'),
+            tba_red_hub_total=red_hub.get('total'),
+            tba_blue_hub_auto=blue_hub.get('auto'),
+            tba_red_hub_auto=red_hub.get('auto'),
+            tba_blue_hub_teleop=blue_hub.get('teleop'),
+            tba_red_hub_teleop=red_hub.get('teleop'),
+            tba_video_key=m.get('video_key'),
+        )
+
+        # Persist team assignments
+        for i, team_num in enumerate(m['blue_teams']):
+            await upsert_match_robot(match_id, 'blue', i + 1, team_num)
+        for i, team_num in enumerate(m['red_teams']):
+            await upsert_match_robot(match_id, 'red', i + 1, team_num)
+
+
+async def _refresh_watch_matches(event, rows):
+    """Publish new TBA results without switching events or recalibrating cameras."""
+    import aiosqlite
+    from web.tba import format_matches
+
+    matches = format_matches(rows)
+    async with aiosqlite.connect(database.DB_PATH) as db:
+        cursor = await db.execute("SELECT id FROM events WHERE event_key=?", (event,))
+        saved = await cursor.fetchone()
+    if not saved:
+        raise ValueError("Load the event before enabling automation")
+    await _save_event_matches(saved[0], matches)
+    if current_event and current_event["event_key"] == event:
+        updated = {m["key"]: m for m in current_event["matches"]}
+        updated.update((m["key"], m) for m in matches)
+        current_event["matches"] = list(updated.values())
+
+
+app.state.refresh_watch_matches = _refresh_watch_matches
+
+
 @app.post("/api/event/load")
 async def load_event(request: Request):
     """Load an event from TBA by URL or event key."""
@@ -18676,11 +18823,9 @@ async def load_event(request: Request):
 
     try:
         event_data = await load_event_data(url_or_key)
-        current_event = event_data
 
         # Persist event to DB and restore saved OCR regions
-        from database import upsert_event, upsert_match, upsert_match_robot, get_ocr_regions as db_get_ocr_regions
-        from tba import extract_hub_scores
+        from database import upsert_event, get_ocr_regions as db_get_ocr_regions
 
         event_id = await upsert_event(
             event_key=event_data['event_key'],
@@ -18691,44 +18836,19 @@ async def load_event(request: Request):
             end_date=event_data.get('end_date'),
         )
 
-        # Persist all matches and team assignments
-        for m in event_data['matches']:
-            blue_hub = m.get('blue_hub', {})
-            red_hub = m.get('red_hub', {})
-
-            match_id = await upsert_match(
-                event_id=event_id,
-                tba_match_key=m['key'],
-                comp_level=m['comp_level'],
-                match_number=m['match_number'],
-                set_number=m.get('set_number', 1),
-                tba_blue_score=m.get('blue_score'),
-                tba_red_score=m.get('red_score'),
-                tba_blue_hub_total=blue_hub.get('total'),
-                tba_red_hub_total=red_hub.get('total'),
-                tba_blue_hub_auto=blue_hub.get('auto'),
-                tba_red_hub_auto=red_hub.get('auto'),
-                tba_blue_hub_teleop=blue_hub.get('teleop'),
-                tba_red_hub_teleop=red_hub.get('teleop'),
-                tba_video_key=m.get('video_key'),
-            )
-
-            # Persist team assignments
-            for i, team_num in enumerate(m['blue_teams']):
-                await upsert_match_robot(match_id, 'blue', i + 1, team_num)
-            for i, team_num in enumerate(m['red_teams']):
-                await upsert_match_robot(match_id, 'red', i + 1, team_num)
+        await _save_event_matches(event_id, event_data['matches'])
 
         # Restore saved OCR regions and hub positions for this event
         saved_regions = await db_get_ocr_regions(event_data['event_key'])
         global custom_ocr_regions, event_hub_positions
-        if saved_regions:
-            custom_ocr_regions = saved_regions
 
         from database import get_hub_positions as db_get_hub_positions
         saved_hubs = await db_get_hub_positions(event_data['event_key'])
-        if saved_hubs:
-            event_hub_positions = saved_hubs
+        # Publish the event and its calibration together, including missing
+        # values. A new venue must never inherit the previous scoreboard.
+        current_event = event_data
+        custom_ocr_regions = saved_regions
+        event_hub_positions = saved_hubs
 
         # Kick off automatic camera calibration in the background. Never blocks or
         # fails the load: scheduling is a create_task, and errors are only logged.
@@ -18758,6 +18878,28 @@ async def load_event(request: Request):
         import traceback
         traceback.print_exc()
         return JSONResponse(status_code=500, content={"error": str(e)})
+
+
+@app.get("/api/event/saved/{event_key}")
+async def saved_event(event_key: str):
+    """Resolve a shared match without switching the running scorer's calibration."""
+    from database import get_event_by_key, get_event_matches
+    from tba import format_match_label
+
+    event = await get_event_by_key(event_key)
+    if not event:
+        return JSONResponse(status_code=404, content={"error": "Event not saved on this scorer"})
+    matches = []
+    for row in await get_event_matches(event["id"]):
+        match = {"key": row["tba_match_key"], "label": format_match_label(row),
+                 "video_key": row["tba_video_key"]}
+        for color in ("red", "blue"):
+            match[color + "_score"] = row["tba_" + color + "_score"]
+            match[color + "_teams"] = [str(r["team_number"]) for r in row["robots"]
+                                      if r["alliance"] == color and r["team_number"]]
+        matches.append(match)
+    return {"event_key": event_key, "event_name": event["event_name"],
+            "matches": matches, "teams": {}}
 
 
 @app.get("/api/event/current")
@@ -19269,9 +19411,10 @@ async def list_replays_endpoint():
 @app.get("/api/replays/{replay_id}/thumb")
 async def get_replay_thumb(replay_id: str):
     row = await database.get_replay(replay_id)
-    if not row or not Path(row["thumb_path"]).exists():
+    thumb = row.get("thumb_path") if row else None
+    if not thumb or not Path(thumb).is_file():
         return JSONResponse(status_code=404, content={"error": "not found"})
-    return FileResponse(row["thumb_path"], media_type="image/jpeg")
+    return FileResponse(thumb, media_type="image/jpeg")
 
 
 @app.get("/api/replays/{replay_id}/video")

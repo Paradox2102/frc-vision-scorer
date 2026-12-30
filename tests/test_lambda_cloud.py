@@ -149,7 +149,8 @@ def test_inventory_filters_and_normalizes(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "outcome", ["success", "lost", "rate", "wrong-owner", "private-ip"]
+    "outcome",
+    ["success", "lost", "rate", "wrong-owner", "private-ip", "late", "late-key"],
 )
 def test_lifecycle_never_retries_launch_or_deletes_foreign_instances(
     tmp_path, monkeypatch, outcome
@@ -163,8 +164,12 @@ def test_lifecycle_never_retries_launch_or_deletes_foreign_instances(
     active = []
     issued = 0
 
-    def fake(method, path, body=None, params=None):
+    visible = outcome not in ("late", "late-key")
+
+    def fake(method, path, body=None, params=None, *, before_send=None):
         nonlocal issued
+        if before_send:
+            before_send()
         calls.append((method, path))
         if (method, path) == ("GET", "/instance-types"):
             issued += 1
@@ -176,6 +181,8 @@ def test_lifecycle_never_retries_launch_or_deletes_foreign_instances(
         if (method, path) == ("POST", "/ssh-keys"):
             assert body["public_key"].startswith("ssh-ed25519 ")
             keys.append({"id": kid, **body})
+            if outcome == "late-key":
+                raise lc.Unavailable("key timeout")
             return {"data": keys[0]}
         if (method, path) == ("POST", lc.LAUNCH):
             assert body == {
@@ -195,7 +202,7 @@ def test_lifecycle_never_retries_launch_or_deletes_foreign_instances(
                     "ip": "127.0.0.1" if outcome == "private-ip" else "8.8.8.8",
                 }
             )
-            if outcome == "lost":
+            if outcome in ("lost", "late"):
                 raise lc.Unavailable("timeout")
             return {"data": {"instance_ids": [machine]}}
         if path == "/instances/" + machine:
@@ -206,13 +213,13 @@ def test_lifecycle_never_retries_launch_or_deletes_foreign_instances(
                     "data": [{"name": "someone-else", "id": "c" * 32}],
                     "page_token": "page-two",
                 }
-            return {"data": list(active)}
+            return {"data": list(active) if visible else []}
         if path == lc.TERMINATE:
             assert body == {"instance_ids": [machine]}
             active.clear()
             return {}
         if method == "GET" and path == "/ssh-keys":
-            return {"data": list(keys)}
+            return {"data": list(keys) if visible else []}
         if method == "DELETE" and path == "/ssh-keys/" + kid:
             keys.clear()
             return None
@@ -246,8 +253,72 @@ def test_lifecycle_never_retries_launch_or_deletes_foreign_instances(
         assert ("POST", lc.TERMINATE) not in calls
         assert "released" not in state
         return
+    if not visible:
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="still unknown"):
+                provider.release(state, state.update)
+            assert state["key_pending"] and keys and provider.key.exists()
+            assert "released" not in state
+        visible = True
+        if outcome == "late":
+            original = keys[0]["public_key"]
+            keys[0]["public_key"] = "ssh-ed25519 foreign"
+            with pytest.raises(ValueError, match="ownership mismatch"):
+                provider.release(state, state.update)
+            assert "machine" not in state and ("POST", lc.TERMINATE) not in calls
+            keys[0]["public_key"] = original
     provider.release(state, state.update)
     assert not active and not keys and not provider.key.exists()
-    n = 0 if outcome == "rate" else 1
+    n = 0 if outcome in ("rate", "late-key") else 1
     assert calls.count(("POST", lc.LAUNCH)) == calls.count(("POST", lc.TERMINATE)) == n
     assert bool(state.get("released")) == bool(n)
+
+
+def test_last_approval_check_follows_throttle(monkeypatch):
+    order = []
+    monkeypatch.setattr(lc, "throttle", lambda path: order.append(path))
+
+    def expired():
+        order.append("expired")
+        raise TimeoutError()
+
+    with pytest.raises(TimeoutError):
+        lc.request("POST", lc.LAUNCH, {}, before_send=expired)
+    assert order == [lc.LAUNCH, "expired"]
+
+
+@pytest.mark.parametrize("resource", ["instance", "key"])
+def test_empty_inventory_is_not_release_proof(tmp_path, monkeypatch, resource):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        lc, "time", SimpleNamespace(time=lambda: 100, sleep=lambda _: None)
+    )
+    machine = "a" * 32
+    key_id = "b" * 32
+    key = tmp_path / "identity"
+    key.touch()
+    key.with_suffix(".pub").write_text("ssh-ed25519 fixture")
+    job = {
+        "id": "frc-0123456789abcdef",
+        "lambda_key": key_id,
+        "key_pending": True,
+    }
+    if resource == "instance":
+        job.update(machine=machine, rental_start=1)
+
+    def empty(method, path, **kwargs):
+        assert method == "GET" and path in ("/instances", "/ssh-keys")
+        return {"data": []}
+
+    monkeypatch.setattr(lc, "request", empty)
+    with pytest.raises(RuntimeError, match="still unknown"):
+        lc.release(job, key, job.update)
+    assert "released" not in job and job["key_pending"] and key.exists()
+    # Simulate a previous verified termination and deletion, interrupted
+    # before a follow-up inventory check could confirm absence.
+    job.update(lambda_stopping=machine, lambda_deleted=key_id)
+    lc.release(job, key, job.update)
+    assert not job["key_pending"] and not key.exists()
+    if resource == "instance":
+        assert job["released"] == 100

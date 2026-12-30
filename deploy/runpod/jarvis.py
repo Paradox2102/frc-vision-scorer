@@ -24,18 +24,20 @@ def jl(*args):
         ["jl", *map(str, args), "--json"],
         capture_output=True,
         text=True,
-        timeout=90,
+        timeout=480 if args[0] == "create" and "--vm" in args else 90,
         check=True,
     )
     return json.loads(result.stdout)
 
 
-def offers(rows, spot):
-    """Eligible single-GPU containers, ordered by compute rate then host capacity."""
+def offers(rows, spot, *, vm=False):
+    """Eligible single-GPU offers for the requested deployment type."""
     eligible = []
     for row in rows:
         count = "spot_num_free_devices" if spot else "effective_num_free_devices"
-        if row.get("workload_type") != "container" or not row.get(count):
+        if row.get("workload_type") != ("vm" if vm else "container") or not row.get(
+            count
+        ):
             continue
         price = float(row.get("spot_price" if spot else "price_per_hour") or 0)
         if not 0 < price < math.inf or int(row["vram"]) < 24 or row["ram_per_gpu"] < 32:
@@ -47,19 +49,22 @@ def offers(rows, spot):
     )
 
 
-def endpoint(instance, machine):
-    """Accept the direct container address only. Never execute CLI-supplied flags."""
+def endpoint(instance, machine, *, vm=False):
+    """Accept only a direct address. Never execute CLI-supplied flags."""
     if instance["machine_id"] != machine or instance["status"] != "Running":
         raise ValueError("Expected a running Jarvis instance with the requested ID")
-    target = shlex.split(instance["ssh_command"])[-1]
-    if not target.startswith("root@"):
-        raise ValueError("Expected a direct root SSH address")
-    return f"root@{ipaddress.IPv4Address(target[5:])}"
+    targets = [s for s in shlex.split(instance["ssh_command"]) if "@" in s]
+    if len(targets) != 1:
+        raise ValueError("Expected one direct SSH address")
+    user, host = targets[0].split("@", 1)
+    if user not in ({"root", "cloud", "ubuntu"} if vm else {"root"}):
+        raise ValueError("Unexpected SSH user")
+    return f"{user}@{ipaddress.IPv4Address(host)}"
 
 
 def remote_cmd(ssh, command):
-    """Lambda Ubuntu VMs use sudo for the same /home layout as root containers."""
-    if ssh and str(ssh[-1]).startswith("ubuntu@"):
+    """VM users use sudo for the same /home layout as root containers."""
+    if ssh and str(ssh[-1]).startswith(("ubuntu@", "cloud@")):
         command = "sudo -n -H bash -c " + shlex.quote(command)
     return [*ssh, command]
 
@@ -92,14 +97,18 @@ def run_match(machine, ssh, match, name, minutes):
         pause(machine)
 
 
-def pull(ssh, match, name):
+def pull(ssh, match, name, *, lane=0):
     """Copy a consistent database snapshot and one replay before releasing compute."""
     folder = ROOT / ".parallax-dev" / "jarvis" / name
     folder.mkdir(parents=True, exist_ok=False)
     run = f".parallax-dev/runs/{name}"
-    prefix = "cd /home/frc && "
+    if type(lane) is not int or lane not in range(6):
+        raise ValueError("Unknown worker")
+    prefix = f"cd /home/frc-{lane} && " if lane else "cd /home/frc && "
     job = json.loads(
-        subprocess.check_output(remote_cmd(ssh, prefix + f"cat {run}/job.json"), timeout=30)
+        subprocess.check_output(
+            remote_cmd(ssh, prefix + f"cat {run}/job.json"), timeout=30
+        )
     )
     rid = job["job_id"]
     if (
@@ -127,6 +136,22 @@ def pull(ssh, match, name):
     with archive.open("xb") as out:
         subprocess.run(remote_cmd(ssh, remote), stdout=out, timeout=900, check=True)
     archive.rename(folder / "complete.tar")
+    if (job.get("config") or {}).get("hindsight_capture") is True:
+        # Optional evaluation artifacts stay separate from normal replay imports.
+        try:
+            code = Path(__file__).with_name("capture_export.py").read_text()
+            cmd = prefix + shlex.join([".venv/bin/python", "-c", code, run, rid, match])
+            pending = folder / "capture.partial"
+            with pending.open("xb") as out:
+                pending.chmod(0o600)
+                subprocess.run(
+                    remote_cmd(ssh, cmd), stdout=out, timeout=300, check=True
+                )
+            pending.rename(folder / "capture.tar")
+        except (OSError, subprocess.SubprocessError):
+            print(
+                "Evaluation capture unavailable. Standard replay retained.", flush=True
+            )
     print(f"Saved {rid} under {folder}", flush=True)
 
 
@@ -142,7 +167,7 @@ def extract(archive, dest):
             bundle.extract(member, dest, filter="data")
 
 
-def import_run(name):
+def import_run(name, *, expected_match=None):
     """Use the existing transactional swarm importer, keeping the source video local."""
     import swarm
 
@@ -167,7 +192,11 @@ def import_run(name):
         match = record["match"]
         if not re.fullmatch(r"[a-f0-9-]{36}", rid) or not MATCH.fullmatch(match):
             raise ValueError("Invalid replay ID or match")
-        video = ROOT / "data/videos" / f"{match}.mp4"
+        from web.field.auto_calibrate import FOOTAGE_DIRS, local_video_for
+
+        video = local_video_for(match, [ROOT / "data" / d.name for d in FOOTAGE_DIRS])
+        if not video:
+            raise ValueError("Missing recording for import")
         if (
             job["status"] != "done"
             or job["match_key"] != match
@@ -175,6 +204,13 @@ def import_run(name):
         ):
             raise ValueError("Expected a completed job matching the local recording")
         rdir = source / "web/replays"
+        if expected_match is not None:
+            from launcher.dev import verify
+
+            if match != expected_match or job.get("wall_final_s") is None:
+                raise ValueError("Expected final results for the requested match")
+            meta = json.loads((rdir / rid / "meta.json").read_text())
+            verify(job, record, meta=meta)
         swarm.cli.mark_pulled_replays(rdir, [rid], source / "frc_scorer.db", False)
         state = {
             "members": [{"pod_id": "jarvis"}],
@@ -237,6 +273,7 @@ def main():
         "import", help="Import a downloaded run into the local scorer"
     )
     local.add_argument("--name", required=True)
+    local.add_argument("--expected-match")
     args = parser.parse_args()
     if args.action == "rates":
         for price, row in offers(jl("gpus"), args.spot):
@@ -248,7 +285,7 @@ def main():
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", args.name):
         parser.error("Invalid development run name")
     if args.action == "import":
-        import_run(args.name)
+        import_run(args.name, expected_match=args.expected_match)
         return
     if not MATCH.fullmatch(args.match):
         parser.error("Expected a TBA match key")

@@ -1,14 +1,42 @@
-# GPU planning for Jarvis Labs and Lambda Cloud
+# GPU runs from the dashboard
+
+Use the local app on port 8004 on macOS or Linux with a working Git LFS
+checkout, a configured provider, SSH, local SAM 3 weights,
+a TBA key and confirmed event calibration. Allow at least 5 GB of temporary
+local space per worker plus room for media, database backups and results.
+Keep the Mac powered, open and online through cleanup.
 
 ## Provider setup
 
-Use the authenticated Jarvis Labs CLI (`jl setup`) on the scorer's PATH.
-For [Lambda Cloud](https://cloud.lambda.com/), set `LAMBDA_API_KEY` in the
-scorer process environment or the private root `.env` with permissions 600.
-Keep credentials out of source control, shell history, logs and browser code.
-Check each account with `./parallax dev gpu inference --provider jarvis`
-or `./parallax dev gpu inference --provider lambda`. These checks read live
-rates and capacity without creating an instance.
+* **Jarvis Labs** uses the authenticated `jl` CLI on the scorer's PATH.
+* **Lambda Cloud** uses [Lambda's API](https://docs.lambda.com/api/cloud).
+  Create an API key in the [Lambda console](https://cloud.lambda.com/),
+  then set `LAMBDA_API_KEY` in the private root `.env` or the scorer process
+  environment. Use `chmod 600 .env` on macOS or Linux. Keep the real value out
+  of the example file, shell history, chat, logs and frontend variables.
+  Select Lambda Cloud and click **Refresh rates** to verify account access
+  without renting. Restart the scorer after changing an exported key.
+  The account needs capacity in the chosen region and permission to manage
+  instances and SSH keys. Allow SSH from the scorer to the temporary VM.
+  The application leaves account firewall rules unchanged.
+
+Lambda pricing uses the API's USD rate per instance. The UI lists available
+single-GPU x86-64 machines with at least 24 GB of GPU memory, 32 GiB RAM and
+100 GiB of storage. Lambda estimates use the elapsed rental window. Confirm
+the bill in Lambda. The worker registers a temporary public key, connects
+as `ubuntu`, runs the scorer setup with passwordless sudo, terminates the
+matching instance and removes its key. A lost launch response triggers a
+lookup by unique name and key instead of a second launch. The Lambda API key and full
+API responses stay off the remote VM. No automatic cross-provider fallback.
+
+While the scorer is running, it checks abandoned Lambda workers under their
+exclusive worker locks. If a launch or key registration has an uncertain
+outcome, **Cleanup required** blocks new dispatch. An empty inventory alone
+cannot prove a delayed launch failed. Keep the original account connected
+and the local job directory intact for automatic retries. If the warning
+persists, check the job name, instance ID and SSH key in the Lambda console
+and contact the provider for unresolved charges. A powered-off Mac cannot
+perform these checks or enforce a Lambda deadline.
 
 ## Native Jarvis AutoPause
 
@@ -187,9 +215,11 @@ timing, even when the replay eventually imports successfully.
   using the printed identifier, for example `--seconds jarvis/L4/24=1800`
   (illustrative only). Repeat for each device. Include setup and transfers.
 
-The planner never provisions machines or changes queued jobs. On macOS,
-fresh worktrees can reuse the Jarvis CLI login and Lambda Keychain entry
-described in [AGENTS.md](../../AGENTS.md#gpu-selection).
+Select the recommended provider, GPU and region manually in the dashboard
+for match processing. Training uses your own training command on the selected
+hardware. The planner does not provision training machines or change queued
+jobs. On macOS, fresh worktrees can reuse the Jarvis CLI login and
+Lambda Keychain entry described in [AGENTS.md](../../AGENTS.md#gpu-selection).
 
 ### Record training times
 
@@ -220,6 +250,226 @@ device, profile and elapsed seconds in private JSON files under
 share these records even after the originating worktree is removed.
 Commands, credentials and output are excluded. Separate clones have separate
 histories. Direct invocations outside the wrapper are not recorded.
+
+## Manual processing
+
+Choose a TBA match and click **Process video**. Review the provider, GPU, region,
+spot interruption risk, time limit and compute rate before clicking **Rent**.
+The default is the lowest eligible hourly price with an L4 tie break. A
+45-minute example is shown until comparable completed runs exist for that
+GPU and mode. Estimates omit storage and cleanup delays. Each timer starts when a
+slot opens. Cleanup is best effort, so this is not a hard spending cap.
+
+Use **Standard** for normal processing. Both experimental modes skip
+rendering live previews while preserving the final replay. The parallel
+mode also overlaps floor tracking and shooting analysis inside each match.
+In the first Curie QM8 trials the faster modes correctly labelled fewer
+robot positions. Automatic scouting always uses Standard. This choice is
+independent of how many matches run at once.
+
+Select additional recordings with **Add more matches**, choose one or two
+at a time, and confirm the batch estimate with **Queue**. Up to 20 matches
+can be open. Waiting jobs are free to cancel in **GPU runs**. The server
+uses submission order and waits for the approved rate and GPU before
+starting the next match. Pending approvals expire after 24 hours. Restarting
+the server resumes authorized waiting jobs. Keep the scorer running.
+The worker attempts a checksum-verified model download using a temporary
+file-specific Hugging Face CDN link over SSH stdin. The Hub token stays
+local. A failed direct download falls back to sending the local weights.
+
+**Scorer → GPU runs** shows progress, inference time, rental window, elapsed
+time, and the last available provider session cost or a compute estimate.
+Check provider billing for final charges. A second distinct match requires
+explicit parallel selection. By default each gets its own GPU and temporary SSH key.
+The worker trusts the direct provider address on first connection, pins the
+host key for that run and sends the application, models, roster, calibration
+and video. On success it downloads a bundle before destroying the instance.
+Failures and stops also trigger destruction, so partial remote work is lost.
+Local imports run serially after release. Closing a browser tab leaves jobs running.
+
+If the Mac disconnects or the worker is killed, charges can continue. Check
+the selected provider's console immediately for the matching job name and machine ID.
+Use **Retry cleanup** if prompted. Restarting the scorer attempts cleanup
+for orphaned runs. Check Lambda instances and SSH keys in its console.
+For Jarvis verify absence with `jl list` and `jl ssh-key list`. Private state and logs live under
+`.parallax-dev/cloud/<job>/`. Completed downloads live under
+`.parallax-dev/jarvis/<job>/`. The manual runner below uses a different
+lifecycle for an already rented machine.
+
+### One GPU for a batch
+
+For a Jarvis Labs RTX PRO 6000 Blackwell with 96 GB, pick two or more
+matches from one event and open **GPU sharing**. Choose a persistent GPU and
+one, two or three simultaneous matches. The dashboard shows a single rental
+and a progress entry for each match. One timer covers preflight, setup,
+all matches and transfers. Set it for the full batch. A stop applies to the
+whole rental. Only fully downloaded matches can be imported after a stop.
+
+The Mac checks all recordings, rosters and calibration before renting. It
+sends the models once and starts separate scorer processes with their own
+loopback ports, databases and replays. They share the GPU, installed packages,
+recordings and one resident Gemma judge. Each free process takes the next
+match after its prior result is downloaded. The worker terminates the GPU
+after the batch, on cancellation or on timeout. There is no idle rental
+between submissions. Use separate rentals for different events. Automatic
+event monitoring retains its existing one-match budget and release policy.
+
+### Measure parallel throughput
+
+By default the benchmark uses Standard mode with Curie QM8 and QM9 together, then
+QM10, QM8 and QM9 together. It reuses the same three scorer processes
+with one idle in the first wave. Repeated videos switch processes so
+previous match results and caches stay isolated.
+
+Add `--four` to the rental command to run only QM8 through QM11 simultaneously
+on one GPU. The report command detects the schedule from the saved job.
+The fourth scorer is available only for benchmarking. To use a VM with
+the same GPU, add `--jarvis-vm` to the planner commands and `--vm` to
+the benchmark offer and rental commands. Check the deployment type
+alongside the rate and hardware when comparing runs.
+
+For the four-way SAM 3 CPU contention experiment, add `--balanced` alongside
+`--four`. Each scorer uses four JPEG loaders and one thread per native CPU
+pool. The loader writes each decoded frame into its own position in the
+batch. Tracking rate, model, image dimensions, scoring and judge settings
+stay fixed. The report includes per-match tracking times and the configured
+loader count (zero selects automatic sizing). Use `./parallax dev compare`
+with the two QM8 child run names to inspect the deliberate loader-setting
+change. The report's `--baseline` check requires identical settings.
+
+Use `--four --shared` for the shared SAM 3 experiment. It includes the
+balanced CPU limits. One CUDA process owns the read-only model weights and
+combines concurrent image encoder requests for up to 6 ms, with at most one
+image per scorer in each batch. The four spawned scorers have separate
+tracking memories, prompts, SQLite databases and replay directories. The
+owner must stay alive throughout the batch. This mode is restricted to
+the dedicated benchmark host and does not change event processing.
+
+After release, the report includes the batch size histogram, encoder call
+count and fraction of images encoded alongside another match. Check these
+along with time to final labels, rental cost including startup, coverage
+and wrong IDs. Batch counts include prompt and repeated frame requests.
+
+Use `--four --predictive` to keep the shared weights and balanced CPU
+settings but batch adjacent frames within each video. Each scorer uses its
+own CUDA stream for the encoder and tracker neck. When two frames remain,
+it submits up to four more from the same camera chunk. The tracker waits
+on a CUDA event before using each result and processes prompts and temporal
+memory in their original order. Seeks or direction changes discard pending
+features. In this mode the parent collects batch sizes only. The reported
+batched fraction describes images encoded together, including speculative
+work that may be discarded. Compare the total encoded image count as well
+as wall time and memory against the other four-worker modes.
+
+Use `--four --adaptive` for the temporal inference experiment. It runs
+a separate warm-up and paired 48-frame QM8 probe on the same GPU before
+starting the four scorers. The probe covers three box-prompted robots at
+10 fps from source frame 2202. CUDA events measure elapsed intervals on
+each stage's stream. Host timings include submission and blocking. The
+tracker contains temporal fusion, mask heads and memory writes. Temporal
+fusion includes memory selection and the attention encoder. These intervals
+overlap and must not be added together. The probe is included in the rental
+cost and excluded from the four-match time to final labels.
+
+The timed run caches eligibility decisions for unchanged temporal scores
+and positional embeddings. It encodes single prompts and grows batches
+from two frames to four during contiguous propagation, bounded by the
+requested span. Inspect `gpu_profile` and `batching` in the benchmark report.
+Discarded features are encoded images that no tracking request consumed.
+Only the adaptive run counts those requests. Check hand-labelled results
+independently of the short probe's mask agreement.
+
+Use `--four --continuity` for the combined identity and temporal attention
+experiment. It includes adaptive mode. The isolated 48-frame probe compares
+adaptive and optimized temporal attention before the four matches start.
+The optimized path broadcasts one spatial rotation grid over the memory
+planes and leaves object pointer tokens untouched. The probe reports its
+layer count, calls, fallbacks and frame agreement in `gpu_profile`.
+
+For this trial the lineup shuffle uses the match key as its seed. At final
+labelling, short, continuous visible tracks next to digit reads can recover
+missing names. Crossings, conflicting claims and uncertain positions block
+recovery. An inferred name is unconfirmed. It may displace an unconfirmed
+coasting claim, never an existing visible or confirmed name. Inspect
+`summary.window_labels.continuity` for recoveries and conflicts. Score the
+final replays against independent labels. The probe only checks masks and
+tracker IDs, before final team assignment.
+
+Use `--vm --four --pipeline` to run the continuity configuration with two
+JPEG writers per match, sparse conversion during export and prefetch, and
+a six-frame decode queue during analysis. The scorer starts one game piece
+prediction per sampled frame while it builds robot evidence. Projection and
+masking use the same frame's evidence. All source frames remain available
+to the airborne tracker. Inspect `stage_seconds` per match in the report.
+Decode time measures the consumer's wait. Compare `piece_yolo_wait` with
+`piece_yolo_predict` to measure overlap. These intervals overlap other stages
+and cannot be added to estimate latency. The sparse motion and launch clip
+pixel operations are shared by all modes.
+
+Check the GPU planner and the current offer first. These calls are read-only.
+
+```bash
+./parallax dev gpu inference --match 2026cur_qm8 --min-vram 96 --json
+./parallax dev gpu evaluation --match 2026cur_qm8 --min-vram 96 --json
+.venv/bin/python -m deploy.runpod.benchmark_pool
+```
+
+With explicit spending approval, append `--rent MAX_USD_PER_HOUR` to the
+last command, replacing the placeholder with the approved rate. This
+authorizes one on-demand rental. The benchmark sets a 60-minute job limit
+with native AutoPause or 90 minutes with an independent AWS or SSH guard.
+Cleanup starts immediately after downloading the results or on failure.
+For interruptible compute, use `--allow-spot` with the planners and
+`--spot` for both the offer check and the rental command. Keep the Mac
+online and monitor **GPU runs**. There is no automatic retry.
+
+After release, substitute the job ID and optional saved QM8 baseline name.
+
+```bash
+.venv/bin/python -m deploy.runpod.benchmark_pool --report JOB --baseline NAME
+```
+
+Processing cost per match uses the elapsed interval from first submission
+to last labels in each wave, divided by match count. The provider session
+also includes shared setup and transfers. Only QM8 has hand-labelled
+positions. Scoreboard agreement measures consistency across replays.
+The benchmark cannot establish accuracy of individual scoring credits.
+
+## Automatic event processing
+
+Open **Admin** on the local scorer. Choose the event, confirm its cameras
+in **Calibration**, then review the feed and choose Jarvis Labs or Lambda Cloud.
+The selected provider and rate are pinned for the watch. No provider
+secrets are entered in the browser.
+
+**Review automation** shows the event, time window, hourly rate and maximum
+number of paid starts. **Enable watch** is the paid authorization. Leave
+**Include earlier unprocessed videos** unchecked to skip all matches already
+eligible when you enable the watch. A match that receives its video or official
+score later can still qualify. A completed local replay excludes that match.
+
+The running scorer checks The Blue Alliance every two minutes for final scores
+on both sides, three teams per alliance and a YouTube recording. It updates
+saved results for the watched event even when another event is selected.
+Each automatic job uses the regular queue and one dedicated GPU. It waits for
+manual work to clear and for the same provider, GPU, region, purchase option,
+currency and rate. It downloads and checks the recording before renting.
+Setup overlaps the remaining file upload. The scorer starts only after all
+archives arrive and the SAM 3 checkpoint passes its checksum. Batch jobs
+save replay drawing instructions and skip redundant live preview rendering.
+
+An approval reserves a full timeout at the quoted compute rate for each start,
+rounded up to cents. For example, a $3 allowance and $0.29/hr with a 60-minute
+timer allow ten starts. Unused minutes do not increase the count. Provider
+storage, rounding, network failures and cleanup delays may increase billing.
+Keep the computer awake, online and running the scorer. No browser tab is
+required. The watch persists in the ignored `.parallax-dev/cloud/watch.json`
+and resumes after a restart until its approval expires.
+
+**Stop watching** prevents new starts. A running match can finish or be
+stopped in **Scorer → GPU runs**. A failed or cancelled automatic job stops
+the watch for review. Re-enable it explicitly to try again. A feed outage or
+unavailable GPU leaves it waiting without a rental.
 
 # One reference match on Jarvis Labs
 

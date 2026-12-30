@@ -713,7 +713,7 @@ class FloorFuelTracker:
                    robot_boxes: Optional[Mapping[str, Sequence]] = None,
                    person_boxes: Optional[Mapping[str, Sequence]] = None,
                    robot_positions_m: Sequence = (),
-                   return_piece_dets: bool = False):
+                   return_piece_dets: bool = False, piece_prediction=None):
         """Project and fuse all provided views into one instantaneous (density, observed)."""
         num = np.zeros((self.ny, self.nx), np.float32)
         den = np.zeros((self.ny, self.nx), np.float32)
@@ -790,6 +790,7 @@ class FloorFuelTracker:
         if self._yolo_piece_det is not None:
             piece_dets, _ = self._yolo_piece_det.detect(
                 view_frames, robot_boxes=robot_boxes, person_boxes=person_boxes,
+                prediction=piece_prediction,
             )
             # Filter any YOLO detections falling on non-floor / under robot footprint
             if r_rad > 0 and robot_positions_m:
@@ -811,13 +812,14 @@ class FloorFuelTracker:
                    robot_boxes: Optional[Mapping[str, Sequence]] = None,
                    person_boxes: Optional[Mapping[str, Sequence]] = None,
                    robot_positions_m: Sequence = (),
-                   t_s: Optional[float] = None) -> tuple[np.ndarray, np.ndarray]:
+                   t_s: Optional[float] = None, piece_prediction=None) -> tuple[np.ndarray, np.ndarray]:
         """Ingest one multi-view frame into the airborne-rejection burst buffer
         and (when enabled + ``t_s`` given) step the individual piece tracker."""
         if self._piece_tracker is not None and t_s is not None:
             fused, observed, piece_dets, obs_piece_cell = self.fuse_views(
                 view_frames, robot_boxes=robot_boxes, person_boxes=person_boxes,
                 robot_positions_m=robot_positions_m, return_piece_dets=True,
+                piece_prediction=piece_prediction,
             )
             _t = time.perf_counter()
             pieces = self._piece_tracker.update(
@@ -1094,11 +1096,11 @@ class FloorFuelTracker:
                t_match: Optional[float] = None,
                period: Optional[str] = None,
                remaining: Optional[float] = None,
-               force_emit: bool = False) -> Optional[dict]:
+               force_emit: bool = False, piece_prediction=None) -> Optional[dict]:
         """Ingest one tracking frame; advance state and return a snapshot at sample_hz."""
         self.push_frame(
             view_frames, robot_boxes=robot_boxes, person_boxes=person_boxes,
-            robot_positions_m=robot_positions_m, t_s=t_s,
+            robot_positions_m=robot_positions_m, t_s=t_s, piece_prediction=piece_prediction,
         )
         period_s = 1.0 / max(float(self.cfg.sample_hz), 1e-3)
         should_emit = (

@@ -41,6 +41,8 @@ The [hand labels](../data/eval/ground_truth/) are included. Videos are local. Pr
 
 ## Accuracy
 
+[Validate whole-match paths offline](whole-match-validation.md) across events using saved captures, existing labels and blind spot checks.
+
 For a configuration experiment, choose one variable. For example, on a Balanced baseline this changes the tracking rate from 10 to 5 fps.
 
 ```bash

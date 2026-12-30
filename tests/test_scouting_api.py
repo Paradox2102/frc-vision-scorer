@@ -70,6 +70,8 @@ def client(monkeypatch, tmp_path):
 
     db = tmp_path / "s.db"
     conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE events (event_key TEXT, event_name TEXT, start_date TEXT)")
+    conn.execute("CREATE TABLE matches (tba_match_key TEXT, tba_red_score INTEGER, tba_blue_score INTEGER)")
     conn.execute("CREATE TABLE replays (id TEXT, event_key TEXT, match_key TEXT, status TEXT, "
                  "created_at TEXT, meta_path TEXT)")
     conn.executemany("INSERT INTO replays VALUES (?,?,?,?,?,?)", [
@@ -219,3 +221,15 @@ def test_match_endpoint_and_team_filter(client):
     miss = client.get("/api/scouting/2026tst/match/2026tst_qm3")
     assert miss.status_code == 404 and "no match clock" in miss.json()["detail"]
     assert client.get("/api/scouting/2026tst/match/2026tst_qm99").status_code == 404
+
+def test_missing_provenance_unassessed_in_reports(client):
+    rows = client.get("/api/scouting/2026tst/ratings/1").json()
+    assert len(rows) == 2
+    assert rows[0]["ratings_version"] == 3
+    for phase in rows[0]["ratings"]:
+        assert phase["performance"]["value"] is None
+        assert phase["evidence"]["unknown_s"] == phase["end"] - phase["start"]
+    metric = client.get("/api/scouting/2026tst/metric/movement?team=1").json()
+    assert metric["metric_version"] == 2
+    assert metric["teams"]["1"]["observed_frac"] == 0
+    assert metric["teams"]["1"]["avg_speed_mps"] is None

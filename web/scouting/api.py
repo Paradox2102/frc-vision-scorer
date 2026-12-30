@@ -1,6 +1,7 @@
 """HTTP API for the scouting metrics (``/api/scouting``) — feeds web/static/scouting.html.
 
   GET /api/scouting/events                      events with complete replays + their metrics
+  GET /api/scouting/events/{year}               Blue Alliance event directory for a season
   GET /api/scouting/{event}/metrics             applicable metrics + the replay per match used
   GET /api/scouting/{event}/teams               teams seen (lineup or label) + match counts
   GET /api/scouting/{event}/metric/{key}        one metric envelope (?team=N, ?<param>=v,
@@ -89,12 +90,16 @@ def _events_sync() -> list:
             "WHERE status = 'complete' AND event_key IS NOT NULL AND event_key != '' "
             "AND match_key IS NOT NULL AND match_key != '' "
             "GROUP BY event_key").fetchall()
+        dates = {key: (name, start) for key, name, start in conn.execute(
+            "SELECT event_key, event_name, start_date FROM events")}
     finally:
         conn.close()
     out = []
     for event_key, n in rows:
         year = _year(event_key)
+        name, start = dates.get(event_key, (event_key, None))
         out.append({"event_key": event_key, "n_matches": int(n), "year": year,
+                    "event_name": name, "start_date": start,
                     "metrics": [m.info() for m in registry.available_metrics(year)]})
     out.sort(key=lambda e: (-e["n_matches"], e["event_key"]))
     return out
@@ -103,6 +108,29 @@ def _events_sync() -> list:
 @router.get("/events")
 async def events():
     return await asyncio.to_thread(_events_sync)
+
+
+@router.get("/events/{year}")
+async def event_directory(year: int, response: Response):
+    """Browsing the directory never changes the active event or starts analysis."""
+    import httpx
+
+    from web.tba import get_year_events
+
+    if not 1992 <= year <= datetime.now(timezone.utc).year + 1:
+        raise HTTPException(400, "Choose a valid competition year.")
+    try:
+        events = await get_year_events(year)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in (401, 403):
+            raise HTTPException(503, "Check the Blue Alliance key on the scorer.") from exc
+        raise HTTPException(502, "The Blue Alliance could not return events for that year.") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, "Could not connect to The Blue Alliance. Try again.") from exc
+    except ValueError as exc:
+        raise HTTPException(503, "Check the Blue Alliance connection and key on the scorer.") from exc
+    response.headers["Cache-Control"] = "private, max-age=300"
+    return events
 
 
 # ----------------------------------------------------------------- per event
@@ -300,3 +328,110 @@ async def push_roborecon(event_key: str, metrics: Optional[str] = None):
         raise HTTPException(400, str(e))
     except export.RoboReconError as e:
         raise HTTPException(502, str(e))
+
+
+def _ratings_sync(event_key: str, team: int) -> list:
+    from web.scouting.ratings import RATINGS_VERSION, card
+
+    matches, _ = _load(event_key)
+    available = {m.key for m in registry.available_metrics(_year(event_key))}
+    metrics = {}
+    for key in ("defense_types", "announcer"):
+        if key in available:
+            env = registry.run_metric(event_key, key, db_path=DB_PATH)
+            metrics[key] = env["teams"].get(str(team), {})
+    rows = {key: {r["match_key"]: r for r in data.get("matches", [])}
+            for key, data in metrics.items()}
+    notes = metrics.get("announcer", {}).get("notes", [])
+    with sqlite3.connect(str(_db())) as conn:
+        scores = {k: [red, blue] for k, red, blue in conn.execute(
+            "SELECT tba_match_key, tba_red_score, tba_blue_score FROM matches WHERE tba_match_key LIKE ?",
+            (event_key + "_%",))}
+    result = []
+    for md in matches:
+        alliance, _ = md.station_of(team)
+        if not alliance:
+            continue
+        key = md.match_key
+        comments = [n for n in notes if n["match_key"] == key and n.get("matched")]
+        defense = rows.get("defense_types", {}).get(key, {})
+        clock = timeline.for_match(md) or {}
+        phases = clock.get("phases", [])
+        fuel = md.fuel_attribution or {}
+        actions = [{k: v.get(k) for k in ("robot", "action", "t_start", "t_end")}
+                   for v in fuel.get("volleys") or []]
+        points = [{"t": e["t"], "splits": e["splits"], "phase": e.get("shift") or e.get("period")}
+                  for e in (fuel.get("point_attribution") or {}).get("events") or []
+                  if e.get("t") is not None and e.get("splits")
+                  and e.get("method") != "non_fuel_ignored"]
+        result.append({"match": key, "replay": md.replay_id, "alliance": alliance,
+                       "scores": scores.get(key), "notes": comments,
+                       "broadcast": _broadcast_path(md) is not None,
+                       "phases": phases, "source_fps": (clock.get("video") or {}).get("fps"),
+                       "actions": actions, "points": points,
+                       "ratings_version": RATINGS_VERSION, "ratings": card(md, team, defense, comments, phases)})
+    return result
+
+
+@router.get("/{event_key}/ratings/{team}")
+async def match_ratings(event_key: str, team: int):
+    return await asyncio.to_thread(_ratings_sync, event_key, team)
+
+
+def _broadcast_path(md):
+    from pathlib import Path
+
+    if not md.video_path:
+        return None
+    source = Path(md.video_path).resolve()
+    root = Path(__file__).resolve().parents[2]
+    if (source.suffix.lower() == ".mp4" and source.is_file()
+            and source.parent in (root / "data/videos", root / "web/uploads")):
+        return source
+    return None
+
+
+@router.get("/{event_key}/broadcast/{replay_id}")
+async def broadcast(event_key: str, replay_id: str):
+    matches, _ = await asyncio.to_thread(_load, event_key)
+    md = next((m for m in matches if m.replay_id == replay_id), None)
+    path = _broadcast_path(md) if md else None
+    if not path:
+        raise HTTPException(404, "Source broadcast unavailable")
+    return FileResponse(path, media_type="video/mp4")
+
+
+def _team_paths(event_key: str, team: int) -> dict:
+    """Compact tracks for one team, oriented with its own alliance wall on the left."""
+    from web.scouting.clock import MatchClock
+
+    matches, _ = _load(event_key)
+    year = _year(event_key)
+    tracks = []
+    for md in sorted(matches, key=export.match_order):
+        alliance, _ = md.station_of(team)
+        tm = md.teams.get(team)
+        if not alliance and tm is None:
+            continue
+        alliance = alliance or tm.alliance
+        period = float(md.frame_period_s or 0.2)
+        path = export.robot_path(tm, period)
+        clock = MatchClock(md.periods)
+        lengths = timeline.PERIOD_S.get(year, {})
+        auto = float(clock.auto_len or lengths.get("auto", 15))
+        tele = float(lengths.get("teleop", 135))
+        endgame = timeline.ENDGAME_REMAINING_S.get(year, timeline.DEFAULT_ENDGAME_REMAINING_S)
+        points = []
+        for t, x, y in zip(path["t"], path["x"], path["y"]):
+            ax, ay = geometry.to_alliance(x, y, alliance, year)
+            points.append([t, *geometry.normalise(ax, ay, year)])
+        tracks.append({"match": md.match_key, "alliance": alliance, "auto": auto,
+                       "endgame": auto + tele - endgame, "period": period,
+                       "points": points, "segments": path["segments"],
+                       "seen": path["seen_s"], "jumps": path["n_jumps"]})
+    return {"tracks": tracks, "field": geometry.frame_info(year)}
+
+
+@router.get("/{event_key}/paths/{team}")
+async def team_paths(event_key: str, team: int):
+    return await asyncio.to_thread(_team_paths, event_key, team)

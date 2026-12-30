@@ -78,6 +78,25 @@ async def tba_get(endpoint: str) -> Any:
         return response.json()
 
 
+async def get_year_events(year: int) -> List[Dict]:
+    """Return the small public directory used by the event picker, without schedules."""
+    rows = await tba_get(f"/events/{year}/simple")
+    events = []
+    for row in rows:
+        if not row.get("key") or row.get("year") != year:
+            continue
+        location = ", ".join(row[k] for k in ("city", "state_prov", "country") if row.get(k))
+        events.append({
+            "event_key": row["key"],
+            "event_name": row.get("name") or row["key"],
+            "location": location,
+            "start_date": row.get("start_date"),
+            "end_date": row.get("end_date"),
+        })
+    return sorted(events, key=lambda e: (
+        e["start_date"] or "9999", e["event_name"].casefold(), e["event_key"]))
+
+
 async def get_event(event_key: str) -> Dict:
     """Get event details."""
     return await tba_get(f"/event/{event_key}")
@@ -166,6 +185,22 @@ async def load_event_data(url_or_key: str) -> Dict:
             'key': team['key'],
         }
 
+    matches = format_matches(matches_raw)
+
+    return {
+        'event_key': event_key,
+        'event_name': event_info.get('name', event_key),
+        'year': event_info.get('year', 2026),
+        'location': f"{event_info.get('city', '')}, {event_info.get('state_prov', '')}".strip(', '),
+        'start_date': event_info.get('start_date'),
+        'end_date': event_info.get('end_date'),
+        'timezone': event_info.get('timezone'),
+        'teams': teams,
+        'matches': matches,
+    }
+
+
+def format_matches(matches_raw: List[Dict]) -> List[Dict]:
     # Build match list
     matches = []
     for m in sorted(matches_raw, key=lambda x: (
@@ -203,14 +238,4 @@ async def load_event_data(url_or_key: str) -> Dict:
             'video_key': video_key,
         })
 
-    return {
-        'event_key': event_key,
-        'event_name': event_info.get('name', event_key),
-        'year': event_info.get('year', 2026),
-        'location': f"{event_info.get('city', '')}, {event_info.get('state_prov', '')}".strip(', '),
-        'start_date': event_info.get('start_date'),
-        'end_date': event_info.get('end_date'),
-        'timezone': event_info.get('timezone'),
-        'teams': teams,
-        'matches': matches,
-    }
+    return matches

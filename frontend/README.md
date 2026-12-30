@@ -8,6 +8,8 @@ at `/calibrate`, Scorer at `/analyze` and Admin at `/admin`. These pages share a
 event picker. Choose a competition year, search by name, location or event
 key, then select **Load event** to change the server's active event.
 
+Studio uses the original Parallax wordmark and icons from `web/static/brand`. On first visit Studio follows your device theme. Use the moon or sun in the header to switch between dark and light mode. This browser remembers the choice for this scorer address and shares it across Studio tabs.
+
 The camera editors, live job monitor and detailed scouting panels reuse
 the original interactive controls. The full original pages remain available
 at `/calibrate/classic`, `/analyze/classic` and `/scouting/classic`.

@@ -103,7 +103,7 @@ function Scorer({ event }: { event: Competition }) {
         </div>
         <div className="buttons">
           <Badge
-            color={active || clouds.length ? "teal" : "gray"}
+            color={active || clouds.length ? "blue" : "gray"}
             variant="light"
           >
             {job.error

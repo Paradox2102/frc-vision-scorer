@@ -167,7 +167,7 @@ function Calibration({ event }: { event: Competition }) {
                     {cameraName(n)}
                   </b>
                   <Badge
-                    color={cams[n]?.status === "confirmed" ? "teal" : "orange"}
+                    color={cams[n]?.status === "confirmed" ? "blue" : "orange"}
                     variant="light"
                   >
                     {cams[n]?.status || "Unchecked"}

@@ -9,9 +9,9 @@
 .cloud-cost,
 .cloud-scope {
   padding: 12px 14px;
-  border: 1px solid #d5e6e5;
+  border: 1px solid var(--line);
   border-radius: 10px;
-  background: #f3f8f8;
+  background: var(--subtle);
 }
 .cloud-cost {
   grid-template-columns: 1fr 1fr minmax(106px, 1fr);
@@ -30,14 +30,14 @@
   gap: 4px;
 }
 .cloud-options button[aria-pressed="true"] {
-  background: #effbf6;
-  box-shadow: inset 0 0 0 1px var(--teal);
-  border-color: var(--teal);
-  color: var(--teal);
+  background: var(--selection);
+  box-shadow: inset 0 0 0 1px var(--accent);
+  border-color: var(--accent);
+  color: var(--accent);
 }
 .cloud-options span {
   font-size: 13px;
-  color: #52647a;
+  color: var(--muted);
 }
 .cloud-history {
   margin-top: 16px;
@@ -90,14 +90,14 @@
     grid-column: 1/-1;
   }
   .cloud-history td[data-field="Status"] {
-    background: #f4f6f9;
+    background: var(--page);
     border-radius: 6px;
     padding: 10px !important;
   }
   .cloud-history td:not([data-field="Actions"])::before {
     content: attr(data-field);
     display: block;
-    color: #56647a;
+    color: var(--muted);
     font-size: 11px;
     text-transform: uppercase;
     font-weight: 600;
@@ -137,12 +137,12 @@
   font-size: 17px;
 }
 .watch-funds small {
-  color: #516178;
+  color: var(--muted);
   font-size: 12px;
 }
 .watch-results summary {
   cursor: pointer;
-  color: var(--teal);
+  color: var(--accent);
   font-weight: 600;
 }
 .watch-results a {

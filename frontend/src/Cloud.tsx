@@ -1005,7 +1005,7 @@ export function CloudHistory() {
                             ? "red"
                             : j.finished
                               ? "dimmed"
-                              : "teal"
+                              : "var(--accent)"
                         }
                       >
                         {queued

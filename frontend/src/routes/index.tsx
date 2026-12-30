@@ -264,7 +264,7 @@ function Studio() {
                     {ready(x) ? (
                       <IconCircleCheckFilled
                         aria-label="Processed"
-                        color="#098773"
+                        style={{ color: "var(--accent)" }}
                       />
                     ) : x.video_key ? (
                       <IconBrandYoutube aria-label="Video available" />
@@ -410,6 +410,7 @@ function Studio() {
                 {versions.length > 1 && (
                   <Select
                     label="Replay"
+                    mb="md"
                     value={replay?.id ?? null}
                     allowDeselect={false}
                     data={versions.map((r, i) => ({

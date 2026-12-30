@@ -275,6 +275,13 @@ assert.match(base, /^http:\/\/127\.0\.0\.1:\d+$/);
     assert.ok(await button("Review automation").isDisabled());
     await page.getByLabel("Budget (USD)").fill("1.76");
     await show();
+    await button("Dark mode").click();
+    assert.equal(await page.getByLabel("Budget (USD)").inputValue(), "1.76");
+    if (process.env.SHOTS)
+      await page.screenshot({
+        path: process.env.SHOTS + "/api-reuse-dark.png",
+        fullPage: true,
+      });
     await button("Review automation").click();
     const modal = page.getByRole("dialog");
     await modal.getByText(/4 simultaneous rentals/).waitFor();

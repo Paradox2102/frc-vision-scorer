@@ -11,6 +11,7 @@ const { chromium } = require("playwright"),
     failure = "";
   const page = await browser.newPage({
     serviceWorkers: "block",
+    colorScheme: "light",
     viewport: { width: 1250, height: 830 },
   });
   page.setDefaultTimeout(4000);
@@ -176,6 +177,12 @@ const { chromium } = require("playwright"),
   ]) {
     await page.goto("http://127.0.0.1:19299" + url);
     await page.waitForTimeout(500);
+    const scheme = page.getByRole("button", { name: "Dark mode" });
+    if (name === "queue") {
+      // Full page navigation from Admin must keep the mobile selection.
+      assert.equal(await scheme.getAttribute("aria-pressed"), "true");
+      await scheme.click();
+    }
     if (name === "single")
       await page
         .getByText("Process video", { exact: true })
@@ -196,6 +203,16 @@ const { chromium } = require("playwright"),
           path: process.env.SHOTS + "/" + name + width + ".png",
           fullPage: name !== "single",
         });
+      if (name !== "single") {
+        await scheme.click();
+        assert.equal(await scheme.getAttribute("aria-pressed"), "true");
+        if (process.env.SHOTS)
+          await page.screenshot({
+            path: process.env.SHOTS + "/" + name + width + "-dark.png",
+            fullPage: true,
+          });
+        if (name !== "admin" || width !== 390) await scheme.click();
+      }
     }
     await page.setViewportSize({ width: 1250, height: 840 });
   }

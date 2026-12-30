@@ -247,7 +247,7 @@ function Admin({ event }: { event: Competition }) {
         <div className="buttons">
           <Badge
             variant="light"
-            color={state.error ? "orange" : enabled ? "teal" : "gray"}
+            color={state.error ? "orange" : enabled ? "blue" : "gray"}
           >
             {state.error
               ? "Status unknown"
@@ -302,10 +302,11 @@ function Admin({ event }: { event: Competition }) {
                     </Badge>
                   </div>
                   <Text size="sm" c="dimmed">
-                    Check The Blue Alliance every two minutes for final scores
-                    and YouTube recordings. Each eligible match gets a dedicated
-                    GPU, released after processing. No rental while waiting for
-                    video.
+                    Parallax checks The Blue Alliance every two minutes for
+                    final scores and YouTube recordings.{" "}
+                    {(enabled ? policy.reuse_gpu : reuse)
+                      ? "Each GPU takes the next available match until its idle limit or rental deadline."
+                      : "Each match gets its own rental, released after processing."}
                   </Text>
                   {policy?.id && (
                     <div className="watch-report">
@@ -315,7 +316,7 @@ function Admin({ event }: { event: Competition }) {
                         </Text>
                         <Badge
                           color={
-                            state.error ? "orange" : enabled ? "teal" : "gray"
+                            state.error ? "orange" : enabled ? "blue" : "gray"
                           }
                         >
                           {state.error
@@ -1009,7 +1010,7 @@ function Admin({ event }: { event: Competition }) {
             </Text>
             {offer.provider === "Lambda Cloud" && <LambdaWarning />}
             {reuse && (
-              <Alert color="teal" title="Reuse GPUs between matches">
+              <Alert color="blue" title="Reuse GPUs between matches">
                 Up to {slots} {slots === 1 ? "GPU" : "GPUs"} at a time. Each
                 rental can process multiple recordings for up to {minutes}{" "}
                 minutes including setup. Idle time is billed for up to {idle}{" "}
@@ -1047,7 +1048,7 @@ function Admin({ event }: { event: Competition }) {
               <Text size="sm">One automatic GPU at a time.</Text>
             )}
             {counts && (
-              <Alert color="teal">
+              <Alert color="blue">
                 {backlog && reuse
                   ? counts.eligible.length +
                     " existing videos are eligible. How many fit depends on processing time."

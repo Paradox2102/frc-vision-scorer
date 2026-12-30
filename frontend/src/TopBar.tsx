@@ -1,11 +1,15 @@
 import {
-  IconStack2,
+  IconMoon,
+  IconSun,
   IconLayoutSidebar,
   IconChevronDown,
   IconAdjustmentsHorizontal,
   IconChartBar,
 } from "@tabler/icons-react";
+import { useComputedColorScheme, useMantineColorScheme } from "@mantine/core";
 import { useState, useEffect, type Dispatch, type SetStateAction } from "react";
+import wordmark from "../../web/static/brand/wordmark-header.svg?no-inline";
+
 export function useSidebar() {
   const [collapsed, collapse] = useState(false);
   useEffect(() => {
@@ -64,6 +68,10 @@ export function TopBar({
   matchLink?: string;
   scoutLink?: string;
 }) {
+  const { toggleColorScheme } = useMantineColorScheme();
+  const dark =
+    useComputedColorScheme("light", { getInitialValueInEffect: false }) ===
+    "dark";
   return (
     <header className="studio-header">
       {!page && (
@@ -79,10 +87,7 @@ export function TopBar({
           <IconLayoutSidebar size={21} />
         </button>
       )}
-      <div className="logo">
-        <IconStack2 size={30} stroke={2.4} />
-        Parallax
-      </div>
+      <img className="logo" src={wordmark} alt="Parallax" />
       <nav>
         <a className={scouting || page ? "" : "selected"} href={matchLink}>
           Matches
@@ -105,10 +110,27 @@ export function TopBar({
           Admin
         </a>
       </nav>
-      <button className="event" disabled={busy} onClick={onEvent}>
-        {event ? event : "Choose event"}
-        <IconChevronDown />
-      </button>
+      <div className="header-actions">
+        <button
+          className="event"
+          disabled={busy}
+          onClick={onEvent}
+          title={event || undefined}
+        >
+          <span>{event || "Choose event"}</span>
+          <IconChevronDown />
+        </button>
+        <button
+          type="button"
+          className="scheme-toggle"
+          aria-label="Dark mode"
+          aria-pressed={dark}
+          title={dark ? "Switch to light mode" : "Switch to dark mode"}
+          onClick={toggleColorScheme}
+        >
+          {dark ? <IconSun size={20} /> : <IconMoon size={20} />}
+        </button>
+      </div>
     </header>
   );
 }

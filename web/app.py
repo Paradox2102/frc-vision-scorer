@@ -7514,6 +7514,7 @@ class InferenceJob:
 
     async def _save_onepass(self, rec, summary, timings):
         """Deliver the one-pass paths. There is no tracker result to fall back to, so a failure leaves no robots."""
+        from web import tba
         from web.field.onepass import job as onepass
         from web.field.output_push import SUMMARY_KEY
 
@@ -7522,7 +7523,8 @@ class InferenceJob:
         await asyncio.to_thread(rec.close_video)
         info, delivery, fuel = await asyncio.to_thread(
             onepass.publish, REPLAYS_DIR / self.job_id, found, job_id=self.job_id, match_key=self.match_key,
-            roster=roster, periods=self.match_periods, fps=self.video_fps, summary=summary)
+            roster=roster, periods=self.match_periods, fps=self.video_fps, summary=summary,
+            breakdown=await tba.get_breakdown(self.match_key) if found.get("gaps") else None)
         from web.field.hindsight.delivery import remap_draw
         await asyncio.to_thread(remap_draw, REPLAYS_DIR / self.job_id, delivery.frames)
         rec.events = delivery.events

@@ -61,12 +61,14 @@ td.now{text-align:left;color:var(--soft);font-size:16px;width:38%}
 td.hot{color:var(--fuel)}td.end{width:24%;color:var(--ink)}td.more{font:500 16px/1.2 Barlow,sans-serif;color:var(--soft)}
 .dot{display:inline-block;width:12px;height:12px;border-radius:2px;margin-right:8px}
 #words{margin:0 0 10px;min-height:28px;font-size:19px;line-height:28px}
-#calls{grid-column:1/-1;padding-top:18px}
-#calls h2{font:600 24px/1.1 "Barlow Condensed",Barlow,sans-serif;margin:0 0 10px}
-#calls button{display:grid;grid-template-columns:56px 74px 116px minmax(0,1fr) minmax(0,290px);gap:4px 12px;align-items:baseline;width:100%;text-align:left;background:var(--deep);border:0;border-top:1px solid var(--panel);border-radius:0;padding:10px 12px}
-#calls button:hover,#calls button.now{background:var(--panel)}
-#calls time{color:var(--soft);font-variant-numeric:tabular-nums}
-#calls b{font:600 20px/1.1 "Barlow Condensed",Barlow,sans-serif}
+#calls,#fouls{grid-column:1/-1;padding-top:18px}
+#calls h2,#fouls h2{font:600 24px/1.1 "Barlow Condensed",Barlow,sans-serif;margin:0 0 10px}
+#calls button,#fouls button{display:grid;grid-template-columns:56px 74px 116px minmax(0,1fr) minmax(0,290px);gap:4px 12px;align-items:baseline;width:100%;text-align:left;background:var(--deep);border:0;border-top:1px solid var(--panel);border-radius:0;padding:10px 12px}
+#calls button:hover,#calls button.now,#fouls button:hover,#fouls button.now{background:var(--panel)}
+#fouls button{grid-template-columns:56px 74px 116px minmax(0,1fr)}
+#fouls p{margin:0 0 10px;color:var(--soft)}
+#calls time,#fouls time{color:var(--soft);font-variant-numeric:tabular-nums}
+#calls b,#fouls b{font:600 20px/1.1 "Barlow Condensed",Barlow,sans-serif}
 #calls small{font-size:15px;color:var(--soft)}
 footer{padding:0 20px 28px;color:var(--soft);max-width:75ch}
 footer p{margin:0 0 8px}
@@ -98,6 +100,7 @@ footer p{margin:0 0 8px}
 <div id="layers"></div>
 </aside>
 <div id="under"><canvas id="map" width="1500" height="800"></canvas><div id="tally"><table><thead></thead><tbody></tbody></table></div></div>
+<section id="fouls" hidden><h2>Foul calls</h2><p></p><div></div></section>
 <section id="calls" hidden><h2>What the announcer said about the robots</h2><div></div></section>
 </main>
 <footer id="about"></footer>
@@ -125,6 +128,7 @@ const LAYERS=[
  {id:'climb',year:2025,name:'Climbs',set:'Pieces',key:'c',art:'<path d="M17 2v7M13 9h8v11h-8zM13 14h8" stroke="#ffb04a" stroke-width="2"/>'},
  {id:'call',name:'Calls about robots',set:'Announcer',key:'n',art:'<path d="M6 9h5l7-5v16l-7-5H6z" stroke="#ffb04a" stroke-width="1.8"/><path d="M22 8c2 2 2 6 0 8M26 5c4 4 4 10 0 14" stroke="#ffb04a"/>'},
  {id:'words',name:'Captions',set:'Announcer',key:'w',art:'<rect x="4" y="5" width="26" height="14" rx="2" stroke="#fff"/><path d="M8 11h8M19 11h7M8 15h12" stroke="#fff"/>'},
+ {id:'foul',year:2026,name:'Foul calls',set:'Panels',key:'f',art:'<path d="M10 21V3M10 4h16l-4 4.5 4 4.5H10" stroke="#ffb04a" stroke-width="2"/>'},
  {id:'map',name:'Field from above',set:'Panels',key:'m',art:'<path d="M4 5h26v14H4zM17 5v14" stroke="#fff"/><path d="M9 10h4v4H9z" fill="#4aa8ff"/><path d="M22 9h4v4h-4z" fill="#ff5d5d"/>'},
  {id:'tally',name:'Shots and points',name25:'Pieces per robot',set:'Panels',key:'t',art:'<path d="M5 7h24M5 12h24M5 17h24" stroke="#fff"/>'},
  {id:'line',name:'Who fired when',name25:'Who scored when',set:'Panels',key:'l',art:'<path d="M4 18h5l3-9 3 9h6l2-6 2 6h5" stroke="#ffd84a"/>'}];
@@ -235,14 +239,22 @@ const CALL={dead:['Not moving','not moving',C.warn],stuck:['Stuck','stuck',C.war
 const minute=s=>clock(s-M.times[0]).split('.')[0];
 function heard(){
  if(on.words&&M.said){const k=find(M.said,t+.1,x=>x[0])-1,text=k<0||t>M.said[k][1]+1.5?'':M.said[k][2];if($('#words').textContent!==text)$('#words').textContent=text}
- if(on.call&&M.calls)[...$('#calls div').children].forEach((b,n)=>b.classList.toggle('now',t>=M.calls[n][0]-1&&t<M.calls[n][1]+3))}
+ if(on.call&&M.calls)[...$('#calls div').children].forEach((b,n)=>b.classList.toggle('now',t>=M.calls[n][0]-1&&t<M.calls[n][1]+3));
+ if(on.foul&&M.fouls)[...$('#fouls div').children].forEach((b,n)=>b.classList.toggle('now',t>=(M.fouls[n][5]?.[3]??M.fouls[n][0])-1&&t<M.fouls[n][0]+3))}
 function listed(){
  $('#calls div').replaceChildren(...(M.calls||[]).map(([t0,,who,kind,quote,verdict,at,until,why])=>{const b=document.createElement('button'),el=(tag,text,color)=>{const e=document.createElement(tag);e.textContent=text;if(color)e.style.color=color;b.append(e)};
   el('time',minute(t0));el('b',who<0?'?':M.teams[who].team,who<0?C.soft:C[M.teams[who].side]);el('span',CALL[kind][0],CALL[kind][2]);el('q',quote);
   el('small',verdict==='agree'?'Cameras agree: '+why+(at!=null&&until!=null?', from '+minute(at)+' to '+minute(until):at!=null?' at '+minute(at):''):verdict==='against'?'Cameras: '+why:'Cameras cannot tell');b.onclick=()=>{seek(Math.min(t0,at??t0)-2);$('#stage').scrollIntoView({block:'nearest'})};return b}))}
+/* the foul calls: when the points appeared, which alliance fouled, how many points, and the act that may explain it */
+const size=p=>p<15?(p>5?p/5+' minor fouls':'Minor foul'):p===15?'Major foul':p+' points',cap=s=>s[0].toUpperCase()+s.slice(1);
+function ruled(){
+ const T=M.foul_points,say=o=>'blue '+o.blue+', red '+o.red;$('#fouls p').textContent=T?'Points given for fouls, on screen during the match: '+say(T.live)+'. '+(!T.official?'The official result is not in yet.':say(T.live)===say(T.official)?'The official result is the same.':'Officially: '+say(T.official)+'. The referees changed calls after the last picture that shows the score, or a call was not readable.'):'';
+ $('#fouls div').replaceChildren(...(M.fouls||[]).map(([at,,side,points,back,act])=>{const b=document.createElement('button'),el=(tag,text,color)=>{const e=document.createElement(tag);e.textContent=text;if(color)e.style.color=color;b.append(e)};
+  el('time',minute(at));el('b',cap(side),C[side]);el('span',size(points),C.warn);el('span',(act?'Likely cause: '+act[5]+' ('+act[2]+')':'Cause not known')+(back!=null?'. Taken back at '+minute(back):''),act?'':C.soft);b.onclick=()=>{seek((act?.[3]??at-10)-2);$('#stage').scrollIntoView({block:'nearest'})};return b}))}
 /* the times at which a robot's label says something, from the lists in the file */
 function acts(m){
  const a=m.teams.map(()=>[]);for(const[t0,t1,who,kind,,verdict,at,until]of m.calls||[])if(who>=0){const still=at!=null&&until!=null;a[who].push([still?Math.min(at,t0):t0-.5,still?Math.max(until,t1):t1+2.5,CALL[kind][1]+(verdict==='against'?'?':''),CALL[kind][2],'call'])}
+ for(const[at,,,,,act]of m.fouls||[])if(act&&act[0]>=0)a[act[0]].push([act[3]-.3,Math.max(act[4],act[3]+2),'likely foul',C.warn,'foul']);
  for(const[w,,l,,by,sure]of m.corals||[])if(by>=0)a[by].push([w,w+NEW,'L'+l+(sure<2?'?':''),C.coral,'coral']);
  for(const[w,,p,by]of m.algae||[])if(by>=0)a[by].push([w,w+NEW,p==='n'?'net':'processor',C.algae,'algae']);
  for(const[k,,,,z,by]of m.ground||[])if(by>=0)a[by].push([z,z+1.2,k==='c'?'takes coral':'takes algae',k==='c'?C.coral:C.algae,'floor']);
@@ -299,6 +311,7 @@ function strip(){
     for(const[who,answer,,when]of M.ends)if(who===k&&when!=null){s.fillStyle=END[answer]?.[1]||C.soft;const x=X(when);s.beginPath();s.moveTo(x-5,b);s.lineTo(x+5,b);s.lineTo(x,b-11);s.fill()}}
    else for(const[v,col]of[[r.other,C.pass],[r.hub,C.fuel]]){s.fillStyle=col;s.beginPath();s.moveTo(x0,b);M.times.forEach((q,j)=>s.lineTo(X(q),b-Math.min(1,(v[j]||0)/120)*(row-7)));s.lineTo(X(t1),b);s.fill()}
    if(on.call)for(const[t0,,who,kind,,verdict,at,until]of M.calls||[])if(who===k){s.fillStyle=s.strokeStyle=CALL[kind][2];if(until!=null)s.fillRect(X(at),y,Math.max(3,X(until)-X(at)),3);const x=X(t0);s.beginPath();s.moveTo(x,y);s.lineTo(x+5,y+6);s.lineTo(x,y+12);s.lineTo(x-5,y+6);s.closePath();s.lineWidth=1.5;verdict==='against'?s.stroke():s.fill()}
+   if(on.foul)for(const[at,,side,,back]of M.fouls||[])if(side===r.side){const x=X(at);s.fillStyle=s.strokeStyle=C.warn;s.globalAlpha=back==null?1:.45;s.fillRect(x-.75,y,1.5,row-5);if(k%3===0){s.beginPath();s.moveTo(x,y);s.lineTo(x+9,y+4.5);s.lineTo(x,y+9);s.fill()}s.globalAlpha=1}
    s.fillStyle='#8b949b';M.times.forEach((q,j)=>{if(!r.seen[j])s.fillRect(X(q),b,1.2,3)})});
   still={o,w,h,m:M}}
  c.setTransform(1,0,0,1,0,0);c.clearRect(0,0,line.width,line.height);c.drawImage(still.o,0,0);c.scale(d,d);c.fillStyle='#fff';c.fillRect(X(t)-1,0,2,h)
@@ -328,10 +341,10 @@ async function open(slug){
   m.eye=Object.fromEntries(Object.entries(m.cams).map(([n,c])=>[n,camera(c)]));wires=Object.fromEntries(Object.entries(m.eye).map(([n,c])=>[n,wire(c)]));M=m;still=null;tableAt=-1;
   const cols=HEAD[year],more=year===2025?['Blue human player','Red human player','No name']:[];$('#tally thead').innerHTML='<tr>'+cols.map((h,k)=>`<th${k===cols.length-1?' style="text-align:left"':''}>${h}</th>`).join('')+'</tr>';
   $('#tally tbody').innerHTML=[...m.teams,...more].map(()=>'<tr>'+cols.map((h,k)=>k===cols.length-1?`<td class="now${year===2025?' end':''}"></td>`:'<td></td>').join('')+'</tr>').join('');more.forEach((q,k)=>{const d=$('#tally tbody').rows[m.teams.length+k].cells[0];d.textContent=q;d.className='more'});[...$('#tally tbody').rows].slice(0,m.teams.length).forEach((r,k)=>{const d=document.createElement('i');d.className='dot';d.style.background=C[m.teams[k].side];r.cells[0].append(d,m.teams[k].team)});
-  const about=year===2025?['A coral is outlined on its branch from the moment it was scored, and filled for the first seconds. The cameras at the reef decide when, not the scorekeeper. White means that no robot could be named, a question mark that the name is a guess. Trough corals (L1) come from the score, and their names are not checked.','That an algae was scored comes from the counter in the broadcast. The cameras say who did it. Rings on the carpet are pieces lying there. A few of them are not really loose pieces.','Climbed, deep or shallow, is the official result. Failed tries and running out of time are read from the climb camera, the robots\u2019 positions and the announcer. Some failed tries are still missed, so a robot marked as parked may have tried.','In the timeline, pink bars are corals (taller is a higher level), green dots are algae (top of the row for the net, bottom for the processor) and triangles are climbs.','Robots are rings because the way they face is not measured for 2025 yet. A dashed ring is a robot no camera saw at that moment. Movement is smoothed for viewing.','Field drawing from AdvantageScope, without the balls laid out for the start.']:['Gold and cyan balls show the shots and passes that were counted, drawn on a plain arc. They are not balls a camera followed.','A dashed box is a robot no camera saw at that moment, so its place and shots are estimated. Yellow marks the side the model takes for the intake. Movement is smoothed for viewing.','Field drawing from AdvantageScope, without the balls laid out for the start.'];
+  const about=year===2025?['A coral is outlined on its branch from the moment it was scored, and filled for the first seconds. The cameras at the reef decide when, not the scorekeeper. White means that no robot could be named, a question mark that the name is a guess. Trough corals (L1) come from the score, and their names are not checked.','That an algae was scored comes from the counter in the broadcast. The cameras say who did it. Rings on the carpet are pieces lying there. A few of them are not really loose pieces.','Climbed, deep or shallow, is the official result. Failed tries and running out of time are read from the climb camera, the robots\u2019 positions and the announcer. Some failed tries are still missed, so a robot marked as parked may have tried.','In the timeline, pink bars are corals (taller is a higher level), green dots are algae (top of the row for the net, bottom for the processor) and triangles are climbs.','Robots are rings because the way they face is not measured for 2025 yet. A dashed ring is a robot no camera saw at that moment. Movement is smoothed for viewing.','Field drawing from AdvantageScope, without the balls laid out for the start.']:['Gold and cyan balls show the shots and passes that were counted, drawn on a plain arc. They are not balls a camera followed.','A dashed box is a robot no camera saw at that moment, so its place and shots are estimated. Yellow marks the side the model takes for the intake. Movement is smoothed for viewing.','Field drawing from AdvantageScope, without the balls laid out for the start.'];if(m.fouls)about.push('Foul calls are the points on the scoreboard that are neither balls nor a climb. They appear some seconds after the foul, when the referee enters it. The cause is a guess from where the robots were. Pins and fouls by people are not recognised.');
   if(m.mirrored?.length)about.unshift('This event broadcast its main camera as a mirror image. It is shown the right way round here.');if(m.loose){const L=m.loose,x=k=>'blue '+(L.blue?.[k]||0)+', red '+(L.red?.[k]||0),n=k=>(L.blue?.[k]||0)+(L.red?.[k]||0);about.push('Balls scored are read off the counter in the broadcast. A robot is only credited with balls it shot. Points no shot could explain: '+x(0)+'.'+(n(1)?' Left out as fouls or climbs: '+x(1)+'.':''))}if(m.said)about.push('The announcer is transcribed and read by local models. Each call about a robot is then looked up in the paths the cameras saw. Filled diamonds in the timeline are calls the cameras agree with or cannot judge, hollow ones do not fit what they saw. Announcers talk a few seconds late and are sometimes wrong.');if(m.seconds)about.push('Processed by the one-pass engine in '+Math.round(m.seconds)+' seconds'+(year===2025?', after 30 to 50 seconds of finding the cameras and the clock.':'.'));
   $('#about').replaceChildren(...about.map(s=>{const p=document.createElement('p');p.textContent=s;return p}));
-  await new Promise(r=>vids[0].readyState>1?r():vids[0].addEventListener('loadeddata',r,{once:true}));$('#wait').hidden=true;$('#set-Announcer').hidden=!m.said;listed();sync();look(view);seek(m.times[0]+30);if(location.hash.slice(1)!==slug)history.replaceState(null,'','#'+slug)
+  await new Promise(r=>vids[0].readyState>1?r():vids[0].addEventListener('loadeddata',r,{once:true}));$('#wait').hidden=true;$('#set-Announcer').hidden=!m.said;listed();ruled();sync();look(view);seek(m.times[0]+30);if(location.hash.slice(1)!==slug)history.replaceState(null,'','#'+slug)
  }catch(e){if(id===asked)$('#note').textContent='This match did not load. Reload the page to try again.'}
 }
 
@@ -339,7 +352,7 @@ async function open(slug){
 function eye(v){const c=(EYES[v]||[]).map(n=>M?.eye[n]).filter(Boolean);return c.find(q=>t<=q.to)||c[c.length-1]||null}
 function look(v){view=v;document.querySelectorAll('#views button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.v===v));const z=$('#zoom'),c=shown=eye(v);if(!c){z.style.transform='';return}
  const s=Math.min(1920/c.w,1080/c.h),fit=(at,size,all)=>Math.min(Math.max(at-(all/s-size)/2,0),all-all/s);z.style.transform=`scale(${s}) translate(${-100*fit(c.x0,c.w,1920)/1920}%,${-100*fit(c.y0,c.h,1080)/1080}%)`}
-function sync(){for(const l of LAYERS)$('#l-'+l.id)?.setAttribute('aria-pressed',on[l.id]);map.hidden=!on.map;$('#tally').hidden=!on.tally;line.style.display=on.line?'':'none';$('#words').hidden=!on.words||!M?.said;$('#calls').hidden=!on.call||!M?.calls?.length;still=null;tableAt=-1;try{localStorage.setItem('layers',JSON.stringify(on))}catch{}draw()}
+function sync(){for(const l of LAYERS)$('#l-'+l.id)?.setAttribute('aria-pressed',on[l.id]);map.hidden=!on.map;$('#tally').hidden=!on.tally;line.style.display=on.line?'':'none';$('#words').hidden=!on.words||!M?.said;$('#calls').hidden=!on.call||!M?.calls?.length;$('#fouls').hidden=!on.foul||!M?.fouls;still=null;tableAt=-1;try{localStorage.setItem('layers',JSON.stringify(on))}catch{}draw()}
 const only=ids=>{for(const l of LAYERS)if(mine(l))on[l.id]=ids===true||ids.includes(l.id);sync()},mine=l=>!l.year||l.year===year;
 /* the layers and cameras that this season has */
 function panel(y){

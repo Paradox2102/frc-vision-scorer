@@ -162,6 +162,15 @@ def said(heard, teams):
             "calls": [[c["t0"], c["t1"], index.get(c["team"], -1), c["type"], c["quote"], c["verdict"], c["at"], c["until"], c["why"]] for c in heard["calls"]]}
 
 
+def called(doc, teams):
+    """The foul calls for the page: [when, seconds left, side that fouled, points, taken back at, cause or None]."""
+    index = {t: i for i, t in enumerate(teams)}
+    def act(c):
+        return c and [index.get(c["robot"], -1), index.get(c["other"], -1), c["rule"], c["from"], c["to"], c["why"]]
+    return {"fouls": [[c["t"], c["left"], c["alliance"], c["points"], c["withdrawn"], act(c["cause"])] for c in doc["calls"]],
+            "foul_points": {"live": doc["live"], "official": doc["official"] and {s: v["points"] for s, v in doc["official"].items()}}}
+
+
 def page(season, title, other=None):
     """index.html for matches of one season. ``other`` is (address, words) of a link in the header."""
     html = (Path(__file__).resolve().parents[2] / "static/layers.html").read_text()
@@ -181,9 +190,10 @@ def serve(folder, name, title, fps, seconds):
     if name == "matches.json":
         return [{"slug": "match", "title": title, "season": 2026}]
     if name == "match.json":
-        match, heard = Match(folder), folder / "calls.json"
+        match, heard, ruled = Match(folder), folder / "calls.json", folder / "fouls.json"
         return {"slug": "match", "title": title, "key": match.key, "fps": fps, "parts": [{"file": "video.mp4", "start": 0, "length": seconds, "stream": True}],
-                **geometry(match), **(said(json.loads(heard.read_text()), match.teams) if heard.is_file() else {})}
+                **geometry(match), **(said(json.loads(heard.read_text()), match.teams) if heard.is_file() else {}),
+                **(called(json.loads(ruled.read_text()), match.teams) if ruled.is_file() else {})}
     if name in ("field.json", "field.jpg"):
         drawn = plan(json.loads((folder / "whole_match.json").read_text())["summary"]["match_key"].split("_")[0], folder)
         return drawn if name == "field.json" else folder / "field.jpg"

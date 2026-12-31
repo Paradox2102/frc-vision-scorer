@@ -17,7 +17,7 @@ from web.field.hindsight import FILENAME
 from web.field.hindsight.delivery import build
 from web.field.view_names import camera_of
 
-from . import ball_counter, credit, deliver, engine, lens_check, shots
+from . import ball_counter, credit, deliver, engine, fouls, lens_check, shots
 
 WEIGHTS = Path(__file__).resolve().parents[3] / "models/onepass/detector.pt"
 SCORE_EVERY = 5  # analysed pictures between scoreboard reads, as in the live loop
@@ -127,6 +127,7 @@ class Scoreboard:
         os.environ.setdefault("OMP_THREAD_LIMIT", "1")  # read when a process starts, so it only reaches Tesseract, not this one
         self.pool = ThreadPoolExecutor(workers, thread_name_prefix="score")
         self.jobs, self.bars, self.counts = [], None, []  # ``bars``: where the ball counter sits, if there is one
+        self.totals = []  # the total score by the ball counter's reader, for the points that are no balls
 
     def tap(self, index, frame, image):
         if self.bars is not None:
@@ -141,7 +142,10 @@ class Scoreboard:
             x, y, w, h = box
             roi = image[:self.height][y:y + h, x:x + w]
             if roi.shape[:2] == (h, w) and roi.size:
-                self.jobs.append((index, frame, side, self.pool.submit(self.read, roi.copy())))
+                roi = roi.copy()
+                self.jobs.append((index, frame, side, self.pool.submit(self.read, roi)))
+                if self.bars is not None:
+                    self.totals.append((index, side, self.pool.submit(ball_counter.read, roi)))
 
     def finish(self, count):
         """[{red, blue}] per analysed picture. Reads are accepted in time order, exactly as in the live loop."""
@@ -170,6 +174,19 @@ class Scoreboard:
             return None
         rows = {side: ball_counter.settle(r) for side, r in reads.items()}
         return [{side: int(rows[side][i]) for side in ("red", "blue")} for i in range(count)]
+
+    def gaps(self):
+        """{side: [(analysed picture, total minus balls)]} where one picture showed both, or None without a ball counter.
+
+        Not from ``finish`` and ``balls``: those hold old values until new ones are sure, each in its own way."""
+        if self.bars is None:
+            return None
+        counts, out = {(i, side): job for i, side, job in self.counts}, {"red": [], "blue": []}
+        for i, side, job in self.totals:
+            total, balls = job.result(), counts[i, side].result()
+            if total is not None and balls is not None:
+                out[side].append((i, total - balls))
+        return out
 
     def close(self):
         self.pool.shutdown(wait=False, cancel_futures=True)
@@ -211,7 +228,7 @@ def run(match, views, video, *, regions, height, read, filters, stopped=lambda: 
         seen, _ = engine.observe_fast({**match, "video": video}, cams, nets, until=until, since={n: int(t * match["fps"]) for n, t in since.items()}, tap=tap, shots=shooter, turns=compass)
         watched = time.monotonic()
         balls = board.balls(len(seen["robots"]))
-        scores = board.finish(len(seen["robots"]))
+        scores, gaps = board.finish(len(seen["robots"])), board.gaps()
     finally:
         board.close()
     read_done = time.monotonic()
@@ -222,7 +239,7 @@ def run(match, views, video, *, regions, height, read, filters, stopped=lambda: 
     end = time.monotonic()
     timings = {"onepass.models": loaded - start, "onepass.watch": watched - loaded, "onepass.scores": read_done - watched,
                "onepass.solve": end - read_done}
-    return {"seen": seen, "trace": trace, "packed": packed, "solved": solved, "scores": scores, "balls": balls, "fired": fired, "turned": turned, "thumbs": thumbs,
+    return {"seen": seen, "trace": trace, "packed": packed, "solved": solved, "scores": scores, "balls": balls, "gaps": gaps, "fired": fired, "turned": turned, "thumbs": thumbs,
             "first": first, "main_camera": cams["main"].camera_center, "cameras": cams, "camera_notes": notes, "timings": timings}
 
 
@@ -243,8 +260,10 @@ def scoring_events(points, frames, roster, fps):
     return out
 
 
-def publish(directory, found, *, job_id, match_key, roster, periods, fps, summary):
-    """Write whole_match.json and the fuel document, and join the paths into replay frames.
+def publish(directory, found, *, job_id, match_key, roster, periods, fps, summary, breakdown=None):
+    """Write whole_match.json, the fuel document and the foul calls, and join the paths into replay frames.
+
+    ``breakdown`` is the official result of the match, if it is out.
 
     Returns (info, Delivery, fuel document or None)."""
     paths = found["solved"]
@@ -271,6 +290,10 @@ def publish(directory, found, *, job_id, match_key, roster, periods, fps, summar
         tmp.replace(target)
     finally:
         tmp.unlink(missing_ok=True)
+    if found.get("gaps"):
+        calls = fouls.read(found["gaps"], paths["frames"], roster, periods, fps, breakdown)
+        fouls.save(directory, calls)
+        info["foul_calls"] = len(calls["calls"])
     events, fuel = [], None
     if found["fired"] is not None:
         fuel = credit.document(found["fired"], paths["frames"], found["scores"], roster, periods, fps,

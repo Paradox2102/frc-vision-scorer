@@ -117,6 +117,18 @@ async def get_match(match_key: str) -> Dict:
     return await tba_get(f"/match/{match_key}")
 
 
+async def get_breakdown(match_key: str) -> Optional[Dict]:
+    """The official score breakdown of a match, or None while it is not out or cannot be reached (no key, offline)."""
+    try:
+        local = load_local_event(match_key.split('_')[0])
+        if local:
+            return next((m.get('score_breakdown') for m in local['matches'] if m.get('key') == match_key), None)
+        return (await get_match(match_key)).get('score_breakdown')
+    except (ValueError, httpx.HTTPError) as e:
+        print(f"[tba] No official result for {match_key}: {type(e).__name__}")
+        return None
+
+
 def format_comp_level(comp_level: str) -> str:
     """Human-readable comp level."""
     return {

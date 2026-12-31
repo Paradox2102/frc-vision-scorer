@@ -38,8 +38,9 @@ cameras and ran without the announcer. Processor and graphics share one memory, 
   about 4.6 s for a second of the match.
 - Every Tesseract start used to copy the memory map of the whole scorer and stall it. Both matches took about 160 s. With `web/tesseract_start.py` the
   results are identical at the times above.
+- The engine alone on QM8, warm, best of two (`scripts/onepass/timing.py`): 79 s for robots only, 81 s with shots, 85 s with headings too and 86 s with
+  the scoreboard. A job adds loading, the camera check, the ball counter and saving.
 - Not tried on a Mac: 2025 pieces and climbs (`scripts/onepass/reefscape_run.py`), and shot credit against the NVIDIA machine.
-  `scripts/onepass/timing.py` stops because it asks `nvidia-smi`.
 
 ## Try it on a Mac
 

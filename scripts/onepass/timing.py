@@ -10,23 +10,63 @@ busy times must not be compared.
 import argparse
 import json
 import os
+import re
 import subprocess
+import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
 
+MAC_BUSY = 10  # percent of the GPU's time that another program may use on a Mac
 
-def others():
-    """What else is running: [(MiB, name)] of other GPU programs, and the load per CPU core before we start."""
+
+def reading():
+    """On a Mac: (now, {(pid, name): seconds of GPU time so far}) for every other program. Elsewhere None: nvidia-smi needs no start."""
+    if sys.platform != "darwin":
+        return None
+    text = subprocess.run(["ioreg", "-r", "-c", "AGXDeviceUserClient", "-d", "1", "-w", "0"], capture_output=True, text=True, check=True).stdout
+    used = Counter()
+    for client in text.split("+-o ")[1:]:
+        who = re.search(r'"IOUserClientCreator" = "pid (\d+), (.*)"', client)
+        if who and int(who[1]) != os.getpid():
+            used[int(who[1]), who[2]] += sum(map(int, re.findall(r'"accumulatedGPUTime"=(\d+)', client))) / 1e9
+    if not used:
+        raise RuntimeError("ioreg lists no programs that use the GPU, so this run cannot tell whether the Mac is busy")
+    return time.perf_counter(), used
+
+
+def others(start=None):
+    """What else is running: [(MiB, name)] of other GPU programs, and the load per CPU core before we start.
+
+    Every program on a Mac holds some graphics memory, so there it is [(percent of the GPU's time, name)] since ``start``,
+    a reading(), or over the next second. The desktop alone takes 7 to 8%, so only more than MAC_BUSY counts."""
+    load = round(os.getloadavg()[0] / os.cpu_count(), 2)
+    if sys.platform == "darwin":
+        if start is None:
+            start = reading()
+            time.sleep(1)
+        (then, before), (now, after) = start, reading()
+        shares = [(round(100 * (s - before[who]) / (now - then)), who[1]) for who, s in after.items()]
+        return sorted((r for r in shares if r[0] > MAC_BUSY), reverse=True), load
     text = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory,process_name", "--format=csv,noheader,nounits"],
                           capture_output=True, text=True, check=False).stdout
     rows = [r.split(", ") for r in text.strip().splitlines()]
-    return [(int(m), n.rsplit("/", 1)[-1]) for p, m, n in rows if int(p) != os.getpid() and m.isdigit() and int(m) > 400], round(os.getloadavg()[0] / os.cpu_count(), 2)
+    return [(int(m), n.rsplit("/", 1)[-1]) for p, m, n in rows if int(p) != os.getpid() and m.isdigit() and int(m) > 400], load
+
+
+def cameras(whole, summary, key):
+    """The cameras a replay was solved with. Replays from before one pass checked its own cameras only name the stored ones."""
+    from scripts.onepass.shots_audit import views
+    from web.field.calibration import CameraCalibration
+
+    if "cameras" in whole:
+        return {n: CameraCalibration.from_json(c["calibration"]) for n, c in whole["cameras"].items()}
+    return views(summary, key)
 
 
 def main():
-    from scripts.onepass.shots_audit import views
     from web import app
     from web.field.onepass import engine, heading, shots
     from web.field.onepass.job import Scoreboard, find_scoreboard
@@ -49,9 +89,9 @@ def main():
     rows, warm = [], False
     for rid in a.replays:
         meta = json.loads((Path("web/replays") / rid / "meta.json").read_text())
-        s, key = meta["summary"], json.loads((Path("web/replays") / rid / "whole_match.json").read_text())["summary"]["match_key"]
-        cams = views(s, key)
-        roster = json.loads((Path("web/replays") / rid / "whole_match.json").read_text())["summary"]["whole_match"]["roster"]
+        whole = json.loads((Path("web/replays") / rid / "whole_match.json").read_text())
+        s, key, roster = meta["summary"], whole["summary"]["match_key"], whole["summary"]["whole_match"]["roster"]
+        cams = cameras(whole, s, key)
         video = next(f for f in (Path(d) / f"{key}.mp4" for d in ("data/videos", "data/test_footage")) if f.exists())
         fps = app.cv2.VideoCapture(str(video)).get(app.cv2.CAP_PROP_FPS)
         match = {**{c: [t for t, v in roster.items() if v == c] for c in ("red", "blue")}, "fps": fps, "ranges": s["processing_ranges"], "periods": s["periods"], "video": str(video)}
@@ -62,7 +102,7 @@ def main():
             warm = True
         for turn in range(a.repeat):
             for name, shooter, scores, compass in setups:
-                before = others()[0]
+                before, mark = others()[0], reading()
                 reader = Scoreboard(board, 1080, app.InferenceJob._read_score_box, {c: ScoreOcrFilter() for c in ("blue", "red")}, fps) if scores and board else None
                 start = time.perf_counter()
                 seen, clock = engine.observe_fast(match, cams, nets, until=None, tap=reader.tap if reader else None, shots=shooter, turns=compass)
@@ -79,7 +119,7 @@ def main():
                 end = time.perf_counter()
                 row = {"match": key, "cameras": len(cams), "fps": round(fps), "match_s": round(seconds), "setup": name, "turn": turn,
                        "watch_s": round(watched - start, 1), "solve_s": round(solved_at - watched, 1), "credit_s": round(end - solved_at, 2),
-                       "total_s": round(end - start, 1), "clean": not before and not others()[0],
+                       "total_s": round(end - start, 1), "clean": not before and not others(mark)[0],
                        "stages": {k: round(v, 1) for k, v in sorted(clock.spent.items(), key=lambda x: -x[1])}}
                 rows.append(row)
                 print(json.dumps(row), flush=True)

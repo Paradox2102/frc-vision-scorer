@@ -36,6 +36,10 @@ The 32 matches include ten with my own notes instead of two readers. None of the
 | 2026 (casnd QM14) | 122 s, 13.2 GB, 13 GB RAM | 94 s, 4.1 GB, 4.3 GB RAM | 111 s, 2.8 GB, 4.7 GB RAM |
 | 2025 (gal QM41) | 45 to 51 s | 43 s, 4.9 GB, 5.0 GB RAM | 51 s, 2.8 GB, 5.2 GB RAM |
 
+On an M5 Pro Mac (24 GB) he is heard after the engine, which adds 28 to 33 s: 2026cur QM8 takes 130 s and 2025hop QM2 141 s
+([more](one-pass-hardware.md#on-a-mac)). QM8 gave six calls, all correct by the transcript and backed by the cameras. QM2 gave one, a climb, also correct by
+the transcript. Two matches say that it works there, not how often it is right.
+
 What was learned on the way:
 
 - **Labels.** 390 transcripts were read once by a careful language model, 2,500 labels. Gemma's own answers were no good as a teacher: it called "pick up coral
@@ -57,4 +61,4 @@ Train it again with `scripts/onepass/calls_train.py`. Transcripts and labels are
 | Robots called stuck | same | 54% against 27%: stuck robots rock, and stops are common |
 
 Known limits: he follows one or two robots at a time, so no call means nothing. With a new announcer about one call in four is wrong, mostly who defends against
-whom. "Moving again" is often missed. On an Apple chip it is untested. On the processor alone a minute of sound takes about 1.8 minutes.
+whom. "Moving again" is often missed. On the processor alone a minute of sound takes about 1.8 minutes.

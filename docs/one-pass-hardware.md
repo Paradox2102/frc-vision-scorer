@@ -26,12 +26,14 @@ So a graphics card with 4 GB and 8 GB of RAM should do, announcer included. With
 ## On a Mac
 
 Measured on 31 December 2026 on an M5 Pro (15 processor cores, 16 graphics cores, 24 GB) with macOS 27.3 and PyTorch 2.15. Both matches have three
-cameras and ran without the announcer. Processor and graphics share one memory, so the last column holds everything.
+cameras. Processor and graphics share one memory, so the last column holds everything.
 
 | Run | Time | SAM 3 on the same Mac | GPU busy | CPU | Memory, Metal included |
 |---|---|---|---|---|---|
 | 2026cur QM8 (171 s, 60 pictures a second) | 102 to 103 s | 63 min | 81 to 85% | 1.9 cores | 11 to 12 GB |
+| 2026cur QM8 with the announcer | 130 s | | 81% | 1.6 cores | 12 GB |
 | 2025hop QM2 (161 s, 30 pictures a second), paths and names only | 108 s | 38 min | 84% | 1.7 cores | 15 GB |
+| 2025hop QM2 with the announcer, paths and names only | 141 s | | 80% | 1.4 cores | 15 GB |
 
 | Hand labels, within 1 m | One pass: correct / wrong / missed | SAM 3: correct / wrong / unnamed / missed |
 |---|---|---|
@@ -46,7 +48,9 @@ cameras and ran without the announcer. Processor and graphics share one memory, 
   results are identical at the times above.
 - The engine alone on QM8, warm, best of two (`scripts/onepass/timing.py`): 79 s for robots only, 81 s with shots, 85 s with headings too and 86 s with
   the scoreboard. A job adds loading, the camera check, the ball counter and saving.
-- Not tried on a Mac: the announcer, 2025 pieces and climbs (`scripts/onepass/reefscape_run.py`), and shot credit against the NVIDIA machine.
+- The announcer is heard after the engine is done: 27 and 32 s for Whisper, 0.4 s for the reader. The engine lets its memory go first, so the job
+  needs 5 to 6 GB by then and the peak stays where it was. Paths are identical with and without him.
+- Not tried on a Mac: 2025 pieces and climbs (`scripts/onepass/reefscape_run.py`), and shot credit against the NVIDIA machine.
 
 ## Try it on a Mac
 

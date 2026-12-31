@@ -13,10 +13,33 @@ machines are the same computer with fewer cores and a cap on graphics memory. No
 
 - The time goes into decoding the recording on one processor thread. The graphics card waits most of the time.
 - Tesseract starts a thread per core and spins. Without `OMP_THREAD_LIMIT=1` the two-core run took 1,079 s (`web/field/onepass/job.py`).
-- On a Mac every Tesseract start used to copy the memory map of the whole scorer and stall it. `web/tesseract_start.py` prevents that.
 - The engine takes the best chip it finds: CUDA (NVIDIA, or AMD with ROCm), Apple's Metal, else the processor. On the processor alone it needs about
   4 s for a second of a match on this Ryzen, so some 12 minutes a match. It found the same robots as the RTX 3090 (665 of 666 sightings in 5 s of a match).
-  **Metal and ROCm are untested.**
+  Metal is [measured below](#on-a-mac). **ROCm is untested.**
+
+## On a Mac
+
+Measured on 31 December 2026 on an M5 Pro (15 processor cores, 16 graphics cores, 24 GB) with macOS 27.3 and PyTorch 2.15. Both matches have three
+cameras and ran without the announcer. Processor and graphics share one memory, so the last column holds everything.
+
+| Run | Time | SAM 3 on the same Mac | GPU busy | CPU | Memory, Metal included |
+|---|---|---|---|---|---|
+| 2026cur QM8 (171 s, 60 pictures a second) | 102 to 103 s | 63 min | 81 to 85% | 1.9 cores | 11 to 12 GB |
+| 2025hop QM2 (161 s, 30 pictures a second), paths and names only | 108 s | 38 min | 84% | 1.7 cores | 15 GB |
+
+| Hand labels, within 1 m | One pass: correct / wrong / missed | SAM 3: correct / wrong / unnamed / missed |
+|---|---|---|
+| 2026cur QM8, 3,085 marks | 2,740 / 26 / 319 | 2,050 / 28 / 536 / 471 |
+| 2025hop QM2, 2,960 marks | 2,846 / 23 / 91 | 2,324 / 12 / 301 / 323 |
+
+- Here the graphics chip is the limit, not decoding. Under steady load it slows by about a tenth after 15 seconds.
+- Metal holds 5 to 7 GB, of which about 0.5 GB is in use at a time. The rest is PyTorch's cache. A Mac with 16 GB is untested.
+- Metal and the processor gave the same 241 robots and 153 bumper reads in 2.5 s of QM8. The processor alone needed
+  about 4.6 s for a second of the match.
+- Every Tesseract start used to copy the memory map of the whole scorer and stall it. Both matches took about 160 s. With `web/tesseract_start.py` the
+  results are identical at the times above.
+- Not tried on a Mac: 2025 pieces and climbs (`scripts/onepass/reefscape_run.py`), and shot credit against the NVIDIA machine.
+  `scripts/onepass/timing.py` stops because it asks `nvidia-smi`.
 
 ## Try it on a Mac
 
@@ -36,4 +59,5 @@ Load an event with calibrated cameras and process a 2026 match as usual. Or leav
 **Tracking backend** in the classic scorer's debug mode. The finished replay links to **Layers and announcer calls**. The announcer itself needs the
 local language model, which needs CUDA, so on a Mac it is skipped. 2025 matches run from `scripts/onepass/reefscape_run.py`, not from the app.
 
-Worth sending back: the log's `[onepass]` lines, the time of the match, and whether paths and shots look like the ones from the NVIDIA machine.
+Worth sending back from another Mac: its memory, the log's `[onepass]` lines, the time of the match, and whether paths and shots look like the ones
+from the NVIDIA machine.

@@ -77,11 +77,12 @@ def _default_check() -> bool:
         return False
 
 
-async def _default_run_script(action: str) -> int:
-    """Invoke ``web/start_judge.sh`` or ``web/stop_judge.sh``."""
+async def _default_run_script(action: str, extra: Optional[dict] = None) -> int:
+    """Invoke ``web/start_judge.sh`` or ``web/stop_judge.sh``. ``extra`` adds environment variables."""
     script = _PROJECT_ROOT / "web" / f"{action}_judge.sh"
     env = dict(os.environ)
     env.setdefault("FRC_JUDGE_PORT", str(port_from_url()))
+    env.update(extra or {})
     proc = await asyncio.create_subprocess_exec(
         str(script),
         cwd=str(_PROJECT_ROOT),

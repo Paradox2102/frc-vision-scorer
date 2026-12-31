@@ -7459,10 +7459,15 @@ class InferenceJob:
         match = {"red": [str(t) for t in self.match_red_teams], "blue": [str(t) for t in self.match_blue_teams],
                  "fps": self.video_fps, "ranges": [list(r) for r in self.processing_ranges],
                  "periods": self.match_periods}
-        found = await asyncio.to_thread(
-            onepass.run, match, self.views, _camera_video(self), regions=self.ocr_regions,
-            height=self.overhead_height, read=self._read_score_box, filters=self._score_ocr,
-            stopped=lambda: self._stopped, progress=progress)
+        self._hearing = asyncio.create_task(self._hear_announcer())
+        try:
+            found = await asyncio.to_thread(
+                onepass.run, match, self.views, _camera_video(self), regions=self.ocr_regions,
+                height=self.overhead_height, read=self._read_score_box, filters=self._score_ocr,
+                stopped=lambda: self._stopped, progress=progress)
+        except BaseException:
+            self._hearing.cancel()
+            raise
         self._raise_if_stopped()
         roster = {t: side for side in ("red", "blue") for t in match[side]}
         rec = self._replay
@@ -7479,6 +7484,33 @@ class InferenceJob:
         self.status = "finalizing"
         await self._stop_ws_senders(drain=True)
         await self._send_ws({"type": "status", "message": "Finalizing labels and scoring…"})
+
+    async def _hear_announcer(self):
+        """The announcer's calls, read while the engine watches (web/field/onepass/calls.py). None when there is nothing to hear:
+        the match then only lacks its calls."""
+        from web import announcer, judge_lifecycle
+        from web.field.onepass import calls
+
+        year = announcer.year_from_event_key(self.event_key or "")
+        why = ("the setting is off" if not getattr(self.config, "announcer", True) else "the language model is not local" if not judge_lifecycle.is_local_jev_url()
+               else f"no game terms for {year}" if year not in calls.TERMS
+               else "the recording has no sound" if not await asyncio.to_thread(announcer.has_audio_stream, self.video_path) else None)
+        if why:
+            print(f"[announcer] skipped: {why}")
+            return None
+        try:
+            names = {n: t.get("name") for n, t in ((current_event or {}).get("teams") or {}).items() if isinstance(t, dict)}
+            roster = announcer.build_roster(self.match_red_teams, self.match_blue_teams, names)
+            # In 4 bits it fits beside the engine on a 24 GB card and reads as well.
+            if not await judge_lifecycle.ensure_started(
+                    should_stop=lambda: self._stopped,
+                    run_script=lambda action: judge_lifecycle._default_run_script(action, {"FRC_JUDGE_4BIT": "1"})):
+                raise RuntimeError("the local language model did not start")
+            heard = await asyncio.to_thread(calls.hear, os.path.abspath(str(self.video_path)), roster, year, base=announcer.judge_base_url())
+            return {**heard, "roster": roster}
+        except Exception as e:
+            await self._warn_degraded("announcer", f"announcer not read: {type(e).__name__}: {e}")
+            return None
 
     async def _save_onepass(self, rec, summary, timings):
         """Deliver the one-pass paths. There is no tracker result to fall back to, so a failure leaves no robots."""
@@ -7508,6 +7540,16 @@ class InferenceJob:
                                 "segments": [{"from_frame": ends[0], "until_frame": ends[1], "camera_xy": [round(x, 4), round(y, 4)]}]}
         summary.update(whole_match=info, path_source="whole_match", slot_labels=delivery.labels,
                        autonomous_paths=delivery.auto, robots=delivery.robots, tracking_backend_used="onepass")
+        heard = await self._hearing
+        if heard:
+            from web import announcer
+            from web.field.onepass import calls
+
+            checked = await asyncio.to_thread(calls.save, REPLAYS_DIR / self.job_id, heard, found["solved"]["frames"], self.video_fps, roster)
+            announcer.save_doc(calls.sidecar(checked, self.event_key, self.match_key, os.path.abspath(str(self.video_path))))
+            summary["announcer"] = {"n_events": len(checked["calls"]), "cameras_agree": sum(c["verdict"] == "agree" for c in checked["calls"])}
+            timings.update({"announcer.listen": heard["seconds"]["listen"], "announcer.read": heard["seconds"]["read"]})
+            print(f"[announcer] {len(checked['calls'])} calls, cameras agree with {summary['announcer']['cameras_agree']}")
         print(f"[onepass] {info['visible']} measured, {info['estimated']} estimated")
         return delivery
 
@@ -14303,7 +14345,8 @@ class InferenceJob:
                     # started the local judge already); never raises, a failure
                     # is a degradation warning that rides with the replay.
                     try:
-                        await self._apply_announcer(status, summary, timings)
+                        if not one_pass:  # the one-pass job has listened while it watched
+                            await self._apply_announcer(status, summary, timings)
                     except Exception as e:
                         print(f"[announcer] skipped: {e}")
                     if TRACKER_TRACE and getattr(self, "_tracker_trace", None):
@@ -19710,8 +19753,35 @@ async def list_replays_endpoint():
             "video_url": f"/api/replays/{r['id']}/video",
             "render_status": r.get("render_status"),
             "render_error": r.get("render_error"),
+            "layers_url": f"/layers/{r['id']}/" if "onepass.watch" in (r.get("timings") or "") else None,
         })
     return out
+
+
+@app.get("/layers/{replay_id}/{name}")
+@app.get("/layers/{replay_id}/")
+async def replay_layers(replay_id: str, name: str = ""):
+    """The layered page of a one-pass replay: the clean recording with paths, shots and announcer calls to switch on and off.
+    The page asks for its files by their relative names, as in a hosted copy."""
+    from web.field.onepass import layers
+
+    row = await database.get_replay(replay_id)
+    folder = Path(row["meta_path"]).parent if row else None
+    if not row or not (folder / "whole_match.json").is_file() or not (folder / "floor_fuel.json.gz").is_file():
+        return JSONResponse(status_code=404, content={"error": "No one-pass replay"})
+    if not name:
+        return Response(layers.page(2026, row["label"] or row["match_key"] or replay_id, ("/analyze/classic#replays", "All replays")), media_type="text/html")
+    if name == "video.mp4":
+        source = Path(row["source_video_path"] or "")
+        return FileResponse(source, media_type="video/mp4") if source.is_file() else JSONResponse(status_code=404, content={"error": "The recording is gone"})
+    from web.scouting.timeline import video_info
+
+    probe = await asyncio.to_thread(video_info, row["source_video_path"]) or {}
+    made = await asyncio.to_thread(layers.serve, folder, name, row["label"] or row["match_key"] or replay_id,
+                                   probe.get("fps") or 60.0, probe.get("duration_s") or row["duration_sec"] or 0.0)
+    if made is None:
+        return JSONResponse(status_code=404, content={"error": "not found"})
+    return FileResponse(made) if isinstance(made, Path) else JSONResponse(made)
 
 
 @app.get("/api/replays/{replay_id}/thumb")

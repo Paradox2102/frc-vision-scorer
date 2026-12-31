@@ -2,6 +2,7 @@
 
 import copy
 import json
+import os
 import threading
 import time
 from bisect import bisect_left
@@ -122,6 +123,8 @@ class Scoreboard:
 
     def __init__(self, regions, height, read, filters, fps, workers=4):
         self.regions, self.height, self.read, self.filters, self.fps = regions, height, read, filters, fps
+        # Every Tesseract process starts a thread per core and spins. Several at once stall each other: 18 minutes a match on two cores.
+        os.environ.setdefault("OMP_THREAD_LIMIT", "1")  # read when a process starts, so it only reaches Tesseract, not this one
         self.pool = ThreadPoolExecutor(workers, thread_name_prefix="score")
         self.jobs, self.bars, self.counts = [], None, []  # ``bars``: where the ball counter sits, if there is one
 

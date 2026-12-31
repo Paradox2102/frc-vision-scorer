@@ -20,6 +20,7 @@ export type Replay = {
   thumb_url: string;
   video_url: string;
   render_status?: "queued" | "rendering" | "rendered" | "render_failed" | null;
+  layers_url?: string | null;
 };
 
 export function rendering(r: Replay) {
@@ -95,7 +96,17 @@ export type Report = {
     start_s: number;
     end_s: number;
   }[];
-  notes: { t_video: number; type: string; quote: string }[];
+  notes: {
+    t_video: number;
+    type: string;
+    quote: string;
+    cameras?: {
+      verdict: "agree" | "against" | "open";
+      at: number | null;
+      until: number | null;
+      why: string;
+    };
+  }[];
   actions: { robot: string; action: string; t_start: number; t_end: number }[];
   points: { phase: string; t: number; splits: Record<string, number> }[];
 };

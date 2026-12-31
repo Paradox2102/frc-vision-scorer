@@ -230,6 +230,11 @@ function Player({
         <section className="player">
           <div className="line">
             <h2>Match replay</h2>
+            {replay.layers_url && (
+              <a className="detail" href={replay.layers_url}>
+                Layers and announcer <IconArrowUpRight size={16} />
+              </a>
+            )}
             <SegmentedControl
               size="xs"
               data={
@@ -528,7 +533,18 @@ function Player({
                   >
                     {n.team}
                   </strong>
-                  <span>{n.quote}</span>
+                  <span>
+                    {n.quote}
+                    {n.cameras && (
+                      <small>
+                        {n.cameras.verdict === "agree"
+                          ? "Cameras agree: " + n.cameras.why
+                          : n.cameras.verdict === "against"
+                            ? "Cameras: " + n.cameras.why
+                            : "Cameras cannot tell"}
+                      </small>
+                    )}
+                  </span>
                 </button>
               ))}
               {!shown.length && <small>No matched calls.</small>}

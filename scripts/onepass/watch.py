@@ -9,8 +9,6 @@ camera saw a ball. A mirrored broadcast is shown the right way round.
 """
 
 import argparse
-import gzip
-import json
 import math
 import subprocess
 from bisect import bisect_right
@@ -19,8 +17,8 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from scipy import sparse
-from scipy.sparse.linalg import spsolve
+
+from web.field.onepass.layers import Match
 
 W, H, SIDE, LOW = 1920, 1080, 640, 360
 INK, PANEL, LINE = (30, 24, 20), (44, 36, 31), (84, 72, 64)
@@ -81,97 +79,18 @@ def draw_field(img, cam, fm):
                         cv2.line(img, tuple(np.int32(np.round(uv[i]))), tuple(np.int32(np.round(uv[i + 1]))), FIELD.get(name, WHITE), 1, AA)
 
 
-def ease(values, weights, stiff):
-    """Smooth rows of numbers without lag: stay near them, but dislike sudden changes of speed. Gaps have weight 0."""
-    n = len(values)
-    if n < 4:
-        return values
-    d = sparse.diags([1.0, -2.0, 1.0], [0, 1, 2], shape=(n - 2, n))
-    return spsolve((sparse.diags(weights) + stiff * d.T @ d).tocsc(), np.nan_to_num(values) * weights.reshape(-1, *[1] * (values.ndim - 1)))
-
-
-def flowing(times, track, seen, face, sure, *, fastest=6.0, bridge=2.0, blink=0.5):
-    """How to draw one robot: (track, seen, face) without jitter, blinking or short holes. For pictures only.
-
-    A hole is bridged when the robot could have driven it. A jump no robot can make stays a jump: that is the solver
-    changing its mind, and sliding a box across the field would show a drive that never happened."""
-    track, seen, face, known = track.copy(), seen.copy(), face.copy(), np.flatnonzero(~np.isnan(track[:, 0]))
-    if len(known) < 4:
-        return track, seen, face
-    gap, far = np.diff(times[known]), np.linalg.norm(np.diff(track[known], axis=0), axis=1)
-    cut = np.flatnonzero((far > fastest * gap + 0.3) | (gap > bridge)) + 1
-    for part in np.split(known, cut):
-        a, b = part[0], part[-1] + 1
-        if len(part) < 4:
-            continue
-        have = np.isin(np.arange(a, b), part)
-        track[a:b] = ease(track[a:b], np.where(have, np.where(seen[a:b], 1.0, 0.3), 0.0), 3.0)
-        ok = ~np.isnan(face[a:b])
-        if ok.sum() < 4:
-            continue
-        h = np.interp(np.arange(a, b), np.flatnonzero(ok) + a, np.unwrap(face[a:b][ok]))
-        h = np.unwrap(h)
-        trust = np.where(ok, 0.1 + np.clip(sure[a:b], 0, 1), 0.02)
-        for _ in range(4):  # a lone wrong answer loses its say
-            soft = ease(h, trust, 4.0)
-            trust = np.where(ok, 0.1 + np.clip(sure[a:b], 0, 1), 0.02) / (1 + (np.degrees(h - soft) / 20) ** 2)
-        face[a:b] = soft
-    edges = np.flatnonzero(np.diff(np.r_[1, seen.astype(int), 1]))
-    for a, b in zip(edges[::2], edges[1::2], strict=True):
-        if b < len(times) and a > 0 and times[b] - times[a] < blink:
-            seen[a:b] = True
-    return track, seen, face
-
-
-class Scene:
+class Scene(Match):
     def __init__(self, rid):
         from scripts.onepass.shots_audit import views
         from web.field import camera_orientation
-        from web.field.calibration import CameraCalibration
         from web.field.field_model import FieldModel
-        from web.field.onepass import credit
         from web.field.radar import Radar
         from web.field.season import layout_for_event
 
-        folder = Path("web/replays") / rid
-        meta, paths = json.loads((folder / "meta.json").read_text()), json.loads((folder / "whole_match.json").read_text())
-        s = meta["summary"]
-        self.key, self.fps = paths["summary"]["match_key"], paths["summary"]["source_fps"]
-        self.roster = paths["summary"]["whole_match"]["roster"]
-        self.teams = [t for c in ("blue", "red") for t, v in self.roster.items() if v == c]
-        solved = paths.get("cameras")  # what the engine really used. Older replays only name the stored versions
-        self.cams = {n: CameraCalibration.from_json(c["calibration"]) for n, c in solved.items()} if solved else views(s, self.key)
-        source = next(p for p in (Path(d) / f"{self.key}.mp4" for d in ("data/videos", "data/test_footage")) if p.exists())
-        self.source, self.video = source, camera_orientation.oriented(source, s.get("camera_orientation") or {})
-        self.mirrored = [n for n, r in (s.get("camera_orientation") or {}).items() if r.get("status") == "mirrored"]
-        self.times = np.array([f["frame_num"] for f in paths["frames"]]) / self.fps
-        n, self.track = len(self.times), {t: np.full((len(self.times), 2), np.nan) for t in self.teams}
-        self.seen = {t: np.zeros(n, bool) for t in self.teams}
-        for i, f in enumerate(paths["frames"]):
-            for r in f["robots"]:
-                if (t := str(r["team_number"])) in self.track:
-                    self.track[t][i], self.seen[t][i] = r["field_pos"][:2], r["state"] == "visible"
-        turned = paths.get("headings") or {}
-        self.face = {t: np.radians(np.array([np.nan if v is None else v for v in turned[t]["deg"]], float)) if t in turned else np.full(n, np.nan) for t in self.teams}
-        self.sure = {t: np.array(turned[t]["sure"]) if t in turned else np.zeros(n) for t in self.teams}
-        for t in self.teams:
-            self.track[t], self.seen[t], self.face[t] = flowing(self.times, self.track[t], self.seen[t], self.face[t], self.sure[t])
-        fuel = json.load(gzip.open(folder / "floor_fuel.json.gz", "rt"))
-        self.rate, self.balls = {}, []
-        for kind in ("hub", "other"):
-            for t in self.teams:
-                r = np.array(fuel["shots"][kind].get(t, np.zeros(n)), float)[:n]
-                smooth = credit.per_second(r)
-                self.rate[t, kind] = smooth
-                keep = credit.spells(smooth)
-                self.balls += [(b, t, kind) for b in credit.balls(r, self.times, keep)]
-        self.balls.sort()
-        self.when = [b[0] for b in self.balls]
-        self.gains = sorted(((float(e["t"]), {str(k): float(v) for k, v in (e.get("splits") or {}).items()}) for e in fuel["point_attribution"].get("events", ())), key=lambda g: g[0])
-        totals = fuel["point_attribution"].get("alliance_totals") or {}
-        self.loose = {side: [round(t.get("uncredited") or 0), round(t.get("non_fuel_ignored") or 0)] for side, t in totals.items()}
-        self.scores = [(f.get("scores") or {}) for f in meta["frames"]][:n]
-        self.seconds = s.get("processing_sec") or (s.get("timings") or {}).get("total")
+        super().__init__(Path("web/replays") / rid)
+        self.cams = self.cams or views(self.summary, self.key)  # older replays only name the stored calibrations
+        self.source = next(p for p in (Path(d) / f"{self.key}.mp4" for d in ("data/videos", "data/test_footage")) if p.exists())
+        self.video = camera_orientation.oriented(self.source, self.summary.get("camera_orientation") or {})
         fm = FieldModel.load(layout_for_event(self.key.split("_")[0]))
         self.hub = HUB
         self.wire = {}

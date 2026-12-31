@@ -3036,6 +3036,9 @@ class VisionScorer {
             this.applyReplayRenderState(id, info);
 
             // Wire the export/download buttons (server sends Content-Disposition: attachment)
+            const layers = document.getElementById('replayLayers');
+            layers.hidden = summary.tracking_backend_used !== 'onepass';
+            layers.href = `/layers/${id}/`;
             const dlData = document.getElementById('replayDownloadData');
             if (dlData) dlData.href = `/api/replays/${id}/download/data`;
 

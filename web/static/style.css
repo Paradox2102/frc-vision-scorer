@@ -468,6 +468,8 @@ body[data-mode="debug"] .mode-toggle-btn[data-mode="debug"] {
 }
 
 .btn-small:hover { background: var(--accent); }
+.btn-small[hidden] { display: none; }
+#replayLayers { width: fit-content; margin-top: 0.5rem; }
 #recalibrateBtn { border-color: var(--yellow); color: var(--yellow); }
 #recalibrateBtn:hover { background: rgba(245, 158, 11, 0.15); border-color: var(--yellow); color: var(--yellow); }
 

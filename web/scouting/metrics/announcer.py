@@ -150,6 +150,8 @@ class Announcer(Metric):
                     "t_video": r(t0, 1), "t_match": t_match, "period": period,
                     "type": etype, "quote": str(e.get("quote") or ""),
                     "matched": bool(e.get("matched")),
+                    # What the cameras saw at that moment, from a one-pass job. Older notes have none.
+                    **({"cameras": e["cameras"]} if isinstance(e.get("cameras"), dict) else {}),
                     "youtube_url": (f"https://www.youtube.com/watch?v={md.youtube_key}"
                                     f"&t={max(0, int(t0) - VIDEO_LEAD_S)}s"
                                     if md.youtube_key else None)})

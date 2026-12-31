@@ -450,6 +450,10 @@ td em {
   overflow: auto;
   margin-top: 8px;
 }
+.notes small {
+  display: block;
+  color: var(--muted);
+}
 .notes button {
   display: grid;
   width: 100%;

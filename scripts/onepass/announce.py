@@ -1,6 +1,6 @@
 """Add the announcer's calls to finished one-pass runs: listen, read, and check every call against the cameras.
 
-    python -m scripts.onepass.announce REPLAY_ID_OR_PICKLE ... [--names NAMES.json]
+    python -m scripts.onepass.announce REPLAY_ID_OR_PICKLE ... [--names NAMES.json] [--abroad]
 
 Takes replay folders of the scorer (2026) and pickles of reefscape_run (2025). NAMES.json maps team numbers to nicknames. New jobs of
 the scorer do this by themselves.
@@ -32,8 +32,9 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("runs", nargs="+")
     p.add_argument("--names", type=Path)
+    p.add_argument("--abroad", action="store_true", help="Events outside the US: the announcer may speak another language")
     a = p.parse_args()
-    names, listener, read = json.loads(a.names.read_text()) if a.names else {}, ear.Ear(), reader.Reader()
+    names, listener, read = json.loads(a.names.read_text()) if a.names else {}, ear.Ear(), reader.Reader(reader.WORLD if a.abroad else reader.MODEL)
     for run in a.runs:
         if run.endswith(".pkl"):
             with open(run, "rb") as f:
@@ -46,7 +47,7 @@ def main():
             key, red, blue = m.key, *([t for t, side in m.roster.items() if side == c] for c in ("red", "blue"))
             video = next(x for x in (Path(q) / f"{key}.mp4" for q in ("data/videos", "data/test_footage")) if x.exists()).resolve()
         roster = announcer.build_roster(red, blue, names)
-        heard = {**calls.hear(video, roster, year, ear=listener, reader=read), "roster": roster}
+        heard = {**calls.hear(video, roster, year, world=a.abroad, ear=listener, reader=read), "roster": roster}
         if year == 2025:
             heard, d["climbs"] = of_2025(m, d["robots"], d["end"], d["climbs"], heard)
             d["heard"] = heard

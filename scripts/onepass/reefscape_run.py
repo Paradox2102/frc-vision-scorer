@@ -47,6 +47,7 @@ def main():
     p.add_argument("out", type=Path)
     p.add_argument("matches", nargs="+")
     p.add_argument("--announcer", action="store_true", help="Read the announcer too, while watching if the card has room")
+    p.add_argument("--abroad", action="store_true", help="An event outside the US: the announcer may speak another language")
     p.add_argument("--names", type=Path, help="JSON of team numbers and nicknames for the announcer")
     a = p.parse_args()
     nicknames, listener = json.loads(a.names.read_text()) if a.names else {}, ThreadPoolExecutor(1)
@@ -56,7 +57,7 @@ def main():
     for key in a.matches:
         match, doc = (json.loads((a.root / d / f"{key}.json").read_text()) for d in ("matches", "cal"))
         roster = announcer.build_roster(match["red"], match["blue"], nicknames)
-        listening = listener.submit(calls.hear, match["video"], roster, 2025) if a.announcer and ear.room() else None
+        listening = listener.submit(calls.hear, match["video"], roster, 2025, world=a.abroad) if a.announcer and ear.room() else None
         start, layout = time.perf_counter(), season.season_for_event(key.split("_")[0]).tag_layout
         cap, pictures = cv2.VideoCapture(match["video"]), []
         for t in np.linspace(doc["end"] - 130, doc["end"] - 30, 8):
@@ -68,7 +69,7 @@ def main():
         got = reefscape.watch(match, cameras(a.root, key), doc["end"], panels, boxes, models, net, layout=layout, cage_net=cages, hang=hang, official=official(key))
         done, clock = time.perf_counter(), got.pop("clock")
         if a.announcer:
-            heard = listening.result() if listening else calls.hear(match["video"], roster, 2025)
+            heard = listening.result() if listening else calls.hear(match["video"], roster, 2025, world=a.abroad)
             heard, got["climbs"] = of_2025(match, got["robots"], doc["end"], got["climbs"], {**heard, "roster": roster})
             got["heard"] = heard
             print(key, "announcer", heard["seconds"], len(heard["calls"]), "calls,", f"{time.perf_counter() - done:.1f} s longer")

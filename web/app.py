@@ -7506,7 +7506,10 @@ class InferenceJob:
         try:
             names = {n: t.get("name") for n, t in ((current_event or {}).get("teams") or {}).items() if isinstance(t, dict)}
             roster = announcer.build_roster(self.match_red_teams, self.match_blue_teams, names)
-            heard = await asyncio.to_thread(calls.hear, os.path.abspath(str(self.video_path)), roster, year)
+            event = current_event if (current_event or {}).get("event_key") == self.event_key else await database.get_event_by_key(self.event_key)
+            world = calls.abroad((event or {}).get("location"))  # in the US the announcer speaks English, elsewhere we find out
+            heard = await asyncio.to_thread(calls.hear, os.path.abspath(str(self.video_path)), roster, year, world=world)
+            print(f"[announcer] heard {heard['language']}" + (" (outside the US)" if world else ""))
             return {**heard, "roster": roster}
         except Exception as e:
             await self._warn_degraded("announcer", f"announcer not read: {type(e).__name__}: {e}")

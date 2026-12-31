@@ -191,7 +191,9 @@ async def load_event_data(url_or_key: str) -> Dict:
         'event_key': event_key,
         'event_name': event_info.get('name', event_key),
         'year': event_info.get('year', 2026),
-        'location': f"{event_info.get('city', '')}, {event_info.get('state_prov', '')}".strip(', '),
+        # The country only where it is not the US: the announcer there may speak another language.
+        'location': ", ".join(event_info[k] for k in ('city', 'state_prov', 'country')
+                              if event_info.get(k) and not (k == 'country' and event_info[k] == 'USA')),
         'start_date': event_info.get('start_date'),
         'end_date': event_info.get('end_date'),
         'timezone': event_info.get('timezone'),

@@ -21,7 +21,7 @@ async def run(a):
 
     event = a.match.split("_")[0]
     names = json.loads(a.names.read_text()) if a.names else {}  # in the app the loaded event brings them
-    app.current_event = {"event_key": event, "event_name": event, "matches": [], "teams": {t: {"name": n} for t, n in names.items()}}
+    app.current_event = {"event_key": event, "event_name": event, "location": (await database.get_event_by_key(event) or {}).get("location"), "matches": [], "teams": {t: {"name": n} for t, n in names.items()}}
     app.custom_ocr_regions = await database.get_ocr_regions(event)
     app.event_hub_positions = await database.get_hub_positions(event)
     config = {"tracking_backend": "onepass", "gallery_enabled": False, "event_lineup": False, "announcer": False,

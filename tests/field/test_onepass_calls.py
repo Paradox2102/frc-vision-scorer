@@ -35,10 +35,13 @@ class Fake:
     def __init__(self, *sure):
         self.sure = sure
 
+    def known(self, roster):
+        return reader.names(roster, lambda w: False)
+
     def chances(self, sentences, roster):
         asked, out = [], []
         for n, s in enumerate(sentences):
-            for team in dict.fromkeys(t for _, t in reader.spans(s["text"], roster, reader.names(roster, lambda w: False)) if t):
+            for team in dict.fromkeys(t for *_, t in reader.spans(s["text"], roster, self.known(roster)) if t):
                 row = [0.0] * len(calls.KINDS)
                 for word, kind, chance in self.sure:
                     if word in s["text"]:
@@ -53,7 +56,7 @@ def heard(words, *sure):
 
 
 def teams(text, roster=ROSTER, rare=lambda w: False):
-    return [(w, t) for w, t in reader.spans(text, roster, reader.names(roster, rare)) if t]
+    return [(text[a:b], t) for a, b, t in reader.spans(text, roster, reader.names(roster, rare)) if t]
 
 
 def test_names_are_found_as_the_transcript_spells_them():
@@ -62,6 +65,34 @@ def test_names_are_found_as_the_transcript_spells_them():
     long = announcer.build_roster(["5199", "7777", "10011"], ["870", "5987", "7157"], {"5199": "Robot Dolphins From Outer Space", "870": "TEAM R. I. C. E. 870", "7777": "Septobots", "10011": "Gridrunners", "5987": "Galaxia in memory of David Zohar", "7157": "μBotics"})
     got = teams("Robot Dolphins, Rice, quad 7, 10 -0 -11, Galaxia and MuBotics", long, lambda w: w == "galaxia")
     assert [t for _, t in got] == ["5199", "870", "7777", "10011", "5987", "7157"]
+
+
+def test_names_are_found_in_other_languages_and_alphabets():
+    world = announcer.build_roster(["4586", "4723", "1538"], ["3075", "6366", "2984"], {"4586": "PRIMO", "4723": "EARTH", "3075": "Ha-Dream Team", "2984": "Vikings Robotics", "6366": "Vulcan"})
+
+    def who(text):
+        return [t for _, t in teams(text, world)]
+
+    assert who("ה-1538 משחק הגנה נגד פרימו ו-וולקן") == ["1538", "4586", "6366"]
+    assert who("נתקעו על כדורים") == []  # balls, not the Dream Team
+    assert who("同时，2984去防守了，4586卡住了") == ["2984", "4586"]
+    assert who("6366'yı uzak tutuyor, Vikings Robotics’in robotu") == ["6366", "2984"]
+    assert who("l'EARTH est coincé") == ["4723"]
+
+
+def test_chinese_is_glued_and_cut_without_spaces():
+    words = [[0, 1, "2984"], [1, 2, "去"], [2, 3, "防守。"], [3, 4, "他"], [4, 5, "卡住"], [5, 6, "了"]]
+    assert [(s["text"], s["first"], s["last"]) for s in calls.sentences_of(words)] == [("2984 去防守。", 0, 3), ("他卡住了", 3, 6)]
+
+
+def test_english_sentences_are_those_of_the_announcer_module():
+    words = spoken((1, 'They said "go!" and'), (5, "2839 scores. Is it 98.6? Yes"), (40, "and on"))
+    assert [{k: s[k] for k in ("t0", "t1", "text")} for s in calls.sentences_of(words)] == announcer.sentences_from_words(words)
+
+
+def test_only_events_in_the_us_are_sure_to_be_in_english():
+    assert not any(map(calls.abroad, ("Houston, TX", "Honolulu, HI", "Houston, TX, USA")))
+    assert all(map(calls.abroad, ("Osasco, SP, Brazil", "Florianópolis, SC, Brazil", "Dorval, QC, Canada", "Istanbul, 34, Türkiye", "", None)))
 
 
 def test_a_robot_named_before_is_asked_about_too():
@@ -121,7 +152,8 @@ def test_the_announcer_adds_tries_the_climb_camera_missed():
 
 def test_long_sentences_are_shown_around_the_call():
     text = "Eagle Robotics scoring some fuel up and in there , but here comes a stiff defense from 7415 and 3128 , lots of damage being done here by these two robots tonight"
-    shown = calls.shown({"line": 0, "quote": "but here comes a stiff defense from 7415"}, [{"text": text}])
+    words = [[i, i + 0.2, w] for i, w in enumerate(text.split())]
+    shown = calls.shown({"line": 0, "first": 10, "last": 18}, [{"text": text, "first": 0, "last": len(words)}], words)
     assert shown.startswith("… ") and shown.endswith(" …") and "stiff defense from 7415" in shown and " ," not in shown
 
 
@@ -146,8 +178,49 @@ def test_the_shipped_reader_understands_plain_sentences(shipped, text, team, kin
         assert calls.KINDS[int(row.argmax())] == kind and row.max() > shipped.limits[kind][1]
 
 
-def test_every_kind_has_two_limits_in_order(shipped):
-    assert set(shipped.limits) == set(calls.KINDS) and all(low <= high for high, low in shipped.limits.values())
+@pytest.fixture(scope="module")
+def world():
+    if not reader.WORLD.exists() or reader.WORLD.stat().st_size < 10_000:
+        pytest.skip("model weights are not downloaded (git lfs pull)")
+    return reader.Reader(reader.WORLD, device="cpu")
+
+
+@pytest.mark.parametrize(("text", "kind"), [
+    ("Wild Raccoons cannot get off of that ball.", "stuck"), ("8891 está atascado encima de una pelota.", "stuck"), ("8891 está preso em cima de uma bola.", "stuck"),
+    ("8891 est coincé sur un ballon.", "stuck"), ("8891 תקועים על כדור.", "stuck"), ("8891 topun üstünde sıkıştı.", "stuck"), ("8891卡在球上了。", "stuck"),
+    ("8891 está jugando defensa contra 3128.", "defends"), ("8891 משחקים הגנה על 3128.", "defends"), ("8891 anota otra vez.", None), ("8891 marque encore.", None)])
+def test_the_reader_for_the_world_understands_seven_languages(world, text, kind):
+    asked, chances = world.chances([{"text": text}], ROSTER)
+    row = chances[asked.index((0, "8891"))]
+    if kind is None:
+        assert row.max() < 0.3
+    else:
+        assert calls.KINDS[int(row.argmax())] == kind and row.max() > world.limits[kind][1]
+
+
+def test_words_that_speech_to_text_broke_are_joined():
+    words = [[i, i + 1, w] for i, w in enumerate(["l", "'équipe", "45", "-84,", "ג", "'וקרס", "ל", "-Red", "87", ".95", "fin.", "Va"])]
+    assert [w[2] for w in calls.joined_up(words)] == ["l'équipe", "45-84,", "ג'וקרס", "ל-Red", "87.95", "fin.", "Va"]
+
+
+def test_every_kind_has_two_limits_in_order(shipped, world):
+    for limits in (shipped.limits, world.limits):
+        assert set(limits) == set(calls.KINDS) and all(low <= high for high, low in limits.values())
+
+
+@pytest.mark.parametrize(("abroad", "model", "language"), [(False, "MODEL", "en"), (True, "WORLD", None)])
+def test_the_place_decides_who_listens(monkeypatch, abroad, model, language):
+    used = {}
+
+    class Ear:
+        def listen(self, path, hint, spoken):
+            used["asked for"] = spoken
+            return spoken_words, spoken or "es"
+
+    spoken_words = spoken((10, "Aluminum Narwhals stuck there."))
+    monkeypatch.setattr(reader, "Reader", lambda path: used.update(model=path) or Fake(("stuck", "stuck", 0.9)))
+    got = calls.hear("x.mp4", ROSTER, 2026, world=abroad, ear=Ear())
+    assert used == {"asked for": language, "model": getattr(reader, model)} and got["language"] == (language or "es") and len(got["calls"]) == 1
 
 
 def test_times_of_words_have_no_gaps_and_never_run_backwards():

@@ -11,6 +11,7 @@ import json
 import re
 import time
 import unicodedata
+from bisect import bisect_right
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -34,6 +35,8 @@ UP = re.compile(r"off the (?:ground|floor|carpet)|hang|swing|dangl|done", re.I)
 TERMS = {  # words the transcript should spell right
     2025: ("coral", "algae", "reef", "processor", "barge", "net", "deep cage", "shallow cage", "climb", "L4", "autonomous", "human player", "defense"),
     2026: ("alliance", "hub", "fuel", "bump", "trench", "autonomous", "teleop", "endgame", "ranking point", "defense")}
+CHINESE = re.compile(r"[\u3000-\u30ff\u3400-\u9fff\uff00-\uffef]")
+STATES = "AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY"
 EARLY, LATE = 8.0, 3.0  # seconds before and after the words in which the thing itself may have happened
 DRIVES, HELD = 0.9, 0.5  # metres a second, and for how many seconds, that a stuck robot never makes: it rocks, it does not drive
 IDLE = 5.0  # seconds without driving that back a robot called stuck
@@ -44,7 +47,7 @@ TOUCH = 1.35  # metres between the middles of two robots that push each other
 
 def plain(text):
     """Lower-case words without accents: the transcript writes Ronin for Rōnin."""
-    return " ".join(announcer._norm_tokens("".join(c for c in unicodedata.normalize("NFKD", (text or "").replace("µ", "mu").replace("μ", "mu")) if not unicodedata.combining(c))))
+    return " ".join(announcer._norm_tokens("".join(c for c in unicodedata.normalize("NFKD", (text or "").replace("µ", "mu").replace("μ", "mu").replace("ı", "i")) if not unicodedata.combining(c))))
 
 
 def alike(got, want):
@@ -55,30 +58,40 @@ def alike(got, want):
     return near if near > (0.87 if len(want) < 9 or got[0] != want[0] else 0.8) else 0.0
 
 
-def mentioned(text, roster):
-    """Teams named in some words, by number or by a name that sounds like theirs, in the order they are said."""
-    said, out = plain(text).split(), {}
-    for team, info in roster.items():
-        for name in {team, *(plain(a) for a in [info.get("nickname") or "", *(info.get("aliases") or [])])}:
-            if not name or (name != team and len(name) < 4):
-                continue
-            n, want = len(name.split()), name.replace(" ", "")
-            for size in {n, n + 1, max(1, n - 1)}:
-                for i in range(len(said) - size + 1):
-                    got = "".join(said[i:i + size])
-                    if got == want or (name != team and alike(got, want)):
-                        out[team] = min(out.get(team, 999), i)
-    return sorted(out, key=out.get)
+def glued(words):
+    """(text, where each word starts in it). Chinese is written without spaces."""
+    text, starts = "", []
+    for w in words:
+        if text and not (CHINESE.match(text[-1]) and CHINESE.match(w[2][0])):
+            text += " "
+        starts.append(len(text))
+        text += w[2]
+    return text, starts
 
 
-def about(text, roster, team, most=16):
-    """The words of a long sentence around where a robot is named, up to the next robot."""
-    said = text.split()
-    if len(said) <= most:
-        return text
-    spots = {t: next((i for i in range(len(said)) if t in mentioned(" ".join(said[i:i + 3]), roster)), None) for t in roster}
-    i = spots.get(team) or 0
-    return " ".join(said[max(0, i - 2):i + most - 2])
+def joined_up(words):
+    """Speech-to-text in other languages breaks words at every apostrophe, dash and point: "l 'équipe", "45 -84". Together again."""
+    out = []
+    for w in words:
+        if out and re.match(r"['’\-־][^\W_]|[.,:]\d|[,.!?;:]+$", w[2]) and re.search(r"[^\W_]$", out[-1][2]) and (w[2][0] not in ".,:" or not w[2][1:2].isdigit() or out[-1][2][-1].isdigit()):
+            out[-1] = [out[-1][0], w[1], out[-1][2] + w[2]]
+        else:
+            out.append(list(w))
+    return out
+
+
+def sentences_of(words):
+    """[{"t0", "t1", "text", "first", "last"}]: the words in sentences, as web/announcer.py cuts them, in any of our languages."""
+    out, first = [], 0
+    for i, w in enumerate(words):
+        if i > first and w[1] - words[first][0] > announcer.SENTENCE_MAX_S:
+            out.append((first, i))
+            first = i
+        if w[2].rstrip("\"')]}”’」").endswith((".", "!", "?", "。", "！", "？")):
+            out.append((first, i + 1))
+            first = i + 1
+    out += [(first, len(words))] if first < len(words) else []
+    return [{"t0": round(float(words[a][0]), 2), "t1": round(float(words[b - 1][1]), 2), "text": glued(words[a:b])[0], "first": a, "last": b} for a, b in out]
 
 
 def tidy(text):
@@ -86,15 +99,13 @@ def tidy(text):
     return re.sub(r"\s+([,.;:!?])", r"\1", re.sub(r"(\w) -(\w)", r"\1-\2", text)).strip()
 
 
-def shown(call, sentences, around=9):
-    """The words to show for a call: its sentence, or in a long one the part around what was asked about."""
-    said, asked = sentences[call["line"]]["text"].split(), call["quote"].split()
-    if len(said) <= 2 * around + 6:
-        return tidy(" ".join(said))
-    key = [announcer._norm_tokens(w) for w in said]
-    first = max(range(len(said)), key=lambda i: sum(a == b for a, b in zip(key[i:], (announcer._norm_tokens(w) for w in asked), strict=False)))
-    a, b = max(0, first - 4), min(len(said), first + len(asked) + 5)
-    return ("… " if a else "") + tidy(" ".join(said[a:b])) + (" …" if b < len(said) else "")
+def shown(call, sentences, words, around=5):
+    """The words to show for a call: its sentence, or in a long one the part it is about and some words around it."""
+    s = sentences[call["line"]]
+    if s["last"] - s["first"] <= 24:
+        return tidy(s["text"])
+    a, b = max(s["first"], call["first"] - around), min(s["last"], call["last"] + around)
+    return ("… " if a > s["first"] else "") + tidy(glued(words[a:b])[0]) + (" …" if b < s["last"] else "")
 
 
 def once(calls):
@@ -115,43 +126,62 @@ SAME = (("dead", "stuck"), ("freed",), ("broken",), ("tipped",), ("defends", "de
 def said(roster, sentences, words, reader):
     """Calls by the small reader: every robot in every sentence, with the chance of each kind. Above the kind's upper limit a call is clear,
     above the lower one "weak": ``join`` keeps it only with the cameras' support."""
-    index, out = announcer._QuoteIndex(words), []
+    from web.field.onepass.reader import spans
+
+    out, known = [], reader.known(roster)
     asked, chances = reader.chances(sentences, roster)
     for (n, team), row in zip(asked, chances, strict=True):
         for kinds in SAME:
             kind = max(kinds, key=lambda k: row[KINDS.index(k)])
             sure, chance = reader.limits[kind], float(row[KINDS.index(kind)])
-            if chance < sure[1]:
-                continue
-            text = sentences[n]["text"]
-            hit = next(re.finditer(TELLING[kind], text, re.I), None) if len(text.split()) > 16 else None
-            quote = " ".join([*text[:hit.start()].split()[-5:], hit.group(0), *text[hit.end():].split()[:4]]) if hit else about(text, roster, team)
-            ratio, a, b = index.best(announcer._norm_tokens(quote), sentences[n]["t0"])
-            if ratio >= announcer.QUOTE_MATCH_OK:
-                out.append({"t0": round(float(words[a][0]), 2), "t1": round(float(words[min(b, len(words)) - 1][1]), 2), "team": team, "side": roster[team]["alliance"],
-                            "type": kind, "quote": quote, "line": n, "chance": round(chance, 3), **({} if chance >= sure[0] else {"weak": True})})
+            if chance >= sure[1]:
+                s = sentences[n]
+                a, b = part(kind, team, *glued(words[s["first"]:s["last"]]), lambda text: spans(text, roster, known))
+                a, b = s["first"] + a, s["first"] + b
+                out.append({"t0": round(float(words[a][0]), 2), "t1": round(float(words[b - 1][1]), 2), "team": team, "side": roster[team]["alliance"], "type": kind,
+                            "quote": glued(words[a:b])[0], "line": n, "first": a, "last": b, "chance": round(chance, 3), **({} if chance >= sure[0] else {"weak": True})})
     out.sort(key=lambda c: c["t0"])
     return [c for c in out if c["type"] != "freed" or any(o["type"] in ("dead", "stuck", "tipped") and o["team"] == c["team"] and 0 <= c["t0"] - o["t0"] < 90 for o in out)]
 
 
-def hear(video, roster, year, *, ear=None, reader=None, words=None):
-    """{"words", "sentences", "calls", "seconds"}. Loads the two models if they are not given, and lets them go again.
-    ``words`` skips the listening, for a transcript that is already there."""
-    start = time.perf_counter()
+def part(kind, team, text, starts, spans, most=16):
+    """(first, last) of the words of a sentence that a call is about. In a long one those around a telling word, else from the robot's name on."""
+    if len(starts) <= most:
+        return 0, len(starts)
+    if hit := re.search(TELLING[kind], text, re.I):
+        return max(0, bisect_right(starts, hit.start()) - 6), min(len(starts), bisect_right(starts, hit.end() - 1) + 4)
+    place = next((a for a, _, who in spans(text) if who == team), 0)
+    i = max(0, bisect_right(starts, place) - 3)
+    return i, min(len(starts), i + most)
+
+
+def abroad(location):
+    """Is this event outside the United States? There the announcer may speak anything. An event without a known place counts as abroad:
+    the reader for the world understands English too."""
+    last = (location or "").split(",")[-1].strip()
+    return last not in ("USA", *STATES.split())
+
+
+def hear(video, roster, year, *, world=False, ear=None, reader=None, words=None):
+    """{"words", "sentences", "calls", "language", "seconds"}. ``world``: find out the language and use the reader that knows more than English.
+    Loads the two models if they are not given, and lets them go again. ``words`` skips the listening, for a transcript that is already there."""
+    start, language = time.perf_counter(), "en"
     if words is None:
         from web.field.onepass.ear import Ear
 
         ear = ear or Ear()
         names = ", ".join(f"{t} {i['nickname']}" if i.get("nickname") else t for t, i in roster.items())
-        hint = f"FIRST Robotics Competition match commentary. Teams: {names}. Terms: {', '.join(TERMS[year])}."
-        words, _ = announcer.collapse_repeats(announcer._clean_words(ear.listen(video, hint[:announcer.WHISPER_PROMPT_MAX_CHARS])))
-    heard, sentences = time.perf_counter(), announcer.sentences_from_words(words)
+        hint = f"FIRST Robotics Competition match commentary. Teams: {names}." + ("" if world else f" Terms: {', '.join(TERMS[year])}.")
+        words, language = ear.listen(video, hint[:announcer.WHISPER_PROMPT_MAX_CHARS], None if world else "en")
+        words, _ = announcer.collapse_repeats(announcer._clean_words(words))
+        words = words if language == "en" else joined_up(words)
+    heard, sentences = time.perf_counter(), sentences_of(words)
     if reader is None:
-        from web.field.onepass.reader import Reader
+        from web.field.onepass import reader as readers
 
-        reader = Reader()
-    calls = [{**c, "quote": shown(c, sentences)} for c in once(said(roster, sentences, words, reader))]
-    return {"words": words, "sentences": sentences, "calls": calls,
+        reader = readers.Reader(readers.WORLD if world else readers.MODEL)
+    calls = [{**c, "quote": shown(c, sentences, words)} for c in once(said(roster, sentences, words, reader))]
+    return {"words": words, "sentences": sentences, "calls": calls, "language": language,
             "seconds": {"listen": round(heard - start, 1), "read": round(time.perf_counter() - heard, 1)}}
 
 
@@ -275,7 +305,7 @@ def sidecar(heard, event, match, video):
     kinds = {"defends": "defense_played", "freed": "other", "climbing": "other", "climbed": "other"}
     return {"version": announcer.SCHEMA_VERSION, "extract_version": announcer.EXTRACT_VERSION, "reader": "onepass", "event_key": event, "match_key": match,
             "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "media_path": str(video), "duration_s": heard["words"][-1][1] if heard["words"] else 0.0,
-            "time_base": "video_s", "roster": heard["roster"], "words": heard["words"], "sentences": heard["sentences"], "dropped": [], "llm_truncated": False,
+            "time_base": "video_s", "roster": heard["roster"], "words": heard["words"], "sentences": heard["sentences"], "language": heard.get("language", "en"), "dropped": [], "llm_truncated": False,
             "timing": {"asr_s": heard["seconds"]["listen"], "llm_s": heard["seconds"]["read"]},
             "events": [{"t0": c["t0"], "t1": c["t1"], "team": c["team"], "alliance": c["side"], "type": kinds.get(c["type"], c["type"]), "quote": c["quote"], "matched": True,
                         "cameras": {k: c[k] for k in ("verdict", "at", "until", "why")}} for c in heard["calls"] if c["team"]]}

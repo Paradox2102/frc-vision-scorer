@@ -21,6 +21,7 @@ import numpy as np
 FPS = 10
 PUSH_M = 0.35  # bumper edge nearest the camera to robot centre, as output_center_push
 MERGE_M = 0.67
+PIECES = ("coral", "algae")  # 2025
 ROBOT_CONF = 0.30
 BATCH = 8
 
@@ -185,6 +186,8 @@ class Models:
             robots = [(tuple(map(float, b[:4])), float(b[4]), colour(b, cloth))
                       for b, n in zip(rows, names) if n == "robot" and b[4] >= ROBOT_CONF]
             out.append((robots, cloth))
+        # A detector that knows this season's game pieces sees them in the same look. Kept beside the robots, per image.
+        self.pieces = [[(n, float(b[4]), tuple(map(float, b[:4]))) for b in rows if (n := net.names[int(b[5])]) in PIECES] for rows in result]
         return out
 
 
@@ -345,7 +348,7 @@ def observe_fast(match, cameras, models, *, until=None, since=None, corner_robot
 
     decode -> prepare (helpers) -> detect -> crop (helpers) + read + embed. Batches keep their order and their contents,
     so every network sees exactly the inputs it would see one step at a time.
-    ``until`` ends all corner views at a frame, ``since`` {camera: frame} starts one later, after it stopped moving.
+    ``until`` ends all corner views at a frame, or each at its own as {camera: frame}. ``since`` {camera: frame} starts one later, after it stopped moving.
     ``shots`` is a loaded shot network: its eye looks at every robot during the pass. ``turns`` is a loaded heading
     network, which does the same for the way each robot faces.
     """
@@ -371,6 +374,8 @@ def observe_fast(match, cameras, models, *, until=None, since=None, corner_robot
     robots, panels, vectors = {f: [] for f in frames}, defaultdict(list), []
     count = {"ref": 0, "vec": 0, "shot": 0, "turn": 0}
     gazes, headings, changes = [], [], {}
+    numbers = defaultdict(list)  # frame -> bumper numbers read in the climb panel, with their boxes
+    pieces = {name: {} for name in cameras}  # view -> frame -> [(coral or algae, confidence, box)]
     lag = max(1, round(shooting.LAG_S * match["fps"])) if shots is not None else 0
     top = min(c.crop_region[1] for c in cameras.values())
     low = max(c.crop_region[1] + c.crop_region[3] for c in cameras.values())
@@ -379,6 +384,7 @@ def observe_fast(match, cameras, models, *, until=None, since=None, corner_robot
     pool = ThreadPoolExecutor(helpers)
 
     index = {f: i for i, f in enumerate(frames)}
+    ends = until if isinstance(until, dict) else {} if until is None else dict.fromkeys(cameras, until)
 
     def prepare(group):
         views = []
@@ -387,7 +393,7 @@ def observe_fast(match, cameras, models, *, until=None, since=None, corner_robot
                 tap(index[f], f, image)
         for name, cam in cameras.items():
             x, y, w, h = cam.crop_region
-            live = [(f, im[y:y + h, x:x + w]) for f, im in group if name == "main" or ((until is None or f < until) and f >= (since or {}).get(name, 0))]
+            live = [(f, im[y:y + h, x:x + w]) for f, im in group if name == "main" or (f < ends.get(name, f + 1) and f >= (since or {}).get(name, 0))]
             if live:
                 small = min(1.0, models.main_size / w) if name == "main" else 1.0
                 split = ("main" if name == "main" else "corners") in models.fields
@@ -400,7 +406,13 @@ def observe_fast(match, cameras, models, *, until=None, since=None, corner_robot
         return [(n, c, s, live, [j.result() for j in jobs]) for n, c, s, live, jobs in views]
 
     def detect(views):
-        return [(name, cam, small, live, models.boxes(inputs, name != "main")) for name, cam, small, live, inputs in views]
+        found = []
+        for name, cam, small, live, inputs in views:
+            found.append((name, cam, small, live, models.boxes(inputs, name != "main")))
+            for (f, _), seen in zip(live, models.pieces, strict=True):
+                if seen:
+                    pieces[name][f] = [(kind, conf, tuple(v / small for v in box)) for kind, conf, box in seen]
+        return found
 
     def cut_robot(panel, box):
         crop = robot_crop(panel, box)
@@ -439,6 +451,8 @@ def observe_fast(match, cameras, models, *, until=None, since=None, corner_robot
             answers = models.reader.read([j.result() for _, j in reads], [teams] * len(reads), [r[-1] for r, _ in reads])
             for ((f, name, cam, (w, h), box, conf, side), _), r in zip(reads, answers, strict=True):
                 box = (max(0, box[0]), max(0, box[1]), min(w, box[2]), min(h, box[3]))
+                if name == "climb" and r["team"]:
+                    numbers[f].append((box, r["team"], float(r["p"]), side))
                 row = project_read({"box": box, "confidence": conf, "color": side, "view": name,
                                     "team": r["team"], "text": r["read"], "p": r["p"]},
                                    count["ref"], cam, (w, h), roster)
@@ -474,7 +488,7 @@ def observe_fast(match, cameras, models, *, until=None, since=None, corner_robot
     finally:
         cv2.setNumThreads(threads)
         pool.shutdown()
-    return {"robots": robots, "panels": dict(panels), "vectors": np.concatenate(vectors), "roster": roster,
+    return {"robots": robots, "panels": dict(panels), "vectors": np.concatenate(vectors), "roster": roster, "pieces": pieces, "numbers": dict(numbers),
             "gazes": np.concatenate(gazes) if gazes else None, "headings": np.concatenate(headings) if headings else None}, clock
 
 
@@ -490,7 +504,8 @@ def assemble(seen, cameras, *, corners=True):
     for f, found in seen["robots"].items():
         views = defaultdict(list)
         for r in found:
-            weight = corner_detection_weight(r["view"], r["pos"], (16.54, 8.07),
+            # The views of the last seconds: "end_left" and "end_right" watch a reef like the corners, "climb" the barge from close by.
+            weight = 0.8 if r["view"] == "climb" else corner_detection_weight(r["view"].replace("end_", "corner_"), r["pos"], (16.54, 8.07),
                                              blue_end=centers[r["view"]][0] < 8.27)
             if weight > 0 and (corners or r["view"] == "main"):
                 views[r["view"]].append((FieldDetection(r["pos"], r["color"], r["box"], weight, track_id=r["vec"],

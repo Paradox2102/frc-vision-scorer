@@ -245,3 +245,140 @@ def test_fuel_document_with_the_ball_counter():
     assert doc["balls_scored"][-1][1:] == [20, 0]
     plain = credit.document(rates, frames, scores, roster, periods, fps, ids={"meta": {}})
     assert plain["balls_scored"] is None and plain["point_attribution"]["robots"]["1"]["total_points"] > 15
+
+
+def test_coral_moment_is_open_when_nobody_saw_the_reef():
+    from web.field.onepass import reef_times
+
+    times = np.arange(-1600, 0) / 10.0
+    logit = np.full((1600, 36), np.nan)
+    logit[:, 0] = np.where(times < -90, -4.0, 4.0)  # watched all match
+    logit[times > -17, 1] = 4.0  # the picture only came up at the end
+    logit[:, 2] = -4.0  # stayed empty
+    found = {(e["level"], e["branch"]): e for e in reef_times.scored(logit, times)}
+    assert set(found) == {("L2", "A"), ("L2", "B")}
+    assert found["L2", "A"]["exact"] and abs(found["L2", "A"]["t"] - (-90 + reef_times.LEAD)) < 0.11
+    late = found["L2", "B"]
+    assert not late["exact"] and late["window"][0] == -160.0 and abs(late["t"] + 17) < 0.3
+
+
+def test_reef_counters_of_a_qualification_match_and_a_final():
+    from web.field.onepass import reef_counters as R
+
+    strips = cv2.imread(str(Path(__file__).parents[1] / "data/reef_counters_2025.png"))
+    for strip, algae, coral in ((strips[:120], {"red": 11, "blue": 6}, {"red": None, "blue": None}), (strips[120:], {"red": 8, "blue": 3}, {"red": 24, "blue": 25})):
+        picture = np.zeros((1080, 1920, 3), np.uint8)
+        picture[:120] = strip
+        at = R.locate([picture] * 3)
+        for side in ("red", "blue"):
+            a, c = (R.read(picture[y:y + h, x:x + w]) for x, y, w, h in at[side])
+            assert (a, c) == (algae[side], coral[side]), side
+    assert R.locate([np.zeros((1080, 1920, 3), np.uint8)] * 3) is None
+    assert R.settle([0] * 20 + [None, 1, 1, 1, 7, 1, 1] + [2] * 20).tolist()[-1] == 2
+
+
+def test_score_steps_trust_the_sensor_and_not_the_scorekeeper():
+    from web.field.onepass import score_steps as X
+
+    score, algae = np.zeros(300, int), np.zeros(300, int)
+    for tick, points, ball in ((50, 6, 1), (90, 4, 1), (130, 5, 0), (170, 9, 1), (210, 2, 0)):
+        score[tick:] += points
+        algae[tick:] += ball
+    got = {e["tick"]: e for e in X.explain(algae, score, auto_end=0)}
+    assert got[50]["readings"] == [("processor",)] and got[50]["sensor"]
+    assert got[90]["readings"] == [("net",)] and not got[90]["sensor"]
+    assert got[130]["readings"] == [("L4",)] and got[210]["readings"] == [("L1",)]
+    assert sorted(got[170]["readings"]) == [("net", "L4"), ("processor", "L2")] and not got[170]["sensor"]  # nobody can tell from the score
+    assert X.steady([3, 3, 3, None, 88, 3, 3, 3, 7, 7, 7]).tolist() == [3] * 8 + [7] * 3
+
+
+def test_algae_place_from_its_size_and_human_player_needs_a_ball():
+    from types import SimpleNamespace
+
+    from web.field.onepass import algae as A
+    from web.field.onepass import pieces as P
+
+    turn = np.array([[1.0, 0, 0], [0, 0, -1.0], [0, 1.0, 0]])  # looks along +y
+    eye = np.array([8.8, -6.0, 3.0])
+    cal = SimpleNamespace(K=np.array([[1300.0, 0, 960], [0, 1300, 360], [0, 0, 1]]), D=np.zeros(5), mode="pinhole", rvec=cv2.Rodrigues(turn)[0],
+                          tvec=-turn @ eye, camera_center=eye, crop_region=(0, 0, 1920, 720))
+    boxes = []
+    for ball in ([10.0, 1.0, 1.2], [8.8, 2.0, 2.2]):
+        x, y, z = turn @ (np.array(ball) - eye)
+        u, v, r = 960 + 1300 * x / z, 360 + 1300 * y / z, 1300 * A.SIZE / 2 / z
+        boxes.append((u - r, v - r, u + r, v + r))
+    assert np.abs(P.Eye(cal).balls(boxes) - [[10.0, 1.0, 1.2], [8.8, 2.0, 2.2]]).max() < 0.15
+
+    nets = {"red": SimpleNamespace(hp_origin_xy=np.array([7.0, -0.75]))}
+    flight = {"spot": np.array([7.1, -0.7, 1.8]), "eye": eye, "side": "red", "start": 10.0, "before": [(10.0, np.array([7.1, -0.7, 1.8]), True)]}
+    path = [{"frame_num": f, "robots": [{"team_number": "9", "alliance": "red", "field_pos": [7.4, 1.0]}]} for f in range(0, 400, 3)]
+    robots = A.Robots({"frames": path}, 30.0)
+    assert A.thrower(flight, robots, nets, hands=1)[0][1] == "human player"
+    assert all(who != "human player" for _, who in A.thrower(flight, robots, nets, hands=0))  # nobody gave them a ball
+
+
+def test_why_a_robot_did_not_climb():
+    from types import SimpleNamespace
+
+    from web.field.onepass import algae as A
+    from web.field.onepass import climbs as C
+
+    # In the panel: 11 climbs the first red cage. 22 holds the second for four seconds and loses it. 33 stands under the third, which hangs
+    # straight. 44 comes at the buzzer. 55 stays away.
+    slots = [SimpleNamespace(key=f"red_cage_{i}", alliance="red", xy=np.array([8.774, y])) for i, y in enumerate((3.0, 1.9, 0.8))]
+    cages = C.Cages.__new__(C.Cages)
+    cages.cal, cages.slots, cages.times, cages.tilt, cages.held = SimpleNamespace(field_to_image=lambda p: None), slots, [], [], []
+    cages.top, cages.low = np.array([[100.0, 50], [300, 50], [500, 50]]), np.array([[100.0, 250], [300, 250], [500, 250]])
+    seat, view = {"11": 100, "22": 300, "33": 500}, []
+    for t in np.arange(81, 102, 0.1):
+        tilt = np.array([50.0 if t > 88 else 0.0, 40.0 if 90 < t < 94 else 0.0, 0.0])
+        boxes = {k: (x - 60, 80, x + 60, 250) for k, x in seat.items()}
+        cages.times.append(t)
+        cages.tilt.append(tilt)
+        cages.held.append([np.array([[x - 40, 90], [x + 40, 90], [x + 40, 200], [x - 40, 200]], float) for x in seat.values()])
+        view.append({"t": t, "robots": [[b, "red", -3.0] for b in boxes.values()], "reads": [((b[0] + 20, 225, b[2] - 20, 248), k, 0.99) for k, b in boxes.items()], "cages": []})
+    frames = []
+    for f in range(2400, 3060, 3):
+        t = f / 30
+        spots = {"11": (8.9, 3.1), "22": (8.9, 2.0), "33": (8.9, 0.8), "44": (min(8.9 + max(0.0, 99 - t) * 2.0, 14.0), 0.9), "55": (15.0, 6.0)}
+        frames.append({"frame_num": f, "robots": [{"team_number": k, "alliance": "red", "field_pos": v} for k, v in spots.items()]})
+    robots = A.Robots({"frames": frames}, 30.0)
+    official = {"11": "DeepCage", "22": "Parked", "33": "Parked", "44": "Parked", "55": "None"}
+    got = {r["team"]: r for r in C.verdicts(view, cages, robots, official, 100.0)}
+    assert {k: r["answer"] for k, r in got.items()} == {"11": "climbed", "22": "tried and failed", "33": "no try seen", "44": "ran out of time", "55": "never tried"}
+    assert got["22"]["cage"] == "red_cage_1" and got["11"]["cage"] == "red_cage_0"
+    assert got["22"]["sure"] and not got["33"]["sure"] and not got["44"]["sure"]
+    for tick in view:  # 33 comes off the floor for a while and falls back
+        tick["robots"][2][2] = 3.0 if 95 < tick["t"] < 98 else -3.0
+    assert {r["team"]: r["answer"] for r in C.verdicts(view, cages, robots, official, 100.0)}["33"] == "tried and failed"
+
+
+def test_a_coral_on_a_branch_is_not_a_coral_behind_the_reef():
+    from web.field.onepass import ground as D
+
+    reefs = {"blue": np.array([4.5, 4.0]), "red": np.array([13.1, 4.0])}
+    eye = np.array([8.4, 4.0, 2.0])  # a barge camera
+    assert D.through(eye, np.array([2.8, 4.0]), reefs)  # straight behind the reef
+    assert not D.through(eye, np.array([6.5, 4.0]), reefs)  # in front of it
+    assert not D.through(eye, np.array([4.0, 7.5]), reefs)  # beside it
+
+
+def test_nobody_stands_in_a_reef():
+    from web.field import algae_geometry as G
+    from web.field.field_model import FieldModel
+    from web.field.onepass import reefscape
+
+    field = FieldModel.load("2025-reefscape-welded")
+    x, y = G.reef_centers(field)["red"]
+    seen = {"robots": {3: [{"pos": (x, y - 0.6, 0.0)}, {"pos": (x, y - 1.27, 0.0)}], 6: [{"pos": (8.8, 2.9, 0.0)}]}}
+    left = reefscape.outside(seen, field)["robots"]
+    assert [r["pos"][1] for r in left[3]] == [y - 1.27]  # scoring from the face, bumpers against the base
+    assert len(left[6]) == 1
+
+
+def test_followed_algae_are_packed_in_broadcast_pixels():
+    from scripts.onepass.replay_2025 import packed
+
+    track = {"view": "corner_right", "frames": np.array([300, 303, 306, 315]), "conf": np.full(4, 0.9), "boxes": np.array([[10, 20, 30, 40]] * 4, float)}
+    short, crops = {**track, "frames": track["frames"][:2], "boxes": track["boxes"][:2], "conf": track["conf"][:2]}, {"main": [0, 0, 1920, 725], "corner_right": [965, 733, 955, 347]}
+    assert packed([track, short], crops, 270, 3) == [[1, 10, [0, 1, 1, 3], [985] * 4, [763] * 4, [10] * 4]]

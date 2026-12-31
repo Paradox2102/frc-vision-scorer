@@ -19,6 +19,7 @@ p.add_argument("extra", type=Path)
 p.add_argument("--limit-matches", type=Path)
 p.add_argument("--epochs", type=int, default=6)
 p.add_argument("--share", type=int, default=3000)
+p.add_argument("--control", action="store_true", help="The same training without any new picture")
 p.add_argument("--batch", type=int, default=32)
 a = p.parse_args()
 root, rng = a.root.resolve(), random.Random(2102)
@@ -27,7 +28,11 @@ new = sorted(str(f.resolve()) for f in (a.extra / "images").glob("*.jpg"))
 if a.limit_matches:
     keys = set(a.limit_matches.read_text().split())
     new = [f for f in new if "_".join(Path(f).name.split("_")[:2]) in keys]
-rows = old + (new * (a.share // len(new) + 1))[: max(a.share, len(new))]
+if a.control:
+    new = []
+    rows = rng.sample((root / "lists/all.txt").read_text().split(), 2 * a.share)
+else:
+    rows = old + (new * (a.share // len(new) + 1))[: max(a.share, len(new))]
 (root / f"lists/{a.name}.txt").write_text("\n".join(rows) + "\n")
 data = root / f"{a.name}.yaml"
 data.write_text(f"train: {root / f'lists/{a.name}.txt'}\nval: {root / 'lists/val.txt'}\n"

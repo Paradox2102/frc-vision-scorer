@@ -19,6 +19,7 @@ import numpy as np
 
 from scripts.onepass.export_crops import HELD
 from scripts.onepass.looks_data import EVENTS
+from web.students.paths import MAIN
 
 NAMES = ("fuel_ball", "robot", "hub_opening", "blue_bumper", "red_bumper")
 ROBOT, BLUE, RED = 1, 3, 4
@@ -194,7 +195,8 @@ def main():
     total = 0
     for event in a.events:
         folder, rows, low, columns = LAYOUTS[event]
-        files = [f for f in sorted(Path(folder).glob(f"{event}_*.mp4")) if f.stem not in HELD | STUDY and event not in EVENTS]
+        folder = Path(folder) if Path(folder).is_dir() else MAIN / folder  # linked worktrees have no footage of their own
+        files = [f for f in sorted(folder.glob(f"{event}_*.mp4")) if f.stem not in HELD | STUDY and event not in EVENTS]
         if a.only:
             files = [f for f in files if f.stem in a.only]
         rng.shuffle(files)

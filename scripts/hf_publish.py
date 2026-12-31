@@ -89,6 +89,7 @@ MODELS: List[HFRepo] = [
     ]),
     HFRepo("parallax-fuel-detector", [("models/fuel_yolo26s.pt", "fuel_yolo26s.pt")]),
     HFRepo("parallax-fuel-launch", [("models/fuel_launch_net.pt", "fuel_launch_net.pt")]),
+    HFRepo("parallax-one-pass-2026", [(f"models/onepass/{n}.pt", f"{n}.pt") for n in ("detector", "shots", "heading")]),
 ]
 
 # Partner data, never published: Blender renders of team 3128's Manta Sim scene (bl_synth_*) and

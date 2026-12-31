@@ -56,17 +56,8 @@ def others(start=None):
     return [(int(m), n.rsplit("/", 1)[-1]) for p, m, n in rows if int(p) != os.getpid() and m.isdigit() and int(m) > 400], load
 
 
-def cameras(whole, summary, key):
-    """The cameras a replay was solved with. Replays from before one pass checked its own cameras only name the stored ones."""
-    from scripts.onepass.shots_audit import views
-    from web.field.calibration import CameraCalibration
-
-    if "cameras" in whole:
-        return {n: CameraCalibration.from_json(c["calibration"]) for n, c in whole["cameras"].items()}
-    return views(summary, key)
-
-
 def main():
+    from scripts.onepass.shots_audit import cameras
     from web import app
     from web.field.onepass import engine, heading, shots
     from web.field.onepass.job import Scoreboard, find_scoreboard

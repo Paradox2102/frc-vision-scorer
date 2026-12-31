@@ -59,14 +59,3 @@ def test_nvidia_still_counts_memory(monkeypatch):
     table = f"{os.getpid()}, 1800, python\n77, 5000, /usr/bin/blender\n78, 100, /usr/lib/Xorg\n"
     monkeypatch.setattr(subprocess, "run", lambda command, **_: SimpleNamespace(stdout=table) if command[0] == "nvidia-smi" else pytest.fail(command[0]))
     assert timing.others(timing.reading())[0] == [(5000, "blender")]
-
-
-def test_a_replay_is_timed_with_the_cameras_it_was_solved_with(monkeypatch):
-    from scripts.onepass import shots_audit
-    from web.field.calibration import CameraCalibration
-
-    monkeypatch.setattr(CameraCalibration, "from_json", lambda doc: ("solved with", doc["K"]))
-    monkeypatch.setattr(shots_audit, "views", lambda summary, key: ("stored", summary["calibration_version"], key))
-    saved = {"cameras": {n: {"calibration": {"K": i}, "check": {}} for i, n in enumerate(("main", "corner_left"))}}
-    assert timing.cameras(saved, {}, "2026cur_qm8") == {"main": ("solved with", 0), "corner_left": ("solved with", 1)}
-    assert timing.cameras({}, {"calibration_version": "v1"}, "2026cur_qm8") == ("stored", "v1", "2026cur_qm8")

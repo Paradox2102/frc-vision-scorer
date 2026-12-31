@@ -78,8 +78,9 @@ def build(a):
         if rid not in metas:
             metas[rid] = ours(rid, a.gold)
             caps[rid] = cv2.VideoCapture(str(next(p for p in (Path(d) / f"{key}.mp4" for d in ("data/videos", "data/test_footage")) if p.exists())))
-            doc = json.loads((Path("web/replays") / rid / "meta.json").read_text())["summary"]
-            cams[rid] = views(doc, key)
+            folder = Path("web/replays") / rid
+            doc, whole = json.loads((folder / "meta.json").read_text())["summary"], folder / "whole_match.json"
+            cams[rid] = cameras(json.loads(whole.read_text()) if whole.exists() else {}, doc, key)
         _, gold, teams, start, _, _, meta = metas[rid]
         strip = picture(caps[rid], gold["fps"], meta, cams[rid], teams[j], start + k)
         cv2.putText(strip, f"#{n}  team {teams[j]}", (8, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 5)
@@ -90,8 +91,17 @@ def build(a):
     print(len(index), "strips")
 
 
+def cameras(whole, summary, key):
+    """The cameras a replay was solved with, from its whole_match.json. Older replays only name the stored calibrations."""
+    from web.field.calibration import CameraCalibration
+
+    if "cameras" in whole:
+        return {n: CameraCalibration.from_json(c["calibration"]) for n, c in whole["cameras"].items()}
+    return views(summary, key)
+
+
 def views(summary, key):
-    """The replay's own cameras, {view: calibration with its panel}."""
+    """The stored calibrations an older replay names, {view: calibration with its panel}. Use cameras() for any replay."""
     from scripts.hindsight_panel_archive import layout, load_camera
 
     out = {}

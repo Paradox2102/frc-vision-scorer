@@ -101,6 +101,7 @@ from web import jev_reader
 from web import job_config as job_config_registry
 from web.legibility import legibility_score
 from web.score_ocr_filter import ScoreOcrFilter
+from web.tesseract_start import without_fork as _start_tesseract_without_fork
 from web.bumper_register import deinterlace_crop
 from web import reid
 from web.diagnostic import DiagnosticRecorder, NullRecorder
@@ -622,6 +623,9 @@ MATCH_CLOCK_TAIL_SECONDS = 3.0
 # the previous keyframe, ~5x the cost). Exact frames by construction; the seek
 # path stays as the kill-switch for A/B.
 CLOCK_SCAN_SEQUENTIAL = os.environ.get("CLOCK_SCAN_SEQUENTIAL", "1") not in ("0", "false", "False")
+
+_start_tesseract_without_fork()
+
 # pytesseract spawns a subprocess per read, so a thread pool parallelises the
 # clock OCR almost linearly. Applies to the sequential path only.
 CLOCK_SCAN_OCR_WORKERS = max(1, int(

@@ -13,6 +13,7 @@ machines are the same computer with fewer cores and a cap on graphics memory. No
 
 - The time goes into decoding the recording on one processor thread. The graphics card waits most of the time.
 - Tesseract starts a thread per core and spins. Without `OMP_THREAD_LIMIT=1` the two-core run took 1,079 s (`web/field/onepass/job.py`).
+- On a Mac every Tesseract start used to copy the memory map of the whole scorer and stall it. `web/tesseract_start.py` prevents that.
 - The engine takes the best chip it finds: CUDA (NVIDIA, or AMD with ROCm), Apple's Metal, else the processor. On the processor alone it needs about
   4 s for a second of a match on this Ryzen, so some 12 minutes a match. It found the same robots as the RTX 3090 (665 of 666 sightings in 5 s of a match).
   **Metal and ROCm are untested.**

@@ -9,16 +9,18 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import numpy as np
+
 from web.field.floor_fuel import save_floor_fuel
 from web.field.hindsight import FILENAME
 from web.field.hindsight.delivery import build
 from web.field.view_names import camera_of
 
-from . import credit, deliver, engine, shots
+from . import ball_counter, credit, deliver, engine, lens_check, shots
 
 WEIGHTS = Path(__file__).resolve().parents[3] / "models/onepass/detector.pt"
 SCORE_EVERY = 5  # analysed pictures between scoreboard reads, as in the live loop
-_models = _shots = None
+_models = _shots = _heading = None
 _lock = threading.Lock()
 
 
@@ -62,15 +64,71 @@ def shot_network():
         return _shots
 
 
+def heading_network():
+    """The heading network, or None when its weights are missing."""
+    from . import heading
+
+    global _heading
+    with _lock:
+        if _heading is None and heading.WEIGHTS.is_file() and heading.WEIGHTS.stat().st_size > 1024:
+            _heading = heading.load()
+        return _heading
+
+
+def find_scoreboard(path, samples=14, need=4):
+    """Where this recording shows the clock and both scores, as {"match_clock", "red_center", "blue_center"} boxes in
+    full-picture pixels, or None. Events move the graphic, put red on either side and change it between matches, so look
+    at the recording instead of trusting a stored position."""
+    from collections import Counter
+
+    import cv2
+
+    from web.field.camera_orientation import open_capture
+    from web.scoreboard import detect_regions
+
+    cap, seen = open_capture(path), []
+    count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    for share in np.linspace(0.12, 0.8, samples):
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(share * count))
+        ok, image = cap.read()
+        if ok and (boxes := detect_regions(image)):
+            seen.append(tuple(sorted((k, tuple(v)) for k, v in boxes.items())))
+    cap.release()
+    if not seen:
+        return None
+
+    def close(a, b):
+        return all(k == m and max(abs(p - q) for p, q in zip(v, w, strict=True)) <= 8 for (k, v), (m, w) in zip(a, b, strict=True))
+
+    best = max(Counter(seen), key=lambda b: sum(close(b, c) for c in seen))
+    return dict(best) if sum(close(best, c) for c in seen) >= need else None
+
+
+def forgiving(read):
+    """The clock reader, answering None when Tesseract fails on one picture instead of ending the job."""
+    import pytesseract
+
+    def safe(picture):
+        try:
+            return read(picture)
+        except pytesseract.TesseractError:
+            return None
+
+    return safe
+
+
 class Scoreboard:
     """Read both alliance scores beside the pass. Keeps only small copies of the score boxes, never whole pictures."""
 
     def __init__(self, regions, height, read, filters, fps, workers=4):
         self.regions, self.height, self.read, self.filters, self.fps = regions, height, read, filters, fps
         self.pool = ThreadPoolExecutor(workers, thread_name_prefix="score")
-        self.jobs = []
+        self.jobs, self.bars, self.counts = [], None, []  # ``bars``: where the ball counter sits, if there is one
 
     def tap(self, index, frame, image):
+        if self.bars is not None:
+            for side, (x, y, w, h) in self.bars.items():
+                self.counts.append((index, side, self.pool.submit(ball_counter.read, image[y:y + h, x:x + w].copy())))
         if index < 10 or index % SCORE_EVERY:
             return
         for side in ("blue", "red"):
@@ -97,6 +155,19 @@ class Scoreboard:
             rows.append(last)
         return rows
 
+    def balls(self, count):
+        """[{red, blue}] balls scored so far per analysed picture, or None without a readable counter."""
+        if self.bars is None:
+            return None
+        reads = {side: [None] * count for side in self.bars}
+        for index, side, job in self.counts:
+            if index < count:
+                reads[side][index] = job.result()
+        if min(sum(v is not None for v in r) for r in reads.values()) < 0.3 * count:
+            return None
+        rows = {side: ball_counter.settle(r) for side, r in reads.items()}
+        return [{side: int(rows[side][i]) for side in ("red", "blue")} for i in range(count)]
+
     def close(self):
         self.pool.shutdown(wait=False, cancel_futures=True)
 
@@ -107,9 +178,19 @@ def run(match, views, video, *, regions, height, read, filters, stopped=lambda: 
 
     start = time.monotonic()
     cams, until = cameras(views)
-    nets, shooter = models(), shot_network()
+    window = match["ranges"][0][0] / match["fps"], min(match["ranges"][-1][1], until or np.inf) / match["fps"]
+    with ThreadPoolExecutor(2) as pool:  # both are processor work, so they run while the models load
+        checked, bars = pool.submit(lens_check.refresh, video, cams, window), pool.submit(ball_counter.search, video)
+        nets, shooter, compass = models(), shot_network(), heading_network()
+        cams, notes, since = checked.result()
+        bars = bars.result()
+    print(f"  [onepass] Ball counter: {bars}" if bars else "  [onepass] No ball counter in the picture. Using the total score")
+    for n, note in notes.items():
+        off = "" if note.get("off_m") is None else f" (tags {note['off_m']:.2f} m off" + (f", now {note['now_m']:.2f})" if note.get("now_m") is not None else ")")
+        print(f"  [onepass] Camera {n}: {note['action']}{off}. {note['reason']}")
     loaded = time.monotonic()
     board = Scoreboard(regions, height, read, filters, match["fps"])
+    board.bars = bars
     thumbs, first = [], []
     total = sum(b - a + 1 for a, b in match["ranges"]) / max(1, round(match["fps"] / engine.FPS))
 
@@ -124,20 +205,22 @@ def run(match, views, video, *, regions, height, read, filters, stopped=lambda: 
             progress(min(1.0, index / total))
 
     try:
-        seen, _ = engine.observe_fast({**match, "video": video}, cams, nets, until=until, tap=tap, shots=shooter)
+        seen, _ = engine.observe_fast({**match, "video": video}, cams, nets, until=until, since={n: int(t * match["fps"]) for n, t in since.items()}, tap=tap, shots=shooter, turns=compass)
         watched = time.monotonic()
+        balls = board.balls(len(seen["robots"]))
         scores = board.finish(len(seen["robots"]))
     finally:
         board.close()
     read_done = time.monotonic()
     trace, packed = engine.assemble(seen, cams)
     solved = engine.solve(match, trace, packed, seen["panels"], seen["roster"])
-    fired = engine.firing(solved, trace, seen, shooter) if shooter is not None else None
+    fired = engine.firing(solved, trace, seen, shooter, balls or scores) if shooter is not None else None
+    turned = engine.facing(solved, trace, seen) if compass is not None and seen["headings"] is not None else None
     end = time.monotonic()
     timings = {"onepass.models": loaded - start, "onepass.watch": watched - loaded, "onepass.scores": read_done - watched,
                "onepass.solve": end - read_done}
-    return {"seen": seen, "trace": trace, "packed": packed, "solved": solved, "scores": scores, "fired": fired, "thumbs": thumbs,
-            "first": first, "main_camera": cams["main"].camera_center, "timings": timings}
+    return {"seen": seen, "trace": trace, "packed": packed, "solved": solved, "scores": scores, "balls": balls, "fired": fired, "turned": turned, "thumbs": thumbs,
+            "first": first, "main_camera": cams["main"].camera_center, "cameras": cams, "camera_notes": notes, "timings": timings}
 
 
 def scoring_events(points, frames, roster, fps):
@@ -173,6 +256,11 @@ def publish(directory, found, *, job_id, match_key, roster, periods, fps, summar
             "models": "onepass", "embedding_dim": int(found["packed"]["vectors"].shape[1]), "engine": "onepass"}
     paths["summary"].update(replay_id=job_id, match_key=match_key, source_fps=fps, periods=periods,
                             processing_ranges=summary["processing_ranges"], tracking_backend_used="onepass", whole_match=info)
+    if found.get("turned"):  # degrees, counter-clockwise from +x, one entry per frame. None where nobody saw the robot.
+        paths["headings"] = {t: {"deg": [None if np.isnan(a) else round(float(np.degrees(a)), 1) for a in h],
+                                 "sure": [round(float(c), 2) for c in sure]} for t, (h, sure) in found["turned"].items()}
+    # The calibrations this match was really solved with. The stored ones stay as they are.
+    paths["cameras"] = {n: {"calibration": c.to_json(), "check": found["camera_notes"][n]} for n, c in found["cameras"].items()}
     target = Path(directory) / FILENAME
     tmp = target.with_suffix(".tmp")
     try:
@@ -183,7 +271,7 @@ def publish(directory, found, *, job_id, match_key, roster, periods, fps, summar
     events, fuel = [], None
     if found["fired"] is not None:
         fuel = credit.document(found["fired"], paths["frames"], found["scores"], roster, periods, fps,
-                               ids={"meta": {"replay_id": job_id, "match_key": match_key}})
+                               ids={"meta": {"replay_id": job_id, "match_key": match_key}}, counter=found.get("balls"))
         save_floor_fuel(Path(directory) / "floor_fuel.json.gz", fuel)
         events = scoring_events(fuel["point_attribution"], paths["frames"], roster, fps)
     return info, build(live, events, paths["frames"], found["trace"], roster, periods, fps), fuel

@@ -15,6 +15,7 @@ SIZE, REACH = 96, 2.4
 VIEWS = ("main", "corner_left", "corner_right")
 CORNER_CONF = 0.4
 NEAR_M = 1.3  # a corner sighting this close to a path belongs to it
+LENGTH = 16.54  # of the field
 LAG_S = 0.034  # the motion picture compares with this long ago
 WEIGHTS = Path(__file__).resolve().parents[3] / "models/onepass/shots.pt"
 
@@ -98,11 +99,101 @@ class ShotNet(nn.Module):
         return self.follow(full, seen)
 
 
+class Mix(nn.Module):
+    """Robots look at each other. Balls that a neighbour's own picture explains should not count twice."""
+
+    def __init__(self, dim, heads=4):
+        super().__init__()
+        self.heads, self.norm = heads, nn.LayerNorm(dim)
+        self.ask, self.answer = nn.Linear(dim, 2 * dim), nn.Linear(dim, dim)
+        self.place = nn.Sequential(nn.Linear(6, 32), nn.SiLU(), nn.Linear(32, heads + dim))
+        self.out = nn.Linear(dim, dim)
+        nn.init.zeros_(self.out.weight)  # starts as if every robot were alone
+        nn.init.zeros_(self.out.bias)
+
+    def forward(self, h, near):
+        """h [N, R, T, dim], near [N, T, R, R, 6] where robot j stands as seen from robot i."""
+        n, r, t, d = h.shape
+        x = self.norm(h).transpose(1, 2)  # N T R dim
+        q, k = self.ask(x).chunk(2, -1)
+        bias, note = self.place(near).split([self.heads, d], -1)
+        split = (n, t, r, self.heads, d // self.heads)
+        score = torch.einsum("ntihd,ntjhd->ntijh", q.view(split), k.view(split)) / (d // self.heads) ** 0.5 + bias
+        value = (self.answer(x)[:, :, None] + note).view(n, t, r, r, self.heads, d // self.heads)
+        mixed = (score.softmax(3)[..., None] * value).sum(3).reshape(n, t, r, d)
+        return h + self.out(mixed).transpose(1, 2)
+
+
+def neighbours(spots, sides):
+    """[N, T, R, R, 6] from field positions [N, R, T, 2] (NaN when unknown) and sides [N, R] of +1 or -1."""
+    x = spots.transpose(1, 2)
+    gap = x[:, :, None] - x[:, :, :, None]
+    known = torch.isfinite(gap).all(-1)
+    gap = torch.nan_to_num(gap) * known[..., None]
+    far = gap.norm(dim=-1)
+    same = (sides[:, :, None] == sides[:, None]).float()[:, None].expand(known.shape)
+    return torch.cat([gap.clamp(-6, 6) / 3, torch.stack([far.clamp(max=12) / 6, torch.exp(-far) * known, same, known.float()], -1)], -1)
+
+
+class TeamShotNet(ShotNet):
+    """The same eye and memory, but the six robots of a match are judged together.
+
+    With ``board`` it also knows where the robot stands and how fast its alliance is scoring. That is for the moments when
+    no camera picks the robot out, behind the hub or another robot: 13% of the balls in our test matches left then."""
+
+    def __init__(self, width=24, dim=128, board=False):
+        super().__init__(width, dim)
+        self.early, self.late = Mix(dim), Mix(dim)
+        self.board = nn.Linear(5, dim) if board else None
+        if board:  # starts as if there were no scoreboard
+            nn.init.zeros_(self.board.weight)
+            nn.init.zeros_(self.board.bias)
+
+    def follow(self, z, seen, spots, sides, scored=None):
+        """z [N, R, T, 3, dim], seen [N, R, T, 3], spots [N, R, T, 2], sides [N, R] -> log rates [N, R, T, 2].
+
+        ``scored`` [N, R, T] balls going in per tick for the robot's alliance, NaN where the score is unknown."""
+        n, r, t = seen.shape[:3]
+        near = neighbours(spots, sides).to(z.dtype)
+        z = z + self.place(torch.tensor([0, 1, 1], device=z.device))
+        weight = self.gate(z).squeeze(-1).float().masked_fill(seen == 0, -1e4).softmax(-1) * (seen.sum(-1, keepdim=True) > 0)
+        now = self.early((z * weight[..., None].to(z.dtype)).sum(3), near)
+        flags = torch.stack([seen[..., 0], seen[..., 1:].amax(-1)], -1).to(z.dtype)
+        if self.board is not None:
+            scored = torch.full(seen.shape[:3], torch.nan, device=z.device) if scored is None else scored
+            placed, known = torch.isfinite(spots).all(-1), torch.isfinite(scored)
+            x, y = torch.nan_to_num(spots).unbind(-1)
+            wall = torch.where(sides[:, :, None] > 0, LENGTH - x, x)  # metres from the own wall
+            facts = [torch.nan_to_num(scored), known.float(), placed * (wall / 4 - 1), placed * ((y - 4.03).abs() / 2 - 1), placed.float()]
+            now = now + self.board(torch.stack(facts, -1).to(z.dtype))
+        past = self.time(torch.cat([now, flags], -1).reshape(n * r, t, -1).transpose(1, 2))
+        past = self.late(past.transpose(1, 2).reshape(n, r, t, -1), near)
+        return self.out(torch.cat([now, past], -1).reshape(n * r, t, -1).transpose(1, 2)).transpose(1, 2).reshape(n, r, t, 2)
+
+    def forward(self, pictures, where, seen, spots, sides):
+        z = self.look(pictures)
+        full = z.new_zeros(*seen.shape, z.shape[-1])
+        full[where] = z
+        return self.follow(full, seen, spots, sides)
+
+
 def load(path=WEIGHTS, device="cuda"):
     saved = torch.load(path, map_location=device, weights_only=True)
-    net = ShotNet()
+    team, board = (any(k.startswith(n) for k in saved["model"]) for n in ("early.", "board."))
+    net = TeamShotNet(board=board) if team else ShotNet()
     net.load_state_dict(saved["model"])
     return net.to(device).eval()
+
+
+def flow(score, most=25):
+    """[ticks] balls going in per tick, from an alliance's score at every tick. The score is read about once a second, so
+    each gain is spread over the second before it. A jump of more than ``most`` is a climb or a corrected misread."""
+    score = np.maximum.accumulate(np.asarray(score, float))
+    gain, out = np.diff(score, prepend=score[:1]), np.zeros(len(score), np.float32)
+    for i in np.flatnonzero((gain > 0) & (gain <= most)):
+        a = max(0, i - 9)
+        out[a:i + 1] += gain[i] / (i + 1 - a)
+    return out
 
 
 @torch.inference_mode()
@@ -116,19 +207,32 @@ def look(net, tiles, device="cuda", batch=1024):
 
 
 @torch.inference_mode()
-def rates(net, features, count, device="cuda"):
-    """{team: [count, 2]} balls per tick to the own hub and elsewhere. NaN where no camera saw the robot.
+def rates(net, features, count, spots=None, sides=None, scored=None, device="cuda"):
+    """{team: [count, 2]} balls per tick to the own hub and elsewhere. NaN where the network cannot tell: where no camera
+    saw the robot, or for one with a ``board`` where its place is unknown too.
 
-    ``features`` is {team: [(tick, view, vector)]} with views 0 main, 1 and 2 corners.
+    ``features`` is {team: [(tick, view, vector)]} with views 0 main, 1 and 2 corners. A TeamShotNet also needs
+    ``spots`` {team: [count, 2] field positions} and ``sides`` {team: +1 or -1}, and may use ``scored`` {team: [count]},
+    the balls its alliance scores per tick (see ``flow``).
     """
-    out = {}
-    for team, rows in features.items():
-        z, seen = torch.zeros(1, count, net.VIEWS, 128, device=device), torch.zeros(1, count, net.VIEWS, device=device)
-        if rows:
+    teams = list(features)
+    z = torch.zeros(len(teams), count, net.VIEWS, 128, device=device)
+    seen = torch.zeros(len(teams), count, net.VIEWS, device=device)
+    for i, team in enumerate(teams):
+        if rows := features[team]:
             t, v = torch.tensor([r[0] for r in rows]), torch.tensor([r[1] for r in rows])
-            z[0, t, v] = torch.from_numpy(np.stack([r[2] for r in rows])).to(device)
-            seen[0, t, v] = 1.0
-        rate = net.follow(z, seen)[0].exp().float().cpu().numpy()
-        rate[seen[0].amax(-1).cpu().numpy() == 0] = np.nan
-        out[team] = rate
-    return out
+            z[i, t, v] = torch.from_numpy(np.stack([r[2] for r in rows])).to(device)
+            seen[i, t, v] = 1.0
+    if isinstance(net, TeamShotNet):
+        where = torch.from_numpy(np.stack([spots[t] for t in teams])).float().to(device)
+        side = torch.tensor([sides[t] for t in teams], device=device).float()
+        board = None if scored is None else torch.from_numpy(np.stack([scored[t] for t in teams])).float().to(device)[None]
+        rate = net.follow(z[None], seen[None], where[None], side[None], board)[0]
+    else:
+        rate = net.follow(z, seen)
+    rate = rate.exp().float().cpu().numpy()
+    blind = seen.amax(-1).cpu().numpy() == 0
+    if getattr(net, "board", None) is not None:
+        blind &= np.stack([np.isnan(spots[t]).any(1) for t in teams])
+    rate[blind] = np.nan
+    return dict(zip(teams, rate, strict=True))

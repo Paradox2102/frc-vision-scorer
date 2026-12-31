@@ -9770,17 +9770,12 @@ class InferenceJob:
                     ccfg.transfer = ref is not None
             return self._run_corner_step(v, setup, frange, ccfg, judge, drop, transfer_ref=ref)
 
-        # Each check reads only its own panel and the snapshots, so the one-pass engine runs them side by side.
-        pool = ThreadPoolExecutor(2) if getattr(cfg, "tracking_backend", None) == "onepass" and len(corners) > 1 else None
-        pending = {v.name: pool.submit(check, v) for v in corners if setups[v.name] is not None} if pool else {}
-        if pool:
-            pool.shutdown(wait=False)
         for v in corners:
             setup = setups[v.name]
             if setup is None:
                 continue
             epoch, prior, rejected = setup.epoch, setup.prior, setup.rejected
-            out = pending[v.name].result() if pool else check(v)
+            out = check(v)
             if eg_log is not None:
                 out.metrics = {**(out.metrics or {}),
                                "endgame_cutoff_s": eg_log["cutoff_s"],
@@ -11338,6 +11333,7 @@ class InferenceJob:
         # not at the first read. vLLM is never started for a clef job.
         if self.config.tracking_backend == "onepass":
             self.team_reader = "local"  # reads digits itself, never through a judge or a hosted reader
+            self.config.corner_per_match_calib = False  # checks its own cameras (web/field/onepass/lens_check.py)
         if getattr(self, "team_reader", "local") in _CLOUD_READERS:
             _cs = self._get_clef_session()
             if _cs.name == "jev":
@@ -11447,6 +11443,19 @@ class InferenceJob:
             print(f"Video: {self.video_width}x{self.video_height}, overhead: {self.video_width}x{self.overhead_height}")
             print(f"  OCR regions (overhead coords): {self.ocr_regions}")
             print(f"  Using {'custom' if custom_ocr_regions else 'default'} OCR regions")
+            if self.config.tracking_backend == "onepass":
+                from web.field.onepass.job import find_scoreboard, forgiving
+
+                self.read_match_clock = forgiving(self.read_match_clock)
+                board = await asyncio.to_thread(find_scoreboard, _camera_video(self))
+                if board is None:
+                    print("  [onepass] No live scoreboard found. Using the stored positions")
+                else:
+                    self.ocr_regions = {**self.ocr_regions, **board}
+                    # The clock and score readers only look above this line.
+                    self.overhead_height = max(self.overhead_height, *(y + h for _, y, _, h in board.values()))
+                    side = "left" if board["red_center"][0] < board["blue_center"][0] else "right"
+                    print(f"  [onepass] Scoreboard at {board['match_clock']}, red on the {side}")
 
             scan_t0 = time.perf_counter()
             # The clock scan is a ~minute-long synchronous decode+OCR loop. Run it

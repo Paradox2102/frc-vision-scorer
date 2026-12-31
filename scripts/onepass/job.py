@@ -28,7 +28,7 @@ async def run(a):
     config.update(json.loads(a.config))
     start = time.monotonic()
     job = app.InferenceJob(uuid.uuid4().hex[:8], a.video, match_key=a.match, config=JobConfig(config))
-    roster = await app._load_db_roster(a.match)
+    roster = (a.blue + a.red, a.blue, a.red) if a.blue and a.red else await app._load_db_roster(a.match)
     if roster is None:
         raise SystemExit("No roster for this match in the database")
     job.match_teams, job.match_blue_teams, job.match_red_teams = roster
@@ -49,7 +49,7 @@ async def run(a):
         from web.field.ground_truth import video_fingerprint
 
         meta = json.loads((out / "meta.json").read_text())
-        print("scored from the saved replay:", json.dumps(dense(a.match, meta, job.video_fps, video_fingerprint(a.video))))
+        print("scored from the saved replay:", json.dumps(dense(a.match, meta, job.video_fps, video_fingerprint(a.same_as or a.video))))
 
 
 if __name__ == "__main__":
@@ -59,4 +59,7 @@ if __name__ == "__main__":
     p.add_argument("--config", default="{}")
     p.add_argument("--render", action="store_true", help="Queue the HUD video too")
     p.add_argument("--score", action="store_true", help="Compare the saved replay with the hand labels")
+    p.add_argument("--red", nargs=3, help="Line-up for a match the database does not have")
+    p.add_argument("--blue", nargs=3)
+    p.add_argument("--same-as", type=Path, help="The labelled recording this edited copy was made from, frame for frame")
     asyncio.run(run(p.parse_args()))

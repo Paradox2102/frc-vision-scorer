@@ -340,15 +340,18 @@ def square(crop, size):
     return cv2.resize(canvas, (size, size), interpolation=cv2.INTER_CUBIC if side < size else cv2.INTER_AREA)
 
 
-def observe_fast(match, cameras, models, *, until=None, corner_robots=True, clock=None, helpers=6, tap=None, shots=None):
+def observe_fast(match, cameras, models, *, until=None, since=None, corner_robots=True, clock=None, helpers=6, tap=None, shots=None, turns=None):
     """The same evidence as ``observe`` with overlapping stages. Needs the unified detector.
 
     decode -> prepare (helpers) -> detect -> crop (helpers) + read + embed. Batches keep their order and their contents,
     so every network sees exactly the inputs it would see one step at a time.
-    ``shots`` is a loaded shot network: its eye looks at every robot in the main view during the pass.
+    ``until`` ends all corner views at a frame, ``since`` {camera: frame} starts one later, after it stopped moving.
+    ``shots`` is a loaded shot network: its eye looks at every robot during the pass. ``turns`` is a loaded heading
+    network, which does the same for the way each robot faces.
     """
     import torch
 
+    from . import heading as facing
     from . import shots as shooting
 
     from web.bumper_register import deinterlace_crop
@@ -366,8 +369,8 @@ def observe_fast(match, cameras, models, *, until=None, corner_robots=True, cloc
     roster = {t: side for side in ("red", "blue") for t in match[side]}
     teams = {side: sorted(match[side]) for side in ("blue", "red")}
     robots, panels, vectors = {f: [] for f in frames}, defaultdict(list), []
-    count = {"ref": 0, "vec": 0, "shot": 0}
-    gazes, changes = [], {}
+    count = {"ref": 0, "vec": 0, "shot": 0, "turn": 0}
+    gazes, headings, changes = [], [], {}
     lag = max(1, round(shooting.LAG_S * match["fps"])) if shots is not None else 0
     top = min(c.crop_region[1] for c in cameras.values())
     low = max(c.crop_region[1] + c.crop_region[3] for c in cameras.values())
@@ -384,7 +387,7 @@ def observe_fast(match, cameras, models, *, until=None, corner_robots=True, cloc
                 tap(index[f], f, image)
         for name, cam in cameras.items():
             x, y, w, h = cam.crop_region
-            live = [(f, im[y:y + h, x:x + w]) for f, im in group if name == "main" or until is None or f < until]
+            live = [(f, im[y:y + h, x:x + w]) for f, im in group if name == "main" or ((until is None or f < until) and f >= (since or {}).get(name, 0))]
             if live:
                 small = min(1.0, models.main_size / w) if name == "main" else 1.0
                 split = ("main" if name == "main" else "corners") in models.fields
@@ -408,7 +411,7 @@ def observe_fast(match, cameras, models, *, until=None, corner_robots=True, cloc
         return deinterlace_crop(panel[b:d, a:c].copy())
 
     def evidence(views):
-        reads, looks, tiles = [], [], []
+        reads, looks, tiles, faces = [], [], [], []
         moved = {f: changes.pop(f) for f in {f for v in views for f, _ in v[3]} if f in changes}
         for name, cam, small, live, result in views:
             size = cam.crop_region[2:]
@@ -424,6 +427,8 @@ def observe_fast(match, cameras, models, *, until=None, corner_robots=True, cloc
                     if shots is not None and (name == "main" or conf >= shooting.CORNER_CONF):
                         change = moved[f][y - top:y - top + h, x:x + w]
                         tiles.append((row, pool.submit(shooting.cut, panel, change, box)))
+                    if turns is not None and (name == "main" or conf >= shooting.CORNER_CONF) and (how := facing.aim(cam, pos)):
+                        faces.append((row, how, pool.submit(facing.cut, panel, how)))
                     robots[f].append(row)
                 for box, conf, side in cloth:
                     box = tuple(v / small for v in box)
@@ -453,6 +458,11 @@ def observe_fast(match, cameras, models, *, until=None, corner_robots=True, cloc
             gazes.append(shooting.look(shots, [j.result() for _, j in tiles]))
             for row, _ in tiles:
                 row["shot"], count["shot"] = count["shot"], count["shot"] + 1
+        if faces:
+            found = facing.look(turns, [j.result() for *_, j in faces], [how[1] for _, how, _ in faces])
+            headings.append(np.stack([facing.turned(e, how[2]) for e, (_, how, _) in zip(found, faces, strict=True)]).astype(np.float16))
+            for row, *_ in faces:
+                row["turn"], count["turn"] = count["turn"], count["turn"] + 1
 
     threads = cv2.getNumThreads()
     cv2.setNumThreads(1)  # the helpers are the parallelism
@@ -465,7 +475,7 @@ def observe_fast(match, cameras, models, *, until=None, corner_robots=True, cloc
         cv2.setNumThreads(threads)
         pool.shutdown()
     return {"robots": robots, "panels": dict(panels), "vectors": np.concatenate(vectors), "roster": roster,
-            "gazes": np.concatenate(gazes) if gazes else None}, clock
+            "gazes": np.concatenate(gazes) if gazes else None, "headings": np.concatenate(headings) if headings else None}, clock
 
 
 def assemble(seen, cameras, *, corners=True):
@@ -475,7 +485,7 @@ def assemble(seen, cameras, *, corners=True):
     from web.field.tracker import FieldDetection
 
     centers = {n: tuple(map(float, c.camera_center[:2])) for n, c in cameras.items()}
-    gaze = {r["vec"]: r["shot"] for v in seen["robots"].values() for r in v if r.get("shot") is not None and r["vec"] is not None}
+    marks = {r["vec"]: r for v in seen["robots"].values() for r in v if r["vec"] is not None}
     trace, keys, rows = [], [], []
     for f, found in seen["robots"].items():
         views = defaultdict(list)
@@ -493,7 +503,8 @@ def assemble(seen, cameras, *, corners=True):
                 keys.append((f, len(nodes)))
                 rows.append(vec)
             nodes.append({"pos": tuple(map(float, d.pos)), "color": d.color, "main_box": d.box,
-                          "has_main_box": d.box is not None, "conf": d.det_conf, "shot": gaze.get(vec)})
+                          "has_main_box": d.box is not None, "conf": d.det_conf,
+                          **{k: marks[vec].get(k) if vec in marks else None for k in ("shot", "turn")}})
         trace.append({"frame": f, "det_to_slot": {}, "fused": nodes})
     return trace, {"keys": np.asarray(keys), "vectors": seen["vectors"][rows]}
 
@@ -547,23 +558,25 @@ def polish(result, fps):
         return result
 
 
-def firing(solved, trace, seen, net):
-    """{team: [ticks, 2]} balls per tick, read along each solved path from every camera that saw the robot.
+def sightings(solved, trace, seen, key):
+    """({team: [(tick, view, index)]}, {team: [ticks, 2] positions}): every look of one kind at the solved robots.
 
     The main view follows the detection the path used. A corner view gives its robot to the nearest path of the same
-    alliance, one to one, within the distance the training pictures were matched at.
+    alliance, one to one, within the distance the training pictures were matched at. ``key`` is "shot" or "turn".
     """
-    from .shots import NEAR_M, VIEWS, rates
+    from .shots import NEAR_M, VIEWS
 
-    features = {t: [] for t in seen["roster"]}
+    looks = {t: [] for t in seen["roster"]}
+    spots = {t: np.full((len(trace), 2), np.nan) for t in looks}
     for i, (path, update) in enumerate(zip(solved["frames"], trace, strict=True)):
-        corner = [r for r in seen["robots"][update["frame"]] if r["view"] != "main" and r.get("shot") is not None]
+        corner = [r for r in seen["robots"][update["frame"]] if r["view"] != "main" and r.get(key) is not None]
         pairs = []
         for r in path["robots"]:
             source = r.get("source") or ""
-            if source.startswith("fused/") and (k := update["fused"][int(source.split("/")[1])].get("shot")) is not None:
-                features[r["team_number"]].append((i, 0, seen["gazes"][k]))
+            if source.startswith("fused/") and (k := update["fused"][int(source.split("/")[1])].get(key)) is not None:
+                looks[r["team_number"]].append((i, 0, k))
             spot = r.get("attribution_field_pos") or r["field_pos"]
+            spots[r["team_number"]][i] = spot[:2]
             pairs += [(d, n, r["team_number"]) for n, c in enumerate(corner)
                       if c["color"] in (r["alliance"], "unknown") and (d := dist(c["pos"], spot)) < NEAR_M]
         used = set()
@@ -571,5 +584,28 @@ def firing(solved, trace, seen, net):
             view = corner[n]["view"]
             if n not in used and (view, team) not in used:
                 used |= {n, (view, team)}
-                features[team].append((i, VIEWS.index(view), seen["gazes"][corner[n]["shot"]]))
-    return rates(net, features, len(trace))
+                looks[team].append((i, VIEWS.index(view), corner[n][key]))
+    return looks, spots
+
+
+def firing(solved, trace, seen, net, scores=None):
+    """{team: [ticks, 2]} balls per tick, read along each solved path from every camera that saw the robot.
+
+    ``scores`` is [{red, blue}] per tick as read off the picture. All zero means it could not be read."""
+    from .shots import flow, rates
+
+    looks, spots = sightings(solved, trace, seen, "shot")
+    features = {t: [(i, v, seen["gazes"][k]) for i, v, k in rows] for t, rows in looks.items()}
+    scored = None
+    if scores is not None and any(any(s.values()) for s in scores):
+        gained = {side: flow([s[side] for s in scores]) for side in ("red", "blue")}
+        scored = {t: gained[seen["roster"][t]] for t in features}
+    return rates(net, features, len(trace), spots, {t: 1 if seen["roster"][t] == "red" else -1 for t in features}, scored)
+
+
+def facing(solved, trace, seen):
+    """{team: (heading in radians, counter-clockwise from +x, certainty)}, both [ticks], along each solved path."""
+    from .heading import follow
+
+    looks, _ = sightings(solved, trace, seen, "turn")
+    return {t: follow([(i, seen["headings"][k].astype(float)) for i, _, k in rows], len(trace)) for t, rows in looks.items()}

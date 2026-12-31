@@ -1,13 +1,16 @@
 """From launch rates to the shot credit the replay and scouting read.
 
 The network says how many balls each robot sent in every tenth of a second. The scoreboard says when an alliance gained
-points. The scorer's own attribution joins the two, so exports keep their format.
+points. ``points`` matches the two ball by ball. The scorer's own attribution still writes the document, so exports keep
+their format, and its splits are replaced.
 """
 
 import numpy as np
 
 from web.field.score_attribution import attribute_match_points, enrich_volleys_with_balls
 from web.scouting.clock import MatchClock
+
+from . import points
 
 ON, OFF = 0.55, 0.25  # balls per second to start and to keep a volley
 HUB = {"blue": (4.625, 4.03), "red": (11.915, 4.03)}
@@ -34,7 +37,42 @@ def balls(rate, times, keep):
     return [float(times[np.searchsorted(total, k + 0.5)]) for k in range(n)]
 
 
-def document(rates, frames, scores, roster, periods, fps, *, ids):
+def recredit(doc, rates, scores, roster, times, left, counter=None):
+    """Replace who got the points in an attribution document by the ball-by-ball match."""
+    counted = {t: np.nan_to_num(r[:, 0]) * spells(per_second(r[:, 0])) for t, r in rates.items()}  # the shots everybody is shown
+    found, delay = points.credit(counted, scores, roster, left, counter)
+    if counter:
+        extra = {s: max(0, int((scores[-1].get(s) or 0) - counter[-1][s])) for s in ("red", "blue")}  # fouls and climbs
+    events, by = [], {t: {"auto": 0.0, "teleop": 0.0, "shift": {}} for t in roster}
+    for e in doc.get("events", ()):
+        side = found[e["alliance"]]
+        i = int(np.abs(times - float(e["t"])).argmin())  # its time is rounded
+        balls = float(side["gain"][i])
+        if balls <= 0:
+            continue
+        splits = {t: round(float(v), 3) for t, v in zip(side["teams"], side["given"][:, i], strict=True) if v >= 0.005}
+        events.append({**e, "delta": int(round(balls)), "method": "matched", "splits": splits, "uncredited": round(max(0.0, balls - sum(splits.values())), 3)})
+        for t, v in splits.items():
+            by[t]["auto" if e["period"] == "auto" else "teleop"] += v
+            by[t]["shift"][e["shift"]] = by[t]["shift"].get(e["shift"], 0.0) + v
+    robots = {}
+    for t, r in (doc.get("robots") or {}).items():
+        mine = by.get(t, {"auto": 0.0, "teleop": 0.0, "shift": {}})
+        total = round(mine["auto"] + mine["teleop"], 1)
+        robots[t] = {**r, "auto_points": round(mine["auto"], 1), "teleop_points": round(mine["teleop"], 1), "total_points": total, "ocr_points": total,
+                     "method_points": {"matched": total}, "shift_points": {k: round(v, 1) for k, v in mine["shift"].items()}}
+    totals = {}
+    for side, f in found.items():
+        mine = [r for t, r in robots.items() if roster.get(t) == side]
+        totals[side] = {"auto_points": round(sum(r["auto_points"] for r in mine), 1), "teleop_points": round(sum(r["teleop_points"] for r in mine), 1),
+                        "total_points": round(sum(r["total_points"] for r in mine), 1), "non_fuel_ignored": float(extra[side] if counter else sum(p for _, p in f["other"])),
+                        "uncredited": round(f["uncredited"], 1)}
+    credited = round(sum(t["total_points"] for t in totals.values()), 1)
+    return {**doc, "events": events, "robots": robots, "alliance_totals": totals, "method_totals": {"matched": credited}, "delay_s": round(delay / 10, 1),
+            "non_fuel": [{"t": round(float(times[i]), 2), "alliance": side, "points": p} for side, f in found.items() for i, p in f["other"]]}
+
+
+def document(rates, frames, scores, roster, periods, fps, *, ids, counter=None):
     """The fuel document of a replay, without floor snapshots."""
     times = np.array([f["frame_num"] / fps for f in frames])
     clock = MatchClock(periods)
@@ -60,9 +98,11 @@ def document(rates, frames, scores, roster, periods, fps, *, ids):
                                "t_lag_s": 0.0, "has_box": bool(not np.isnan(rate[i, 0]))}
     events.sort(key=lambda e: e["t_launch"])
     timeline = list(zip(map(float, times), states, strict=True))
-    board = [(float(t), dict(s), c[0] if c else None, c[2] if c else None) for t, s, c in zip(times, scores, at, strict=True)]
-    points = attribute_match_points(timeline, board, ball_events=events,
-                                    alliances={side: [t for t in roster if roster[t] == side] for side in ("blue", "red")})
+    board = [(float(t), dict(s), c[0] if c else None, c[2] if c else None) for t, s, c in zip(times, counter or scores, at, strict=True)]
+    given = attribute_match_points(timeline, board, ball_events=events,
+                                   alliances={side: [t for t in roster if roster[t] == side] for side in ("blue", "red")})
+    left = [c[2] if c and c[0] == "teleop" and c[2] is not None else np.nan for c in at]
+    given = recredit(given, rates, scores, roster, times, left, counter)
     from web.field.fuel_launch import extract_volleys
 
     # Volleys use match time, points use video time.
@@ -70,8 +110,9 @@ def document(rates, frames, scores, roster, periods, fps, *, ids):
     shift = next((float(t) - c[1] for t, c in zip(times, at, strict=True) if c and c[1] is not None), 0.0)
     volleys = enrich_volleys_with_balls(
         extract_volleys(clocked), [{**e, "t_launch": e["t_launch"] - shift, "t_end": e["t_end"] - shift} for e in events],
-        {**points, "events": [{**e, "t": float(e["t"]) - shift} for e in points.get("events", ())]})
-    return {**ids, "engine": "onepass", "frames": [], "volleys": volleys, "point_attribution": points,
+        {**given, "events": [{**e, "t": float(e["t"]) - shift} for e in given.get("events", ())]})
+    changes = [[round(float(t), 2), b["red"], b["blue"]] for i, (t, b) in enumerate(zip(times, counter or (), strict=False)) if i == 0 or b != counter[i - 1]]
+    return {**ids, "engine": "onepass", "frames": [], "balls_scored": changes or None, "volleys": volleys, "point_attribution": given,
             "shots": {"tick_s": round(float(np.median(np.diff(times))), 4), "t0_s": round(float(times[0]), 4),
                       "hub": {t: [round(float(v), 3) for v in np.nan_to_num(r[:, 0])] for t, r in rates.items()},
                       "other": {t: [round(float(v), 3) for v in np.nan_to_num(r[:, 1])] for t, r in rates.items()}}}

@@ -3,8 +3,8 @@
     python -m scripts.onepass.calib_compare MAIN_CHECKOUT OUT.jsonl MATCH [MATCH ...]
     python -m scripts.onepass.calib_compare MAIN_CHECKOUT OUT.jsonl --sim FOLDER MATCH [MATCH ...]
 
-Real matches: every tag that can be read in this match is predicted twice, by the stored calibration and by a fresh solve
-that leaves this tag out, and the miss is measured in metres at the tag. Simulated ones: floor points against the exact
+Real matches: every tag that can be read in this match is predicted twice, by the calibration the match's newest finished
+replay really used and by a fresh solve that leaves this tag out. The miss is measured in metres at the tag. Simulated ones: floor points against the exact
 camera, for the fresh solve and for the scorer's own automatic solver.
 """
 
@@ -24,6 +24,27 @@ cv2.setNumThreads(1)
 def footage(root, key):
     event = key.split("_")[0]
     return next(p for p in (root / d / f"{key}.mp4" for d in ("data/videos", "data/test_footage", f"data/prior_years/{event}")) if p.exists())
+
+
+def used(root, key, store):
+    """{view: calibration} of the newest finished replay, following its own record of moved and re-solved cameras."""
+    import sqlite3
+
+    event = key.split("_")[0]
+    db = sqlite3.connect(f"file:{root / 'frc_scorer.db'}?mode=ro", uri=True)
+    for rid, path in db.execute("select id, meta_path from replays where match_key = ? and status = 'complete' order by created_at desc", (key,)):
+        file = root / "web/replays" / str(rid) / "meta.json"
+        file = file if file.exists() else root / str(path or "none")
+        if not file.is_file():
+            continue
+        summary, out = json.loads(file.read_text())["summary"], {}
+        named = {"main": summary.get("calibration_version")}
+        for view, info in (summary.get("corner_calibration") or {}).items():
+            named[view] = None if info.get("status") in ("rejected", "dropped") else info.get("version_id") or info.get("epoch_checked")
+        for view, version in named.items():
+            out[view] = next((v["calibration"] for v in store.load_versions(event, view, include_rejected=True) if v["version_id"] == version), None)
+        return str(rid), {v: c for v, c in out.items() if c is not None}, {v: (i or {}).get("status") for v, i in (summary.get("corner_calibration") or {}).items()}
+    return None, {}, {}
 
 
 def floor_gap(a, b):
@@ -51,7 +72,6 @@ def main():
     from web.field import auto_calibrate as ac
     from web.field import store
     from web.field.field_model import FieldModel
-    from web.field.match_order import select_epoch
 
     root, out, rest = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3:]
     sim = Path(rest[1]) if rest[0] == "--sim" else None
@@ -66,14 +86,12 @@ def main():
             from scripts import manta_sim_truth as mt
 
             exact = {n: mt.to_calibration(c, fm.season)[0] for n, c in mt.sim_cameras(mt.load_truth(str(sim / key.split("_")[1]))).items()}
+        rid, real, said = used(root, key, store)
         for view, spec in layout.items():
             crop = tuple(int(v) for v in spec["crop"])
             row = {"match": key, "view": view}
-            epoch = select_epoch(store.load_versions(event, view), key)
-            stored = epoch and epoch["calibration"]
-            log = store.load_permatch_log(event, view).get(key) if view != "main" else None
-            if log and log.get("version_id"):
-                stored = next((v["calibration"] for v in store.load_versions(event, view) if v["version_id"] == log["version_id"]), stored)
+            stored = real.get(view)
+            row |= {"replay": rid, "job_said": said.get(view)}
             picture = ac.median_frame(video, crop, 18.0, 150.0, n=31)
             start = time.time()
             fresh, report = ft.solve(picture, fm)

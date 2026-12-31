@@ -134,6 +134,44 @@ def picture(cap, fps, meta, cams, team, second, size=250, moments=7):
     return cv2.vconcat(rows) if rows else np.zeros((size, size * moments, 3), np.uint8)
 
 
+def rescore(a):
+    """Scores on the hand labels and on the same labels with every disputed second replaced by the blind verdict."""
+    index = json.loads((a.out.parent / f"{a.out.name}_key.json").read_text())
+    said = {int(n): v["answer"] for f in sorted(a.out.parent.glob(f"{a.out.name}_[a-z].json")) for n, v in json.loads(f.read_text()).items()}
+    missing = sorted(set(range(len(index))) - set(said))
+    print("answers", len(said), "of", len(index), "missing", missing[:5])
+    grids, control = {}, {"yes": [], "no": []}
+    for rid in a.replays:
+        key, _, teams, start, y, mine, _ = ours(rid, a.gold)
+        grids[key] = {"teams": teams, "start": start, "hand": y, "ours": mine, "public": public(a.site, key, teams, start, y.shape[1])}
+        for name in ("strict", "borderline out"):
+            grids[key][name] = y.copy()
+    tally = {}
+    for n, (key, team, second, is_control) in enumerate(index):
+        g = grids[key]
+        j, k = g["teams"].index(team), second - g["start"]
+        if is_control:
+            control["yes" if g["hand"][j, k] == 1 else "no"].append(said[n])
+            continue
+        verdict = {"most": 1, "no": 0, "unsure": -1, "some": 0}[said[n]]
+        g["strict"][j, k] = verdict
+        g["borderline out"][j, k] = -1 if said[n] == "some" else verdict
+        side = ("labels yes" if g["hand"][j, k] == 1 else "labels no") + (", ours yes" if g["ours"][j, k] else ", ours no")
+        tally.setdefault((key, side), {}).setdefault(said[n], 0)
+        tally[key, side][said[n]] += 1
+    for kind, answers in control.items():
+        print("control seconds, all sources say", kind, {v: answers.count(v) for v in ("most", "some", "no", "unsure")})
+    for (key, side), counts in sorted(tally.items()):
+        print(key, side, counts)
+    for truth_name in ("hand", "strict", "borderline out"):
+        for who in ("ours", "public"):
+            rows = {k: score(g[who], g[truth_name]) for k, g in grids.items() if g[who] is not None}
+            if who == "ours":
+                both = [np.concatenate([g[n].ravel() for g in grids.values()]) for n in (who, truth_name)]
+                rows["both"] = score(*both)
+            print(f"{truth_name:15} {who:7}", {k: (v["f1"], v["precision"], v["recall"]) for k, v in rows.items()})
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("what", choices=["build", "score"])
@@ -143,7 +181,7 @@ def main():
     p.add_argument("replays", nargs="+")
     p.add_argument("--count", action="store_true", help="Only count the disagreements")
     a = p.parse_args()
-    build(a)
+    (rescore if a.what == "score" else build)(a)
 
 
 if __name__ == "__main__":

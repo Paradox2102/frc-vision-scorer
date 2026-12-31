@@ -13,4 +13,26 @@ machines are the same computer with fewer cores and a cap on graphics memory. No
 
 - The time goes into decoding the recording on one processor thread. The graphics card waits most of the time.
 - Tesseract starts a thread per core and spins. Without `OMP_THREAD_LIMIT=1` the two-core run took 1,079 s (`web/field/onepass/job.py`).
-- The engine is written for NVIDIA cards. AMD, Apple and processor-only are not supported yet.
+- The engine takes the best chip it finds: CUDA (NVIDIA, or AMD with ROCm), Apple's Metal, else the processor. On the processor alone it needs about
+  4 s for a second of a match on this Ryzen, so some 12 minutes a match. It found the same robots as the RTX 3090 (665 of 666 sightings in 5 s of a match).
+  **Metal and ROCm are untested.**
+
+## Try it on a Mac
+
+With an [Apple Silicon install](installation.md#apple-silicon-macs) in place:
+
+```bash
+git fetch origin && git switch onepass-engine && git lfs pull
+```
+
+Restart the app with one pass as the default engine:
+
+```bash
+TRACKING_BACKEND=onepass FRC_HOST=127.0.0.1 .venv/bin/python web/app.py
+```
+
+Load an event with calibrated cameras and process a 2026 match as usual. Or leave the default alone and choose **One pass** under
+**Tracking backend** in the classic scorer's debug mode. The finished replay links to **Layers and announcer calls**. The announcer itself needs the
+local language model, which needs CUDA, so on a Mac it is skipped. 2025 matches run from `scripts/onepass/reefscape_run.py`, not from the app.
+
+Worth sending back: the log's `[onepass]` lines, the time of the match, and whether paths and shots look like the ones from the NVIDIA machine.

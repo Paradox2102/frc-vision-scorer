@@ -19423,6 +19423,11 @@ async def tracker_models():
                 "detail": "no mask propagation",
             },
             {
+                "id": "onepass",
+                "label": "One pass",
+                "detail": "2026 matches in minutes, also without a big GPU",
+            },
+            {
                 "id": "sam3",
                 "label": "SAM 3",
                 "detail": "mask propagation during tracking",

@@ -13,6 +13,8 @@ import numpy as np
 import torch
 from torch import nn
 
+from web.device import best_device
+
 WEIGHTS = Path(__file__).resolve().parents[3] / "models/onepass/heading.pt"
 BINS, W, H = 120, 120, 84
 SCALE, AT, Z = 64.0, (60.0, 58.0), 0.12  # pixels per metre, where the bumper centre lands, its height above the floor
@@ -46,7 +48,8 @@ class HeadingNet(nn.Module):
         return self.head[2:](torch.cat([self.head[1](z.flatten(1)), tilt[:, None]], 1))
 
 
-def load(path=WEIGHTS, device="cuda"):
+def load(path=WEIGHTS, device=None):
+    device = device or best_device()
     saved = torch.load(path, map_location=device, weights_only=True)
     net = HeadingNet()
     net.load_state_dict(saved.get("model", saved))
@@ -76,12 +79,12 @@ def cut(panel, how):
 
 
 @torch.inference_mode()
-def look(net, tiles, tilts, device="cuda", batch=2048):
+def look(net, tiles, tilts, batch=2048):
     """[N, 120] log probabilities relative to the line of sight."""
-    out = []
+    out, device = [], next(net.parameters()).device
     for i in range(0, len(tiles), batch):
         x = torch.from_numpy(np.stack(tiles[i:i + batch])).to(device).permute(0, 3, 1, 2).float() / 127.5 - 1
-        out.append(net(x, torch.tensor(tilts[i:i + batch], device=device).float()).float().log_softmax(1).cpu().numpy())
+        out.append(net(x, torch.tensor(tilts[i:i + batch], dtype=torch.float32, device=device)).float().log_softmax(1).cpu().numpy())
     return np.concatenate(out) if out else np.zeros((0, BINS), np.float32)
 
 

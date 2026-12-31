@@ -11,6 +11,8 @@ import numpy as np
 import torch
 from torch import nn
 
+from web.device import best_device
+
 SIZE, REACH = 96, 2.4
 VIEWS = ("main", "corner_left", "corner_right")
 CORNER_CONF = 0.4
@@ -177,7 +179,8 @@ class TeamShotNet(ShotNet):
         return self.follow(full, seen, spots, sides)
 
 
-def load(path=WEIGHTS, device="cuda"):
+def load(path=WEIGHTS, device=None):
+    device = device or best_device()
     saved = torch.load(path, map_location=device, weights_only=True)
     team, board = (any(k.startswith(n) for k in saved["model"]) for n in ("early.", "board."))
     net = TeamShotNet(board=board) if team else ShotNet()
@@ -197,17 +200,17 @@ def flow(score, most=25):
 
 
 @torch.inference_mode()
-def look(net, tiles, device="cuda", batch=1024):
+def look(net, tiles, batch=1024):
     """[N, 128] features for a list of 96 x 192 pictures."""
     if not tiles:
         return np.zeros((0, 128), np.float32)
-    x = np.stack([stack(t) for t in tiles])
+    x, device = np.stack([stack(t) for t in tiles]), next(net.parameters()).device
     return np.concatenate([net.look(torch.from_numpy(x[i:i + batch]).to(device).float() / 255).float().cpu().numpy()
                            for i in range(0, len(x), batch)])
 
 
 @torch.inference_mode()
-def rates(net, features, count, spots=None, sides=None, scored=None, device="cuda"):
+def rates(net, features, count, spots=None, sides=None, scored=None):
     """{team: [count, 2]} balls per tick to the own hub and elsewhere. NaN where the network cannot tell: where no camera
     saw the robot, or for one with a ``board`` where its place is unknown too.
 
@@ -215,17 +218,17 @@ def rates(net, features, count, spots=None, sides=None, scored=None, device="cud
     ``spots`` {team: [count, 2] field positions} and ``sides`` {team: +1 or -1}, and may use ``scored`` {team: [count]},
     the balls its alliance scores per tick (see ``flow``).
     """
-    teams = list(features)
-    z = torch.zeros(len(teams), count, net.VIEWS, 128, device=device)
-    seen = torch.zeros(len(teams), count, net.VIEWS, device=device)
+    teams, device = list(features), next(net.parameters()).device
+    z, seen = torch.zeros(len(teams), count, net.VIEWS, 128), torch.zeros(len(teams), count, net.VIEWS)
     for i, team in enumerate(teams):
         if rows := features[team]:
             t, v = torch.tensor([r[0] for r in rows]), torch.tensor([r[1] for r in rows])
-            z[i, t, v] = torch.from_numpy(np.stack([r[2] for r in rows])).to(device)
+            z[i, t, v] = torch.from_numpy(np.stack([r[2] for r in rows]))
             seen[i, t, v] = 1.0
+    z, seen = z.to(device), seen.to(device)
     if isinstance(net, TeamShotNet):
         where = torch.from_numpy(np.stack([spots[t] for t in teams])).float().to(device)
-        side = torch.tensor([sides[t] for t in teams], device=device).float()
+        side = torch.tensor([sides[t] for t in teams], dtype=torch.float32, device=device)
         board = None if scored is None else torch.from_numpy(np.stack([scored[t] for t in teams])).float().to(device)[None]
         rate = net.follow(z[None], seen[None], where[None], side[None], board)[0]
     else:

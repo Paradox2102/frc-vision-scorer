@@ -112,18 +112,28 @@ def decode(path, frames, batch=BATCH, depth=3, lag=0, rows=None, changes=None):
         thread.join()
 
 
+def send(array, device):
+    """An array on the device. NVIDIA cards copy from pinned memory in the background, the others share the processor's memory."""
+    import torch
+
+    x = torch.from_numpy(array)
+    return x.pin_memory().to(device, non_blocking=True) if str(device).startswith("cuda") else x.to(device)
+
+
 class Models:
     """Perception networks. With ``unified`` one compact detector replaces all three big ones."""
 
     def __init__(self, main="runs/train/det_v5_yolo26l_1280/weights/best.pt",
                  corner="runs/train/det_v5_rtdetrl_1024/weights/best.pt", unified=None,
-                 main_size=960, half=True, fields=(), cloth_conf=None, raw=False, embedder=None):
+                 main_size=960, half=True, fields=(), cloth_conf=None, raw=False, embedder=None, device=None):
         from ultralytics import RTDETR, YOLO
 
+        from web.device import best_device
         from web.field.window_student import StudentReader
         from web.students.s4_embedder import S4Embedder
 
-        self.half, self.unified, self.main_size = half, bool(unified), main_size
+        self.device = device or best_device()
+        self.half, self.unified, self.main_size = half and self.device.startswith("cuda"), bool(unified), main_size
         self.fields = set(fields)  # views shown to the unified detector as a single deinterlaced field
         self.cloth_conf, self.raw, self._net = cloth_conf, raw, None
         if unified:
@@ -131,13 +141,13 @@ class Models:
         else:
             self.main = YOLO(main)
             self.corner = (RTDETR if "rtdetr" in corner else YOLO)(corner) if corner else None
-        self.reader = StudentReader(device="cuda")
-        self.embedder = S4Embedder(embedder) if embedder else S4Embedder()
+        self.reader = StudentReader(device=self.device)
+        self.embedder = S4Embedder(embedder, device=self.device) if embedder else S4Embedder(device=self.device)
         if raw:
             from web.students.fast_digits import FastDigitReader
             from web.students.paths import MODELS
 
-            self.reader.s1 = FastDigitReader(MODELS / "s1_digits.pt", device="cuda", cuda_graphs=False)  # batches vary in size
+            self.reader.s1 = FastDigitReader(MODELS / "s1_digits.pt", device=self.device, cuda_graphs=False)  # batches vary in size
 
     def direct(self, images, size=960, conf=0.2):
         """The unified network without its framework wrapper: same resize and padding, normalized on the GPU.
@@ -147,7 +157,7 @@ class Models:
         import torch
 
         if self._net is None:
-            self._net = self.main.model.to("cuda").eval().fuse()
+            self._net = self.main.model.to(self.device).eval().fuse()
             self._net = self._net.half() if self.half else self._net
             self.names = self.main.names
         h, w = images[0].shape[:2]
@@ -158,11 +168,12 @@ class Models:
         ph, pw = -nh % 32, -nw % 32
         top, left = round(ph / 2 - 0.1), round(pw / 2 - 0.1)
         with torch.inference_mode():
-            x = torch.from_numpy(np.stack(images)).pin_memory().cuda(non_blocking=True)
+            x = send(np.stack(images), self.device)
             x = x.flip(3).permute(0, 3, 1, 2).to(torch.float16 if self.half else torch.float32) / 255
             x = torch.nn.functional.pad(x, (left, pw - left, top, ph - top), value=114 / 255)
             out = self._net(x)
             out = (out[0] if isinstance(out, (list, tuple)) else out).float()
+            out = out if self.device.startswith("cuda") else out.cpu()  # Metal has been wrong about writing into every other column
             out[..., 0:4] = (out[..., 0:4] - out.new_tensor([left, top, left, top])) / r
             out[..., 0:4:2] = out[..., 0:4:2].clamp(0, w)
             out[..., 1:4:2] = out[..., 1:4:2].clamp(0, h)
@@ -177,7 +188,7 @@ class Models:
             result = self.direct(images, size)
         else:
             result = [r.boxes.data.float().cpu().numpy()
-                      for r in net.predict(images, imgsz=size, conf=0.2, half=self.half, device=0, verbose=False)]
+                      for r in net.predict(images, imgsz=size, conf=0.2, half=self.half, device=self.device, verbose=False)]
         out = []
         for rows in result:
             names = [net.names[int(k)] for k in rows[:, 5]]
@@ -463,7 +474,7 @@ def observe_fast(match, cameras, models, *, until=None, since=None, corner_robot
         for row, _ in ready:
             row["vec"], count["vec"] = count["vec"], count["vec"] + 1
         for i in range(0, len(ready), 64):
-            x = torch.from_numpy(np.stack([x for _, x in ready[i:i + 64]])).pin_memory().to(net.device, non_blocking=True)
+            x = send(np.stack([x for _, x in ready[i:i + 64]]), net.device)
             with torch.inference_mode():
                 x = (x.permute(0, 3, 1, 2).float() / 255 - mean) / std
                 x = x.half() if net.half else x

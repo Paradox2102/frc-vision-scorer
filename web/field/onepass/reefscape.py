@@ -6,6 +6,7 @@ board reader follows the counters and the score.
 
 import numpy as np
 
+from web.device import best_device
 from web.field import algae_geometry as G
 from web.field.field_model import FieldModel
 
@@ -70,7 +71,7 @@ class CageWatch:
             return None
         out, self.found = climbs.Cages(self.cam, field), []
         for i in range(0, len(self.crops), batch):
-            for t, r in zip(self.times[i:i + batch], self.net.predict(self.crops[i:i + batch], imgsz=800, conf=0.25, device=0, verbose=False), strict=True):
+            for t, r in zip(self.times[i:i + batch], self.net.predict(self.crops[i:i + batch], imgsz=800, conf=0.25, device=best_device(), verbose=False), strict=True):
                 b = r.obb
                 self.found.append([("red" if int(k) == 0 else "blue", c, float(p)) for k, c, p in zip(b.cls.cpu(), b.xyxyxyxy.cpu().numpy(), b.conf.cpu(), strict=True)])
                 out.feed(t, self.found[-1])

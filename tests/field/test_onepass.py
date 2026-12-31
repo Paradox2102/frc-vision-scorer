@@ -37,7 +37,7 @@ def test_shot_network_ignores_cameras_that_do_not_see_the_robot():
 
 
 def test_shot_rates_are_unknown_without_a_view():
-    out = rates(ShotNet().eval(), {"254": [(3, 2, np.zeros(128, np.float32))], "2102": []}, 20, device="cpu")
+    out = rates(ShotNet().eval(), {"254": [(3, 2, np.zeros(128, np.float32))], "2102": []}, 20)
     assert np.isfinite(out["254"][3]).all() and np.isnan(out["254"][4]).all() and np.isnan(out["2102"]).all()
 
 

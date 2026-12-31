@@ -5,6 +5,8 @@ import numpy as np
 import torch
 from torch import nn
 
+from web.device import best_device
+
 WEIGHTS = "models/onepass/hang.pt"
 SIZE = (144, 176)  # width, height
 
@@ -46,7 +48,8 @@ class HangNet(nn.Module):
         return self.head(self.body(x))[:, 0]
 
 
-def load(path=WEIGHTS, device="cuda"):
+def load(path=WEIGHTS, device=None):
+    device = device or best_device()
     net = HangNet()
     net.load_state_dict(torch.load(path, map_location=device, weights_only=True)["model"])
     return net.to(device).eval()

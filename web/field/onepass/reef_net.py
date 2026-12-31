@@ -10,6 +10,8 @@ import numpy as np
 import torch
 from torch import nn
 
+from web.device import best_device
+
 WEIGHTS = Path(__file__).resolve().parents[3] / "models/onepass/reef.pt"
 KINDS = {"barge": 0, "main": 1}
 
@@ -58,21 +60,22 @@ def join(logits, trust, views):
     return (logits[pick] * weight).sum(1)
 
 
-def load(path=WEIGHTS, device="cuda"):
+def load(path=WEIGHTS, device=None):
+    device = device or best_device()
     net = ReefNet()
     net.load_state_dict(torch.load(path, map_location=device, weights_only=True)["model"])
     return net.to(device).eval()
 
 
 @torch.inference_mode()
-def look(net, pictures, spots, facing, kind, device="cuda", batch=128):
+def look(net, pictures, spots, facing, kind, batch=128):
     """(logits, trust) [N, 36] for pictures of one view."""
-    out = []
+    out, device = [], next(net.parameters()).device
     s, f, k = torch.from_numpy(spots).to(device)[None], torch.from_numpy(facing).to(device)[None], torch.tensor([KINDS[kind]], device=device)
     for i in range(0, len(pictures), batch):
         x = torch.from_numpy(np.stack(pictures[i:i + batch])).to(device).permute(0, 3, 1, 2).float() / 255
         n = len(x)
-        with torch.autocast("cuda", torch.bfloat16):
+        with torch.autocast("cuda", torch.bfloat16, enabled=device.type == "cuda"):
             a, b = net(x, s.expand(n, -1, -1, -1), f.expand(n, -1), k.expand(n))
         out.append(torch.stack([a, b], -1).float().cpu().numpy())
     out = np.concatenate(out) if out else np.zeros((0, 36, 2), np.float32)

@@ -1,0 +1,190 @@
+# Written by hand for scripts/onepass/calls_train.py: things announcers say too rarely to learn from real matches, and things that only sound like them.
+# kinds: sentence, or the sentence before / sentence. ME is the robot in question, MATE a partner, FOE an opponent, WHO any other.
+tipped: ME has tipped over.
+tipped: Oh no, ME is on its side.
+tipped: ME goes over! That robot is down on its back.
+tipped: Big hit there from FOE and ME is flipped over.
+tipped: ME down on its side in the middle of the field.
+tipped: ME takes the corner too fast and falls right over.
+tipped: FOE pushing ME and oh, they have tipped them over.
+tipped: That is ME with the wheels in the air.
+tipped: ME upside down, that will be it for them in this match.
+tipped: ME coming off the bump and they roll over.
+tipped: And ME is laying on its side in front of the hub.
+tipped: We have a robot down, ME is tipped.
+tipped: ME going for the net / And they tip over, that is not what they wanted.
+tipped: Contact between ME and FOE / ME ends up on its bumper, wheels up.
+tipped: Too much speed for ME, they topple over.
+tipped: ME falls over trying to get up that ramp.
+tipped: ME tips! They will need some help from MATE.
+tipped: The tall robot of ME has fallen, unfortunately.
+tipped: Unfortunately ME still on their side, they cannot get back up.
+tipped, broken: ME tips over and their arm snaps off.
+tipped: ME trying to right itself, still on its back.
+tipped: Timber! ME goes down.
+tipped: Oh, ME is over! Somebody call the field crew.
+tipped: They climb, no, ME comes down hard and lands on its side.
+tipped: MATE looking on while ME lies on its side.
+none: ME almost tips over but they save it.
+none: ME tipping up on two wheels, and back down safely.
+none: ME a little tippy there but still in it.
+none: ME tips the scale in favor of the red alliance.
+none: Balls flipping over the top of ME.
+none: ME on the far side of the field, picking up fuel.
+none: FOE nearly tipping ME, but they recover.
+none: ME on their side of the field, scoring one after the other.
+none: ME turning things over quickly here.
+none: ME flips around and lines up another shot.
+none: WHO has tipped over / ME scoring again.
+none: ME drives right past WHO, who is on its side.
+none: ME comes over the bump on two wheels and keeps going.
+broken: The intake of ME is broken.
+broken: ME lost its intake, it is lying on the carpet.
+broken: Looks like something came off of ME there.
+broken: A piece of ME is on the field.
+broken: ME dragging part of their intake behind them.
+broken: ME dragging a chain, that does not look good.
+broken: The shooter on ME seems to be jammed.
+broken: ME has a jam in their hopper, they cannot get anything out.
+broken: The elevator of ME is not coming back down, it is stuck up in the air.
+broken: ME with a bent arm, they cannot pick up any more.
+broken: ME loses a bumper!
+broken: That is the bumper of ME hanging off the side.
+broken: ME has lost a wheel.
+broken: Smoke coming out of ME, that is never good.
+broken: Parts flying off of ME after that hit from FOE.
+broken: ME cannot get its arm down, something is wrong with the mechanism.
+broken: Something broke on ME, they are only driving around now.
+broken: The climber on ME has snapped.
+broken: ME missing a panel on the side of the robot.
+broken: The belt on ME came loose.
+broken: ME intake not working anymore, so they switch to defense.
+broken: ME trying to score but nothing comes out, looks like that shooter is down.
+broken: Zip ties and polycarb all over the floor, that is from ME.
+broken: ME takes a hit / Their intake is hanging on by a thread.
+broken: ME coral stuck in the mechanism, they cannot let go of it.
+broken: The turret of ME stopped spinning.
+broken: ME hood is stuck, they cannot aim.
+broken: Their arm is folded the wrong way, that is ME.
+broken: ME with some mechanical trouble, intake flopping around.
+none: ME breaks through the defense and scores.
+none: ME breaking the tie with that shot.
+none: ME breaks free and is on the way back.
+none: ME fixed that intake between matches and it is working great.
+none: ME drops a piece, but picks it right back up.
+none: ME broke the event record this morning.
+none: ME loses the ball to FOE.
+none: ME falling behind by twenty points.
+none: ME breaking down the defense of FOE.
+none: The intake of ME is so fast, look at that.
+none: ME unloads everything out of the hopper.
+none: ME lost the last match but they look strong here.
+none: ME had a broken arm in their last match, all good now.
+dead: ME has not moved yet.
+dead: ME just sitting there in the middle of the field.
+dead: No lights on ME.
+dead: ME lost power.
+dead: ME seems to have lost connection.
+dead: The drivers of ME have their hands up, that robot is not responding.
+dead: ME dead on the field.
+dead: ME is disabled.
+dead: Still no movement out of ME.
+dead: ME was not able to get going in auto and still is not going.
+dead: ME browned out there, they are not going anywhere.
+dead: ME is getting ready / No, they have stopped completely.
+dead: ME rebooting right now.
+dead: Radio trouble for ME, we will see if they come back.
+dead: That signal light on ME is solid, they are not driving.
+dead: ME sits idle in front of the hub, something is wrong.
+dead: MATE giving ME a push, since they cannot move by themselves.
+dead: ME a sitting duck out there.
+dead: Two against three now that ME has stopped moving.
+none: ME not moving away from that spot, they keep scoring from there.
+none: ME waits for the hub to switch.
+none: ME stops, aims and shoots.
+none: ME still not on the scoreboard.
+none: ME powers through FOE.
+none: ME sitting in first place after yesterday.
+none: ME is a powerful robot.
+none: ME sits right in front of the hub and unloads.
+none: ME parked and waiting for the end of the match.
+none: WHO has lost power / ME keeps on scoring.
+none: WHO is not moving, so ME has to do it all by themselves.
+stuck: ME is stuck on top of a ball.
+stuck: ME cannot get off of that bump.
+stuck: ME is beached.
+stuck: ME wheels spinning, but they are not getting anywhere.
+stuck: ME caught in the net.
+stuck: ME hung up on the corner of the trench.
+stuck: ME wedged between the wall and MATE.
+stuck: ME trying to wiggle off of that game piece.
+stuck: ME high-centered on some fuel.
+stuck: ME and FOE are locked together, neither can get away.
+none: ME sticks another one in.
+none: ME unstoppable, they never get stuck.
+none: ME drives right over that ball, no problem.
+none: ME stuck to their plan and it is working.
+none: ME gets caught by the buzzer.
+freed: ME was stuck / They get off of it.
+freed: ME has not moved yet / And there they go!
+freed: ME is stuck on some fuel / MATE comes over and pushes them loose.
+freed: ME back up and running.
+freed: ME got themselves off of that ball.
+freed: ME is back in the match.
+freed: ME finally moving.
+freed: ME wiggles free.
+freed: ME disconnected / They are back, the lights are on again.
+freed: ME cannot get off that algae / There it is, they are free.
+freed: ME shakes it loose and is on its way again.
+freed: ME reconnects and heads out.
+freed: MATE gives ME a nudge and they are off the ball.
+freed: Good job by ME to get out of there, they were stuck for a long time.
+freed: ME sprung to life after that hit.
+freed: ME stuck on the bump / No, they made it over.
+freed: ME up on a piece of coral / Able to drive off of it.
+freed: ME finally awake and driving across the field.
+stuck: ME stuck on some fuel / Still trying to get off of it.
+dead: ME not moving / Still nothing from them.
+none: ME gets away from FOE and scores.
+none: ME back on their side of the field.
+none: ME back for another load.
+none: ME off to a great start.
+none: ME gets off a shot before the buzzer.
+none: WHO was stuck / They get off of it, and ME is right behind them.
+none: ME moving again to the outpost for more fuel.
+tipped: ME capsized out there.
+tipped: ME got flipped by FOE.
+tipped: FOE gets under the bumper of ME and turns them over.
+tipped: ME on their back like a turtle.
+none: ME turning FOE around on the bump.
+dead: ME loses comms.
+dead: ME as dead as it gets out there.
+dead: Lights are out on ME.
+climbed: ME dangling from the cage.
+climbed: ME swinging from the bar.
+climbed: ME hangs there with two seconds to go.
+climbed: ME up off the carpet.
+climbed: ME gets all the way up.
+climbed: ME is hanging from the tower.
+climbed: That is a deep climb for ME.
+climbed: ME done with their climb.
+climbing: ME reaching for the cage.
+climbing: ME going for the climb now.
+climbing: ME slips off the cage and tries again.
+climbing: ME hooks on to the bar.
+climbing: ME working on that hang.
+climbing: ME heading over to the barge to climb.
+none: ME climbing up the rankings today.
+none: ME hanging in there, only five points behind.
+none: ME hanging back for a moment.
+none: ME hangs around the hub, waiting for fuel.
+none: ME raises the elevator and scores on level four.
+defends: ME parked in the way of FOE, not letting them by.
+defends: ME making life hard for FOE.
+defends: ME playing goalie in front of the hub.
+defended: FOE shadowing ME everywhere they go.
+defended: ME cannot get past FOE.
+defended: ME fighting through traffic, with FOE right in front of them.
+none: ME shadowing its partner MATE on the way to the hub.
+none: ME drives around FOE without any trouble.
+none: ME gets past the defense and scores.

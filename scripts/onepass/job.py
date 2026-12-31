@@ -16,10 +16,9 @@ from pathlib import Path
 
 async def run(a):
     sys.path[:0] = [str(Path("web").resolve())]
-    from web import app, database, judge_lifecycle
+    from web import app, database
     from web.job_config import JobConfig
 
-    judge_lifecycle.configure_app_reader()  # the app does this when it starts
     event = a.match.split("_")[0]
     names = json.loads(a.names.read_text()) if a.names else {}  # in the app the loaded event brings them
     app.current_event = {"event_key": event, "event_name": event, "matches": [], "teams": {t: {"name": n} for t, n in names.items()}}

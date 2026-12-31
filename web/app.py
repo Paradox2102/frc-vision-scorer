@@ -7463,14 +7463,17 @@ class InferenceJob:
         match = {"red": [str(t) for t in self.match_red_teams], "blue": [str(t) for t in self.match_blue_teams],
                  "fps": self.video_fps, "ranges": [list(r) for r in self.processing_ranges],
                  "periods": self.match_periods}
-        self._hearing = asyncio.create_task(self._hear_announcer())
+        from web.field.onepass import ear
+
+        self._hearing = asyncio.create_task(self._hear_announcer()) if ear.room() else None  # on a small card it listens afterwards
         try:
             found = await asyncio.to_thread(
                 onepass.run, match, self.views, _camera_video(self), regions=self.ocr_regions,
                 height=self.overhead_height, read=self._read_score_box, filters=self._score_ocr,
                 stopped=lambda: self._stopped, progress=progress)
         except BaseException:
-            self._hearing.cancel()
+            if self._hearing:
+                self._hearing.cancel()
             raise
         self._raise_if_stopped()
         roster = {t: side for side in ("red", "blue") for t in match[side]}
@@ -7490,14 +7493,12 @@ class InferenceJob:
         await self._send_ws({"type": "status", "message": "Finalizing labels and scoring…"})
 
     async def _hear_announcer(self):
-        """The announcer's calls, read while the engine watches (web/field/onepass/calls.py). None when there is nothing to hear:
-        the match then only lacks its calls."""
-        from web import announcer, judge_lifecycle
+        """The announcer's calls (web/field/onepass/calls.py). None when there is nothing to hear: the match then only lacks its calls."""
+        from web import announcer
         from web.field.onepass import calls
 
         year = announcer.year_from_event_key(self.event_key or "")
-        why = ("the setting is off" if not getattr(self.config, "announcer", True) else "the language model is not local" if not judge_lifecycle.is_local_jev_url()
-               else f"no game terms for {year}" if year not in calls.TERMS
+        why = ("the setting is off" if not getattr(self.config, "announcer", True) else f"no game terms for {year}" if year not in calls.TERMS
                else "the recording has no sound" if not await asyncio.to_thread(announcer.has_audio_stream, self.video_path) else None)
         if why:
             print(f"[announcer] skipped: {why}")
@@ -7505,12 +7506,7 @@ class InferenceJob:
         try:
             names = {n: t.get("name") for n, t in ((current_event or {}).get("teams") or {}).items() if isinstance(t, dict)}
             roster = announcer.build_roster(self.match_red_teams, self.match_blue_teams, names)
-            # In 4 bits it fits beside the engine on a 24 GB card and reads as well.
-            if not await judge_lifecycle.ensure_started(
-                    should_stop=lambda: self._stopped,
-                    run_script=lambda action: judge_lifecycle._default_run_script(action, {"FRC_JUDGE_4BIT": "1"})):
-                raise RuntimeError("the local language model did not start")
-            heard = await asyncio.to_thread(calls.hear, os.path.abspath(str(self.video_path)), roster, year, base=announcer.judge_base_url())
+            heard = await asyncio.to_thread(calls.hear, os.path.abspath(str(self.video_path)), roster, year)
             return {**heard, "roster": roster}
         except Exception as e:
             await self._warn_degraded("announcer", f"announcer not read: {type(e).__name__}: {e}")
@@ -7544,7 +7540,7 @@ class InferenceJob:
                                 "segments": [{"from_frame": ends[0], "until_frame": ends[1], "camera_xy": [round(x, 4), round(y, 4)]}]}
         summary.update(whole_match=info, path_source="whole_match", slot_labels=delivery.labels,
                        autonomous_paths=delivery.auto, robots=delivery.robots, tracking_backend_used="onepass")
-        heard = await self._hearing
+        heard = await (self._hearing or self._hear_announcer())
         if heard:
             from web import announcer
             from web.field.onepass import calls

@@ -3,9 +3,11 @@
 import json
 
 import numpy as np
+import pytest
 
+from scripts.onepass import calls_train
 from web import announcer
-from web.field.onepass import calls, layers
+from web.field.onepass import calls, ear, layers, reader
 
 ROSTER = announcer.build_roster(["3128", "2839", "10625"], ["2984", "8891", "9615"],
                                 {"3128": "The Aluminum Narwhals", "2839": "Daedalus", "8891": "Wild Raccoons", "2984": "Vikings Robotics", "9615": "Rōnin Robotics"})
@@ -25,37 +27,62 @@ def frames(paths, seconds=60):
     return out
 
 
+class Fake:
+    """A reader that has its answers from words in the sentence."""
+
+    limits = {k: [0.8, 0.3] for k in calls.KINDS}
+
+    def __init__(self, *sure):
+        self.sure = sure
+
+    def chances(self, sentences, roster):
+        asked, out = [], []
+        for n, s in enumerate(sentences):
+            for team in dict.fromkeys(t for _, t in reader.spans(s["text"], roster, reader.names(roster, lambda w: False)) if t):
+                row = [0.0] * len(calls.KINDS)
+                for word, kind, chance in self.sure:
+                    if word in s["text"]:
+                        row[calls.KINDS.index(kind)] = chance
+                asked.append((n, team))
+                out.append(row)
+        return asked, np.array(out)
+
+
+def heard(words, *sure):
+    return calls.hear("x.mp4", ROSTER, 2026, reader=Fake(*sure), words=words)["calls"]
+
+
+def teams(text, roster=ROSTER, rare=lambda w: False):
+    return [(w, t) for w, t in reader.spans(text, roster, reader.names(roster, rare)) if t]
+
+
 def test_names_are_found_as_the_transcript_spells_them():
-    assert calls.mentioned("Ronin Robotics on defense against the narwhals and 2839", ROSTER) == ["9615", "3128", "2839"]
-    assert calls.mentioned("a great match for everybody", ROSTER) == []
+    assert teams("Ronin Robotics on defense against the narwhals and 2839's intake") == [("Ronin Robotics", "9615"), ("narwhals", "3128"), ("2839's", "2839")]
+    assert teams("a great match for everybody") == []
+    long = announcer.build_roster(["5199", "7777", "10011"], ["870", "5987", "7157"], {"5199": "Robot Dolphins From Outer Space", "870": "TEAM R. I. C. E. 870", "7777": "Septobots", "10011": "Gridrunners", "5987": "Galaxia in memory of David Zohar", "7157": "μBotics"})
+    got = teams("Robot Dolphins, Rice, quad 7, 10 -0 -11, Galaxia and MuBotics", long, lambda w: w == "galaxia")
+    assert [t for _, t in got] == ["5199", "870", "7777", "10011", "5987", "7157"]
 
 
-def test_only_what_the_model_confirms_becomes_a_call():
-    words = spoken((10, "Aluminum Narwhals stuck on top of some fuel."), (20, "Daedalus stuck it in the hub again."), (30, "They almost got stuck there."))
-    asked = []
-
-    def post(url, body, timeout):
-        asked.append(body["prompt"])
-        yes = "stuck on top" in body["prompt"].split("Look at the words")[-1] and "is stuck" in body["prompt"]
-        return {"text": "Yes." if yes else "H" if "Answer with the letter" in body["prompt"] else "No."}
-
-    heard = calls.hear("x.mp4", ROSTER, 2026, base="http://judge", post=post, words=words)
-    assert [(c["team"], c["type"], round(c["t0"])) for c in heard["calls"]] == [("3128", "stuck", 10)]
-    assert not any('Look at the words "They almost got stuck' in q for q in asked)  # a near miss is not even asked about
+def test_a_robot_named_before_is_asked_about_too():
+    read = [[([], "3128")], [([7], None)], [([], "2984"), ([8], None)], [([9], None)]]
+    assert reader.candidates(read) == [(0, "3128"), (1, "3128"), (2, "2984"), (2, "3128"), (3, "2984")]
 
 
-def test_a_clear_call_is_not_lost_to_a_vague_one():
-    row = {"team": "2839", "side": "red", "t1": 80.0, "type": "broken", "line": 0}
-    said = [{**row, "t0": 75.0, "quote": "Daedalus picking up fuel but their intake may have broken.", "weak": True}, {**row, "t0": 78.0, "quote": "their intake may have broken ."}]
-    kept = calls.checked(said, ROSTER, [{"text": "a"}], lambda q, n: "Yes")
-    assert len(kept) == 1 and not kept[0].get("weak")
+def test_only_what_the_reader_is_sure_of_is_clear():
+    words = spoken((10, "Aluminum Narwhals stuck on top of some fuel."), (20, "Daedalus maybe in trouble there."), (30, "Wild Raccoons scoring."))
+    got = heard(words, ("stuck", "stuck", 0.9), ("maybe", "broken", 0.5), ("scoring", "dead", 0.1))
+    assert [(c["team"], c["type"], round(c["t0"]), bool(c.get("weak"))) for c in got] == [("3128", "stuck", 10, False), ("2839", "broken", 20, True)]
+
+
+def test_of_two_that_exclude_each_other_the_likelier_one_counts():
+    got = heard(spoken((10, "Daedalus pushing hard")), ("pushing", "defends", 0.9), ("pushing", "defended", 0.85))
+    assert [c["type"] for c in got] == ["defends"]
 
 
 def test_nobody_moves_again_who_was_not_stuck():
-    row = {"side": "blue", "t1": 0, "quote": "Raccoons get free", "line": 0}
-    said = [{**row, "team": "8891", "type": "stuck", "t0": 5.0}, {**row, "team": "8891", "type": "freed", "t0": 20.0, "line": 1}, {**row, "team": "2984", "type": "freed", "t0": 22.0, "line": 2}]
-    kept = calls.checked(said, ROSTER, [{"text": "a"}] * 3, lambda q, n: "Yes")
-    assert [(c["team"], c["type"]) for c in kept] == [("8891", "stuck"), ("8891", "freed")]
+    words = spoken((5, "Raccoons stuck there."), (20, "Raccoons get free."), (30, "Vikings Robotics get free."))
+    assert [(c["team"], c["type"]) for c in heard(words, ("stuck", "stuck", 0.9), ("free", "freed", 0.9))] == [("8891", "stuck"), ("8891", "freed")]
 
 
 def test_cameras_say_since_when_a_robot_stood():
@@ -96,3 +123,46 @@ def test_long_sentences_are_shown_around_the_call():
     text = "Eagle Robotics scoring some fuel up and in there , but here comes a stiff defense from 7415 and 3128 , lots of damage being done here by these two robots tonight"
     shown = calls.shown({"line": 0, "quote": "but here comes a stiff defense from 7415"}, [{"text": text}])
     assert shown.startswith("… ") and shown.endswith(" …") and "stiff defense from 7415" in shown and " ," not in shown
+
+
+@pytest.fixture(scope="module")
+def shipped():
+    if not reader.MODEL.exists() or reader.MODEL.stat().st_size < 10_000:
+        pytest.skip("model weights are not downloaded (git lfs pull)")
+    return reader.Reader(device="cpu")
+
+
+@pytest.mark.parametrize(("text", "team", "kind"), [
+    ("Wild Raccoons cannot get off of that ball.", "8891", "stuck"), ("No lights on Daedalus, they have not moved.", "2839", "dead"),
+    ("The intake of 3128 is lying on the carpet.", "3128", "broken"), ("Ronin Robotics has tipped over!", "9615", "tipped"),
+    ("Narwhals keeping the Raccoons out of their zone.", "3128", "defends"), ("Narwhals keeping the Raccoons out of their zone.", "8891", "defended"),
+    ("Vikings Robotics scoops fuel up off the floor.", "2984", None), ("Daedalus almost tips over but they save it.", "2839", None)])
+def test_the_shipped_reader_understands_plain_sentences(shipped, text, team, kind):
+    asked, chances = shipped.chances([{"text": text}], ROSTER)
+    row = chances[asked.index((0, team))]
+    if kind is None:
+        assert row.max() < 0.3
+    else:
+        assert calls.KINDS[int(row.argmax())] == kind and row.max() > shipped.limits[kind][1]
+
+
+def test_every_kind_has_two_limits_in_order(shipped):
+    assert set(shipped.limits) == set(calls.KINDS) and all(low <= high for high, low in shipped.limits.values())
+
+
+def test_times_of_words_have_no_gaps_and_never_run_backwards():
+    got = ear.ordered([{"text": " one", "timestamp": (1.0, None)}, {"text": " ", "timestamp": (1.1, 1.2)}, {"text": " two", "timestamp": (2.0, 2.4)}, {"text": " three", "timestamp": (None, 1.0)}])
+    assert got == [[1.0, 2.0, "one"], [2.0, 2.4, "two"], [2.4, 2.4, "three"]]
+
+
+def test_it_listens_beside_the_engine_only_with_room_to_spare(monkeypatch):
+    monkeypatch.setattr(ear.torch.cuda, "mem_get_info", lambda: (3.5 * 2**30, 4 * 2**30))
+    assert not ear.room("cuda") and not ear.room("cpu") and not ear.room("mps")
+    monkeypatch.setattr(ear.torch.cuda, "mem_get_info", lambda: (20 * 2**30, 24 * 2**30))
+    assert ear.room("cuda")
+
+
+def test_hand_written_examples_can_be_read():
+    data = calls_train.written()
+    assert {k.rstrip("?") for d in data for _, _, k in d["labels"]} <= set(calls.KINDS)
+    assert all(d["only"] in " ".join(s["text"] for s in d["sentences"]) for d in data)

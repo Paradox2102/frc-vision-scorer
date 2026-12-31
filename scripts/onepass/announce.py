@@ -1,9 +1,9 @@
 """Add the announcer's calls to finished one-pass runs: listen, read, and check every call against the cameras.
 
-    python -m scripts.onepass.announce REPLAY_ID_OR_PICKLE ... [--judge http://127.0.0.1:8105] [--names NAMES.json]
+    python -m scripts.onepass.announce REPLAY_ID_OR_PICKLE ... [--names NAMES.json]
 
 Takes replay folders of the scorer (2026) and pickles of reefscape_run (2025). NAMES.json maps team numbers to nicknames. New jobs of
-the scorer do this by themselves. The judge server must be running (web/start_judge.sh, FRC_JUDGE_4BIT=1 to run beside the engine).
+the scorer do this by themselves.
 """
 
 import argparse
@@ -13,7 +13,7 @@ from collections import Counter
 from pathlib import Path
 
 from web import announcer
-from web.field.onepass import calls, layers
+from web.field.onepass import calls, ear, layers, reader
 
 NET_2025 = 17.55  # length of the 2025 field in metres
 
@@ -31,10 +31,9 @@ def of_2025(match, result, end, climbs, heard):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("runs", nargs="+")
-    p.add_argument("--judge", default=announcer.DEFAULT_JUDGE_BASE_URL)
     p.add_argument("--names", type=Path)
     a = p.parse_args()
-    names = json.loads(a.names.read_text()) if a.names else {}
+    names, listener, read = json.loads(a.names.read_text()) if a.names else {}, ear.Ear(), reader.Reader()
     for run in a.runs:
         if run.endswith(".pkl"):
             with open(run, "rb") as f:
@@ -47,7 +46,7 @@ def main():
             key, red, blue = m.key, *([t for t, side in m.roster.items() if side == c] for c in ("red", "blue"))
             video = next(x for x in (Path(q) / f"{key}.mp4" for q in ("data/videos", "data/test_footage")) if x.exists()).resolve()
         roster = announcer.build_roster(red, blue, names)
-        heard = {**calls.hear(video, roster, year, base=a.judge), "roster": roster}
+        heard = {**calls.hear(video, roster, year, ear=listener, reader=read), "roster": roster}
         if year == 2025:
             heard, d["climbs"] = of_2025(m, d["robots"], d["end"], d["climbs"], heard)
             d["heard"] = heard

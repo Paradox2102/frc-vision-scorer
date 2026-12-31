@@ -1,7 +1,7 @@
 """What the announcer says about the robots, checked against what the cameras saw.
 
-A separate step beside the engine, not a part of its networks. ``hear`` turns the recording's sound into calls ("8891, not moving"),
-on the local judge server (Whisper, then Gemma). ``join`` looks every call up in the match the cameras saw: who it was, when it
+A separate step beside the engine, not a part of its networks. ``hear`` turns the recording's sound into calls ("8891, not moving"):
+``ear.py`` writes the words down, ``reader.py`` says what they mean for a robot. ``join`` looks every call up in the match the cameras saw: who it was, when it
 really started, and whether the pictures agree. An announcer talks about one robot at a time, a few seconds late, and is sometimes
 wrong. So a call never overrules the cameras. It adds what they cannot see: why a robot stood still, a broken part, a try to climb.
 """
@@ -19,10 +19,7 @@ import numpy as np
 from web import announcer
 
 FILENAME = "calls.json"
-ASKED = {"dead": "is not moving, is disabled or has lost power", "stuck": "is stuck: caught or sitting on something and not able to drive away",
-         "freed": "was stuck or not moving before, and now moves again", "broken": "has a part that is broken, fell off or does not work", "tipped": "fell over",
-         "defends": "is playing defense: it gets in the way of robots of the other alliance", "defended": "is being blocked, pushed or slowed down by a robot of the other alliance",
-         "climbing": "is trying to climb or getting ready to climb", "climbed": "has climbed and hangs off the ground"}
+KINDS = ("dead", "stuck", "freed", "broken", "tipped", "defends", "defended", "climbing", "climbed")
 TELLING = {"dead": r"(?:not|isn't|yet to|hasn't)(?: \w+)? mov\w*|stall\w*|up and moving|wak\w* up|still not|dead|disabled|(?:no|lost|lose|losing|out of) power|power(?:ed)? (?:off|down|back)|reboot|reset|back up|on their feet|come back|no lights?|sitting",
            "stuck": r"stuck|beach\w*|on top of|caught|tangled|hung up|high.cent\w*|wedged|trapped|get (?:\w+ )?off|pinned",
            "freed": r"(?:are|is|get|gets|got|able to get|getting|finally) (?:\w+ )?(?:off|free|loose|out)|break free|breaks? free|back (?:up and running|on|in action)|wak\w* up|now moving|seeing some daylight|moving again",
@@ -31,11 +28,9 @@ TELLING = {"dead": r"(?:not|isn't|yet to|hasn't)(?: \w+)? mov\w*|stall\w*|up and
            "defends": r"defen[sc]e|defend\w*|block\w*|slow\w*(?: \w+){0,4} down|hold(?:s|ing)\b|push\w*|bump(?:s|ing) into|getting between|keep\w*(?: \w+){0,3} out|stop(?:ping)?\b|nuisance|not allowing|prevent\w*|at bay|harass\w*|in the way|make sure",
            "defended": r"defen[sc]e|defended|block\w*|slow\w*(?: \w+){0,4} down|hold(?:s|ing)\b|struggl\w*|getting around|not allowing|prevent\w*|can't get|push\w*|pinned|break free|chased",
            "climbing": r"climb\w*|cage|hang\w*|off the (?:ground|floor|carpet)|swing\w*|get up",
-           "climbed": r"climb\w*|hang\w*|off the (?:ground|floor|carpet)|swing\w*|dangl\w*"}  # words that are worth a question
-HOPED = re.compile(r"hope\w*|try\w*|want\w*|can they|let's see|need\w*|if ", re.I)  # nobody is free, and nobody hangs, because it is hoped for
+           "climbed": r"climb\w*|hang\w*|off the (?:ground|floor|carpet)|swing\w*|dangl\w*"}  # the words of a long sentence that a call is about
 ON_THE_WAY = re.compile(r"lin(?:e|es|ed|ing) up|making (?:their|its) way|head(?:s|ed|ing)|get(?:s|ting)? ready|into position|over to", re.I)
 UP = re.compile(r"off the (?:ground|floor|carpet)|hang|swing|dangl|done", re.I)
-OTHERWISE = {"defends": "defended", "defended": "defends", "dead": "stuck", "stuck": "dead"}  # what a small model mixes up
 TERMS = {  # words the transcript should spell right
     2025: ("coral", "algae", "reef", "processor", "barge", "net", "deep cage", "shallow cage", "climb", "L4", "autonomous", "human player", "defense"),
     2026: ("alliance", "hub", "fuel", "bump", "trench", "autonomous", "teleop", "endgame", "ranking point", "defense")}
@@ -49,7 +44,15 @@ TOUCH = 1.35  # metres between the middles of two robots that push each other
 
 def plain(text):
     """Lower-case words without accents: the transcript writes Ronin for Rōnin."""
-    return " ".join(announcer._norm_tokens("".join(c for c in unicodedata.normalize("NFKD", text or "") if not unicodedata.combining(c))))
+    return " ".join(announcer._norm_tokens("".join(c for c in unicodedata.normalize("NFKD", (text or "").replace("µ", "mu").replace("μ", "mu")) if not unicodedata.combining(c))))
+
+
+def alike(got, want):
+    """How close some words are to a name, 0 to 1, as speech-to-text may have misheard it. 0 if too far off."""
+    if len(want) < 6 or abs(len(got) - len(want)) > 2:
+        return 0.0
+    near = difflib.SequenceMatcher(None, got, want).ratio()
+    return near if near > (0.87 if len(want) < 9 or got[0] != want[0] else 0.8) else 0.0
 
 
 def mentioned(text, roster):
@@ -63,62 +66,9 @@ def mentioned(text, roster):
             for size in {n, n + 1, max(1, n - 1)}:
                 for i in range(len(said) - size + 1):
                     got = "".join(said[i:i + size])
-                    if got == want or (name != team and len(want) > 5 and abs(len(got) - len(want)) < 3 and difflib.SequenceMatcher(None, got, want).ratio() > 0.87):
+                    if got == want or (name != team and alike(got, want)):
                         out[team] = min(out.get(team, 999), i)
     return sorted(out, key=out.get)
-
-
-def meant(n, sentences, roster):
-    """The robots a sentence is about: those it names, else the last one named in the two sentences before it ("they", "it")."""
-    here = mentioned(sentences[n]["text"], roster)
-    for back in (n - 1, n - 2):
-        if not here and back >= 0:
-            here = mentioned(sentences[back]["text"], roster)[-1:]
-    return here
-
-
-def telling(roster, sentences, words):
-    """A candidate for every telling word and every robot named in that sentence, else in the one before."""
-    index, out = announcer._QuoteIndex(words), []
-    for n, s in enumerate(sentences):
-        teams = meant(n, sentences, roster)
-        for kind, pattern in TELLING.items():
-            for hit in re.finditer(pattern, s["text"], re.I):
-                before, after = s["text"][:hit.start()].split()[-5:], s["text"][hit.end():].split()[:4]
-                quote = " ".join([*before, hit.group(0), *after])
-                ratio, a, b = index.best(announcer._norm_tokens(quote), s["t0"])
-                if ratio < announcer.QUOTE_MATCH_OK or (kind in ("stuck", "tipped") and announcer.is_near_miss(quote)) or (kind in ("freed", "climbed") and HOPED.search(quote)):
-                    continue
-                for team in teams[:4]:
-                    out.append({"t0": round(float(words[a][0]), 2), "t1": round(float(words[min(b, len(words)) - 1][1]), 2), "team": team, "side": roster[team]["alliance"],
-                                "type": kind, "quote": quote, "line": n})
-    return out
-
-
-CHOICES = [("scores, shoots, collects, carries, drives, or waits for its turn", ()), ("does not move, is dead, stuck, stalled, or sits on something", ("dead", "stuck")),
-           ("moves again after a problem, got free, is back", ("freed",)), ("has a broken, jammed or lost part, or fell over", ("broken", "tipped")),
-           ("plays defense: blocks, holds, pushes, bumps or slows a robot of the other alliance", ("defends",)),
-           ("is blocked, held, pushed or slowed by a robot of the other alliance", ("defended",)), ("climbs, tries to climb, hangs, or gets ready to climb", ("climbing", "climbed"))]
-
-
-def choices(roster, sentences, words, ask):
-    """Candidates without any word list: for every robot in every sentence, which of seven things is said about it?
-    They find what the list of telling words misses, and are wrong more often. So they are "weak": ``join`` keeps them only with the cameras' support."""
-    index, out = announcer._QuoteIndex(words), []
-    for n, s in enumerate(sentences):
-        for team in meant(n, sentences, roster):
-            name = roster[team].get("nickname")
-            got = ask("\n".join(["An announcer comments on a robotics match:", *(x["text"] for x in sentences[max(0, n - 1):n + 1]), "",
-                                 f"Teams: {', '.join(t + (' ' + i['nickname'] if i.get('nickname') else '') + ' (' + i['alliance'] + ')' for t, i in roster.items())}.", "",
-                                 f'What does the last sentence say about team {team}{f" ({name})" if name else ""}?', *(f"{chr(65 + k)}. It {text}." for k, (text, _) in enumerate(CHOICES)), f"{chr(65 + len(CHOICES))}. Nothing.",
-                                 "Answer with the letter. If two fit, give both."]), 5)
-            kinds = [k for letter in re.findall(r"\b[A-H]\b", got) if ord(letter) - 65 < len(CHOICES) for k in CHOICES[ord(letter) - 65][1][:1]]
-            for kind in kinds:
-                quote = about(s["text"], roster, team)
-                ratio, a, b = index.best(announcer._norm_tokens(quote), s["t0"])
-                if ratio >= announcer.QUOTE_MATCH_OK:
-                    out.append({"t0": round(float(words[a][0]), 2), "t1": round(float(words[min(b, len(words)) - 1][1]), 2), "team": team, "side": roster[team]["alliance"], "type": kind, "quote": quote, "line": n, "weak": True})
-    return out
 
 
 def about(text, roster, team, most=16):
@@ -129,35 +79,6 @@ def about(text, roster, team, most=16):
     spots = {t: next((i for i in range(len(said)) if t in mentioned(" ".join(said[i:i + 3]), roster)), None) for t in roster}
     i = spots.get(team) or 0
     return " ".join(said[max(0, i - 2):i + most - 2])
-
-
-def question(call, kind, roster, sentences):
-    n, info = call["line"], roster.get(call["team"]) or {}
-    who = f'team {call["team"]}' + (f' ("{info["nickname"]}")' if info.get("nickname") else "") if call["team"] else f'a {call["side"]} robot' if call["side"] else "some robot"
-    return "\n".join(["An announcer comments on a robotics match. The latest words:", *(s["text"] for s in sentences[max(0, n - 2):n + 1]), "",
-                      f"Teams: {', '.join(t + (' ' + i['nickname'] if i.get('nickname') else '') for t, i in roster.items())}.", "",
-                      f'Look at the words "{call["quote"]}". Do they say that {who} {ASKED[kind]}? Answer yes or no.'])
-
-
-def checked(calls, roster, sentences, ask):
-    """The candidates to which the model says yes. One plain question each: a small model is far better at that than at listing what it heard."""
-    out, asked = [], set()
-    clear = {(c["line"], c["team"], c["type"]) for c in calls if not c.get("weak")}
-    calls = [c for c in calls if not c.get("weak") or (c["line"], c["team"], c["type"]) not in clear]  # the clear one of two counts
-    for c in sorted(calls, key=lambda c: (c["t0"], c["type"] == "freed")):
-        if (key := (c["line"], c["team"] or c["side"], c["type"])) in asked:  # the same thing in other words
-            continue
-        asked.add(key)
-        if c["type"] in ("freed", "climbed") and HOPED.search(c["quote"]):
-            continue
-        if c["type"] == "freed" and not any(o["type"] in ("dead", "stuck", "tipped") and o["team"] == c["team"] and 0 <= c["t0"] - o["t0"] < 90 for o in out):
-            continue
-        if c["type"] in ("defends", "defended") and any(o["line"] == c["line"] and o["team"] == c["team"] and o["type"] == OTHERWISE[c["type"]] for o in out):
-            continue
-        kind = next((k for k in (c["type"], OTHERWISE.get(c["type"])) if k and ask(question(c, k, roster, sentences), 3).strip().lower().startswith("yes")), None)
-        if kind and not any(o["type"] == kind and o["team"] == c["team"] and o["side"] == c["side"] and abs(o["t0"] - c["t0"]) < 2 for o in out):
-            out.append({**c, "type": kind})
-    return out
 
 
 def tidy(text):
@@ -188,21 +109,48 @@ def once(calls):
     return out
 
 
-def hear(video, roster, year, *, base, post=None, timeout=300.0, words=None):
-    """{"words", "sentences", "calls", "seconds"}. ``words`` skips the listening, for a transcript that is already there."""
-    post, start = post or announcer._http_post, time.perf_counter()
+SAME = (("dead", "stuck"), ("freed",), ("broken",), ("tipped",), ("defends", "defended"), ("climbing", "climbed"))  # of each only the likelier one
+
+
+def said(roster, sentences, words, reader):
+    """Calls by the small reader: every robot in every sentence, with the chance of each kind. Above the kind's upper limit a call is clear,
+    above the lower one "weak": ``join`` keeps it only with the cameras' support."""
+    index, out = announcer._QuoteIndex(words), []
+    asked, chances = reader.chances(sentences, roster)
+    for (n, team), row in zip(asked, chances, strict=True):
+        for kinds in SAME:
+            kind = max(kinds, key=lambda k: row[KINDS.index(k)])
+            sure, chance = reader.limits[kind], float(row[KINDS.index(kind)])
+            if chance < sure[1]:
+                continue
+            text = sentences[n]["text"]
+            hit = next(re.finditer(TELLING[kind], text, re.I), None) if len(text.split()) > 16 else None
+            quote = " ".join([*text[:hit.start()].split()[-5:], hit.group(0), *text[hit.end():].split()[:4]]) if hit else about(text, roster, team)
+            ratio, a, b = index.best(announcer._norm_tokens(quote), sentences[n]["t0"])
+            if ratio >= announcer.QUOTE_MATCH_OK:
+                out.append({"t0": round(float(words[a][0]), 2), "t1": round(float(words[min(b, len(words)) - 1][1]), 2), "team": team, "side": roster[team]["alliance"],
+                            "type": kind, "quote": quote, "line": n, "chance": round(chance, 3), **({} if chance >= sure[0] else {"weak": True})})
+    out.sort(key=lambda c: c["t0"])
+    return [c for c in out if c["type"] != "freed" or any(o["type"] in ("dead", "stuck", "tipped") and o["team"] == c["team"] and 0 <= c["t0"] - o["t0"] < 90 for o in out)]
+
+
+def hear(video, roster, year, *, ear=None, reader=None, words=None):
+    """{"words", "sentences", "calls", "seconds"}. Loads the two models if they are not given, and lets them go again.
+    ``words`` skips the listening, for a transcript that is already there."""
+    start = time.perf_counter()
     if words is None:
+        from web.field.onepass.ear import Ear
+
+        ear = ear or Ear()
         names = ", ".join(f"{t} {i['nickname']}" if i.get("nickname") else t for t, i in roster.items())
         hint = f"FIRST Robotics Competition match commentary. Teams: {names}. Terms: {', '.join(TERMS[year])}."
-        got = announcer._call(post, f"{base}/v1/transcribe", {"media_path": str(video), "prompt": hint[:announcer.WHISPER_PROMPT_MAX_CHARS], "language": "en"}, timeout)
-        words, _ = announcer.collapse_repeats(announcer._clean_words(got.get("words")))
+        words, _ = announcer.collapse_repeats(announcer._clean_words(ear.listen(video, hint[:announcer.WHISPER_PROMPT_MAX_CHARS])))
     heard, sentences = time.perf_counter(), announcer.sentences_from_words(words)
+    if reader is None:
+        from web.field.onepass.reader import Reader
 
-    def ask(question, tokens):
-        return announcer._call(post, f"{base}/v1/generate", {"prompt": question, "max_new_tokens": tokens}, timeout).get("text") or ""
-
-    calls = checked(telling(roster, sentences, words) + choices(roster, sentences, words, ask), roster, sentences, ask)
-    calls = [{**c, "quote": shown(c, sentences)} for c in once(calls)]
+        reader = Reader()
+    calls = [{**c, "quote": shown(c, sentences)} for c in once(said(roster, sentences, words, reader))]
     return {"words": words, "sentences": sentences, "calls": calls,
             "seconds": {"listen": round(heard - start, 1), "read": round(time.perf_counter() - heard, 1)}}
 

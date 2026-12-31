@@ -1632,7 +1632,8 @@ KNOBS = [
     # Cost ~30 s Whisper word timing + ~20 s Gemma per match, ~5 GB transient
     # VRAM on top of the judge. Never fails the job (a failure is a degradation
     # warning). ANNOUNCER=0 to disable; scripts/announcer_backfill.py
-    # back-fills old matches.
+    # back-fills old matches. The one-pass engine needs no judge for it: two
+    # small models in the scorer itself (web/field/onepass/calls.py).
     Knob("announcer", "ANNOUNCER", bool, True,
          section="Streaming & output"),
     # 60 Hz airborne-ball tracking on the corner cameras too (web/field/

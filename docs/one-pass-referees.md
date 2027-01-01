@@ -16,7 +16,7 @@ The cameras sometimes show what a referee does about a foul. The engine reads tw
    result has more foul points than the screen ever showed: a warning, or a foul entered after the match. A count becomes the cause of a call within 8 seconds (G418), and
    names the two opponents that were within 1.6 m of each other meanwhile.
 
-Results are in `fouls.json` (`signal` of a call, `signals`, `counts`). `/layers/<replay>/` lists them and marks the official in the picture. Needs the ball counter, so 2026 only.
+Results are in `fouls.json` (`signal` of a call, `signals`, `counts`). `/layers/<replay>/` lists them and draws a ring around the robots they are about ([states](one-pass-fouls.md)). Needs the ball counter, so 2026 only.
 
 Checked with full jobs: in 2026cabl QM28 a referee counts four swings, and the foul after it reads "2102 pinned 9408", which the picture shows. In 2026cur QM8 the head
 referee signals a major foul that the scoreboard never showed and The Blue Alliance has.

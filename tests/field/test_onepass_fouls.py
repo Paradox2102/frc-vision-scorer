@@ -193,10 +193,58 @@ def test_the_station_light_of_a_blamed_robot():
     assert joined({"blue": shown((148, 15))}, [], moves, told=told)["calls"][0]["cause"]["light"] is None
 
 
-def test_the_page_gets_signals_and_counts():
-    doc = joined({"red": shown((60, 5))}, [sign("signal", 57, 58), sign("signal", 90, 91), sign("count", 30, 34, swings=4)])
+def told_by(doc):
+    return [(s["state"], s["side"], s["robots"], s["from"], s["to"]) for s in doc["steps"]]
+
+
+def near(a, b):
+    """254 goes to 3128 from second ``a`` to ``b`` and is far away otherwise."""
+    return {"3128": lambda s: (5, 4), "254": lambda s: (5.9, 4) if a <= s < b else None}
+
+
+def test_a_count_in_time_is_a_warning():
+    doc = joined({"blue": []}, [sign("count", 52, 54, swings=3)], near(50, 55))
+    assert told_by(doc) == [("counting", None, ["254", "3128"], 52, 54.6), ("warning", None, ["254", "3128"], 54.6, 58.6)]
+    assert [s["text"] for s in doc["steps"]] == ["Likely a pin: 254 and 3128", "Pin: 254 and 3128 came apart in time"]  # nobody knows who held whom
+    stay = joined({"blue": []}, [sign("count", 52, 54, swings=3)], near(50, 90))
+    assert stay["steps"][1]["text"] == "Pin: the count stopped, no points followed"
+
+
+def test_a_count_with_points_ends_in_a_penalty():
+    counts = [sign("count", 52, 54, swings=3), sign("count", 60, 63, swings=4)]
+    doc = joined({"blue": shown((64, 5))}, [*counts, sign("signal", 63.2, 64)], near(50, 55) | {"254": lambda s: (5.9, 4) if 50 <= s < 55 or 58 <= s < 70 else None})
+    who = ["254", "3128"]  # the points tell, also for the count before
+    assert told_by(doc) == [("counting", "red", who, 52, 54.6), ("warning", "red", who, 54.6, 58.6), ("counting", "red", who, 60, 63.2), ("penalty", "red", who, 63.2, 67.2)]
+    assert doc["steps"][1]["text"] == "Pin: 254 let 3128 go in time" and doc["steps"][3]["text"] == "Likely G418: 254 pinned 3128"
+    assert doc["steps"][3]["call"] == 64 and doc["steps"][2]["call"] is None
+
+
+def test_positions_explain_a_signal_whose_points_never_showed():
+    x, y = tower("3128", 0, 1)(0)
+    moves = {"3128": tower("3128", 135, 160), "254": lambda s: (x, y + 1.0) if 140 <= s < 142 else None}
+    signal = sign("signal", 144, 145, 4.5)
+    step, = joined({"blue": []}, [signal], moves, result(blue=15))["steps"]
+    assert (step["state"], step["side"], step["robots"], step["text"]) == ("penalty", "red", ["254", "3128"], "Likely G420: 254 touched 3128 at its tower")
+    assert (step["from"], step["to"], step["call"]) == (140, 149, None)
+    step, = joined({"blue": []}, [signal], moves, result())["steps"]  # the official result has no foul at all
+    assert (step["state"], step["side"], step["robots"]) == ("warning", None, [])
+    step, = joined({"blue": []}, [signal], moves, result(red=15))["steps"]  # blue fouled, and no blue robot did anything known
+    assert (step["state"], step["side"], step["robots"]) == ("penalty", "blue", [])
+    assert joined({"blue": []}, [signal], moves, result(blue=5))["steps"][0]["robots"] == []  # that rule is a major foul
+    assert joined({"blue": []}, [signal], moves)["steps"][0]["side"] is None  # no official result yet
+
+
+def test_robots_that_merely_touch_are_not_named():
+    step, = joined({"blue": shown((60, 5))}, [sign("signal", 57, 58)], near(50, 62))["steps"]
+    assert step["robots"] == [] and step["text"] == "Minor foul, cause not known"
+    assert (step["from"], step["to"]) == (57, 64)
+
+
+def test_the_page_gets_the_steps():
+    doc = joined({"red": shown((60, 5))}, [sign("signal", 57, 58), sign("signal", 90, 91), sign("count", 30, 34, swings=4)], near(28, 36))
     page = layers.called(json.loads(json.dumps(doc)), list(ROSTER))
-    assert page["fouls"][0][6] == [57, 1] and page["flags"] == [[90, 91, 1]] and page["counted"] == [[30, 34, 4, -1, -1, 0]]
-    assert sorted(o[2] for o in page["officials"]) == ["count", "signal", "signal"]
-    old = {k: v for k, v in doc.items() if k not in ("signals", "counts")}
-    assert layers.called({**old, "calls": [{k: v for k, v in c.items() if k != "signal"} for c in old["calls"]]}, list(ROSTER))["flags"] == []  # replays from before
+    assert page["fouls"][0][6] == [57, 1]
+    assert page["steps"][0] == [30, 34.6, "counting", None, 0, 3, "Likely a pin: 254 and 3128", 28, None]
+    assert page["steps"][2] == [57, 64, "penalty", "blue", -1, -1, "Minor foul, cause not known", 57, 60]
+    assert [q[2] for q in page["steps"]] == ["counting", "warning", "penalty", "penalty"]
+    assert layers.called({k: v for k, v in doc.items() if k != "steps"}, list(ROSTER))["steps"] == []  # replays from before

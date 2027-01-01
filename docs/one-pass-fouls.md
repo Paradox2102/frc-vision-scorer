@@ -14,8 +14,18 @@ model. It works on 2026 broadcasts that show the ball counter beside the total s
    a call right after them.
 5. **Add the station light** ([lights](one-pass-lights.md)) of a robot that is blamed, if it showed a lost connection or an emergency stop at that moment.
 6. **Compare with the official result** from The Blue Alliance, if it can be reached. Referees change calls after the match, so the two can differ.
+7. **Turn it into steps for the picture** (`fouls.steps`): counting, warning, penalty, each with the alliance, the robots and a short text.
 
-The result is `fouls.json` in the replay folder. `/layers/<replay>/` shows it as a list, as flags in the timeline and as a label on the robot.
+The result is `fouls.json` in the replay folder. `/layers/<replay>/` shows it as a list, as flags in the timeline and as a ring on the carpet:
+
+| State | Ring | When |
+|---|---|---|
+| Counting | Fills up over three seconds, with the seconds above it | A referee counts a pin |
+| Warning | Dashed | The count ended and no points followed |
+| Penalty | In the colour of the alliance that fouled | Points for a foul, or a signal that only the official result explains |
+
+The ring goes with the two robots while they are together and stays where that was when they drive apart. Without a likely cause there is no ring, only a label under the scoreboard.
+
 `python -m scripts.onepass.foul_calls REPLAY_ID` adds it to finished replays without a graphics card.
 
 ## How good is it?
@@ -39,6 +49,9 @@ result were looked at by eye: every number had been read correctly, the referees
 Checked in the video: the last call of 2026cur qualification 84. 7539 pushes 125 against its tower with ten seconds left and the 15 points appear four seconds later.
 
 ## What did not work
+
+- **Naming robots that touch right before a signal.** Within 4 to 1 seconds before 40 seen signals an opponent was touched in 28% of the cases, at other times of the same
+  matches in 34%. Before all 373 timed calls it was 35% against 40%. So contact alone names nobody.
 
 - **Pins (G418) from positions.** Two robots close together, one of them hardly moving, for three or five seconds: 18 settings, none better than the paths
   of another match. Contact is too common. Only a referee's count tells, so a pin is named when one is seen.

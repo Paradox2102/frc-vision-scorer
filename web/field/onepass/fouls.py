@@ -34,6 +34,9 @@ ALONE, OWED = 4.0, 3.0  # strength a signal needs without points after it, and w
 BEFORE = (-0.5, 6.5)  # seconds from a foul signal to its points. Half of them take 2 to 3
 COUNTED = 8.0  # seconds after the last swing of a count within which points belong to that pin
 PAIR = 1.6  # metres between two robots in a pin
+CLEAR = 1.83  # metres (6 ft) a robot has to back off to end a pin
+SOON = 8.0  # seconds from an act to the signal for it
+SHOWN = 4.0  # seconds a warning or a penalty stays on the replay page
 OTHER = {"red": "blue", "blue": "red"}
 
 
@@ -188,16 +191,91 @@ def join(calls, signs, paths, strong):
     return [e for e in signals if "call" not in e and e["strength"] >= strong], counts
 
 
-def cause(t, side, points, acts, paths):
-    """The act of a robot of ``side`` that best explains a call at ``t``, or None. Both rules are major fouls."""
+def cause(t, side, points, acts, paths, within=None):
+    """The act of a robot of ``side`` that best explains a call at ``t``, or None. Both rules are major fouls. ``within``: seconds
+    to look back, if ``t`` is when an official signalled. Points take longer to show."""
     if points < MAJOR:
         return None
-    fits = [a for a in acts if paths.side[a["robot"]] == side and paths.times[a["from"]] <= t + 0.5 and paths.times[a["to"]] >= t - a["within"]]
+    fits = [a for a in acts if paths.side[a["robot"]] == side and paths.times[a["from"]] <= t + 0.5 and paths.times[a["to"]] >= t - (within or a["within"])]
     if not fits:
         return None
     best = max(fits, key=lambda a: a["to"] - a["from"])
     return {**{k: best[k] for k in ("rule", "robot", "other", "why")},
             "from": round(float(paths.times[best["from"]]), 2), "to": round(float(paths.times[best["to"]]), 2)}
+
+
+def guess(rule, robot, other):
+    """What probably happened, short enough for the picture."""
+    return {"G418": f"Likely G418: {robot} pinned {other}", "G420": f"Likely G420: {robot} touched {other} at its tower",
+            "G403": f"Likely G403: {robot} crossed the centre line in auto"}[rule]
+
+
+def steps(doc, paths, acts):
+    """What the replay page shows, in the order of time: [{state, side, robots, text, from, to, since, call}].
+
+    ``state`` is counting, warning or penalty. ``side`` committed it, if known. ``robots``: the offender first, empty if nothing tells who it
+    was. Then no guess is made either: robots touch as often at any other moment as right before a signal. ``since`` is when it began, ``call``
+    the time of the points, None without any."""
+    calls, out = doc["calls"], []
+
+    def add(state, side, robots, text, start, end, since=None, call=None):
+        out.append({"state": state, "side": side, "robots": robots, "text": text, "from": round(start, 2), "to": round(end, 2),
+                    "since": round(start if since is None else since, 2), "call": call})
+
+    counts = doc["counts"] or []
+    for e in counts:
+        pair = e["robots"]
+        # who pins whom is known from the points, also from those of a count of the same two robots shortly before or after
+        same = [o for o in counts if o is e or (pair and o["robots"] and abs(o["from"] - e["from"]) < 20 and all(o["robots"][s] == pair[s] for s in OTHER))]
+        side = next((c["alliance"] for o in sorted(same, key=lambda o: o is not e) for c in calls if c["t"] in o.get("calls", ())), None)
+        robots = [] if pair is None else [pair[side], pair[OTHER[side]]] if side else [pair["red"], pair["blue"]]
+        named = robots and f"{robots[0]} on {robots[1]}" if side else robots and f"{robots[0]} and {robots[1]}"
+        end = e["to"] + 0.6
+        add("counting", side, robots, f"Likely a pin: {named}" if robots else "A referee counts a pin", e["from"], end, e["from"] - 2)
+        if not e.get("calls"):
+            after = (paths.times > e["to"]) & (paths.times < e["to"] + 4)
+            free = bool(robots) and bool((np.nan_to_num(np.hypot(*(paths.at[robots[0]] - paths.at[robots[1]])[after].T)) > CLEAR).any())
+            went = f"{robots[0]} let {robots[1]} go in time" if free and side else f"{named} came apart in time" if free else "the count stopped, no points followed"
+            add("warning", side, robots, f"Pin: {went}", end, end + SHOWN, e["from"] - 2)
+    for c in calls:
+        why, sign, robots = c["cause"], c.get("signal"), []
+        text, start, since = f"{size(c['points'])}, cause not known", sign["from"] if sign else c["t"], None
+        end = max(start, c["t"]) + SHOWN
+        if why and why["robot"]:
+            robots, text, since = [r for r in (why["robot"], why["other"]) if r], guess(why["rule"], why["robot"], why["other"]), why["from"]
+            if why["rule"] == "G418":
+                start = sign["from"] if sign else min(c["t"], why["to"])
+                end = max(start + SHOWN, c["t"] + 2)
+            elif sign and sign["from"] - why["to"] > SOON:
+                end = sign["to"] + SHOWN
+            else:
+                start, end = why["from"], max(why["to"], sign["to"] if sign else 0) + SHOWN
+        elif why:
+            text = f"{size(c['points'])} after a pin count"
+        add("penalty", c["alliance"], robots, text, start, end, since, c["t"])
+    truth, signals = doc["official"], doc["signals"] or []
+    owed = {s: truth[s]["points"] - doc["live"][s] for s in OTHER if truth[s]["points"] > doc["live"][s]} if truth else {}
+    for e in signals:
+        if truth and not owed:
+            add("warning", None, [], "A referee signalled, no points followed", e["from"], e["to"] + SHOWN)
+            continue
+        given = next(iter(owed)) if len(owed) == 1 else None  # only one alliance got points that the screen never showed
+        why = given and cause(e["from"], OTHER[given], owed[given], acts, paths, SOON)
+        if why:
+            add("penalty", OTHER[given], [r for r in (why["robot"], why["other"]) if r], guess(why["rule"], why["robot"], why["other"]),
+                why["from"], max(why["to"], e["to"]) + SHOWN, why["from"])
+        else:
+            add("penalty", given and OTHER[given], [], "A referee signalled, no points on the screen", e["from"], e["to"] + SHOWN)
+    out.sort(key=lambda s: s["from"])
+    for i, s in enumerate(out):  # one thing at a time about the same robots
+        later = next((o["from"] for o in out[i + 1:] if set(o["robots"]) == set(s["robots"])), None)
+        if later is not None:
+            s["to"] = min(s["to"], later)
+    return [s for s in out if s["to"] > s["from"]]
+
+
+def size(points):
+    return {MINOR: "Minor foul", MAJOR: "Major foul"}.get(points, f"{points} points")
 
 
 def climbed(t, side, paths):
@@ -240,7 +318,8 @@ def read(gaps, frames, roster, periods, fps, breakdown=None, signs=None, told=No
         if told and c["cause"] and c["cause"]["robot"]:
             light = lights.during(told, c["cause"]["robot"], c["cause"]["from"], c["cause"]["to"])
             c["cause"]["light"] = light if light in (lights.LOST, lights.ESTOP) else None
-    return {"calls": calls, "signals": unpaid, "counts": counts, "climbs": sorted(climbs, key=lambda c: c["t"]), "live": live, "official": truth}
+    doc = {"calls": calls, "signals": unpaid, "counts": counts, "climbs": sorted(climbs, key=lambda c: c["t"]), "live": live, "official": truth}
+    return {**doc, "steps": steps(doc, paths, acts)}
 
 
 def save(folder, doc):

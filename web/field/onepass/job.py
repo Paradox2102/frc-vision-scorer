@@ -388,7 +388,11 @@ def publish(directory, found, *, job_id, match_key, roster, periods, fps, summar
         attendance.save(directory, found["absent"])
     events, fuel = [], None
     if found["fired"] is not None:
-        fuel = credit.document(found["fired"], paths["frames"], found["scores"], roster, periods, fps,
+        times = np.array([f["frame_num"] for f in paths["frames"]]) / fps
+        fired, impossible = credit.able(found["fired"], times, found.get("lights"), found.get("absent"))
+        if impossible:
+            print("  [onepass] Shots a robot cannot have fired, not counted: " + ", ".join(f"{t} {n['hub']:.0f} at the hub, {n['elsewhere']:.0f} elsewhere" for t, n in impossible.items()))
+        fuel = credit.document(fired, paths["frames"], found["scores"], roster, periods, fps, impossible=impossible,
                                ids={"meta": {"replay_id": job_id, "match_key": match_key}}, counter=found.get("balls"))
         save_floor_fuel(Path(directory) / "floor_fuel.json.gz", fuel)
         events = scoring_events(fuel["point_attribution"], paths["frames"], roster, fps)

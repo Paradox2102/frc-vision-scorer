@@ -58,6 +58,26 @@ not proven for 1138 (cascmp QM40), 11024 (cascmp QM56) and 11304 (cur QM68): the
 
 Results: `attendance.json` in the replay folder, `summary.attendance`, and on the replay page in the table, the timeline and the list of robots that dropped out.
 
+## Shot credit
+
+The shot network looks at one robot and at the score of its alliance, so a dead robot beside a scoring partner gets some of the partner's balls. `credit.able` takes
+out what a robot cannot have fired: everything while its light shows a lost connection or a stop, and everything of a robot that did not play. That happens before the
+points are shared, so they go to whoever did fire. A light is not believed while the cameras saw the robot drive.
+
+| Match | Robot | Shots, passes taken out | Its points | Where they went |
+|---|---|---|---|---|
+| 2026cascmp QM95 | 4123 | 14, 1 | 14.7 to 9.4 | 696 +3.6, 3128 +1.3, nobody +0.3 |
+| 2026cascmp QM70 | 3647 | 16, 3 | 60.1 to 57.6 | 3128 +2.9, 4419 -0.4, nobody +0.1 |
+| 2026cascmp QM63 | 4999 (stopped) | 8, 0 | 55.5 to 53.6 | 4414 +1.9 |
+| 2026cascmp QM90 | 973 | 14, 1 | 2.5, as before | |
+| 2026cascmp QM41 | 4419 | 0, 7 | 0, as before | |
+| 2026cascmp QM80 | 2710 | 0, 4 | 146.2, as before | |
+
+Matches without a loss do not change. Robots that did not play had no shots before either, so for them the rule only guards against a stray reading. What was taken out is
+"impossible" in the fuel document and is named at the bottom of the replay page.
+
+It does not help with a robot that is connected but never drives: 973 stood still for all of QM90 and keeps 7 shots and 31 passes from the time its light was on.
+
 ## What it found
 
 38 recordings, 30 of them from SoCal and Curie, 79 lights read: 11 robots lost their connection, in 15 separate losses, and one was stopped. 13 of the losses and
@@ -85,6 +105,8 @@ Each of these gave a wrong reading once and has a test in `tests/field/test_onep
 - **Coverage.** The main camera of a championship or regional field shows two or three of the six lights, mostly Blue 1, Blue 2 and Red 3. The near ends of both walls
   are outside the picture. "unseen" lists the others: nothing is known about those robots.
 - **Short losses.** Under about four seconds a loss cannot be told from somebody walking past.
+- **When it began.** The field blinks on its own fixed beat, and the light of a lost robot joins it wherever it is. 2710 in 2026cascmp QM90 went dark for a twelfth of a second,
+  was lit for another second, and only then blinked regularly. Ten pictures a second can miss such a flash, and a light that is lost while it is lit shows nothing at first. So a loss may be reported up to a second late.
 - **Other lights.** 2026utwv, 2026cass and 2026cabl have a single alliance lamp per station, 2026cc has no lights. They all show as unseen. Read so far: SoCal, Curie,
   Hopper and Port Hueneme. Hawaii's picture is too pale: its team signs look more like lamps than its lamps do.
 - **Other seasons.** Only 2026's places are measured (`ALONG`). The 2025 runner does not use this.

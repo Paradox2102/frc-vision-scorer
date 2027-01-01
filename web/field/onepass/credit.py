@@ -10,10 +10,34 @@ import numpy as np
 from web.field.score_attribution import attribute_match_points, enrich_volleys_with_balls
 from web.scouting.clock import MatchClock
 
-from . import points
+from . import attendance, lights, points
 
 ON, OFF = 0.55, 0.25  # balls per second to start and to keep a volley
 HUB = {"blue": (4.625, 4.03), "red": (11.915, 4.03)}
+
+
+def able(rates, times, told=None, absent=None):
+    """(rates without the balls a robot cannot have fired, {team: {"hub", "elsewhere"}} balls taken out).
+
+    The network looks at one robot and the score of its alliance, so a robot that stands beside a scoring partner gets some of the partner's balls.
+    Without a connection or after a stop the field keeps a robot disabled, and one that did not play fired nothing. Taken out here, before
+    the points are shared, they go to whoever did fire. ``told``: lights.read after lights.compare. ``absent``: attendance.check.
+
+    A light that says so while the cameras saw the robot drive is not believed."""
+    out, gone = {t: r.copy() for t, r in rates.items()}, {}
+    never = {attendance.MISSING, attendance.UNSEEN, attendance.STOOD}
+    off = [(e["team"], (times >= e["t0"]) & (times < e["t1"])) for e in (told or {}).get("events", ())
+           if e["kind"] in (lights.LOST, lights.ESTOP, lights.ASTOP) and e.get("verdict") != "against"]
+    off += [(r["team"], np.ones(len(times), bool)) for r in absent or () if r["verdict"] in never]
+    for team, when in off:
+        if team not in out:
+            continue
+        hub, elsewhere = np.nansum(out[team][when], axis=0)
+        out[team][when] = 0.0
+        if hub + elsewhere >= 0.05:
+            before = gone.get(team, {"hub": 0.0, "elsewhere": 0.0})
+            gone[team] = {"hub": round(before["hub"] + float(hub), 1), "elsewhere": round(before["elsewhere"] + float(elsewhere), 1)}
+    return out, gone
 
 
 def spells(rate, on=ON, off=OFF):
@@ -72,8 +96,8 @@ def recredit(doc, rates, scores, roster, times, left, counter=None):
             "non_fuel": [{"t": round(float(times[i]), 2), "alliance": side, "points": p} for side, f in found.items() for i, p in f["other"]]}
 
 
-def document(rates, frames, scores, roster, periods, fps, *, ids, counter=None):
-    """The fuel document of a replay, without floor snapshots."""
+def document(rates, frames, scores, roster, periods, fps, *, ids, counter=None, impossible=None):
+    """The fuel document of a replay, without floor snapshots. ``impossible``: the balls that ``able`` took out."""
     times = np.array([f["frame_num"] / fps for f in frames])
     clock = MatchClock(periods)
     at = [clock.at(f["frame_num"]) for f in frames]
@@ -112,7 +136,7 @@ def document(rates, frames, scores, roster, periods, fps, *, ids, counter=None):
         extract_volleys(clocked), [{**e, "t_launch": e["t_launch"] - shift, "t_end": e["t_end"] - shift} for e in events],
         {**given, "events": [{**e, "t": float(e["t"]) - shift} for e in given.get("events", ())]})
     changes = [[round(float(t), 2), b["red"], b["blue"]] for i, (t, b) in enumerate(zip(times, counter or (), strict=False)) if i == 0 or b != counter[i - 1]]
-    return {**ids, "engine": "onepass", "frames": [], "balls_scored": changes or None, "volleys": volleys, "point_attribution": given,
+    return {**ids, "engine": "onepass", "frames": [], "balls_scored": changes or None, "volleys": volleys, "point_attribution": given, "impossible": impossible or {},
             "shots": {"tick_s": round(float(np.median(np.diff(times))), 4), "t0_s": round(float(times[0]), 4),
                       "hub": {t: [round(float(v), 3) for v in np.nan_to_num(r[:, 0])] for t, r in rates.items()},
                       "other": {t: [round(float(v), 3) for v in np.nan_to_num(r[:, 1])] for t, r in rates.items()}}}

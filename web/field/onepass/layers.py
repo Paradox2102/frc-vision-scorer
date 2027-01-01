@@ -104,6 +104,7 @@ class Match:
         self.balls.sort()
         self.when = [b[0] for b in self.balls]
         self.gains = sorted(((float(e["t"]), {str(k): float(v) for k, v in (e.get("splits") or {}).items()}) for e in fuel["point_attribution"].get("events", ())), key=lambda g: g[0])
+        self.impossible = {t: round(n["hub"] + n["elsewhere"]) for t, n in (fuel.get("impossible") or {}).items()}
         totals = fuel["point_attribution"].get("alliance_totals") or {}
         self.loose = {side: [round(t.get("uncredited") or 0), round(t.get("non_fuel_ignored") or 0)] for side, t in totals.items()}
         self.scores = [(f.get("scores") or {}) for f in meta["frames"]][:n]
@@ -139,7 +140,8 @@ def geometry(scene):
     return {"season": 2026, "times": np.round(scene.times, 3).tolist(), "cams": cams, "teams": teams,
             "balls": [[round(float(t), 3), index[k], int(kind == "hub")] for t, k, kind in scene.balls],
             "gains": [[round(t, 2), {index[k]: round(v, 3) for k, v in g.items() if k in index}] for t, g in scene.gains],
-            "scores": scores, "seconds": scene.seconds, "mirrored": scene.mirrored, "loose": scene.loose}
+            "scores": scores, "seconds": scene.seconds, "mirrored": scene.mirrored, "loose": scene.loose,
+            "impossible": [[index[t], n] for t, n in scene.impossible.items() if n and t in index]}
 
 
 def captions(words, most=12, pause=1.2):

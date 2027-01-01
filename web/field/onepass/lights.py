@@ -7,10 +7,12 @@ Two lamps in the alliance's colour hang above an amber one, under the rail in th
     amber lit, the others dark  emergency stop
     amber blinking              stopped for the rest of autonomous (from FIRST's manual, not seen on video yet)
 
+    all dark                    the station is bypassed: no robot, or one that does not take part (FIRST's 2026 manual, three cases on video)
+
 They hang at known places, so a calibrated camera says where to look, and which station it is says whose robot it is. ``Watch`` keeps a
 small grey cut of every light from the pictures the engine decodes anyway. When the match is over, ``locate`` finds the lamps in
-them and ``states`` reads what they did. A light nobody could see is left out, never called dark: people, graphics and the edge of
-the picture hide many of them.
+them and ``states`` reads what they did. A light nobody could see is left out and not called dark: people, graphics and the edge of
+the picture hide many of them. Only ``never_lit`` may say that one stayed dark, and only beside one that did not.
 """
 
 import json
@@ -32,6 +34,8 @@ BEAT = (0.6, 1.4)  # seconds a blinking light stays lit or dark
 TURNS = 4  # lit and dark stretches in a row that make it blink, so a loss under about four seconds goes unnoticed
 PASSING = 0.45  # seconds. Balls and hands in front of a lamp are gone sooner
 LASTING = 2.0  # seconds a lamp must stay amber
+CLOCK = 0.46  # metres from station 2's light to the middle of the match clock, towards station 3
+DARK = 0.15  # share of the match in which a dark light may seem lit: caps and hands pass in front of it
 LOST, ESTOP, ASTOP, FINE, HIDDEN = "lost connection", "emergency stop", "autonomous stop", "connected", "hidden"
 STOOD = 1.0  # metres within which a robot without a connection stays, unless somebody pushes it
 IDLE = 0.15  # share of the time. Robots that work drive less than this in 2 of 100 half minutes (22 matches)
@@ -44,6 +48,7 @@ class Light:
     x: int  # where the cut starts in the whole picture
     y: int
     lamps: np.ndarray  # (3, 2) pixels in the cut: upper, lower, amber
+    clock: np.ndarray | None = None  # where the match clock hangs, for station 2
 
 
 def spots(station, along, length, width):
@@ -79,7 +84,11 @@ def places(cams, hide=()):
                 continue
             x = int(np.clip(round(u) - SIZE // 2, left, left + w - SIZE))
             y = int(np.clip(round(v) - SIZE // 2, top, top + h - SIZE))
-            out.append(Light(station, name, x, y, at - (x, y)))
+            clock = None
+            if station[1] == "2":
+                beside = spots(station, (0, along[1] - CLOCK, 0), fm.length_m, fm.width_m)
+                clock = cam.project_checked(beside, None, image_size=(w, h))[0][0] + (left, top) - (x, y)
+            out.append(Light(station, name, x, y, at - (x, y), clock))
     return out
 
 
@@ -192,6 +201,36 @@ def locate(lights, cuts):
     return out
 
 
+def never_lit(lights, cuts, found):
+    """Stations whose light is in plain view and stayed dark. ``found`` is what ``locate`` says.
+
+    Where exactly it hangs is known from the light beside it on the same wall, which has to be lit. Without one it stays open: the camera may
+    look somewhere else, or a graphic may cover the wall. So does a light near which anything else looks like a pair of lamps."""
+    out = []
+    for i, q in enumerate(lights):
+        beside = [k for k, o in enumerate(lights) if (o.camera, o.station[0]) == (q.camera, q.station[0]) and k != i and found[k][0] >= GOOD]
+        if found[i][0] >= GOOD or not beside:
+            continue
+        k = min(beside, key=lambda k: abs(int(lights[k].station[1]) - int(q.station[1])))
+        place = q.lamps + (found[k][1][0] - lights[k].lamps[0])
+        apart = gap(place)
+        if place[:2].min() < 2 * apart or place[:2].max() > cuts[i].shape[1] - 1 - 2 * apart:
+            continue
+        reach = cuts[i].shape[1] // 2  # the whole cut: a camera that was turned has its lights far from where they should be
+        dx, dy = np.meshgrid(np.arange(-reach, reach + 1), np.arange(-reach, reach + 1))
+        score = looks(cuts[i], place, reach)
+        if q.clock is not None:
+            to = q.clock - q.lamps[0]
+            score[(dx * to[0] + dy * to[1]) / np.hypot(*to) > CLOSE * apart] = -np.inf
+        if score.max() >= GOOD:
+            continue
+        full = np.percentile(brightness(cuts[k], found[k][1])[0].mean(0), 85)
+        lit = max((brightness(cuts[i], place + (a, b))[0].mean(0) > max(0.45 * full, 25)).mean() for a in (-3, 0, 3) for b in (-3, 0, 3))
+        if lit < DARK:
+            out.append(q.station)
+    return out
+
+
 def brightness(cut, lamps):
     """(alliance, amber) per picture, each above its surroundings, which follow changes of exposure."""
     cut = cut.astype(np.float32)
@@ -298,7 +337,8 @@ def read(lights, cuts, times, roster):
 
     names = {station: team for team, station in order(roster).items()}
     enough = [i for i, (_, use) in enumerate(cuts) if use.sum() >= 50]
-    found = locate([lights[i] for i in enough], [cuts[i][0][cuts[i][1]] for i in enough])
+    shown, seen = [lights[i] for i in enough], [cuts[i][0][cuts[i][1]] for i in enough]
+    found = locate(shown, seen)
     out, best = {"version": VERSION, "stations": {}, "events": []}, {}
     for i, (score, lamps) in zip(enough, found, strict=True):
         if score >= GOOD and score > best.get(lights[i].station, (0,))[0]:
@@ -315,7 +355,8 @@ def read(lights, cuts, times, roster):
         out["events"] += [{"station": station, "team": team, "side": roster[team], "kind": what, "t0": a, "t1": b, "lasted": b >= rows[-1][1] - BEAT[1]}
                           for a, b, what in rows if what in (LOST, ESTOP, ASTOP)]
     out["events"].sort(key=lambda e: e["t0"])
-    out["unseen"] = [s for s in ("B1", "B2", "B3", "R1", "R2", "R3") if s not in out["stations"]]
+    out["dark"] = sorted({s for s in never_lit(shown, seen, found) if s not in out["stations"]})
+    out["unseen"] = [s for s in ("B1", "B2", "B3", "R1", "R2", "R3") if s not in out["stations"] and s not in out["dark"]]
     return out
 
 
@@ -345,7 +386,7 @@ def during(told, team, a, b):
 
 def brief(told):
     """For the replay's summary."""
-    return {"read": {s: v["team"] for s, v in told["stations"].items()}, "events": [{k: e[k] for k in ("team", "kind", "t0", "t1", "verdict") if k in e} for e in told["events"]]}
+    return {"read": {s: v["team"] for s, v in told["stations"].items()}, "dark": told.get("dark", []), "events": [{k: e[k] for k in ("team", "kind", "t0", "t1", "verdict") if k in e} for e in told["events"]]}
 
 
 def save(folder, told):

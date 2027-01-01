@@ -6,6 +6,7 @@ scripts/onepass/replay_page.py writes the same files for a hosted copy.
 
 import gzip
 import json
+import uuid
 from html import escape
 from pathlib import Path
 
@@ -260,7 +261,12 @@ def flat_map(layout, out, margin=0.75, wide=1500, name="field.jpg"):
     a, b, c, d = (int(round(v)) for v in (x0 - margin * sx, y0 - margin * sy, x1 + margin * sx, y1 + margin * sy))
     b, d = max(0, b), min(image.shape[0], d)
     part = image[b:d, a:c]
-    cv2.imwrite(str(out / name), cv2.resize(part, (wide, round(wide * part.shape[0] / part.shape[1])), interpolation=cv2.INTER_AREA), [cv2.IMWRITE_JPEG_QUALITY, 90])
+    half = out / f".{uuid.uuid4().hex}.jpg"  # the page asks for the drawing and its size at once, so nobody may see it half written
+    try:
+        cv2.imwrite(str(half), cv2.resize(part, (wide, round(wide * part.shape[0] / part.shape[1])), interpolation=cv2.INTER_AREA), [cv2.IMWRITE_JPEG_QUALITY, 90])
+        half.replace(out / name)
+    finally:
+        half.unlink(missing_ok=True)
     return [round(v, 4) for v in ((a - x0) / sx, (y1 - d) / sy, (c - x0) / sx, (y1 - b) / sy)]
 
 

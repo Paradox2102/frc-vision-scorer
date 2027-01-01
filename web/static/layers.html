@@ -292,7 +292,7 @@ function draw(){
 }
 const clock=s=>{s=Math.max(0,s);return Math.floor(s/60)+':'+(s%60).toFixed(1).padStart(4,'0')};
 function above(i){
- const c=map.getContext('2d'),W=map.width,[l,b,r0,u]=F.map,s=W/(r0-l),H=map.height=Math.round((u-b)*s),P=(x,y)=>[(x-l)*s,H-(y-b)*s],ground=pics[year];if(ground.complete)c.drawImage(ground,0,0,W,H);if(year===2025)reefs(c,P,s);
+ const c=map.getContext('2d'),W=map.width,[l,b,r0,u]=F.map,s=W/(r0-l),H=map.height=Math.round((u-b)*s),P=(x,y)=>[(x-l)*s,H-(y-b)*s],ground=pics[year];if(ground.complete&&ground.naturalWidth)c.drawImage(ground,0,0,W,H);if(year===2025)reefs(c,P,s);
  for(const r of M.teams){const p=place(r,t);if(!p||(!r.seen[i]&&!on.ghost))continue;const h=facing(r,t),color=C[r.side];
   if(on.path){c.strokeStyle=color;c.lineWidth=3;c.beginPath();let go=false;for(let j=Math.max(0,i-30);j<=i;j++)if(r.x[j]!=null){c[go?'lineTo':'moveTo'](...P(r.x[j]/1000,r.y[j]/1000));go=true}c.stroke()}
   if(r.hub&&on.shot&&r.hub[i]>8){c.strokeStyle=C.fuel;c.lineWidth=3;c.beginPath();c.moveTo(...P(...p));c.lineTo(...P(HUBS[r.side][0],HUBS[r.side][1]));c.stroke()}

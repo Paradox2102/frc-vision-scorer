@@ -45,3 +45,20 @@ def test_the_recording_can_be_skipped_through(client):
         (folder / name).write_text("{}")
     part = http.get("/layers/abc/video.mp4", headers={"Range": "bytes=10-19"})
     assert part.status_code == 206 and part.content == bytes(range(10, 20))
+
+
+def test_the_field_drawing_is_never_seen_half_written(tmp_path, monkeypatch):
+    from web.field.onepass import layers
+
+    layers.plan("2026cur", tmp_path)
+    whole, write, seen = (tmp_path / "field.jpg").read_bytes(), layers.cv2.imwrite, []
+
+    def slow(path, *rest):
+        Path(path).write_bytes(whole[:100])
+        seen.append((tmp_path / "field.jpg").read_bytes())  # somebody else asks for it right now
+        return write(path, *rest)
+
+    monkeypatch.setattr(layers.cv2, "imwrite", slow)
+    layers.plan("2026cur", tmp_path)
+    assert seen == [whole] and (tmp_path / "field.jpg").read_bytes() == whole
+    assert [p.name for p in tmp_path.iterdir()] == ["field.jpg"]

@@ -17,7 +17,7 @@ from web.field.hindsight import FILENAME
 from web.field.hindsight.delivery import build
 from web.field.view_names import camera_of
 
-from . import attendance, ball_counter, credit, deliver, engine, fouls, lens_check, lights, referees, shots
+from . import attendance, ball_counter, carpet, credit, deliver, engine, fouls, lens_check, lights, referees, shots
 
 WEIGHTS = Path(__file__).resolve().parents[3] / "models/onepass/detector.pt"
 SCORE_EVERY = 5  # analysed pictures between scoreboard reads, as in the live loop
@@ -260,6 +260,7 @@ def run(match, views, video, *, regions, height, read, filters, stopped=lambda: 
     moved = {n: int(t * match["fps"]) for n, t in since.items()}
     watch = watch_lights(cams, bars, moved, until)
     refs = watch_referees(cams) if bars else None  # without a ball counter there are no calls to join them with
+    ground = carpet.Watch(cams["main"]) if carpet.wanted() else None
     thumbs, first = [], []
     total = sum(b - a + 1 for a, b in match["ranges"]) / max(1, round(match["fps"] / engine.FPS))
     stills = attendance.Stills(cams, int(total))
@@ -276,6 +277,8 @@ def run(match, views, video, *, regions, height, read, filters, stopped=lambda: 
         if refs is not None:
             refs.tap(index, frame, image)
         stills.tap(index, frame, image)
+        if ground is not None:
+            ground.tap(index, frame, image)
         if progress is not None and index % 50 == 0:
             progress(min(1.0, index / total))
 
@@ -287,6 +290,8 @@ def run(match, views, video, *, regions, height, read, filters, stopped=lambda: 
     except BaseException:
         if refs is not None:
             refs.close()
+        if ground is not None:
+            ground.close()
         raise
     finally:
         board.close()
@@ -302,9 +307,12 @@ def run(match, views, video, *, regions, height, read, filters, stopped=lambda: 
     counted_at = time.monotonic()
     signs = referee_signals(refs, match["fps"], match.get("periods") or ())
     end = time.monotonic()
+    fill_gaps(ground, solved, seen, trace)
+    filled_at = time.monotonic()
     timings = {"onepass.models": loaded - start, "onepass.watch": watched - loaded, "onepass.scores": read_done - watched,
                "onepass.solve": solved_at - read_done, "onepass.lights": lit_at - solved_at,
-               "onepass.attendance": counted_at - lit_at, "onepass.referees": end - counted_at}
+               "onepass.attendance": counted_at - lit_at, "onepass.referees": end - counted_at,
+               **({"onepass.carpet": filled_at - end} if ground is not None else {})}
     return {"seen": seen, "trace": trace, "packed": packed, "solved": solved, "scores": scores, "balls": balls, "gaps": gaps, "fired": fired, "turned": turned, "lights": told, "signs": signs, "absent": absent, "thumbs": thumbs,
             "first": first, "main_camera": cams["main"].camera_center, "cameras": cams, "camera_notes": notes, "timings": timings}
 
@@ -316,6 +324,20 @@ def watch_referees(cams):
     except Exception as e:  # noqa: BLE001 - an extra must never cost a match
         print(f"  [onepass] No referees: {type(e).__name__}: {e}")
         return None
+
+
+def fill_gaps(ground, solved, seen, trace):
+    """Places for robots no detector saw, from bumper colour and empty carpet. Measured places of the main camera stay."""
+    if ground is None:
+        return
+    whole = copy.deepcopy(solved["frames"])
+    try:
+        done = ground.finish(solved, seen, trace)
+    except Exception as e:  # noqa: BLE001 - an extra must never cost a match
+        solved["frames"] = whole
+        print(f"  [onepass] Gaps not filled: {type(e).__name__}: {e}")
+        return
+    print(f"  [onepass] Gaps: {len(done)} filled, {sum(d['ticks'][1] - d['ticks'][0] + 1 for d in done) / engine.FPS:.0f} s of robot time. {sum(d['dropped'] for d in done)} corner places dropped over empty carpet")
 
 
 def referee_signals(refs, fps, periods=()):

@@ -9,6 +9,7 @@ says when the field lost a robot.
 | Alliance lamps blinking, a second lit, a second dark | Lost connection | FMS whitepaper, 2026 manual, 11 robots on video |
 | Alliance lamps dark, amber lit | Emergency stop | FMS whitepaper, one case on video (2026cascmp QM63). The 2026 manual says the alliance lamps blink, but they went dark |
 | Amber blinking | Stopped for the rest of autonomous | Manual only. Never seen on video, so this reading is untested |
+| All dark for the whole match | Station bypassed: no robot, or one that does not take part | 2026 manual (5.9.1), three cases on video. The FMS guide still says that it flashes |
 
 A lit light says that the robot is connected, not that it drives. 4419 stood still for nearly all of 2026cascmp QM41 and its light blinked for 37 seconds of it.
 
@@ -31,6 +32,32 @@ Reading takes 0.5 to 1 second a match after the pass. During the pass it only co
 Results: `lights.json` in the replay folder, `summary.station_lights`, a layer on the replay page (`/layers/<replay>/`, key B), and "light" on the announcer's calls
 about robots that are dead, stuck, tipped or broken. Scouting exports do not use them yet.
 
+## Who did not play
+
+The Blue Alliance does not tell when a robot is missing. In 2026 a team may leave it in the pit if one member of the drive team reports to the field and says so
+(G208, G301), and no result shows that. `attendance.py` finds the teams without a path and gives each the strongest word there is evidence for:
+
+| Verdict | Evidence |
+|---|---|
+| Missing | Its station light stayed dark for the whole match, beside one that was lit, and it stands nowhere |
+| Not seen | Light out of view, no third robot of its colour ever shows, and none stands still anywhere. Most likely missing |
+| Stood still | On the field but never seen driving: its light was on, or it stands in the picture without motion |
+| Not identified | A third robot plays, its number was never read |
+
+- **Counting.** Alliances in which all three play show three robots at once in 10 to 45% of the main camera's pictures. With one missing it is 0 to 0.7%.
+- **The picture without motion.** The median of 24 pictures from the whole match. Everything that moved is gone, a parked robot stays, and the engine's detector looks at
+  it whole and in enlarged parts. Only boxes with the alliance's bumper colour count: sponsor logos and spectators have none. In 36 matches it reported one
+  robot that no path explains, 11304 in 2026cur QM106, which the detector had never found in the moving pictures. It is only made when somebody is unaccounted
+  for, and then costs 2 seconds.
+- **No path is not enough.** 3309 (2026cascmp QM25) and 11304 (2026cur QM106) stood under a far trench for the whole match and have no path either.
+- **Dark lights.** In 271 matches from SoCal and Curie `never_lit` names three: 1160 (cascmp QM43), 2658 (cascmp QM46) and 10922 (cur QM6), all without a robot on the
+  field. 9066 (cur QM8) was missing too, but the light of Blue 3 is outside Curie's cameras, so it is "not seen".
+
+Checked with full runs: all four verdicts on 2026cur QM8 and QM106 and 2026cascmp QM43, QM25 and QM5, and nobody reported in two matches with six robots. "Not seen" is
+not proven for 1138 (cascmp QM40), 11024 (cascmp QM56) and 11304 (cur QM68): their trenches are empty, but their lights are out of view.
+
+Results: `attendance.json` in the replay folder, `summary.attendance`, and on the replay page in the table, the timeline and the list of robots that dropped out.
+
 ## What it found
 
 38 recordings, 30 of them from SoCal and Curie, 79 lights read: 11 robots lost their connection, in 15 separate losses, and one was stopped. 13 of the losses and
@@ -42,13 +69,14 @@ the stop were checked by eye in the pictures, all real. Announcers spoke of thre
 
 ## What was learned on the way
 
-Each of these gave a wrong reading once and has a test in `tests/field/test_onepass_lights.py`.
+Each of these gave a wrong reading once and has a test in `tests/field/test_onepass_lights.py` or `test_onepass_attendance.py`.
 
 - **A light looked for on its own** settled on the match clock when the stored camera was 23 cm off. Its digits changing looked like a light going out.
 - **A picture made from the whole match** shows the lower alliance lamp and the amber one as a pair after an emergency stop, which hid the stop.
 - **Brightness alone** fails when a camera changes its exposure during the match (2026hop QM2).
 - **A nudge of four pixels** (2026cascmp QM25, 139 s) loses the lamps.
 - **Graphics and team signs** look like a pair of lamps too, at a score of up to 89. Real lights score 104 to 181. The limit is 95.
+- **A camera that was swung round** (2026cur QM44) had its lights so far off that one seemed to stay dark. Anything like a lamp nearby now rules that out.
 - **The last digit of the match clock** scores up to 124. It only hangs beside station 2's light, hence the closer search there. In 2026cascmp QM46 that light
   never came on, and a wider search read the clock as "connected throughout".
 
@@ -60,4 +88,4 @@ Each of these gave a wrong reading once and has a test in `tests/field/test_onep
 - **Other lights.** 2026utwv, 2026cass and 2026cabl have a single alliance lamp per station, 2026cc has no lights. They all show as unseen. Read so far: SoCal, Curie,
   Hopper and Port Hueneme. Hawaii's picture is too pale: its team signs look more like lamps than its lamps do.
 - **Other seasons.** Only 2026's places are measured (`ALONG`). The 2025 runner does not use this.
-- **A robot that is bypassed** has a dark light, like one that somebody covers. Both are "unseen".
+- **Dark lights** need a lit one beside them on the same wall. Red 3 is usually the only light of its wall in view, so a missing robot there is "not seen".

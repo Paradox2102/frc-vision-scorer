@@ -189,10 +189,16 @@ def called(doc, teams):
             "foul_points": {"live": doc["live"], "official": doc["official"] and {s: v["points"] for s, v in doc["official"].items()}}}
 
 
+def away(doc, teams):
+    """The teams whose robot did not play, with the reason."""
+    index = {t: i for i, t in enumerate(teams)}
+    return {"away": [[index[r["team"]], r["verdict"], r["why"]] for r in doc["absent"]]}
+
+
 def extras(folder, teams):
     """What the steps beside the engine found, as far as this replay has it."""
     parts = {}
-    for name, tell in (("calls.json", said), ("lights.json", shone), ("fouls.json", called)):
+    for name, tell in (("calls.json", said), ("lights.json", shone), ("attendance.json", away), ("fouls.json", called)):
         if (file := Path(folder) / name).is_file():
             parts.update(tell(json.loads(file.read_text()), teams))
     return parts

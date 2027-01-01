@@ -17,7 +17,7 @@ from web.field.hindsight import FILENAME
 from web.field.hindsight.delivery import build
 from web.field.view_names import camera_of
 
-from . import ball_counter, credit, deliver, engine, fouls, lens_check, lights, referees, shots
+from . import attendance, ball_counter, credit, deliver, engine, fouls, lens_check, lights, referees, shots
 
 WEIGHTS = Path(__file__).resolve().parents[3] / "models/onepass/detector.pt"
 SCORE_EVERY = 5  # analysed pictures between scoreboard reads, as in the live loop
@@ -118,11 +118,6 @@ def forgiving(read):
     return safe
 
 
-def match_span(periods, fps):
-    """(first, last) second of the match in the recording, or None. Pictures go on after the buzzer."""
-    return ((periods[0].get("true_start_frame") or periods[0]["start_frame"]) / fps, periods[-1]["end_frame"] / fps) if periods else None
-
-
 def watch_lights(cams, bars, since, until):
     """Looks at the lights over the driver stations during the pass, or None without any."""
     try:  # a light behind the ball counter is not a light. The counter's icon sits on either side of the number
@@ -131,6 +126,26 @@ def watch_lights(cams, bars, since, until):
     except Exception as e:  # noqa: BLE001 - an extra must never cost a match
         print(f"  [onepass] No station lights: {type(e).__name__}: {e}")
         return None
+
+
+def match_span(periods, fps):
+    """(first, last) second of the match in the recording, or None. Pictures go on after the buzzer."""
+    return ((periods[0].get("true_start_frame") or periods[0]["start_frame"]) / fps, periods[-1]["end_frame"] / fps) if periods else None
+
+
+def who_played(nets, stills, cams, seen, frames, told, fps, periods=()):
+    """The teams whose robot did not play, or None if that could not be looked up."""
+    roster, span = seen["roster"], match_span(periods, fps)
+    span = tuple(s * fps for s in span) if span else (frames[0]["frame_num"], frames[-1]["frame_num"])
+    try:
+        rows = attendance.check(seen["robots"], frames, roster, told, span,
+                                lambda side, teams: attendance.standing(nets, stills, cams, frames, span, side, teams))
+    except Exception as e:  # noqa: BLE001 - an extra must never cost a match
+        print(f"  [onepass] Attendance not checked: {type(e).__name__}: {e}")
+        return None
+    if rows:
+        print("  [onepass] Robots without a path: " + ". ".join(f"{r['team']} ({r['station']}) {r['verdict']}, {r['why']}" for r in rows))
+    return rows
 
 
 def station_lights(watch, frames, fps, roster, periods=()):
@@ -247,6 +262,7 @@ def run(match, views, video, *, regions, height, read, filters, stopped=lambda: 
     refs = watch_referees(cams) if bars else None  # without a ball counter there are no calls to join them with
     thumbs, first = [], []
     total = sum(b - a + 1 for a, b in match["ranges"]) / max(1, round(match["fps"] / engine.FPS))
+    stills = attendance.Stills(cams, int(total))
 
     def tap(index, frame, image):
         if stopped():
@@ -259,6 +275,7 @@ def run(match, views, video, *, regions, height, read, filters, stopped=lambda: 
             watch.tap(index, frame, image)
         if refs is not None:
             refs.tap(index, frame, image)
+        stills.tap(index, frame, image)
         if progress is not None and index % 50 == 0:
             progress(min(1.0, index / total))
 
@@ -281,11 +298,14 @@ def run(match, views, video, *, regions, height, read, filters, stopped=lambda: 
     solved_at = time.monotonic()
     told = station_lights(watch, solved["frames"], match["fps"], seen["roster"], match.get("periods") or ())
     lit_at = time.monotonic()
+    absent = who_played(nets, stills, cams, seen, solved["frames"], told, match["fps"], match.get("periods") or ())
+    counted_at = time.monotonic()
     signs = referee_signals(refs, match["fps"], match.get("periods") or ())
     end = time.monotonic()
     timings = {"onepass.models": loaded - start, "onepass.watch": watched - loaded, "onepass.scores": read_done - watched,
-               "onepass.solve": solved_at - read_done, "onepass.lights": lit_at - solved_at, "onepass.referees": end - lit_at}
-    return {"seen": seen, "trace": trace, "packed": packed, "solved": solved, "scores": scores, "balls": balls, "gaps": gaps, "fired": fired, "turned": turned, "lights": told, "signs": signs, "thumbs": thumbs,
+               "onepass.solve": solved_at - read_done, "onepass.lights": lit_at - solved_at,
+               "onepass.attendance": counted_at - lit_at, "onepass.referees": end - counted_at}
+    return {"seen": seen, "trace": trace, "packed": packed, "solved": solved, "scores": scores, "balls": balls, "gaps": gaps, "fired": fired, "turned": turned, "lights": told, "signs": signs, "absent": absent, "thumbs": thumbs,
             "first": first, "main_camera": cams["main"].camera_center, "cameras": cams, "camera_notes": notes, "timings": timings}
 
 
@@ -364,6 +384,8 @@ def publish(directory, found, *, job_id, match_key, roster, periods, fps, summar
         info["foul_calls"] = len(calls["calls"])
     if found.get("lights"):
         lights.save(directory, found["lights"])
+    if found.get("absent") is not None:
+        attendance.save(directory, found["absent"])
     events, fuel = [], None
     if found["fired"] is not None:
         fuel = credit.document(found["fired"], paths["frames"], found["scores"], roster, periods, fps,

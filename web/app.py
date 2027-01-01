@@ -7549,6 +7549,10 @@ class InferenceJob:
             from web.field.onepass import lights
 
             summary["station_lights"] = lights.brief(found["lights"])
+        if found.get("absent") is not None:
+            from web.field.onepass import attendance
+
+            summary["attendance"] = attendance.brief(found["absent"])
         heard = await (self._hearing or self._hear_announcer())
         if heard:
             from web import announcer

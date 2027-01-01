@@ -92,8 +92,7 @@ def main():
         else:
             parts, rate = film(scene, out, slug)
         doc = {"slug": slug, "title": title, "key": scene.key, "fps": round(rate, 4), "parts": parts, **layers.geometry(scene),
-               **(layers.said(json.loads(heard.read_text()), scene.teams) if (heard := Path("web/replays") / rid / "calls.json").is_file() else {}),
-               **(layers.called(json.loads(ruled.read_text()), scene.teams) if (ruled := Path("web/replays") / rid / "fouls.json").is_file() else {})}
+               **layers.extras(Path("web/replays") / rid, scene.teams)}
         (out / f"{slug}.json").write_text(json.dumps(doc, separators=(",", ":")))
         listed(out, {"slug": slug, "title": title, "key": scene.key, "season": 2026, "seconds": scene.seconds})
         field = layers.plan(scene.key.split("_")[0], out)

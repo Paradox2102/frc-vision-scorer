@@ -1,9 +1,13 @@
-"""Train the small call reader: python -m scripts.onepass.calls_train DATA.json OUT.pt [folds]
+"""Train a small call reader: python -m scripts.onepass.calls_train DATA.json OUT.pt [folds] [world]
 
 DATA: [{"match", "roster", "sentences", "labels": [[line, team, kind], ...]}], with sentences as web/announcer.py makes them. A kind with a
 question mark ("stuck?") is not used either way. calls_extra.txt adds hand-written sentences for what is said too rarely. With folds it first
 trains on some matches and tests on the others. The two limits of every kind come from that: above the upper one a call stands by itself,
-above the lower one it needs the cameras. Starts from all-MiniLM-L6-v2 (22 million weights, Apache 2.0). About 15 minutes on an RTX 3090.
+above the lower one it needs the cameras. About 5 minutes on an RTX 3090.
+
+"world" trains the reader for events outside the US. Its DATA has the same matches again in other languages, under the same match name, so that
+no match is in both halves of a test. "skip": lines lost in translation. "often": how many times as often to show a match. Hand-written lines in other
+languages are matches called written_*, with "only" the robot they are about.
 """
 
 import json
@@ -50,12 +54,37 @@ def english():
     return {"state": body.state_dict(), "config": body.config.to_dict(), "tokenizer": tokenizer.to_str(), "words": tokenizer.get_vocab()}
 
 
+def worldwide():
+    """paraphrase-multilingual-MiniLM-L12-v2 (Apache 2.0) without the word pieces of alphabets that no announcer of ours speaks."""
+    from huggingface_hub import hf_hub_download
+    from transformers import BertModel
+
+    name = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    body, layout = BertModel.from_pretrained(name, add_pooling_layer=False), json.loads(Path(hf_hub_download(name, "tokenizer.json")).read_text())
+    return trimmed(body.state_dict(), body.config.to_dict(), layout)
+
+
+OURS = re.compile(r"[\u0000-\u024f\u0300-\u036f\u0590-\u05ff\u1e00-\u1eff\u2000-\u22ff\u2581\u3000-\u303f\u3400-\u9fff\uff00-\uffef]*")  # Latin, Hebrew, Chinese, signs
+
+
+def trimmed(state, config, layout):
+    pieces = layout["model"]["vocab"]
+    kept = [i for i, (piece, _) in enumerate(pieces) if i > 3 and OURS.fullmatch(piece) and piece != "<mask>"]
+    free = ["[PAD]", "[ME]", "[PARTNER]", "[OPPONENT]", "[STOP]", "<unk>"]
+    old = {piece: i for i, (piece, _) in enumerate(pieces)}
+    rows = [old["<pad>"], old["▁robot"], old["▁partner"], old["▁rival"], old["</s>"], old["<unk>"], *kept]
+    model = {**layout["model"], "vocab": [*([f, 0.0] for f in free), *(pieces[i] for i in kept)], "unk_id": 5}
+    layout = {**layout, "model": model, "added_tokens": [], "post_processor": None, "truncation": None, "padding": None}
+    state = {**state, "embeddings.word_embeddings.weight": state["embeddings.word_embeddings.weight"][rows].clone()}
+    return {"state": state, "config": {**config, "vocab_size": len(rows)}, "tokenizer": json.dumps(layout, ensure_ascii=False), "stop": 4}
+
+
 def fresh(start, drop):
     """A net with the weights of the English model, and a first idea of the three words it did not have."""
     net = reader.CallNet(start["config"], drop)
     state = {k: v.float() for k, v in start["state"].items()}
     words = state["embeddings.word_embeddings.weight"]
-    for place, word in ((reader.ME, "robot"), (reader.PARTNER, "partner"), (reader.OPPONENT, "opponent")):
+    for place, word in ((reader.ME, "robot"), (reader.PARTNER, "partner"), (reader.OPPONENT, "opponent")) if "words" in start else ():
         words[place] = words[start["words"][word]]
     kinds = state["embeddings.token_type_embeddings.weight"]
     state["embeddings.token_type_embeddings.weight"] = kinds[:1].repeat(reader.BEFORE + 1, 1)
@@ -76,8 +105,10 @@ def prepared(data, words):
                 continue
             i = calls.KINDS.index(kind.rstrip("?"))
             want[n, team][i], weight[n, team][i] = (0, 0) if kind.endswith("?") else (1, 1)
+        gone = {n + k for n in d.get("skip", ()) for k in range(reader.BEFORE + 1)}  # a line that was lost in translation, and those that lean on it
+        asked = [a for a in asked if a[0] not in gone]
         asked = [a for a in asked if d.get("only") in (None, a[1]) and (not d.get("only") or a[0] == len(read) - 1)]  # nobody wrote down what a made-up sentence says about the others
-        out += [(d["match"], n, team, *words.about(read, n, team, d["roster"]), want[n, team], weight[n, team]) for n, team in asked]
+        out += [(d["match"], n, team, *words.about(read, n, team, d["roster"]), want[n, team], weight[n, team], d.get("often", 1)) for n, team in asked]
     print(f"{len(data)} matches, {len(out)} robots in sentences, {sum(r[5].any() for r in out)} with something said, {lost} labels for robots that are not named nearby", flush=True)
     return out
 
@@ -88,7 +119,7 @@ def train(rows, start, device, seed=0, epochs=8, batch=64, rate=1e-4, drop=0.1):
     best = torch.optim.AdamW([{"params": net.body.parameters(), "lr": rate}, {"params": net.leave.parameters(), "lr": rate * 8}], weight_decay=0.02)
     all_ids, all_back = reader.stacked([(r[3], r[4]) for r in rows], device)
     all_want, all_weight = (torch.tensor(np.stack([r[k] for r in rows]), device=device) for k in (5, 6))
-    chance = 1.0 + 2.0 * all_want.any(1)
+    chance = (1.0 + 2.0 * all_want.any(1)) * torch.tensor([float(r[7]) for r in rows], device=device)
     steps = epochs * len(rows) // batch
     plan = torch.optim.lr_scheduler.OneCycleLR(best, [rate, rate * 8], total_steps=steps, pct_start=0.15)
     for some in torch.multinomial(chance, steps * batch, replacement=True).view(steps, batch):
@@ -139,12 +170,13 @@ def report(p, rows, levels=(0.85, 0.6)):
     return limits
 
 
-def main(data, out, folds="4"):
+def main(data, out, folds="4", world=""):
     from tokenizers import Tokenizer
 
-    device, begun, start = best_device(), time.time(), english()
-    words, limits = reader.Words(Tokenizer.from_str(start["tokenizer"])), {}
+    device, begun, start, epochs = best_device(), time.time(), worldwide() if world else english(), 3 if world else 8
+    words, limits = reader.Words(Tokenizer.from_str(start["tokenizer"]), start.get("stop", reader.STOP)), {}
     rows, extra = prepared(json.loads(Path(data).read_text()), words), prepared(written(), words)
+    rows, extra = [r for r in rows if not r[0].startswith("written")], extra + [r for r in rows if r[0].startswith("written")]
     if int(folds):
         matches = sorted({r[0] for r in rows})
         np.random.default_rng(1).shuffle(matches)
@@ -152,12 +184,18 @@ def main(data, out, folds="4"):
         p = np.zeros((len(rows), len(calls.KINDS)), np.float32)
         for f in range(int(folds)):
             test = [i for i, r in enumerate(rows) if fold[r[0]] == f]
-            p[test] = chances([train([r for r in rows if fold[r[0]] != f] + extra, start, device)], [rows[i] for i in test], device)
+            p[test] = chances([train([r for r in rows if fold[r[0]] != f] + extra, start, device, epochs=epochs)], [rows[i] for i in test], device)
             print(f"  part {f + 1} of {folds}, {time.time() - begun:.0f} s", flush=True)
         limits = report(p, rows)
-    net = train(rows + extra, start, device)
-    torch.save({"tokenizer": start["tokenizer"], "config": start["config"], "limits": {k: limits.get(name, [0.8, 0.3]) for name, kinds in GROUPS.items() for k in kinds},
-                "nets": [{k: v.half().cpu() for k, v in net.state_dict().items()}]}, out)
+        if world:  # what real announcers say is harder than a translation: their matches (shown more often) decide, where they say enough
+            real = [i for i, r in enumerate(rows) if r[7] > 1]
+            own, enough = report(p[real], [rows[i] for i in real]), grouped(np.stack([rows[i][5] for i in real])).sum(0) >= 25
+            limits.update({name: own[name] for name, ok in zip(GROUPS, enough, strict=True) if ok})
+        np.save(Path(out).with_suffix(".npy"), p)
+    net = train(rows + extra, start, device, epochs=epochs)
+    state = net.state_dict()
+    torch.save({"tokenizer": start["tokenizer"], "config": start["config"], "stop": start.get("stop", reader.STOP), "limits": {k: limits.get(name, [0.8, 0.3]) for name, kinds in GROUPS.items() for k in kinds},
+                "nets": [reader.packed(state) if world else {k: v.half().cpu() for k, v in state.items()}]}, out)
     print(f"saved, {Path(out).stat().st_size / 1e6:.0f} MB, {time.time() - begun:.0f} s")
 
 

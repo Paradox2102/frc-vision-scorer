@@ -7506,7 +7506,10 @@ class InferenceJob:
         try:
             names = {n: t.get("name") for n, t in ((current_event or {}).get("teams") or {}).items() if isinstance(t, dict)}
             roster = announcer.build_roster(self.match_red_teams, self.match_blue_teams, names)
-            heard = await asyncio.to_thread(calls.hear, os.path.abspath(str(self.video_path)), roster, year)
+            event = current_event if (current_event or {}).get("event_key") == self.event_key else await database.get_event_by_key(self.event_key)
+            world = calls.abroad((event or {}).get("location"))  # in the US the announcer speaks English, elsewhere we find out
+            heard = await asyncio.to_thread(calls.hear, os.path.abspath(str(self.video_path)), roster, year, world=world)
+            print(f"[announcer] heard {heard['language']}" + (" (outside the US)" if world else ""))
             return {**heard, "roster": roster}
         except Exception as e:
             await self._warn_degraded("announcer", f"announcer not read: {type(e).__name__}: {e}")
@@ -7542,12 +7545,16 @@ class InferenceJob:
                                 "segments": [{"from_frame": ends[0], "until_frame": ends[1], "camera_xy": [round(x, 4), round(y, 4)]}]}
         summary.update(whole_match=info, path_source="whole_match", slot_labels=delivery.labels,
                        autonomous_paths=delivery.auto, robots=delivery.robots, tracking_backend_used="onepass")
+        if found.get("lights"):
+            from web.field.onepass import lights
+
+            summary["station_lights"] = lights.brief(found["lights"])
         heard = await (self._hearing or self._hear_announcer())
         if heard:
             from web import announcer
             from web.field.onepass import calls
 
-            checked = await asyncio.to_thread(calls.save, REPLAYS_DIR / self.job_id, heard, found["solved"]["frames"], self.video_fps, roster)
+            checked = await asyncio.to_thread(calls.save, REPLAYS_DIR / self.job_id, heard, found["solved"]["frames"], self.video_fps, roster, lights=found.get("lights"))
             announcer.save_doc(calls.sidecar(checked, self.event_key, self.match_key, os.path.abspath(str(self.video_path))))
             summary["announcer"] = {"n_events": len(checked["calls"]), "cameras_agree": sum(c["verdict"] == "agree" for c in checked["calls"])}
             timings.update({"announcer.listen": heard["seconds"]["listen"], "announcer.read": heard["seconds"]["read"]})

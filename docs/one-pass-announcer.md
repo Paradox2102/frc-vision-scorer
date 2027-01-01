@@ -4,17 +4,20 @@ The models stay separate. The announcer is a step of the match pipeline that run
 engine's paths before anybody sees them.
 
 1. **Listen** (`ear.py`). Whisper large-v3-turbo writes down the recording's sound with a time for every word. It runs in the scorer itself and
-   takes 2.8 GB at most. With 6 GB of the graphics card free it listens while the engine watches, else afterwards.
+   fits in 3.3 GB. With 6 GB of the graphics card free it listens while the engine watches, else afterwards. In the US it listens for English. At any
+   other event it first finds out which language is spoken, from six half minutes of the recording.
 2. **Find calls** (`reader.py`). Every robot named in a sentence or in the two before it gets one question: what is said about it? A network of
    22 million weights (`models/onepass/calls.pt`, 46 MB) answers with a chance for each of nine kinds, half a second a match. It never sees a name: the
    robot in question is "me", the others are partners and opponents. Names are found by number, nickname, or the start of a long nickname, also when
-   misheard. Nicknames matter: without them nearly nothing is found.
+   misheard. Nicknames matter: without them nearly nothing is found. There are two such networks, see [other languages](#other-languages).
 3. **Check with the cameras** (`calls.look`). Stuck or dead: how long did the robot go without driving, from when to when? Defense: who was against
    whom, for how long? Climbs: the climb verdict of 2025. A robot he only sees lining up ran out of time, it did not fail. A call the reader is not
    sure of is dropped unless the cameras support it.
+   Calls about a dead, stuck, broken or tipped robot also say what the light over its driver station showed, if it could be seen ([station lights](one-pass-lights.md)).
 4. **Hand on.** `calls.json` in the replay folder, the scouting notes (`data/announcer`, with "cameras"), and for 2025 the climbs.
 
-Runs: scorer jobs with the `announcer` setting, `reefscape_run --announcer`, and `scripts/onepass/announce.py` for finished runs. Shown at
+Runs: scorer jobs with the `announcer` setting, `reefscape_run --announcer`, and `scripts/onepass/announce.py` for finished runs (both with `--abroad` for
+events outside the US). Shown at
 `/layers/<replay>/`, linked from the replay in Studio and in the classic page, and in Studio's list of commentary.
 
 ## From Gemma to a small reader (31 December 2026)
@@ -50,7 +53,37 @@ What was learned on the way:
   broken parts, with near misses ("almost tips but saves it"). Nothing is known about how well "tipped" works in real matches.
 - **Three networks instead of one** found one or two calls more. Not worth 90 MB.
 
-Train it again with `scripts/onepass/calls_train.py`. Transcripts and labels are not in the repository.
+Train it again with `scripts/onepass/calls_train.py`. With `world` it trains the reader for other countries. Transcripts and labels are not in the repository.
+
+## Other languages
+
+| Event | Speech | Reader |
+|---|---|---|
+| In the United States | English | `calls.pt`, 46 MB, English only |
+| Anywhere else, or place unknown | found out: English, Spanish, Portuguese, French, Hebrew, Turkish or Chinese | `calls_world.pt`, 100 MB, all seven |
+
+The place is the event's location from The Blue Alliance (`calls.abroad`). Events outside the US are saved with their country from now on.
+
+Tested on 32 matches of 2026 from Monterrey, Laguna, Osasco, the Israeli championship, Québec, Shanghai and İstanbul. None was in the training, and two
+language models read the transcripts on their own for the answers. There are no camera calibrations for these events, so this is by ear alone. In real
+use the cameras drop many of the wrong ones.
+
+| 32 foreign matches | Calls found | Calls right |
+|---|---|---|
+| English reader | 4 of 87 | 4 of 17 |
+| Reader for the world, first try | 43 of 87 | 49 of 99 |
+| After better names, joined words and limits from real matches (tuned on training matches, but no longer a blind test) | **40 of 87** | **44 of 71** |
+
+By language: Spanish 6 of 9 found, Chinese 6 of 9, French 2 of 4, Portuguese 4 of 12, Hebrew 18 of 46, Turkish 1 of 1. On the 32 English test matches it
+finds 114 of 144 calls with the cameras, the English reader 120.
+
+- **Trained on** the 390 English matches, parts of them in the six other languages (Gemma E4B translated them on this PC, with every name replaced by its
+  number), and 54 real foreign matches from 2016 to 2026 read by a language model: 283 labels.
+- **Names** are the hardest part. Hebrew names are compared by their consonants (פרימו is PRIMO). Of the labelled robots in the Hebrew training matches 90% are
+  recognised. A team that is called something else than its name on The Blue Alliance is missed, unless it is in `reader.SPOKEN`.
+- **Defense** is described in the most ways, and who blocks whom is easily turned around.
+- Local expressions matter more than translations. More labelled matches from Israel and Brazil would help most.
+- The words shown for a call stay in the original language.
 
 ## Other results
 

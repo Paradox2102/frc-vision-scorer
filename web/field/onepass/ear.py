@@ -12,6 +12,8 @@ import torch
 from web.device import best_device, release_gpu_cache
 
 NAME, RATE = "openai/whisper-large-v3-turbo", 16000
+LANGUAGES = ("en", "es", "pt", "fr", "he", "tr", "zh")  # what the reader for the world learned
+MOST = 256  # word pieces in half a minute. Nobody says more, but in noise it may repeat itself up to 448, which takes 0.5 GB more
 BESIDE = 6.0  # free GB: 2.8 for this, 2.4 for the engine, the rest for whatever else uses the card
 
 
@@ -62,13 +64,27 @@ class Ear:
         forward = encoder.forward
         encoder.forward = lambda *a, **k: forward(*a, **{**k, "output_attentions": False})
 
-    def listen(self, path, hint=""):
-        """[[start, end, word]] of a recording. ``hint``: names and terms it should spell right."""
-        extra = {"task": "transcribe", "language": "en"}
-        if hint:
-            extra["prompt_ids"] = self.pipe.tokenizer.get_prompt_ids(hint, return_tensors="pt").to(self.device)
+    @torch.inference_mode()
+    def language(self, samples, windows=6):
+        """Which of LANGUAGES is spoken: the likeliest over some half minutes spread over the recording. One may be music or a shouted number."""
+        size = 30 * RATE
+        starts = np.linspace(0, max(0, len(samples) - size), windows).astype(int)
+        parts = [samples[i:i + size] for i in sorted(set(starts.tolist()))]
+        heard = self.pipe.feature_extractor(parts, sampling_rate=RATE, return_tensors="pt").input_features.to(self.device, self.pipe.model.dtype)
+        settings = self.pipe.model.generation_config
+        first = torch.full((len(parts), 1), settings.decoder_start_token_id, device=self.device)
+        said = torch.cat([self.pipe.model(input_features=h[None], decoder_input_ids=f[None]).logits[:, -1] for h, f in zip(heard, first, strict=True)])
+        chances = said[:, [settings.lang_to_id[f"<|{k}|>"] for k in LANGUAGES]].float().softmax(-1).mean(0)
+        return LANGUAGES[int(chances.argmax())]
+
+    def listen(self, path, hint="", language="en"):
+        """([[start, end, word]], language) of a recording. ``hint``: names and terms it should spell right. ``language`` None: find out."""
         samples = sound(path)
         if not len(samples):
-            return []
+            return [], language or "en"
+        language = language or self.language(samples)
+        extra = {"task": "transcribe", "language": language, "max_new_tokens": MOST}
+        if hint:
+            extra["prompt_ids"] = self.pipe.tokenizer.get_prompt_ids(hint, return_tensors="pt").to(self.device)
         got = self.pipe({"raw": samples, "sampling_rate": RATE}, chunk_length_s=30, stride_length_s=5, batch_size=1, return_timestamps="word", generate_kwargs=extra, ignore_warning=True)
-        return ordered(got.get("chunks"))
+        return ordered(got.get("chunks")), language

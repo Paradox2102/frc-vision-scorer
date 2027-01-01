@@ -17,7 +17,7 @@ from web.field.hindsight import FILENAME
 from web.field.hindsight.delivery import build
 from web.field.view_names import camera_of
 
-from . import ball_counter, credit, deliver, engine, fouls, lens_check, shots
+from . import ball_counter, credit, deliver, engine, fouls, lens_check, lights, shots
 
 WEIGHTS = Path(__file__).resolve().parents[3] / "models/onepass/detector.pt"
 SCORE_EVERY = 5  # analysed pictures between scoreboard reads, as in the live loop
@@ -118,6 +118,33 @@ def forgiving(read):
     return safe
 
 
+def watch_lights(cams, bars, since, until):
+    """Looks at the lights over the driver stations during the pass, or None without any."""
+    try:  # a light behind the ball counter is not a light. The counter's icon sits on either side of the number
+        watch = lights.Watch(cams, hide=[(x - h, y, w + 2 * h, h) for x, y, w, h in (bars or {}).values()], since=since, until=until)
+        return watch if watch.lights else None
+    except Exception as e:  # noqa: BLE001 - an extra must never cost a match
+        print(f"  [onepass] No station lights: {type(e).__name__}: {e}")
+        return None
+
+
+def station_lights(watch, frames, fps, roster, periods=()):
+    """What the lights showed, checked against the solved paths, or None. Paths and scores do not depend on them."""
+    from . import calls
+
+    if watch is None:
+        return None
+    try:
+        span = ((periods[0].get("true_start_frame") or periods[0]["start_frame"]) / fps, periods[-1]["end_frame"] / fps) if periods else None
+        told = lights.compare(watch.finish(fps, roster, span), calls.Seen(frames, fps, roster))
+    except Exception as e:  # noqa: BLE001
+        print(f"  [onepass] Station lights not read: {type(e).__name__}: {e}")
+        return None
+    odd = "".join(f". {e['team']}: {e['kind']} {e['t0']:.0f}-{e['t1']:.0f} s ({e['why']})" for e in told["events"])
+    print(f"  [onepass] Station lights: {len(told['stations'])} of 6 seen{odd}")
+    return told
+
+
 class Scoreboard:
     """Read both alliance scores beside the pass. Keeps only small copies of the score boxes, never whole pictures."""
 
@@ -211,6 +238,8 @@ def run(match, views, video, *, regions, height, read, filters, stopped=lambda: 
     loaded = time.monotonic()
     board = Scoreboard(regions, height, read, filters, match["fps"])
     board.bars = bars
+    moved = {n: int(t * match["fps"]) for n, t in since.items()}
+    watch = watch_lights(cams, bars, moved, until)
     thumbs, first = [], []
     total = sum(b - a + 1 for a, b in match["ranges"]) / max(1, round(match["fps"] / engine.FPS))
 
@@ -221,11 +250,13 @@ def run(match, views, video, *, regions, height, read, filters, stopped=lambda: 
         if len(first) < 2:
             first.append(image.copy())
         board.tap(index, frame, image)
+        if watch is not None:
+            watch.tap(index, frame, image)
         if progress is not None and index % 50 == 0:
             progress(min(1.0, index / total))
 
     try:
-        seen, _ = engine.observe_fast({**match, "video": video}, cams, nets, until=until, since={n: int(t * match["fps"]) for n, t in since.items()}, tap=tap, shots=shooter, turns=compass)
+        seen, _ = engine.observe_fast({**match, "video": video}, cams, nets, until=until, since=moved, tap=tap, shots=shooter, turns=compass)
         watched = time.monotonic()
         balls = board.balls(len(seen["robots"]))
         scores, gaps = board.finish(len(seen["robots"])), board.gaps()
@@ -236,10 +267,12 @@ def run(match, views, video, *, regions, height, read, filters, stopped=lambda: 
     solved = engine.solve(match, trace, packed, seen["panels"], seen["roster"])
     fired = engine.firing(solved, trace, seen, shooter, balls or scores) if shooter is not None else None
     turned = engine.facing(solved, trace, seen) if compass is not None and seen["headings"] is not None else None
+    solved_at = time.monotonic()
+    told = station_lights(watch, solved["frames"], match["fps"], seen["roster"], match.get("periods") or ())
     end = time.monotonic()
     timings = {"onepass.models": loaded - start, "onepass.watch": watched - loaded, "onepass.scores": read_done - watched,
-               "onepass.solve": end - read_done}
-    return {"seen": seen, "trace": trace, "packed": packed, "solved": solved, "scores": scores, "balls": balls, "gaps": gaps, "fired": fired, "turned": turned, "thumbs": thumbs,
+               "onepass.solve": solved_at - read_done, "onepass.lights": end - solved_at}
+    return {"seen": seen, "trace": trace, "packed": packed, "solved": solved, "scores": scores, "balls": balls, "gaps": gaps, "fired": fired, "turned": turned, "lights": told, "thumbs": thumbs,
             "first": first, "main_camera": cams["main"].camera_center, "cameras": cams, "camera_notes": notes, "timings": timings}
 
 
@@ -294,6 +327,8 @@ def publish(directory, found, *, job_id, match_key, roster, periods, fps, summar
         calls = fouls.read(found["gaps"], paths["frames"], roster, periods, fps, breakdown)
         fouls.save(directory, calls)
         info["foul_calls"] = len(calls["calls"])
+    if found.get("lights"):
+        lights.save(directory, found["lights"])
     events, fuel = [], None
     if found["fired"] is not None:
         fuel = credit.document(found["fired"], paths["frames"], found["scores"], roster, periods, fps,

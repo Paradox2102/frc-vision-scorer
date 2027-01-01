@@ -159,7 +159,23 @@ def said(heard, teams):
     """The announcer's part of the page: captions, and the calls about robots with what the cameras saw."""
     index = {t: i for i, t in enumerate(teams)}
     return {"said": captions(heard["words"]),
-            "calls": [[c["t0"], c["t1"], index.get(c["team"], -1), c["type"], c["quote"], c["verdict"], c["at"], c["until"], c["why"]] for c in heard["calls"]]}
+            "calls": [[c["t0"], c["t1"], index.get(c["team"], -1), c["type"], c["quote"], c["verdict"], c["at"], c["until"], c["why"], c.get("light")] for c in heard["calls"]]}
+
+
+def shone(told, teams):
+    """The station lights' part of the page: what went wrong, and whose light could be seen at all."""
+    index = {t: i for i, t in enumerate(teams)}
+    return {"lights": [[index[e["team"]], e["t0"], e["t1"], e["kind"], e["verdict"], e["why"], int(e["lasted"])] for e in told["events"]],
+            "lit": sorted(index[s["team"]] for s in told["stations"].values())}
+
+
+def extras(folder, teams):
+    """What the steps beside the engine found, as far as this replay has it."""
+    parts = {}
+    for name, tell in (("calls.json", said), ("lights.json", shone)):
+        if (file := Path(folder) / name).is_file():
+            parts.update(tell(json.loads(file.read_text()), teams))
+    return parts
 
 
 def page(season, title, other=None):
@@ -181,9 +197,9 @@ def serve(folder, name, title, fps, seconds):
     if name == "matches.json":
         return [{"slug": "match", "title": title, "season": 2026}]
     if name == "match.json":
-        match, heard = Match(folder), folder / "calls.json"
+        match = Match(folder)
         return {"slug": "match", "title": title, "key": match.key, "fps": fps, "parts": [{"file": "video.mp4", "start": 0, "length": seconds, "stream": True}],
-                **geometry(match), **(said(json.loads(heard.read_text()), match.teams) if heard.is_file() else {})}
+                **geometry(match), **extras(folder, match.teams)}
     if name in ("field.json", "field.jpg"):
         drawn = plan(json.loads((folder / "whole_match.json").read_text())["summary"]["match_key"].split("_")[0], folder)
         return drawn if name == "field.json" else folder / "field.jpg"

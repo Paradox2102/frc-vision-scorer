@@ -7543,12 +7543,16 @@ class InferenceJob:
                                 "segments": [{"from_frame": ends[0], "until_frame": ends[1], "camera_xy": [round(x, 4), round(y, 4)]}]}
         summary.update(whole_match=info, path_source="whole_match", slot_labels=delivery.labels,
                        autonomous_paths=delivery.auto, robots=delivery.robots, tracking_backend_used="onepass")
+        if found.get("lights"):
+            from web.field.onepass import lights
+
+            summary["station_lights"] = lights.brief(found["lights"])
         heard = await (self._hearing or self._hear_announcer())
         if heard:
             from web import announcer
             from web.field.onepass import calls
 
-            checked = await asyncio.to_thread(calls.save, REPLAYS_DIR / self.job_id, heard, found["solved"]["frames"], self.video_fps, roster)
+            checked = await asyncio.to_thread(calls.save, REPLAYS_DIR / self.job_id, heard, found["solved"]["frames"], self.video_fps, roster, lights=found.get("lights"))
             announcer.save_doc(calls.sidecar(checked, self.event_key, self.match_key, os.path.abspath(str(self.video_path))))
             summary["announcer"] = {"n_events": len(checked["calls"]), "cameras_agree": sum(c["verdict"] == "agree" for c in checked["calls"])}
             timings.update({"announcer.listen": heard["seconds"]["listen"], "announcer.read": heard["seconds"]["read"]})

@@ -13,7 +13,7 @@ from collections import Counter
 from pathlib import Path
 
 from web import announcer
-from web.field.onepass import calls, ear, layers, reader
+from web.field.onepass import calls, ear, layers, lights, reader
 
 NET_2025 = 17.55  # length of the 2025 field in metres
 
@@ -55,7 +55,8 @@ def main():
                 pickle.dump(d, f)
         else:
             paths = json.loads((folder / "whole_match.json").read_text())
-            heard = calls.save(folder, heard, paths["frames"], m.fps, m.roster)
+            shown = json.loads(file.read_text()) if (file := folder / lights.FILENAME).is_file() else None
+            heard = calls.save(folder, heard, paths["frames"], m.fps, m.roster, lights=shown)
         print(key, heard["seconds"], len(heard["calls"]), "calls", dict(Counter(c["verdict"] for c in heard["calls"])), flush=True)
 
 

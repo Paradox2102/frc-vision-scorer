@@ -13,6 +13,7 @@ engine's paths before anybody sees them.
 3. **Check with the cameras** (`calls.look`). Stuck or dead: how long did the robot go without driving, from when to when? Defense: who was against
    whom, for how long? Climbs: the climb verdict of 2025. A robot he only sees lining up ran out of time, it did not fail. A call the reader is not
    sure of is dropped unless the cameras support it.
+   Calls about a dead, stuck, broken or tipped robot also say what the light over its driver station showed, if it could be seen ([station lights](one-pass-lights.md)).
 4. **Hand on.** `calls.json` in the replay folder, the scouting notes (`data/announcer`, with "cameras"), and for 2025 the climbs.
 
 Runs: scorer jobs with the `announcer` setting, `reefscape_run --announcer`, and `scripts/onepass/announce.py` for finished runs (both with `--abroad` for

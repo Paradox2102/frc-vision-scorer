@@ -19,6 +19,8 @@ import numpy as np
 
 from web import announcer
 
+from . import lights as station_lights
+
 FILENAME = "calls.json"
 KINDS = ("dead", "stuck", "freed", "broken", "tipped", "defends", "defended", "climbing", "climbed")
 TELLING = {"dead": r"(?:not|isn't|yet to|hasn't)(?: \w+)? mov\w*|stall\w*|up and moving|wak\w* up|still not|dead|disabled|(?:no|lost|lose|losing|out of) power|power(?:ed)? (?:off|down|back)|reboot|reset|back up|on their feet|come back|no lights?|sitting",
@@ -278,9 +280,14 @@ def look(call, team, seen):
     return "open", None, None, ""
 
 
-def save(folder, heard, frames, fps, roster, ends=None, length=16.54):
-    """Look the calls up in the solved paths and write calls.json beside them."""
+def save(folder, heard, frames, fps, roster, ends=None, length=16.54, lights=None):
+    """Look the calls up in the solved paths and write calls.json beside them. ``lights``: what the station lights showed (lights.py).
+
+    A robot said to stand still gets "light": connected, lost connection or an emergency stop, if its station could be seen."""
     out = {**heard, "calls": join(heard["calls"], Seen(frames, fps, roster, ends, length=length))}
+    for c in out["calls"] if lights else ():
+        if c["type"] in ("dead", "stuck", "tipped", "broken"):
+            c["light"] = station_lights.during(lights, c["team"], c["t0"] - 2, c["t1"])
     (Path(folder) / FILENAME).write_text(json.dumps(out, ensure_ascii=False))
     return out
 
@@ -308,7 +315,7 @@ def sidecar(heard, event, match, video):
             "time_base": "video_s", "roster": heard["roster"], "words": heard["words"], "sentences": heard["sentences"], "language": heard.get("language", "en"), "dropped": [], "llm_truncated": False,
             "timing": {"asr_s": heard["seconds"]["listen"], "llm_s": heard["seconds"]["read"]},
             "events": [{"t0": c["t0"], "t1": c["t1"], "team": c["team"], "alliance": c["side"], "type": kinds.get(c["type"], c["type"]), "quote": c["quote"], "matched": True,
-                        "cameras": {k: c[k] for k in ("verdict", "at", "until", "why")}} for c in heard["calls"] if c["team"]]}
+                        "cameras": {k: c[k] for k in ("verdict", "at", "until", "why")}, **({"light": c["light"]} if c.get("light") else {})} for c in heard["calls"] if c["team"]]}
 
 
 def join(calls, seen):

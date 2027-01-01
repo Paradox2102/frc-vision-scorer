@@ -5,7 +5,11 @@ referee's entry on the tablet, some 3 to 17 seconds after the act. Climbs at the
 on, climbs in auto do (15 points, like a major foul), so those are told apart by the official result or by who stood at the tower.
 
 The paths then say what may have caused a call. Only rules that explained calls clearly better than chance on whole events
-are named (docs/one-pass-fouls.md). A pin does not show in positions, so it is never named. Most calls keep no cause.
+are named (docs/one-pass-fouls.md). A pin does not show in positions, so it is only named when a referee counted it. Most calls
+keep no cause.
+
+``referees`` adds what the officials showed. A raised flag right before the points confirms a call. One without points can be a
+warning, or a foul that was entered after the match. ``lights`` says whether a robot that is named was connected at all.
 """
 
 import json
@@ -14,6 +18,8 @@ from pathlib import Path
 import numpy as np
 
 from web.scouting.clock import MatchClock
+
+from . import lights
 
 FILENAME = "fouls.json"
 MINOR, MAJOR = 5, 15
@@ -24,6 +30,10 @@ TOUCH = 1.25  # metres between the centres of robots that touch
 OVER = 0.45  # metres a centre is past the middle when the bumpers are all across
 UNSEEN = 0.6  # seconds a path may be guessed
 AUTO_CLIMB = 27.0  # seconds into the match by when a climb in auto has shown
+ALONE, OWED = 4.0, 3.0  # strength a signal needs without points after it, and when the official result has more foul points than the screen
+BEFORE = (-0.5, 6.5)  # seconds from a foul signal to its points. Half of them take 2 to 3
+COUNTED = 8.0  # seconds after the last swing of a count within which points belong to that pin
+PAIR = 1.6  # metres between two robots in a pin
 OTHER = {"red": "blue", "blue": "red"}
 
 
@@ -122,6 +132,62 @@ def crossings(paths):
     return out
 
 
+def pinned(count, paths):
+    """The two opponents that were together while a referee counted: {robots, share of the time, metres}, or None."""
+    now, best = (paths.times >= count["from"] - 2) & (paths.times <= count["to"]), None
+    for a, side in paths.side.items():
+        for b, other in paths.side.items():
+            if side != "red" or other != "blue":
+                continue
+            apart = np.hypot(*(paths.at[a][now] - paths.at[b][now]).T)
+            share = float(np.mean(np.nan_to_num(apart, nan=99.0) < PAIR)) if now.any() else 0.0
+            if share >= 0.5 and (best is None or (share, -np.nanmean(apart)) > best[:2]):
+                best = share, -float(np.nanmean(apart)), a, b
+    return best and {"red": best[2], "blue": best[3], "share": round(best[0], 2), "metres": round(-best[1], 2)}
+
+
+def apart(a, b):
+    """Whether two boxes (x0, y0, x1, y1) hold two people. Somebody whose arm goes up can be found twice."""
+    return abs(a[0] + a[2] - b[0] - b[2]) > 1.2 * max(a[2] - a[0], b[2] - b[0]) or abs(a[3] - b[3]) > 0.6 * max(a[3] - a[1], b[3] - b[1])
+
+
+def shown(signs):
+    """Signals of several officials at the same moment are one: [{kind, from, to, strength, swings, boxes}]."""
+    out = []
+    for e in sorted(signs, key=lambda e: e["from"]):
+        last = next((o for o in reversed(out) if o["kind"] == e["kind"] and e["from"] <= o["to"] + 1.0), None)
+        if last is None:
+            out.append({"kind": e["kind"], "from": e["from"], "to": e["to"], "strength": e["strength"], "swings": e["swings"], "boxes": [e["box"]]})
+        else:
+            last.update(to=max(last["to"], e["to"]), strength=max(last["strength"], e["strength"]), swings=max(last["swings"], e["swings"]))
+            if all(apart(e["box"], b) for b in last["boxes"]):
+                last["boxes"].append(e["box"])
+    return [{**o, "from": round(o["from"], 2), "to": round(o["to"], 2), "strength": round(o["strength"], 1)} for o in out]
+
+
+def join(calls, signs, paths, strong):
+    """Gives every call the signal that came before it, and a counted pin as its cause. Returns (signals without points, counts)."""
+    signs = shown(signs)
+    signals, counts = ([e for e in signs if e["kind"] == k] for k in ("signal", "count"))
+    for e in counts:
+        e["robots"] = pinned(e, paths)
+    for c in calls:
+        near = [e for e in signals if BEFORE[0] <= c["t"] - e["from"] <= BEFORE[1]]
+        best = max(near, key=lambda e: e["strength"], default=None)
+        c["signal"] = best and {k: best[k] for k in ("from", "to", "strength", "boxes")}
+        for e in near:
+            e["call"] = c["t"]
+        count = next((e for e in reversed(counts) if e["from"] + 1 <= c["t"] <= e["to"] + COUNTED), None)
+        if count is not None:
+            count.setdefault("calls", []).append(c["t"])
+            if c["cause"] is None:
+                pair = count["robots"]
+                who = f"{pair[c['alliance']]} pinned {pair[c['given_to']]}, " if pair else ""
+                c["cause"] = {"rule": "G418", "robot": pair and pair[c["alliance"]], "other": pair and pair[c["given_to"]],
+                              "why": f"{who}a referee counted {count['swings']} swings", "from": count["from"], "to": count["to"]}
+    return [e for e in signals if "call" not in e and e["strength"] >= strong], counts
+
+
 def cause(t, side, points, acts, paths):
     """The act of a robot of ``side`` that best explains a call at ``t``, or None. Both rules are major fouls."""
     if points < MAJOR:
@@ -140,8 +206,9 @@ def climbed(t, side, paths):
     return any(paths.at_tower(r)[auto].any() for r, s in paths.side.items() if s == side)
 
 
-def read(gaps, frames, roster, periods, fps, breakdown=None):
-    """The document of a match. ``gaps`` {side: [(analysed picture, total minus balls)]} as the scoreboard showed them."""
+def read(gaps, frames, roster, periods, fps, breakdown=None, signs=None, told=None):
+    """The document of a match. ``gaps`` {side: [(analysed picture, total minus balls)]} as the scoreboard showed them, ``signs`` what
+    ``referees.Watch`` saw and ``told`` what the station lights showed, None if nobody looked."""
     paths, truth = Paths(frames, roster, periods, fps), official(breakdown)
     acts = touches(paths) + crossings(paths)
     auto = np.flatnonzero(paths.period == "auto")
@@ -165,8 +232,15 @@ def read(gaps, frames, roster, periods, fps, breakdown=None):
                              "left": None if np.isnan(paths.left[i]) else round(float(paths.left[i]), 1), "withdrawn": None,
                              "cause": cause(t, side, points, acts, paths)})
         calls += mine
+    calls.sort(key=lambda c: c["t"])
     live = {s: sum(c["points"] for c in calls if c["given_to"] == s and c["withdrawn"] is None) for s in OTHER}
-    return {"calls": sorted(calls, key=lambda c: c["t"]), "climbs": sorted(climbs, key=lambda c: c["t"]), "live": live, "official": truth}
+    owed = truth is not None and any(truth[s]["points"] > live[s] for s in OTHER)
+    unpaid, counts = join(calls, signs, paths, OWED if owed else ALONE) if signs is not None else (None, None)
+    for c in calls:
+        if told and c["cause"] and c["cause"]["robot"]:
+            light = lights.during(told, c["cause"]["robot"], c["cause"]["from"], c["cause"]["to"])
+            c["cause"]["light"] = light if light in (lights.LOST, lights.ESTOP) else None
+    return {"calls": calls, "signals": unpaid, "counts": counts, "climbs": sorted(climbs, key=lambda c: c["t"]), "live": live, "official": truth}
 
 
 def save(folder, doc):

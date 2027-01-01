@@ -144,3 +144,59 @@ def test_no_official_result_is_no_error(monkeypatch):
     assert fouls.official(asyncio.run(tba.get_breakdown("2026sim_qm1")))["red"]["points"] == 5
     assert fouls.official(asyncio.run(tba.get_breakdown("2026sim_qm2"))) is None
     assert fouls.official({"red": {"totalPoints": 80}, "blue": {}}) is None  # another year's breakdown
+
+
+def sign(kind, a, b, strength=4.0, swings=0, box=(100, 50, 160, 200)):
+    return {"kind": kind, "from": a, "to": b, "strength": strength, "swings": swings, "box": list(box)}
+
+
+def joined(gaps, signs, moves=None, breakdown=None, told=None):
+    return fouls.read(gaps, frames(moves), ROSTER, PERIODS, FPS, breakdown, signs, told)
+
+
+def test_a_signal_right_before_the_points_confirms_the_call():
+    doc = joined({"red": shown((60, 5))}, [sign("signal", 57.4, 58.4, 2.6), sign("signal", 57.9, 58.6, 3.5, box=(900, 50, 960, 200))])
+    signal = doc["calls"][0]["signal"]
+    assert signal["from"] == 57.4 and len(signal["boxes"]) == 2  # two officials, one signal
+    assert doc["signals"] == []
+    twice = joined({"red": shown((60, 5))}, [sign("signal", 57.4, 58.4), sign("signal", 57.6, 58.5, box=(95, 20, 170, 205))])
+    assert len(twice["calls"][0]["signal"]["boxes"]) == 1  # the same official, found twice
+    assert joined({"red": shown((60, 5))}, [sign("signal", 40, 41)])["calls"][0]["signal"] is None
+
+
+def test_a_signal_without_points_must_be_strong():
+    signs = [sign("signal", 40, 41, 2.6), sign("signal", 80, 81, 3.4), sign("signal", 120, 121, 4.5)]
+    assert [e["from"] for e in joined({"red": []}, signs)["signals"]] == [120]
+    doc = joined({"red": []}, signs[:2], breakdown=result(red=15))  # somebody must have signalled this one
+    assert [e["from"] for e in doc["signals"]] == [80]
+    assert doc["official"]["red"]["points"] - doc["live"]["red"] == 15  # entered after the match, so only the signal knows when
+
+
+def test_a_counted_pin_names_the_two_robots_and_who_held():
+    together = {"3128": lambda s: (5, 4) if 50 <= s < 62 else None, "254": lambda s: (5.9, 4) if 50 <= s < 62 else None}
+    count = sign("count", 52, 57, swings=5)
+    doc = joined({"red": shown((60, 5))}, [count], together)
+    cause = doc["calls"][0]["cause"]
+    assert (cause["rule"], cause["robot"], cause["other"]) == ("G418", "3128", "254")  # blue fouled, so blue held
+    assert doc["counts"][0]["robots"]["metres"] == 0.9 and doc["counts"][0]["calls"] == [60.0]
+    alone = joined({"red": []}, [count], together)
+    assert alone["counts"][0]["robots"]["red"] == "254" and "calls" not in alone["counts"][0]
+    assert joined({"red": shown((60, 5))}, [count])["calls"][0]["cause"]["robot"] is None  # counted, but nobody was close
+
+
+def test_the_station_light_of_a_blamed_robot():
+    x, y = tower("3128", 0, 1)(0)
+    moves = {"3128": tower("3128", 135, 160), "254": lambda s: (x, y + 1.0) if 140 <= s < 142 else None}
+    told = {"stations": {"R1": {"team": "254", "states": [(0.0, 130.0, "connected"), (130.0, 166.0, "lost connection")]}}, "events": []}
+    assert joined({"blue": shown((148, 15))}, [], moves, told=told)["calls"][0]["cause"]["light"] == "lost connection"
+    told["stations"]["R1"]["states"] = [(0.0, 166.0, "connected")]
+    assert joined({"blue": shown((148, 15))}, [], moves, told=told)["calls"][0]["cause"]["light"] is None
+
+
+def test_the_page_gets_signals_and_counts():
+    doc = joined({"red": shown((60, 5))}, [sign("signal", 57, 58), sign("signal", 90, 91), sign("count", 30, 34, swings=4)])
+    page = layers.called(json.loads(json.dumps(doc)), list(ROSTER))
+    assert page["fouls"][0][6] == [57, 1] and page["flags"] == [[90, 91, 1]] and page["counted"] == [[30, 34, 4, -1, -1, 0]]
+    assert sorted(o[2] for o in page["officials"]) == ["count", "signal", "signal"]
+    old = {k: v for k, v in doc.items() if k not in ("signals", "counts")}
+    assert layers.called({**old, "calls": [{k: v for k, v in c.items() if k != "signal"} for c in old["calls"]]}, list(ROSTER))["flags"] == []  # replays from before

@@ -170,13 +170,22 @@ def shone(told, teams):
 
 
 def called(doc, teams):
-    """The foul calls for the page: [when, seconds left, side that fouled, points, taken back at, cause or None]."""
+    """The foul calls for the page, and what the officials showed.
+
+    fouls: [when, seconds left, side that fouled, points, taken back at, cause or None, [when, officials] of the signal before it or None]
+    flags: [from, to, officials] of signals that no points followed. counted: [from, to, swings, red robot, blue robot, points followed]
+    officials: [from, to, signal or count, boxes in the whole picture]"""
     index = {t: i for i, t in enumerate(teams)}
 
     def act(c):
-        return c and [index.get(c["robot"], -1), index.get(c["other"], -1), c["rule"], c["from"], c["to"], c["why"]]
+        return c and [index.get(c["robot"], -1), index.get(c["other"], -1), c["rule"], c["from"], c["to"], c["why"], c.get("light")]
 
-    return {"fouls": [[c["t"], c["left"], c["alliance"], c["points"], c["withdrawn"], act(c["cause"])] for c in doc["calls"]],
+    signals, counts = doc.get("signals") or [], doc.get("counts") or []
+    before = [c["signal"] for c in doc["calls"] if c.get("signal")]
+    return {"fouls": [[c["t"], c["left"], c["alliance"], c["points"], c["withdrawn"], act(c["cause"]), (q := c.get("signal")) and [q["from"], len(q["boxes"])]] for c in doc["calls"]],
+            "flags": [[e["from"], e["to"], len(e["boxes"])] for e in signals],
+            "counted": [[e["from"], e["to"], e["swings"], *(index[e["robots"][k]] if e["robots"] else -1 for k in ("red", "blue")), int("calls" in e)] for e in counts],
+            "officials": [[e["from"], e["to"], kind, e["boxes"]] for kind, rows in (("signal", before + signals), ("count", counts)) for e in rows],
             "foul_points": {"live": doc["live"], "official": doc["official"] and {s: v["points"] for s, v in doc["official"].items()}}}
 
 

@@ -17,7 +17,7 @@ from web.field.hindsight import FILENAME
 from web.field.hindsight.delivery import build
 from web.field.view_names import camera_of
 
-from . import ball_counter, credit, deliver, engine, fouls, lens_check, lights, shots
+from . import ball_counter, credit, deliver, engine, fouls, lens_check, lights, referees, shots
 
 WEIGHTS = Path(__file__).resolve().parents[3] / "models/onepass/detector.pt"
 SCORE_EVERY = 5  # analysed pictures between scoreboard reads, as in the live loop
@@ -118,6 +118,11 @@ def forgiving(read):
     return safe
 
 
+def match_span(periods, fps):
+    """(first, last) second of the match in the recording, or None. Pictures go on after the buzzer."""
+    return ((periods[0].get("true_start_frame") or periods[0]["start_frame"]) / fps, periods[-1]["end_frame"] / fps) if periods else None
+
+
 def watch_lights(cams, bars, since, until):
     """Looks at the lights over the driver stations during the pass, or None without any."""
     try:  # a light behind the ball counter is not a light. The counter's icon sits on either side of the number
@@ -135,8 +140,7 @@ def station_lights(watch, frames, fps, roster, periods=()):
     if watch is None:
         return None
     try:
-        span = ((periods[0].get("true_start_frame") or periods[0]["start_frame"]) / fps, periods[-1]["end_frame"] / fps) if periods else None
-        told = lights.compare(watch.finish(fps, roster, span), calls.Seen(frames, fps, roster))
+        told = lights.compare(watch.finish(fps, roster, match_span(periods, fps)), calls.Seen(frames, fps, roster))
     except Exception as e:  # noqa: BLE001
         print(f"  [onepass] Station lights not read: {type(e).__name__}: {e}")
         return None
@@ -240,6 +244,7 @@ def run(match, views, video, *, regions, height, read, filters, stopped=lambda: 
     board.bars = bars
     moved = {n: int(t * match["fps"]) for n, t in since.items()}
     watch = watch_lights(cams, bars, moved, until)
+    refs = watch_referees(cams) if bars else None  # without a ball counter there are no calls to join them with
     thumbs, first = [], []
     total = sum(b - a + 1 for a, b in match["ranges"]) / max(1, round(match["fps"] / engine.FPS))
 
@@ -252,6 +257,8 @@ def run(match, views, video, *, regions, height, read, filters, stopped=lambda: 
         board.tap(index, frame, image)
         if watch is not None:
             watch.tap(index, frame, image)
+        if refs is not None:
+            refs.tap(index, frame, image)
         if progress is not None and index % 50 == 0:
             progress(min(1.0, index / total))
 
@@ -260,6 +267,10 @@ def run(match, views, video, *, regions, height, read, filters, stopped=lambda: 
         watched = time.monotonic()
         balls = board.balls(len(seen["robots"]))
         scores, gaps = board.finish(len(seen["robots"])), board.gaps()
+    except BaseException:
+        if refs is not None:
+            refs.close()
+        raise
     finally:
         board.close()
     read_done = time.monotonic()
@@ -269,11 +280,35 @@ def run(match, views, video, *, regions, height, read, filters, stopped=lambda: 
     turned = engine.facing(solved, trace, seen) if compass is not None and seen["headings"] is not None else None
     solved_at = time.monotonic()
     told = station_lights(watch, solved["frames"], match["fps"], seen["roster"], match.get("periods") or ())
+    lit_at = time.monotonic()
+    signs = referee_signals(refs, match["fps"], match.get("periods") or ())
     end = time.monotonic()
     timings = {"onepass.models": loaded - start, "onepass.watch": watched - loaded, "onepass.scores": read_done - watched,
-               "onepass.solve": solved_at - read_done, "onepass.lights": end - solved_at}
-    return {"seen": seen, "trace": trace, "packed": packed, "solved": solved, "scores": scores, "balls": balls, "gaps": gaps, "fired": fired, "turned": turned, "lights": told, "thumbs": thumbs,
+               "onepass.solve": solved_at - read_done, "onepass.lights": lit_at - solved_at, "onepass.referees": end - lit_at}
+    return {"seen": seen, "trace": trace, "packed": packed, "solved": solved, "scores": scores, "balls": balls, "gaps": gaps, "fired": fired, "turned": turned, "lights": told, "signs": signs, "thumbs": thumbs,
             "first": first, "main_camera": cams["main"].camera_center, "cameras": cams, "camera_notes": notes, "timings": timings}
+
+
+def watch_referees(cams):
+    """Follows the officials during the pass, or None if that cannot be done. Nothing else depends on it."""
+    try:
+        return referees.Watch(cams["main"])
+    except Exception as e:  # noqa: BLE001 - an extra must never cost a match
+        print(f"  [onepass] No referees: {type(e).__name__}: {e}")
+        return None
+
+
+def referee_signals(refs, fps, periods=()):
+    """What the officials signalled, or None."""
+    if refs is None:
+        return None
+    try:
+        signs = refs.finish(fps, match_span(periods, fps))
+    except Exception as e:  # noqa: BLE001
+        print(f"  [onepass] Referees not read: {type(e).__name__}: {e}")
+        return None
+    print(f"  [onepass] Referees: {refs.seconds:.0f} s of officials in view, {sum(e['kind'] == 'count' for e in signs)} counts, {sum(e['strength'] >= referees.UP for e in signs)} clear signals in all")
+    return signs
 
 
 def scoring_events(points, frames, roster, fps):
@@ -324,7 +359,7 @@ def publish(directory, found, *, job_id, match_key, roster, periods, fps, summar
     finally:
         tmp.unlink(missing_ok=True)
     if found.get("gaps"):
-        calls = fouls.read(found["gaps"], paths["frames"], roster, periods, fps, breakdown)
+        calls = fouls.read(found["gaps"], paths["frames"], roster, periods, fps, breakdown, found.get("signs"), found.get("lights"))
         fouls.save(directory, calls)
         info["foul_calls"] = len(calls["calls"])
     if found.get("lights"):

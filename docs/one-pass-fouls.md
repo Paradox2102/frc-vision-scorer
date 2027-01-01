@@ -1,7 +1,7 @@
 # Foul calls in the one-pass engine
 
-When a referee gives an alliance points for a foul, the engine says when, how many, to whom and, where it can, what probably caused it. It adds no
-model and works on 2026 broadcasts that show the ball counter beside the total score.
+When a referee gives an alliance points for a foul, the engine says when, how many, to whom and, where it can, what probably caused it. The calls need no
+model. It works on 2026 broadcasts that show the ball counter beside the total score.
 
 1. **Read the calls off the scoreboard** (`Scoreboard.gaps`, `fouls.rises`). Total score minus balls leaves fouls and climbs. Both numbers are read from the same
    picture twice a second. A change counts when it is a multiple of five and four readings in a row agree. A fall is a call that the referee took back.
@@ -10,7 +10,10 @@ model and works on 2026 broadcasts that show the ball counter beside the total s
 3. **Look for the cause in the paths** (`fouls.cause`). Two rules, both major fouls:
    - G420: a robot within 1.25 m of an opponent that is at its own tower in the last 30 seconds, up to 20 seconds before the call. Nobody has to be climbing.
    - G403: a robot with its bumpers all the way over the centre line in auto, up to 22 seconds before the call.
-4. **Compare with the official result** from The Blue Alliance, if it can be reached. Referees change calls after the match, so the two can differ.
+4. **Add what the officials showed** ([referees](one-pass-referees.md)): a signal right before the points, signals without points, and counted pins, which are the cause (G418) of
+   a call right after them.
+5. **Add the station light** ([lights](one-pass-lights.md)) of a robot that is blamed, if it showed a lost connection or an emergency stop at that moment.
+6. **Compare with the official result** from The Blue Alliance, if it can be reached. Referees change calls after the match, so the two can differ.
 
 The result is `fouls.json` in the replay folder. `/layers/<replay>/` shows it as a list, as flags in the timeline and as a label on the robot.
 `python -m scripts.onepass.foul_calls REPLAY_ID` adds it to finished replays without a graphics card.
@@ -38,10 +41,9 @@ Checked in the video: the last call of 2026cur qualification 84. 7539 pushes 125
 ## What did not work
 
 - **Pins (G418) from positions.** Two robots close together, one of them hardly moving, for three or five seconds: 18 settings, none better than the paths
-  of another match. Contact is too common. It needs the referee's count.
+  of another match. Contact is too common. Only a referee's count tells, so a pin is named when one is seen.
 - **Shooting from outside the zone (G407).** No connection with the calls.
 
-Not seen at all: fouls by people, balls thrown out, catching, extension, damage. A warning or a count that ends without a foul leaves no trace on the scoreboard.
+Not seen at all: fouls by people, balls thrown out, catching, extension, damage. A warning or a count that ends without a foul leaves no trace on the scoreboard,
+so it is only known when a camera shows the official.
 An entry shows some 3 to 17 seconds after the act, so the time of a call without a cause is late by that much.
-
-The next step is a small network that watches the referees near the calls, for the count, the flag and the tablet. The timed calls find its training clips.

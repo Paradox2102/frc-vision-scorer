@@ -72,21 +72,66 @@ def test_tag_matching_recovers_a_known_camera():
     assert few_tags.is_tag(21, facing[21], grey, fm.tags) and not few_tags.is_tag(21, facing[21][[1, 0, 3, 2]], grey, fm.tags)  # nor its mirror image
 
 
-def test_headings_from_two_cameras_agree_in_field_directions():
+def box_look(degrees):
+    """A sharp answer relative to the line of sight, the same for all four sides."""
     from web.field.onepass import heading
 
-    def look(degrees):  # a sharp answer relative to the line of sight
-        away = (np.arange(heading.BINS) * 3 - degrees + 180) % 360 - 180
-        return -0.5 * (away / 6) ** 2
+    away = (np.arange(heading.SIDE) * heading.STEP - degrees + 45) % 90 - 45
+    return -0.5 * (away / 6) ** 2
 
-    truth, count = np.linspace(20, 200, 60), 60
-    looks = [(t, heading.turned(look(truth[t] - b), np.radians(b))) for t in range(count) for b in (75.0, -140.0) if not 20 <= t < 26]
+
+def box_error(got, truth):
+    return np.abs((np.degrees(got) - truth + 45) % 90 - 45)
+
+
+def test_box_angles_from_two_cameras_agree_on_the_field():
+    from web.field.onepass import heading
+
+    truth, count = np.linspace(20, 200, 60), 60  # through two quarter turns
+    looks = [(t, heading.turned(box_look(truth[t] - b), np.radians(b))) for t in range(count) for b in (75.0, -140.0) if not 20 <= t < 26]
     got, sure = heading.follow(looks, count)
-    assert np.abs((np.degrees(got) - truth + 180) % 360 - 180).max() < 6 and sure.min() > 0.5
-    # One picture that calls a side the front cannot turn the robot by a quarter.
-    odd = [(t, heading.turned(look(90 if t == 30 else 0), 0.0)) for t in range(count)]
-    assert np.abs(np.degrees(heading.follow(odd, count)[0])).max() < 10
-    assert np.isnan(heading.follow([(0, look(0))], count)[0][20:]).all()
+    assert box_error(got, truth).max() < 6 and sure.min() > 0.4 and np.abs(got).max() <= np.pi / 4
+    # One wrong picture does not turn the robot.
+    odd = [(t, heading.turned(box_look(40 if t == 30 else 0), 0.0)) for t in range(count)]
+    assert box_error(heading.follow(odd, count)[0], 0).max() < 10
+    far, none = heading.follow([(0, box_look(0))], count)
+    assert np.isnan(far[20:]).all() and not none[20:].any()
+    assert heading.follow([(t, np.zeros(heading.SIDE)) for t in range(count)], count)[1].max() < 0.02  # a picture that says nothing
+
+
+def test_which_side_gets_the_vote_does_not_matter():
+    import torch
+
+    from web.field.onepass import heading
+
+    class Net(torch.nn.Module):
+        def __init__(self, side):
+            super().__init__()
+            self.side, self.one = side, torch.nn.Parameter(torch.zeros(1))
+
+        def forward(self, x, tilt):
+            out = torch.zeros(len(x), heading.BINS)
+            out[:, 7 + self.side * heading.SIDE] = 9.0
+            return out
+
+    tiles = [np.zeros((heading.H, heading.W, 3), np.uint8)] * 3
+    rows = [heading.look(Net(k), tiles, [0.3] * 3) for k in range(4)]
+    assert rows[0].shape == (3, heading.SIDE) and (rows[0].argmax(1) == 7).all()
+    assert all(np.allclose(r, rows[0], atol=1e-5) for r in rows)
+    assert np.allclose(np.exp(rows[0]).sum(1), 1, atol=1e-5)
+
+
+def test_a_drawn_box_turns_the_short_way():
+    from web.field.onepass import layers
+
+    n = 80
+    truth = np.radians(np.linspace(0, 200, n))
+    folded = (truth + np.pi / 4) % (np.pi / 2) - np.pi / 4
+    times, track = np.arange(n) / 10, np.c_[np.linspace(3, 6, n), np.full(n, 4.0)]
+    track[40:] += 5  # a jump no robot can make: two parts
+    _, _, face = layers.flowing(times, track, np.ones(n, bool), folded, np.ones(n))
+    assert np.abs(np.degrees(np.diff(face))).max() < 10
+    assert box_error(face, np.degrees(truth)).max() < 4
 
 
 def test_lens_check_tells_a_nudged_camera_from_a_changed_lens():

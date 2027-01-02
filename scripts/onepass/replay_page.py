@@ -3,7 +3,7 @@
     python -m scripts.onepass.replay_page OUT_DIR REPLAY_ID=slug:"Title" [...]
     python -m scripts.onepass.replay_page OUT_DIR --page 2026 [LINK_TO_THE_OTHER_YEAR]      index.html, one page per season
 
-OUT_DIR gets field.json (CAD edges), matches.json, and per match slug.json with positions, headings, shots and lenses, plus
+OUT_DIR gets field.json (CAD edges), matches.json, and per match slug.json with positions, box angles, shots and lenses, plus
 slug-1.mp4, slug-2.mp4, ... each under the size limit of a hosted file. A mirrored feed is written the right way round.
 """
 

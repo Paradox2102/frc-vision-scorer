@@ -58,6 +58,7 @@ class HFRepo:
     hold: Optional[str] = None
     extra_cards: List[Tuple[str, str]] = field(default_factory=list)  # (docs/hf file, HF path)
     tar_members: Optional[str] = None  # unpack this .tar's members to the HF repo root
+    retired: Tuple[str, ...] = ()  # files taken out of the HF repo, kept in its history
 
 
 MODELS: List[HFRepo] = [
@@ -89,7 +90,7 @@ MODELS: List[HFRepo] = [
     ]),
     HFRepo("parallax-fuel-detector", [("models/fuel_yolo26s.pt", "fuel_yolo26s.pt")]),
     HFRepo("parallax-fuel-launch", [("models/fuel_launch_net.pt", "fuel_launch_net.pt")]),
-    HFRepo("parallax-one-pass-2026", [(f"models/onepass/{n}.pt", f"{n}.pt") for n in ("detector", "shots", "heading")]),
+    HFRepo("parallax-one-pass-2026", [(f"models/onepass/{n}.pt", f"{n}.pt") for n in ("detector", "shots", "box")], retired=("heading.pt",)),
 ]
 
 # Partner data, never published: Blender renders of team 3128's Manta Sim scene (bl_synth_*) and
@@ -203,7 +204,7 @@ def _check_real_file(path: Path) -> None:
 
 
 def publish_model(api, spec: HFRepo, dry_run: bool) -> str:
-    from huggingface_hub import CommitOperationAdd
+    from huggingface_hub import CommitOperationAdd, CommitOperationDelete
 
     repo_id = f"{ORG}/{spec.name}"
     card = CARDS / f"{spec.name}.md"
@@ -231,6 +232,8 @@ def publish_model(api, spec: HFRepo, dry_run: bool) -> str:
     if dry_run:
         return repo_id
     api.create_repo(repo_id, repo_type="model", private=False, exist_ok=True)
+    there = set(api.list_repo_files(repo_id)) if spec.retired else set()
+    ops += [CommitOperationDelete(f) for f in spec.retired if f in there]
     api.create_commit(repo_id, operations=ops, repo_type="model",
                       commit_message=f"Publish from {GITHUB} @ {_git_head()}")
     if tmp:

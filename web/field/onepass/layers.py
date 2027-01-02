@@ -15,7 +15,7 @@ import numpy as np
 from scipy import sparse
 from scipy.sparse.linalg import spsolve
 
-ABOUT = {2026: "field wireframe, bumper boxes with the intake side marked, team numbers, paths, shots, passes, a map from above, points per robot and a timeline of who fired when",
+ABOUT = {2026: "field wireframe, bumper boxes, team numbers, paths, shots, passes, a map from above, points per robot and a timeline of who fired when",
          2025: "field wireframe, robots, team numbers, paths, corals on their branches, algae, pieces on the ground, climbs, a map from above, pieces per robot and a timeline of who scored when"}
 SHORTEST = {"hub": 0.62, "bump": 0.35, "trench": 0.3, "outpost": 0.6, "tower": 0.25, "perimeter": 0.5}  # inner edges only clutter a small screen
 
@@ -33,7 +33,8 @@ def flowing(times, track, seen, face, sure, *, fastest=6.0, bridge=2.0, blink=0.
     """How to draw one robot: (track, seen, face) without jitter, blinking or short holes. For pictures only.
 
     A hole is bridged when the robot could have driven it. A jump no robot can make stays a jump: that is the solver
-    changing its mind, and sliding a box across the field would show a drive that never happened."""
+    changing its mind, and sliding a box across the field would show a drive that never happened. ``face`` is how the box is turned,
+    in radians. It only counts up to quarter turns, so the shortest way from one answer to the next is never more than 45 degrees."""
     track, seen, face, known = track.copy(), seen.copy(), face.copy(), np.flatnonzero(~np.isnan(track[:, 0]))
     if len(known) < 4:
         return track, seen, face
@@ -48,13 +49,14 @@ def flowing(times, track, seen, face, sure, *, fastest=6.0, bridge=2.0, blink=0.
         ok = ~np.isnan(face[a:b])
         if ok.sum() < 4:
             continue
-        h = np.interp(np.arange(a, b), np.flatnonzero(ok) + a, np.unwrap(face[a:b][ok]))
-        h = np.unwrap(h)
+        h = np.interp(np.arange(a, b), np.flatnonzero(ok) + a, np.unwrap(face[a:b][ok], period=np.pi / 2))
         trust = np.where(ok, 0.1 + np.clip(sure[a:b], 0, 1), 0.02)
         for _ in range(4):  # a lone wrong answer loses its say
             soft = ease(h, trust, 4.0)
             trust = np.where(ok, 0.1 + np.clip(sure[a:b], 0, 1), 0.02) / (1 + (np.degrees(h - soft) / 20) ** 2)
         face[a:b] = soft
+    ok = ~np.isnan(face)
+    face[ok] = np.unwrap(face[ok], period=np.pi / 2)  # from one part to the next as well
     edges = np.flatnonzero(np.diff(np.r_[1, seen.astype(int), 1]))
     for a, b in zip(edges[::2], edges[1::2], strict=True):
         if b < len(times) and a > 0 and times[b] - times[a] < blink:
@@ -63,7 +65,7 @@ def flowing(times, track, seen, face, sure, *, fastest=6.0, bridge=2.0, blink=0.
 
 
 class Match:
-    """Paths, headings, shots and points of a replay folder, smoothed for drawing."""
+    """Paths, box angles, shots and points of a replay folder, smoothed for drawing."""
 
     def __init__(self, folder):
         from web.field.calibration import CameraCalibration
@@ -86,7 +88,7 @@ class Match:
             for r in f["robots"]:
                 if (t := str(r["team_number"])) in self.track:
                     self.track[t][i], self.seen[t][i] = r["field_pos"][:2], r["state"] == "visible"
-        turned = paths.get("headings") or {}
+        turned = paths.get("boxes") or paths.get("headings") or {}  # older replays claimed to know the front: only the box is used
         self.face = {t: np.radians(np.array([np.nan if v is None else v for v in turned[t]["deg"]], float)) if t in turned else np.full(n, np.nan) for t in self.teams}
         self.sure = {t: np.array(turned[t]["sure"]) if t in turned else np.zeros(n) for t in self.teams}
         for t in self.teams:

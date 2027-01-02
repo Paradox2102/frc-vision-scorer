@@ -1,4 +1,4 @@
-"""A review video of one one-pass job with every layer drawn: field, robots, headings, paths, shots, points.
+"""A review video of one one-pass job with every layer drawn: field, bumper boxes, paths, shots, points.
 
     python -m scripts.onepass.watch REPLAY_ID OUT.mp4 [--jobs 4] [--from 20 --to 40]
     python -m scripts.onepass.watch REPLAY_ID OUT_DIR --stills 35 60 95.5            seconds of video
@@ -115,12 +115,13 @@ class Scene(Match):
         p = (1 - a) * self.track[team][i] + a * self.track[team][i + 1]
         return None if np.isnan(p).any() else p
 
-    def heading(self, team, t):
+    def turned(self, team, t):
+        """Angle of the bumper box. Only good up to quarter turns."""
         i, a = self.at(t)
         h0, h1 = self.face[team][i], self.face[team][i + 1]
         if np.isnan(h0) or np.isnan(h1):
             return None
-        return h0 + a * ((h1 - h0 + math.pi) % (2 * math.pi) - math.pi)
+        return h0 + a * ((h1 - h0 + math.pi / 4) % (math.pi / 2) - math.pi / 4)
 
     def timeline(self):
         """The strip under the video: one row per robot, gold for shots at the hub, cyan for passes, hatched where unseen."""
@@ -156,7 +157,7 @@ class Scene(Match):
         xy = self.where(team, t)
         if xy is None:
             return None
-        h, color, seen = self.heading(team, t), TEAM[self.roster[team]], self.seen[team][i]
+        h, color, seen = self.turned(team, t), TEAM[self.roster[team]], self.seen[team][i]
         past = [self.track[team][j] for j in range(max(0, i - 18), i + 1) if not np.isnan(self.track[team][j]).any()] + [xy]
         uv, ok = self.project(cam, [(x, y, 0.02) for x, y in past])
         for a in range(1, len(uv)):
@@ -178,10 +179,6 @@ class Scene(Match):
                 cv2.polylines(img, [np.int32(np.round(q))], True, color, 2 if seen else 1, AA)
             for a, b in zip(base, roof, strict=True):
                 cv2.line(img, tuple(np.int32(a)), tuple(np.int32(b)), color, 2 if seen else 1, AA)
-            blend(img, np.array([base[0], base[1], roof[1], roof[0]]), WHITE, 0.75 if seen else 0.3)  # the front bumper
-            ahead, oka = self.project(cam, [(*xy, HIGHZ), (xy[0] + 0.95 * math.cos(h), xy[1] + 0.95 * math.sin(h), HIGHZ)], 900)
-            if oka.all():
-                cv2.arrowedLine(img, tuple(np.int32(ahead[0])), tuple(np.int32(ahead[1])), WHITE if seen else MUTED, 2, AA, tipLength=0.28)
         lift, okl = self.project(cam, [(*xy, 1.05)], 900)
         return (lift[0] if okl[0] else roof.min(0)), seen
 
@@ -239,7 +236,7 @@ class Scene(Match):
             xy = self.where(team, t)
             if xy is None:
                 continue
-            color, seen, h = TEAM[self.roster[team]], self.seen[team][i], self.heading(team, t)
+            color, seen, h = TEAM[self.roster[team]], self.seen[team][i], self.turned(team, t)
 
             def px(p):
                 u, v = self.radar.field_to_pixel(p[:2])
@@ -251,8 +248,6 @@ class Scene(Match):
             q = np.array([px(c) for c in self.ring(xy, h or 0.0, 0)])
             cv2.fillPoly(m, [np.int32(np.round(q))], color if seen else tuple(int(0.5 * c + 100) for c in color), AA)
             cv2.polylines(m, [np.int32(np.round(q))], True, INK, 1, AA)
-            if h is not None:
-                cv2.line(m, tuple(np.int32(q[0])), tuple(np.int32(q[1])), WHITE, 4, AA)
             if self.rate[team, "hub"][i] > 0.8:
                 g = px(self.hub[self.roster[team]])
                 cv2.line(m, tuple(np.int32(px(xy))), tuple(np.int32(g)), GOLD, 2, AA)
@@ -286,7 +281,7 @@ class Scene(Match):
             sure = self.sure[team][i]
             cv2.rectangle(panel, (440, yy + 17), (440 + int(170 * sure), yy + 20), GREEN if sure > 0.6 else MUTED, -1)
         yy = y + 40 + 6 * 58 + 6
-        for s in ("White bumper and arrow: the front. Green bar: how sure.", "Solid: seen now. Thin: hidden, place estimated.",
+        for s in ("Green bar: how sure the angle of the box is.", "Solid: seen now. Thin: hidden, place estimated.",
                   "Gold dots are counted shots drawn on a plain arc,", "not balls a camera followed."):
             text(panel, s, 20, yy, 15, MUTED)
             yy += 23

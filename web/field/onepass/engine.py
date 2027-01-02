@@ -360,8 +360,8 @@ def observe_fast(match, cameras, models, *, until=None, since=None, corner_robot
     decode -> prepare (helpers) -> detect -> crop (helpers) + read + embed. Batches keep their order and their contents,
     so every network sees exactly the inputs it would see one step at a time.
     ``until`` ends all corner views at a frame, or each at its own as {camera: frame}. ``since`` {camera: frame} starts one later, after it stopped moving.
-    ``shots`` is a loaded shot network: its eye looks at every robot during the pass. ``turns`` is a loaded heading
-    network, which does the same for the way each robot faces.
+    ``shots`` is a loaded shot network: its eye looks at every robot during the pass. ``turns`` is the loaded
+    network of heading.py, which does the same for the angle of its bumper box.
     """
     import torch
 
@@ -630,7 +630,7 @@ def firing(solved, trace, seen, net, scores=None):
 
 
 def facing(solved, trace, seen):
-    """{team: (heading in radians, counter-clockwise from +x, certainty)}, both [ticks], along each solved path."""
+    """{team: (angle of the bumper box in radians, -pi/4 to pi/4, and certainty)}, both [ticks], along each solved path."""
     from .heading import follow
 
     looks, _ = sightings(solved, trace, seen, "turn")

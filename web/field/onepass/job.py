@@ -66,7 +66,7 @@ def shot_network():
 
 
 def heading_network():
-    """The heading network, or None when its weights are missing."""
+    """The network for the angle of bumper boxes, or None when its weights are missing."""
     from . import heading
 
     global _heading
@@ -389,7 +389,7 @@ def publish(directory, found, *, job_id, match_key, roster, periods, fps, summar
     paths["summary"].update(replay_id=job_id, match_key=match_key, source_fps=fps, periods=periods,
                             processing_ranges=summary["processing_ranges"], tracking_backend_used="onepass", whole_match=info)
     if found.get("turned"):  # degrees, counter-clockwise from +x, one entry per frame. None where nobody saw the robot.
-        paths["headings"] = {t: {"deg": [None if np.isnan(a) else round(float(np.degrees(a)), 1) for a in h],
+        paths["boxes"] = {t: {"deg": [None if np.isnan(a) else round(float(np.degrees(a)), 1) for a in h],
                                  "sure": [round(float(c), 2) for c in sure]} for t, (h, sure) in found["turned"].items()}
     # The calibrations this match was really solved with. The stored ones stay as they are.
     paths["cameras"] = {n: {"calibration": c.to_json(), "check": found["camera_notes"][n]} for n, c in found["cameras"].items()}

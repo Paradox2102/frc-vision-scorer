@@ -76,7 +76,7 @@ def main():
     setups = [("robots only", None, False, None)] + [(f"+ shots {Path(s).stem}", shots.load(s), False, None) for s in a.shots]
     if a.shots:
         best = setups[-1][1]
-        setups += [("+ shots + headings", best, False, heading.load()), ("everything, with scoreboard", best, True, heading.load())]
+        setups += [("+ shots + box angles", best, False, heading.load()), ("everything, with scoreboard", best, True, heading.load())]
     rows, warm = [], False
     for rid in a.replays:
         meta = json.loads((Path("web/replays") / rid / "meta.json").read_text())
